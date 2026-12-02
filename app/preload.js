@@ -1,0 +1,123 @@
+/* ===========================================================================
+ * 大肥鱼桌宠 —— 非官方个人实验分支
+ * ---------------------------------------------------------------------------
+ * 源码来源：https://github.com/ygc06/fishpet-release
+ * 本分支修改者：JTomBall
+ *
+ * 声明：未获原作者明确授权，仅供小范围测试交流，请勿商用或二次分发。
+ *       原作者如有异议，请通过仓库 issue 联系，将立即停止分发并配合处理。
+ *
+ * 素材：Live2D「大肥鱼」角色模型、贴图、原角色形象版权归角色原作者
+ *       （神宫凉子 / 霓虹猫_NeonNeko 等），详见《素材来源与授权说明.md》。
+ *       第三方组件（Electron / Live2D Cubism / PixiJS / ws 等）各自受其许可证约束。
+ * =========================================================================== */
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('pet', {
+  saveShot: (d) => ipcRenderer.invoke('pet:save-shot', d),
+  setIgnore: (v) => ipcRenderer.send('pet:ignore', !!v),
+  setFocusable: (v) => ipcRenderer.send('pet:set-focusable', !!v),
+  dragStart: (x, y) => ipcRenderer.send('pet:dragStart', x, y),
+  dragMove: (x, y) => ipcRenderer.send('pet:dragMove', x, y),
+  dragEnd: () => ipcRenderer.send('pet:dragEnd'),
+  quit: () => ipcRenderer.send('pet:quit'),
+  appInfo: () => ipcRenderer.invoke('pet:app-info'),
+  dshStatus: () => ipcRenderer.invoke('pet:dsh-status'),
+  dshSetup: () => ipcRenderer.invoke('pet:dsh-setup'),
+  onDshSetupEvent: (cb) => {
+    const handler = (_e, data) => { cb(data); };
+    ipcRenderer.on('pet:dsh-setup-event', handler);
+    return () => { ipcRenderer.removeListener('pet:dsh-setup-event', handler); };
+  },
+  updateStatus: () => ipcRenderer.invoke('pet:update-status'),
+  checkForUpdates: () => ipcRenderer.invoke('pet:update-check', { manual: true }),
+  installUpdate: () => ipcRenderer.invoke('pet:update-install'),
+  agentStatus: () => ipcRenderer.invoke('pet:agent-status'),
+  agentSubscribe: () => ipcRenderer.invoke('pet:agent-subscribe'),
+  agentSend: (payload) => ipcRenderer.invoke('pet:agent-send', payload),
+  agentCancel: (payload) => ipcRenderer.invoke('pet:agent-cancel', payload),
+  agentSessions: (payload) => ipcRenderer.invoke('pet:agent-sessions', payload),
+  updateInfo: () => ipcRenderer.invoke('pet:update-info'),
+  updateCheck: (payload) => ipcRenderer.invoke('pet:update-check', payload),
+  updateInstall: () => ipcRenderer.invoke('pet:update-install'),
+  openReleasePage: () => ipcRenderer.invoke('pet:open-release-page'),
+  onUpdateEvent: (cb) => {
+    const handler = (_e, data) => { cb(data); };
+    ipcRenderer.on('pet:update-event', handler);
+    return () => { ipcRenderer.removeListener('pet:update-event', handler); };
+  },
+  emotionDashboard: () => ipcRenderer.invoke('pet:emotion-dashboard'),
+  getProactive: () => ipcRenderer.invoke('pet:get-proactive'),
+  setProactive: (patch) => ipcRenderer.invoke('pet:set-proactive', patch),
+  getScreen: () => ipcRenderer.invoke('pet:get-screen'),
+  setScreen: (enabled) => ipcRenderer.invoke('pet:set-screen', !!enabled),
+  agentBind: (payload) => ipcRenderer.invoke('pet:agent-bind', payload),
+  agentUnbind: (payload) => ipcRenderer.invoke('pet:agent-unbind', payload),
+  onAgentEvent: (cb) => {
+    const handler = (_e, d) => { cb(d); };
+    ipcRenderer.on('pet:agent-event', handler);
+    return () => { ipcRenderer.removeListener('pet:agent-event', handler); };
+  },
+  onScreenLook: (cb) => {
+    const handler = (_e, d) => { cb(d); };
+    ipcRenderer.on('pet:screen-look', handler);
+    return () => { ipcRenderer.removeListener('pet:screen-look', handler); };
+  },
+  onCursor: (cb) => ipcRenderer.on('pet:cursor', (_e, d) => cb(d)),
+  moveStageTo: (dir) => ipcRenderer.send('pet:move-stage-to', dir),
+  setModelPos: (x, y) => ipcRenderer.send('pet:set-model-pos', x, y),
+  getModelPos: () => ipcRenderer.invoke('pet:get-model-pos'),
+  getForm: () => ipcRenderer.invoke('pet:get-form'),
+  setForm: (form) => ipcRenderer.send('pet:set-form', form),
+  getDragEnabled: () => ipcRenderer.invoke('pet:get-drag'),
+  setDragEnabled: (enabled) => ipcRenderer.send('pet:set-drag', !!enabled),
+  getModelSize: () => ipcRenderer.invoke('pet:get-model-size'),
+  setModelSize: (size) => ipcRenderer.send('pet:set-model-size', size),
+  getAutoStart: () => ipcRenderer.invoke('pet:get-auto-start'),
+  setAutoStart: (enabled) => ipcRenderer.invoke('pet:set-auto-start', !!enabled),
+  getWindowLayer: () => ipcRenderer.invoke('pet:get-window-layer'),
+  getActivity: () => ipcRenderer.invoke('pet:get-activity'),
+  hwmon: () => ipcRenderer.invoke('pet:hwmon'),
+  today: (options) => ipcRenderer.invoke('pet:today', options),
+  todayAuto: (enabled) => ipcRenderer.invoke('pet:today-auto', enabled),
+  stopwatch: (action) => ipcRenderer.invoke('pet:stopwatch', action),
+  timerStart: (seconds) => ipcRenderer.invoke('pet:timer-start', seconds),
+  timerCancel: () => ipcRenderer.invoke('pet:timer-cancel'),
+  setActivityAwareness: (enabled) => ipcRenderer.invoke('pet:set-activity-awareness', !!enabled),
+  clearActivity: () => ipcRenderer.invoke('pet:clear-activity'),
+  getVoice: () => ipcRenderer.invoke('pet:get-voice'),
+  setVoiceEnabled: (enabled) => ipcRenderer.invoke('pet:set-voice-enabled', !!enabled),
+  synthesizeSpeech: (payload) => ipcRenderer.invoke('pet:tts-synthesize', payload),
+  onActivity: (cb) => {
+    const handler = (_e, snapshot) => cb(snapshot);
+    ipcRenderer.on('pet:activity', handler);
+    return () => { ipcRenderer.removeListener('pet:activity', handler); };
+  },
+  setWindowLayer: (layer) => ipcRenderer.invoke('pet:set-window-layer', layer),
+  onWindowLayer: (cb) => ipcRenderer.on('pet:window-layer', (_e, layer) => cb(layer)),
+  displayLayout: () => ipcRenderer.invoke('pet:display-layout'),
+  onStageBounds: (cb) => {
+    const handler = (_e, d) => { cb(d); };
+    ipcRenderer.on('pet:stage-bounds', handler);
+    return () => { ipcRenderer.removeListener('pet:stage-bounds', handler); };
+  },
+  beginChatLayout: (d) => ipcRenderer.invoke('pet:begin-chat-layout', d),
+  endChatLayout: () => ipcRenderer.invoke('pet:end-chat-layout'),
+  openEmotionWindow: (anchor) => ipcRenderer.invoke('pet:emotion-window-open', anchor),
+  moveEmotionWindow: (anchor) => ipcRenderer.send('pet:emotion-window-position', anchor),
+  beginEmotionWindowDrag: (point) => ipcRenderer.send('pet:emotion-window-drag-start', point),
+  moveEmotionWindowDrag: (point) => ipcRenderer.send('pet:emotion-window-drag-move', point),
+  endEmotionWindowDrag: () => ipcRenderer.send('pet:emotion-window-drag-end'),
+  closeEmotionWindow: () => ipcRenderer.send('pet:emotion-window-close'),
+  onEmotionWindowState: (cb) => {
+    const handler = (_e, open) => { cb(!!open); };
+    ipcRenderer.on('pet:emotion-window-state', handler);
+    return () => { ipcRenderer.removeListener('pet:emotion-window-state', handler); };
+  },
+  onEmotionWindowOpen: (cb) => {
+    const handler = () => { cb(); };
+    ipcRenderer.on('pet:emotion-window-open', handler);
+    return () => { ipcRenderer.removeListener('pet:emotion-window-open', handler); };
+  },
+  dismissEmotionWindow: () => ipcRenderer.send('pet:emotion-window-dismissed'),
+});
