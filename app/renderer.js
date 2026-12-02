@@ -6015,6 +6015,15 @@ async function boot() {
     view: undefined,
   });
   stageEl.appendChild(app.view);
+  // 桌宠只做待机、微表情和口型，60fps 的透明窗口会白烧接近一个 CPU 核心。
+  // 24fps 肉眼几乎看不出差别，全部动画都按 deltaMS 插值，不会因此变快或变慢。
+  const PET_TARGET_FPS = 24;
+  try {
+    if (app.ticker) {
+      app.ticker.maxFPS = PET_TARGET_FPS;
+      console.log('[pet] fps cap=' + app.ticker.maxFPS);
+    }
+  } catch (e) {}
   try {
     const cv = app.view;
     console.log('[pet] v=t872 dpr=' + window.devicePixelRatio +
@@ -8051,7 +8060,11 @@ function setAppView(nextView, options = {}) {
   }
   if (settingsOpen) setSettingsOpen(false);
   if (typeof renderAgentUi === 'function') renderAgentUi();
-  if (view === 'status') startStatusRefresh(); else stopStatusRefresh();
+  if (view === 'status') {
+    startStatusRefresh();
+    // 风扇状态在状态分页里，切过去时顺手读一次
+    if (typeof loadFans === 'function') loadFans();
+  } else stopStatusRefresh();
   if (view === 'today') startTodayRefresh(); else stopTodayRefresh();
   if (options.focus !== false) {
     setTimeout(() => {
@@ -10295,3 +10308,101 @@ if (workStopEl) {
   });
 }
 renderBoardState();
+
+// ---------- 风扇控制（ASUS 自用版） ----------
+// 通过主进程的 lhm-fanctl 直接写主板风扇通道，不经过 Armoury Crate。
+const FAN_NAMES = ['Fan #1', 'Fan #2', 'Fan #3'];
+const fanSliderEls = [el('fanSlider1'), el('fanSlider2'), el('fanSlider3')];
+const fanRpmTextEls = [el('fanRpmText1'), el('fanRpmText2'), el('fanRpmText3')];
+const fanSettingsHintEl = el('fanSettingsHint');
+let fanBusy = false;
+
+function renderFanRpm(index, rpm) {
+  const node = fanRpmTextEls[index];
+  if (!node) return;
+  const value = Number(rpm);
+  node.textContent = Number.isFinite(value) && value > 0 ? Math.round(value) + ' RPM' : '-- RPM';
+}
+
+async function loadFans() {
+  if (!window.pet || typeof window.pet.fanList !== 'function') return;
+  try {
+    const result = await window.pet.fanList();
+    if (!result || result.ok === false) {
+      if (fanSettingsHintEl) fanSettingsHintEl.textContent = '读不到风扇';
+      return;
+    }
+    const fans = Array.isArray(result.fans) ? result.fans : [];
+    for (let i = 0; i < FAN_NAMES.length; i++) {
+      const fan = fans.find((item) => item && item.name === FAN_NAMES[i]);
+      if (!fan) continue;
+      const slider = fanSliderEls[i];
+      const numeric = Number(fan.value);
+      if (slider && document.activeElement !== slider && Number.isFinite(numeric)) {
+        slider.value = String(Math.max(0, Math.min(100, Math.round(numeric))));
+      }
+      renderFanRpm(i, Number(fan.rpm));
+    }
+    if (fanSettingsHintEl) fanSettingsHintEl.textContent = '本机主板通道';
+  } catch (e) {
+    if (fanSettingsHintEl) fanSettingsHintEl.textContent = '读不到风扇';
+  }
+}
+
+async function setFan(index, value) {
+  if (!window.pet || typeof window.pet.fanSet !== 'function') return null;
+  const numeric = Math.max(0, Math.min(100, Math.round(Number(value) || 0)));
+  try {
+    const result = await window.pet.fanSet({ name: FAN_NAMES[index], value: numeric });
+    if (result && result.ok) {
+      renderFanRpm(index, Number(result.rpm));
+      const slider = fanSliderEls[index];
+      if (slider && Number.isFinite(Number(result.value))) {
+        slider.value = String(Math.max(0, Math.min(100, Math.round(Number(result.value)))));
+      }
+    }
+    return result;
+  } catch (e) {
+    return null;
+  }
+}
+
+fanSliderEls.forEach((slider, index) => {
+  if (!slider) return;
+  slider.addEventListener('change', async () => {
+    if (fanBusy) return;
+    fanBusy = true;
+    try { await setFan(index, Number(slider.value)); } finally { fanBusy = false; }
+  });
+});
+
+document.querySelectorAll('.fan-preset').forEach((button) => {
+  button.addEventListener('click', async () => {
+    const value = Number(button.dataset.fanValue);
+    if (!Number.isFinite(value) || fanBusy) return;
+    fanBusy = true;
+    try {
+      for (let i = 0; i < FAN_NAMES.length; i++) {
+        const slider = fanSliderEls[i];
+        if (slider) slider.value = String(value);
+        await setFan(i, value);
+      }
+    } finally {
+      fanBusy = false;
+    }
+  });
+});
+
+// 滚轮微调：在滑块上滚一下 ±5%，同时避免带动整个状态页滚动
+fanSliderEls.forEach((slider) => {
+  if (!slider) return;
+  slider.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    const step = event.deltaY < 0 ? 5 : -5;
+    const current = Number(slider.value) || 0;
+    const next = Math.max(0, Math.min(100, current + step));
+    if (next === current) return;
+    slider.value = String(next);
+    slider.dispatchEvent(new Event('change'));
+  }, { passive: false });
+});

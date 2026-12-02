@@ -33,6 +33,8 @@ contextBridge.exposeInMainWorld('pet', {
   checkForUpdates: () => ipcRenderer.invoke('pet:update-check', { manual: true }),
   installUpdate: () => ipcRenderer.invoke('pet:update-install'),
   agentStatus: () => ipcRenderer.invoke('pet:agent-status'),
+  fanList: () => ipcRenderer.invoke('pet:fan-list'),
+  fanSet: (payload) => ipcRenderer.invoke('pet:fan-set', payload),
   agentSubscribe: () => ipcRenderer.invoke('pet:agent-subscribe'),
   agentSend: (payload) => ipcRenderer.invoke('pet:agent-send', payload),
   agentCancel: (payload) => ipcRenderer.invoke('pet:agent-cancel', payload),

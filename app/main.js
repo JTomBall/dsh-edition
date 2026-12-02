@@ -49,9 +49,15 @@ if (process.env.PET_USER_DATA) {
   const profile = /FishPet-GLM$/i.test(installRoot) ? 'FishPet-GLM' : 'fishpet';
   app.setPath('userData', path.join(app.getPath('appData'), profile));
 }
-// 桌宠是全屏透明置顶窗口，GPU 合成会抢走视频播放器的 overlay 层，
-// 导致看视频时一点桌宠画面就变黑。关闭硬件加速改走软件合成来避免冲突。
-app.disableHardwareAcceleration();
+// 桌宠是全屏透明置顶窗口，GPU 合成曾经抢走视频播放器的 overlay 层，
+// 导致看视频时一点桌宠画面就变黑 —— 所以以前是直接 disableHardwareAcceleration()。
+//
+// 但那等于把 Live2D 的每一个像素都丢给 CPU 软件光栅化（WARP），实测 GPU 进程
+// 常驻吃掉约 7 个核，是这台机器持续高负载、CPU 温度压不下来的直接原因之一。
+// 现在改回硬件加速，并放行 GPU 黑名单；如果又出现「看视频变黑」，再单独针对
+// 那个场景降级，而不是让桌宠一直烧 CPU。
+// app.disableHardwareAcceleration();
+app.commandLine.appendSwitch('ignore-gpu-blocklist');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 const LOG = path.join(app.getPath('userData'), 'pet-boot.log');
@@ -1663,6 +1669,60 @@ ipcMain.on('pet:dragEnd', () => { drag = null; savePos(); });
 
 ipcMain.handle('pet:app-info', () => appInfoSnapshot());
 ipcMain.handle('pet:update-status', () => updater.state());
+
+// ---------- 风扇控制（ASUS 自用版） ----------
+// 通过 app/tools/lhm-fanctl.exe 直接操作主板上的 NCT6798D 控制通道，
+// 不依赖 Armoury Crate 的界面，也不受它 WebView 起不来的影响。
+const FANCTL_EXE = path.join(__dirname, 'tools', 'lhm-fanctl.exe');
+
+function runFanCtl(args, timeoutMs = 20000) {
+  return new Promise((resolve) => {
+    if (!fs.existsSync(FANCTL_EXE)) {
+      resolve({ ok: false, error: 'fanctl-missing' });
+      return;
+    }
+    try {
+      execFile(FANCTL_EXE, args, {
+        timeout: timeoutMs,
+        windowsHide: true,
+        maxBuffer: 2 * 1024 * 1024,
+      }, (error, stdout) => {
+        if (error) {
+          resolve({ ok: false, error: String((error && error.message) || error) });
+          return;
+        }
+        const text = String(stdout || '').trim();
+        try {
+          resolve({ ok: true, value: JSON.parse(text) });
+        } catch (e) {
+          resolve({ ok: false, error: 'bad-json' });
+        }
+      });
+    } catch (error) {
+      resolve({ ok: false, error: String((error && error.message) || error) });
+    }
+  });
+}
+
+ipcMain.handle('pet:fan-list', async () => {
+  const result = await runFanCtl(['list']);
+  if (!result.ok) return { ok: false, fans: [], error: result.error };
+  return { ok: true, fans: Array.isArray(result.value) ? result.value : [] };
+});
+
+ipcMain.handle('pet:fan-set', async (_event, payload) => {
+  const name = String((payload && payload.name) || '').trim();
+  const raw = Number(payload && payload.value);
+  if (!name || !Number.isFinite(raw)) return { ok: false, error: 'bad-input' };
+  const result = await runFanCtl([
+    'set', name, String(Math.max(0, Math.min(100, Math.round(raw)))),
+  ]);
+  if (!result.ok) return { ok: false, error: result.error };
+  return {
+    ok: true,
+    ...(result.value && typeof result.value === 'object' ? result.value : {}),
+  };
+});
 
 ipcMain.handle('pet:agent-status', async () => {
   const status = await guardAgent(

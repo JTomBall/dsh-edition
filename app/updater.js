@@ -439,9 +439,26 @@ function readPackageVersion(file) {
 // Electron 退出时会连带杀掉它 spawn 的非 detached 子进程（实测：app.quit() 之后
 // PowerShell 立刻消失，update.log 一行都不写）。所以安装/重启助手必须交给
 // 任务计划程序启动，进程树完全脱离桌宠，桌宠退出不会带走它。
+//
+// 但任务计划程序直接跑 powershell 会在用户会话里弹出 Windows Terminal：窗口不会
+// 自己消失，而且桌宠会变成那个控制台的子进程 —— 关掉窗口就把桌宠一起带走。
+// 所以再包一层 wscript：助手完全无窗口，桌宠也不再附着在任何控制台上。
 function launchViaScheduledTask(taskName, scriptPath, scriptArgs) {
-  const tr = 'powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'
+  const command = 'powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'
     + scriptPath + '" ' + String(scriptArgs || '');
+  let vbsPath = '';
+  try {
+    vbsPath = path.join(path.dirname(scriptPath), taskName + '-run.vbs');
+    const vbs = [
+      'Set sh = CreateObject("WScript.Shell")',
+      'sh.Run "' + command.replace(/"/g, '""') + '", 0, False',
+      '',
+    ].join('\r\n');
+    fs.writeFileSync(vbsPath, vbs, 'ascii');
+  } catch (error) {
+    vbsPath = '';
+  }
+  const tr = vbsPath ? 'wscript.exe "' + vbsPath + '"' : command;
   execFileSync('schtasks', [
     '/create', '/tn', taskName, '/tr', tr,
     '/sc', 'once', '/st', '00:00', '/f',

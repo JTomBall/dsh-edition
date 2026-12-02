@@ -1,4 +1,4 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="zh">
 <head>
 <meta charset="utf-8">
@@ -4362,6 +4362,18 @@
   .proactive-time-range{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:7px}
   .proactive-time-range span{color:#91839b;font-size:10px}
   .proactive-footnote{margin-top:7px;color:#7c6d88;font-size:9.8px;line-height:1.48}
+  .fan-slider{width:100%;margin:4px 0 0;accent-color:#7aa6c2}
+  .fan-block{margin-top:12px;padding-top:10px;border-top:1px solid rgba(158,137,169,.22)}
+  .fan-row{margin-top:7px}
+  .fan-label{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:#60737d}
+  .fan-label b{color:#2f5d78;font-weight:600}
+  .fan-preset-row{display:flex;gap:6px;margin-top:9px}
+  .fan-preset{
+    flex:1;padding:5px 0;border:1px solid rgba(158,137,169,.35);border-radius:8px;
+    background:rgba(255,255,255,.72);color:#5b4a67;font-size:11px;cursor:pointer;
+  }
+  .fan-preset:hover{border-color:rgba(122,166,194,.6);color:#2f5d78}
+  .fan-preset:active{transform:scale(.97)}
   @media (max-width:360px){
     .activity-chip{padding-left:8px;padding-right:8px}
     .activity-chip-action{display:none}
@@ -4714,7 +4726,31 @@
       <div class="status-card" id="stFan5Card" hidden><span>Fan #5</span><b id="stFan5">—</b></div>
       <div class="status-card" id="stFan6Card" hidden><span>Fan #6</span><b id="stFan6">—</b></div>
     </div>
-  </section>
+      <div class="fan-block" id="fanBlock">
+      <div class="status-head">
+        <b>风扇</b>
+        <span id="fanSettingsHint">本机主板通道</span>
+      </div>
+      <div class="fan-row">
+        <div class="fan-label"><span>CPU 风扇</span><b id="fanRpmText1">-- RPM</b></div>
+        <input id="fanSlider1" class="fan-slider" type="range" min="0" max="100" step="5" value="100" aria-label="CPU 风扇转速">
+      </div>
+      <div class="fan-row">
+        <div class="fan-label"><span>机箱风扇 1</span><b id="fanRpmText2">-- RPM</b></div>
+        <input id="fanSlider2" class="fan-slider" type="range" min="0" max="100" step="5" value="100" aria-label="机箱风扇 1 转速">
+      </div>
+      <div class="fan-row">
+        <div class="fan-label"><span>机箱风扇 2</span><b id="fanRpmText3">-- RPM</b></div>
+        <input id="fanSlider3" class="fan-slider" type="range" min="0" max="100" step="5" value="60" aria-label="机箱风扇 2 转速">
+      </div>
+      <div class="fan-preset-row">
+        <button type="button" class="fan-preset" data-fan-value="30">静音</button>
+        <button type="button" class="fan-preset" data-fan-value="60">标准</button>
+        <button type="button" class="fan-preset" data-fan-value="80">加速</button>
+        <button type="button" class="fan-preset" data-fan-value="100">全速</button>
+      </div>
+    </div>
+</section>
 
   <section id="todayView" class="panel-view today-view" role="tabpanel"
     aria-labelledby="viewToday" data-view="today" hidden>
@@ -5008,6 +5044,8 @@
           关闭时不会调用模型。只有桌宠聊天页连着、她也闲下来时才可能开口；工作会话永远不会收到主动消息。
         </div>
       </section>
+
+      
 
       <div class="settings-exit-row">
         <button id="fQuit" class="danger" type="button" title="退出桌宠">退出桌宠</button>
