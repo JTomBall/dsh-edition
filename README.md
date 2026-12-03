@@ -11,7 +11,6 @@
 ## 下载与更新
 
 - 安装包与增量补丁（`fishpet-app-*.zip`）请到 [Releases](https://github.com/JTomBall/dsh-edition/releases) 下载。
-- 公开正式版请下载最新 `v1.xx`；带 `asus-` 前缀的 prerelease 为作者个人自用版（含 ASUS 主板风扇控制）。
 - 已安装用户可在桌宠设置 →「连接与更新」一键完成约 1.5 MB 的增量热更新。
 
 ## 最新变更（v1.39）
