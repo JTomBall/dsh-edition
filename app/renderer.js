@@ -6151,12 +6151,10 @@ async function boot() {
       if (typeof renderSettings === 'object' && renderSettings && renderSettings.mouseFollow !== false && model && typeof model.focus === 'function') {
         try { model.focus(localX, localY); } catch {}
       }
-      if (!dragging) {
+      if (!dragging && !chatPanelDrag) {
         if (d.inside) {
-          if (!(panelEl && panelEl.classList.contains('on'))) {
-            try { applyPointerInteraction(localX, localY); } catch {}
-          }
-        } else if (!(panelEl && panelEl.classList.contains('on'))) {
+          try { applyPointerInteraction(localX, localY); } catch {}
+        } else {
           setIgnore(true);
         }
       }
