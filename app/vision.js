@@ -18,15 +18,21 @@
 // Vision helper for the DSH build: DeepSeek cannot see images, so a free
 // GLM-4V-Flash request turns a screenshot into a short text description that
 // can be injected into the chat message before it reaches DSH.
+// 优先读当前 DSH 用户目录（fishpet / FishPet）的 vision.json，若无 key 再兜底复用 FishPet-GLM 配置。
 
 const fs = require('fs');
 const path = require('path');
 
-const CONFIG_FILE = path.join(
-  process.env.APPDATA || '',
-  'FishPet-GLM',
-  'vision.json'
-);
+const APPDATA = process.env.APPDATA || '';
+const CONFIG_FILE = path.join(APPDATA, 'fishpet', 'vision.json');
+const FALLBACK_CONFIG_FILES = [
+  path.join(APPDATA, 'FishPet', 'vision.json'),
+  path.join(APPDATA, 'FishPet-GLM', 'vision.json'),
+];
+const FALLBACK_BRIDGE_FILES = [
+  path.join(APPDATA, 'fishpet', 'agent-bridge.json'),
+  path.join(APPDATA, 'FishPet-GLM', 'agent-bridge.json'),
+];
 
 const DEFAULTS = {
   endpoint: 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
@@ -36,14 +42,36 @@ const DEFAULTS = {
   maxHeight: 800,
 };
 
-function readConfig() {
+function readJsonSafe(file) {
   try {
-    const raw = fs.readFileSync(CONFIG_FILE, 'utf8');
-    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
-    return { ...DEFAULTS, ...(parsed || {}) };
-  } catch (error) {
-    return { ...DEFAULTS };
+    const raw = fs.readFileSync(file, 'utf8');
+    return JSON.parse(raw.replace(/^\uFEFF/, ''));
+  } catch {
+    return null;
   }
+}
+
+function readConfig() {
+  let merged = { ...DEFAULTS };
+  for (const file of [CONFIG_FILE, ...FALLBACK_CONFIG_FILES]) {
+    const parsed = readJsonSafe(file);
+    if (parsed && typeof parsed === 'object') {
+      merged = { ...merged, ...parsed };
+      if (merged.apiKey) return merged;
+    }
+  }
+  for (const file of FALLBACK_BRIDGE_FILES) {
+    const parsed = readJsonSafe(file);
+    const glm = parsed && parsed.glm;
+    if (glm && glm.apiKey) {
+      merged.apiKey = String(glm.apiKey);
+      if (glm.visionModel && merged.model === DEFAULTS.model) {
+        merged.model = String(glm.visionModel);
+      }
+      return merged;
+    }
+  }
+  return merged;
 }
 
 async function describeImage(imageBase64, prompt) {

@@ -1,8 +1,8 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="zh">
 <head>
 <meta charset="utf-8">
-<title>大肥鱼（本地版）</title>
+<title>我的大肥鱼</title>
 <style>
   :root{
     --abyss:#102a43;
@@ -748,7 +748,8 @@
 
   #panel{
     width:min(336px,calc(100vw - 24px));min-width:min(320px,calc(100vw - 16px));
-    max-width:calc(100vw - 16px);height:min(548px,calc(100vh - 24px));
+    /* 带鱼屏：100vw 可能 3400+，必须给面板绝对上限 */
+    max-width:min(430px,calc(100vw - 16px));height:min(548px,calc(100vh - 24px));
     max-height:calc(100vh - 16px);padding:0;border-radius:20px;
     background:
       radial-gradient(ellipse at 97% 3%,rgba(106,188,194,.2),transparent 28%),
@@ -4374,6 +4375,31 @@
   }
   .fan-preset:hover{border-color:rgba(122,166,194,.6);color:#2f5d78}
   .fan-preset:active{transform:scale(.97)}
+  .render-chip-row{display:flex;gap:6px;margin-top:5px}
+  .calendar-feed-row{display:flex;gap:5px;margin-top:6px;align-items:center}
+  .calendar-feed-name{
+    width:74px;padding:4px 6px;border:1px solid rgba(158,137,169,.35);border-radius:7px;
+    background:rgba(255,255,255,.75);color:#5b4a67;font-size:10.5px;
+  }
+  .calendar-feed-url{
+    flex:1;min-width:0;padding:4px 6px;border:1px solid rgba(158,137,169,.35);border-radius:7px;
+    background:rgba(255,255,255,.75);color:#5b4a67;font-size:10.5px;
+  }
+  .calendar-feed-remove{
+    width:22px;height:22px;border:1px solid rgba(158,137,169,.35);border-radius:7px;
+    background:rgba(255,255,255,.7);color:#a06070;font-size:13px;line-height:1;cursor:pointer;
+  }
+  .calendar-feed-remove:hover{border-color:rgba(190,90,110,.6);color:#c04a60}
+  .calendar-setup-label{display:inline-flex;align-items:center;gap:4px}
+  .calendar-setup-label svg{display:block;opacity:.9}
+  #tdCalendarSetupCard{cursor:pointer;transition:border-color .15s}
+  #tdCalendarSetupCard:hover{border-color:rgba(122,166,194,.6)}
+  .render-chip{
+    flex:1;padding:5px 0;border:1px solid rgba(158,137,169,.35);border-radius:8px;
+    background:rgba(255,255,255,.72);color:#5b4a67;font-size:11px;cursor:pointer;
+  }
+  .render-chip.is-on{border-color:rgba(122,166,194,.75);background:rgba(200,228,244,.85);color:#1f4e68;font-weight:600}
+  .render-chip:hover{border-color:rgba(122,166,194,.6);color:#2f5d78}
   @media (max-width:360px){
     .activity-chip{padding-left:8px;padding-right:8px}
     .activity-chip-action{display:none}
@@ -4726,29 +4752,7 @@
       <div class="status-card" id="stFan5Card" hidden><span>Fan #5</span><b id="stFan5">—</b></div>
       <div class="status-card" id="stFan6Card" hidden><span>Fan #6</span><b id="stFan6">—</b></div>
     </div>
-      <div class="fan-block" id="fanBlock">
-      <div class="status-head">
-        <b>风扇</b>
-        <span id="fanSettingsHint">本机主板通道</span>
-      </div>
-      <div class="fan-row">
-        <div class="fan-label"><span>CPU 风扇</span><b id="fanRpmText1">-- RPM</b></div>
-        <input id="fanSlider1" class="fan-slider" type="range" min="0" max="100" step="5" value="100" aria-label="CPU 风扇转速">
-      </div>
-      <div class="fan-row">
-        <div class="fan-label"><span>机箱风扇 1</span><b id="fanRpmText2">-- RPM</b></div>
-        <input id="fanSlider2" class="fan-slider" type="range" min="0" max="100" step="5" value="100" aria-label="机箱风扇 1 转速">
-      </div>
-      <div class="fan-row">
-        <div class="fan-label"><span>机箱风扇 2</span><b id="fanRpmText3">-- RPM</b></div>
-        <input id="fanSlider3" class="fan-slider" type="range" min="0" max="100" step="5" value="60" aria-label="机箱风扇 2 转速">
-      </div>
-      <div class="fan-preset-row">
-        <button type="button" class="fan-preset" data-fan-value="30">静音</button>
-        <button type="button" class="fan-preset" data-fan-value="60">标准</button>
-        <button type="button" class="fan-preset" data-fan-value="80">加速</button>
-        <button type="button" class="fan-preset" data-fan-value="100">全速</button>
-      </div>
+      
     </div>
 </section>
 
@@ -4768,13 +4772,21 @@
         <b id="tdWeather">读取中…</b>
         <em id="tdWeatherSub"></em>
       </div>
-      <div class="today-card">
-        <span>今天日程</span>
-        <b id="tdCalendar">读取中…</b>
-        <em id="tdCalendarSub"></em>
+      <div class="today-card" id="tdCalendarSetupCard">
+        <span class="calendar-setup-label">
+          <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
+            <rect x="2" y="2" width="20" height="20" rx="4.5" fill="#f26522"/>
+            <circle cx="7" cy="17" r="2.1" fill="#fff"/>
+            <path d="M4.6 10.2a9.2 9.2 0 0 1 9.2 9.2" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/>
+            <path d="M4.6 4.9a14.5 14.5 0 0 1 14.5 14.5" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/>
+          </svg>
+          日历订阅
+        </span>
+        <b id="tdCalendarSetup">未连接</b>
+        <em id="tdCalendarSetupSub">点击添加</em>
       </div>
       <div class="today-card wide">
-        <span>下次提醒</span>
+        <span>日程 / 提醒</span>
         <b id="tdReminder">—</b>
         <em id="tdReminderSub"></em>
       </div>
@@ -4980,6 +4992,66 @@
         </div>
         <div class="screen-privacy-copy">
           同一时间只截一张，至少间隔 30 秒，每天最多 24 张。关闭开关后工具立即不可用。
+        </div>
+      </section>
+
+      <section class="settings-group" id="calendarSettingsGroup"
+        aria-labelledby="settingsCalendarTitle">
+        <div class="settings-group-head">
+          <b id="settingsCalendarTitle">日历订阅</b>
+          <span>ICS · 多平台</span>
+        </div>
+        <div id="calendarFeedList"></div>
+        <button id="calendarFeedAdd" type="button" class="fan-preset" style="margin-top:8px">+ 添加订阅源</button>
+        <div class="settings-row" title="需要本机安装 Outlook" style="margin-top:8px">
+          <div class="settings-copy">
+            <b>同时读 Outlook</b>
+            <span id="calendarOutlookHint">关闭时只用订阅源</span>
+          </div>
+          <button id="calendarOutlookSwitch" type="button" role="switch"
+            aria-checked="false" aria-label="读取 Outlook 日历">
+            <span class="switch-track" aria-hidden="true"><i class="switch-thumb"></i></span>
+          </button>
+        </div>
+        <div class="proactive-footnote">
+          填 ICS 地址即可：Google「秘钥地址」、iCloud「公开日历链接」、小米/OPPO 导出的 .ics 文件路径。
+          订阅是只读的，不会改动对方日历。
+        </div>
+      </section>
+
+      <section class="settings-group" id="renderSettingsGroup"
+        aria-labelledby="settingsRenderTitle">
+        <div class="settings-group-head">
+          <b id="settingsRenderTitle">桌宠表现</b>
+          <span>省电 / 流畅</span>
+        </div>
+        <div class="settings-field" style="margin-top:6px">
+          <div class="settings-field-head"><b>帧率</b><span id="renderFpsHint">24 fps</span></div>
+          <div class="render-chip-row" id="renderFpsRow">
+            <button type="button" class="render-chip" data-render-fps="15">15</button>
+            <button type="button" class="render-chip" data-render-fps="24">24</button>
+            <button type="button" class="render-chip" data-render-fps="30">30</button>
+            <button type="button" class="render-chip" data-render-fps="60">60</button>
+          </div>
+        </div>
+        <div class="settings-field" style="margin-top:8px">
+          <div class="settings-field-head"><b>渲染质量</b><span id="renderQualityHint">中</span></div>
+          <div class="render-chip-row" id="renderQualityRow">
+            <button type="button" class="render-chip" data-render-quality="low">低</button>
+            <button type="button" class="render-chip" data-render-quality="medium">中</button>
+            <button type="button" class="render-chip" data-render-quality="high">高</button>
+          </div>
+          <div class="proactive-footnote">改质量需要重新打开桌宠才完全生效，帧率是立刻生效的。</div>
+        </div>
+        <div class="settings-row" title="她会不会视线跟着鼠标走" style="margin-top:8px">
+          <div class="settings-copy">
+            <b>鼠标跟随</b>
+            <span id="renderMouseFollowHint">她的视线会跟着鼠标</span>
+          </div>
+          <button id="renderMouseFollowSwitch" type="button" role="switch"
+            aria-checked="true" aria-label="鼠标跟随">
+            <span class="switch-track" aria-hidden="true"><i class="switch-thumb"></i></span>
+          </button>
         </div>
       </section>
 

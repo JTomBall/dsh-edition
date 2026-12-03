@@ -35,6 +35,17 @@ contextBridge.exposeInMainWorld('pet', {
   agentStatus: () => ipcRenderer.invoke('pet:agent-status'),
   fanList: () => ipcRenderer.invoke('pet:fan-list'),
   fanSet: (payload) => ipcRenderer.invoke('pet:fan-set', payload),
+  getRender: () => ipcRenderer.invoke('pet:get-render'),
+  setRender: (patch) => ipcRenderer.invoke('pet:set-render', patch),
+  getCalendarConfig: () => ipcRenderer.invoke('pet:get-calendar-config'),
+  setCalendarConfig: (patch) => ipcRenderer.invoke('pet:set-calendar-config', patch),
+  getIcsIcon: () => ipcRenderer.invoke('pet:ics-icon'),
+  onRenderChanged: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, snapshot) => callback(snapshot);
+    ipcRenderer.on('pet:render-changed', listener);
+    return () => ipcRenderer.removeListener('pet:render-changed', listener);
+  },
   agentSubscribe: () => ipcRenderer.invoke('pet:agent-subscribe'),
   agentSend: (payload) => ipcRenderer.invoke('pet:agent-send', payload),
   agentCancel: (payload) => ipcRenderer.invoke('pet:agent-cancel', payload),

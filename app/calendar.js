@@ -15,14 +15,41 @@
 
 'use strict';
 
-// Calendar helper backed by Outlook COM (Windows PowerShell 5.1).
-// Read/create appointments so the pet can report the day's schedule
-// and add new entries the owner dictates.
+// 日程数据源：
+//   1) ICS 订阅（Google / iCloud / 小米 / OPPO 任意 .ics 地址）—— 默认走这条
+//   2) Outlook COM（calendar.ps1）—— 只有显式打开时才读，用来和订阅并存
+// 写入（新建日程）仍然只支持 Outlook；纯订阅源是只读的。
 
 const { execFile } = require('child_process');
 const path = require('path');
+const ics = require('./calendar-ics');
 
 const PS51 = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+
+let config = { feeds: [], outlookEnabled: false };
+
+function configure(next) {
+  const value = next && typeof next === 'object' ? next : {};
+  config = {
+    feeds: Array.isArray(value.feeds)
+      ? value.feeds.filter((item) => item && String(item.url || '').trim())
+        .map((item) => ({
+          name: String(item.name || '').trim() || '日历',
+          url: String(item.url || '').trim(),
+          enabled: item.enabled !== false,
+        }))
+      : [],
+    outlookEnabled: value.outlookEnabled === true,
+  };
+  return config;
+}
+
+function configSnapshot() {
+  return {
+    feeds: config.feeds.map((f) => ({ ...f })),
+    outlookEnabled: config.outlookEnabled,
+  };
+}
 
 function runCalendar(action, params = {}) {
   const script = path.join(__dirname, 'calendar.ps1');
@@ -65,24 +92,71 @@ function formatTime(d) {
   return pad(d.getHours()) + ':' + pad(d.getMinutes());
 }
 
+function formatDateTime(d) {
+  return formatDate(d) + ' ' + formatTime(d);
+}
+
+function icsEventToShape(event) {
+  return {
+    subject: event.subject || '(无标题)',
+    start: formatDateTime(event.start),
+    end: formatDateTime(event.end),
+    feedName: event.feedName || '',
+    source: 'ics',
+  };
+}
+
+async function readRangeInternal(startDate, endDate) {
+  const startOf = new Date(startDate.getTime());
+  startOf.setHours(0, 0, 0, 0);
+  const endOf = new Date(endDate.getTime());
+  endOf.setHours(23, 59, 59, 999);
+
+  const collected = [];
+
+  if (config.feeds.length > 0) {
+    try {
+      const events = await ics.readRange(config.feeds, startOf, endOf);
+      for (const event of events) collected.push(icsEventToShape(event));
+    } catch (error) {
+      // 单个源失败已经在 calendar-ics 内部吞掉；这里兜底
+    }
+  }
+
+  if (config.outlookEnabled) {
+    try {
+      const result = await runCalendar('read', {
+        start: formatDateTime(startOf),
+        end: formatDateTime(endOf),
+      });
+      if (Array.isArray(result.events)) {
+        for (const event of result.events) {
+          collected.push({ ...event, feedName: 'Outlook', source: 'outlook' });
+        }
+      }
+    } catch (error) {
+      // Outlook 不可用时静默跳过
+    }
+  }
+
+  collected.sort((a, b) => String(a.start).localeCompare(String(b.start)));
+  return collected;
+}
+
 async function readDay(date = new Date()) {
-  const day = formatDate(date);
-  const result = await runCalendar('read', {
-    start: day + ' 00:00',
-    end: day + ' 23:59',
-  });
-  return Array.isArray(result.events) ? result.events : [];
+  return readRangeInternal(date, date);
 }
 
 async function readRange(startDate, endDate) {
-  const result = await runCalendar('read', {
-    start: formatDate(startDate) + ' 00:00',
-    end: formatDate(endDate) + ' 23:59',
-  });
-  return Array.isArray(result.events) ? result.events : [];
+  return readRangeInternal(startDate, endDate);
 }
 
 async function createEvent(subject, start, end, body, reminderMinutes) {
+  if (!config.outlookEnabled) {
+    const error = new Error('calendar is read-only (no Outlook enabled)');
+    error.code = 'CALENDAR_READ_ONLY';
+    throw error;
+  }
   return runCalendar('create', {
     subject: String(subject || '').trim(),
     start: start instanceof Date ? formatDate(start) + ' ' + formatTime(start) : String(start || ''),
@@ -94,6 +168,28 @@ async function createEvent(subject, start, end, body, reminderMinutes) {
 
 function formatEvents(events) {
   if (!Array.isArray(events) || events.length === 0) return '';
+  // 多源时按来源分组：同名源合并成一段，方便一眼看出是谁的日程
+  const withFeed = events.filter((e) => e && e.feedName);
+  if (withFeed.length > 0) {
+    const groups = new Map();
+    for (const event of events) {
+      const key = event.feedName || '其他';
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(event);
+    }
+    const chunks = [];
+    for (const [name, list] of groups) {
+      const line = list
+        .map((e) => {
+          const time = String(e.start || '').slice(11, 16);
+          const tail = e.location ? ' @' + e.location : '';
+          return time + ' ' + e.subject + tail;
+        })
+        .join('、');
+      chunks.push('[' + name + '] ' + line);
+    }
+    return chunks.join('；');
+  }
   return events
     .map((e) => {
       const time = String(e.start || '').slice(11, 16);
@@ -104,6 +200,8 @@ function formatEvents(events) {
 }
 
 module.exports = {
+  configure,
+  configSnapshot,
   readDay,
   readRange,
   createEvent,

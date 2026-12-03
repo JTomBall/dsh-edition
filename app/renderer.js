@@ -6016,14 +6016,16 @@ async function boot() {
   });
   stageEl.appendChild(app.view);
   // 桌宠只做待机、微表情和口型，60fps 的透明窗口会白烧接近一个 CPU 核心。
-  // 24fps 肉眼几乎看不出差别，全部动画都按 deltaMS 插值，不会因此变快或变慢。
-  const PET_TARGET_FPS = 24;
+  // 默认 24fps，具体数值由设置页的「桌宠表现」决定（renderSettings.fps）。
+  const initialFps = (typeof renderSettings !== 'undefined' && renderSettings.fps) || 24;
   try {
     if (app.ticker) {
-      app.ticker.maxFPS = PET_TARGET_FPS;
+      app.ticker.maxFPS = initialFps;
       console.log('[pet] fps cap=' + app.ticker.maxFPS);
     }
   } catch (e) {}
+  // app 建好之后再读一次设置，渲染质量（resolution）这时才能生效
+  try { setTimeout(() => { try { loadRenderSettings(); } catch (e) {} }, 0); } catch (e) {}
   try {
     const cv = app.view;
     console.log('[pet] v=t872 dpr=' + window.devicePixelRatio +
@@ -8316,20 +8318,22 @@ function renderTodayCards() {
     }
   }
 
-  const cEl = document.getElementById('tdCalendar');
-  const cSub = document.getElementById('tdCalendarSub');
-  if (cEl) {
-    const list = snap.calendar && snap.calendar.ok && Array.isArray(snap.calendar.value) ? snap.calendar.value : null;
-    if (list) {
-      cEl.textContent = list.length ? list.length + ' 项' : '无安排';
-      if (cSub) {
-        cSub.textContent = list.slice(0, 2)
-          .map((e) => String(e.start || '').slice(11, 16) + ' ' + (e.subject || ''))
-          .join(' · ');
-      }
+  // 日程合并进「日程 / 提醒」卡片；这一格改成日历订阅的入口
+  const setupEl = document.getElementById('tdCalendarSetup');
+  const setupSub = document.getElementById('tdCalendarSetupSub');
+  const calendarList = snap.calendar && snap.calendar.ok && Array.isArray(snap.calendar.value)
+    ? snap.calendar.value
+    : null;
+  if (setupEl) {
+    const configured = Array.isArray(calendarFeedState) && calendarFeedState.some((f) => f && f.url);
+    if (configured) {
+      setupEl.textContent = calendarList ? calendarList.length + ' 项日程' : '已连接';
+      if (setupSub) setupSub.textContent = calendarList
+        ? calendarList.slice(0, 2).map((e) => String(e.start || '').slice(11, 16) + ' ' + (e.subject || '')).join(' · ')
+        : '今天没有安排';
     } else {
-      cEl.textContent = '读取中…';
-      if (cSub) cSub.textContent = '';
+      setupEl.textContent = '未连接';
+      if (setupSub) setupSub.textContent = '点击添加';
     }
   }
 
@@ -8379,7 +8383,19 @@ function renderTodayCards() {
   const rSub = document.getElementById('tdReminderSub');
   if (rEl) {
     const rs = Array.isArray(snap.reminders) ? snap.reminders : [];
-    if (rs.length) {
+    const list = Array.isArray(calendarList) ? calendarList : [];
+    const next = list[0] || null;
+    if (next) {
+      // 日程合并进这张卡：最近一项 + 剩余数量 + 提醒倒计时
+      rEl.textContent = String(next.start || '').slice(11, 16) + ' ' + (next.subject || '');
+      const extra = [];
+      if (list.length > 1) extra.push('还有 ' + (list.length - 1) + ' 项日程');
+      if (rs.length) {
+        const left = Math.max(0, rs[0].inMs - (now - snap.clock));
+        extra.push(rs[0].timeText + ' 提醒 · ' + formatDuration(left) + '后');
+      }
+      if (rSub) rSub.textContent = extra.join(' · ');
+    } else if (rs.length) {
       rEl.textContent = rs[0].timeText;
       const left = Math.max(0, rs[0].inMs - (now - snap.clock));
       if (rSub) rSub.textContent = rs.length > 1 ? '还有 ' + (rs.length - 1) + ' 个 · ' + formatDuration(left) + '后' : formatDuration(left) + '后';
@@ -8982,6 +8998,7 @@ function setSettingsOpen(force) {
     refreshProactiveStatus();
     refreshScreenStatus();
     renderVoiceSettings();
+    loadCalendarConfig();
     if (settingsDoneEl) setTimeout(() => settingsDoneEl.focus(), 30);
   } else if (settingsMenuEl.contains(document.activeElement)) {
     settingsButtonEl.focus();
@@ -9861,9 +9878,22 @@ function hitMaskVisibleRect() {
   return hitMask && hitMask.visible ? hitMask.visible : null;
 }
 function hitMaskEdgesAtLocalY() { return null; }
-function messageBodyNode() { return document.createElement('div'); }
-function renderMessageMarkdown(text) { return String(text == null ? '' : text); }
-function turnNumber() { return ''; }
+function messageBodyNode(node) {
+  if (!node || typeof node.querySelector !== 'function') return null;
+  return node.querySelector('.message-body') || node.querySelector('.chat-entry-bubble') || node;
+}
+function renderMessageMarkdown(body, text) {
+  const value = String(text == null ? '' : text);
+  if (body && typeof body === 'object' && 'textContent' in body) {
+    body.textContent = value;
+  }
+  return value;
+}
+function turnNumber(value) {
+  if (value == null || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+}
 function sessionLabel() { return ''; }
 
 // PET_ALPHA_HIT：直接用 WebGL 读一个像素的 alpha，判断鼠标是否真的落在模型不透明部分
@@ -10406,3 +10436,232 @@ fanSliderEls.forEach((slider) => {
     slider.dispatchEvent(new Event('change'));
   }, { passive: false });
 });
+
+// ---------- 桌宠表现：帧率 / 渲染质量 / 鼠标跟随 ----------
+let renderSettings = { fps: 24, quality: 'medium', mouseFollow: true };
+const RENDER_QUALITY_LABELS = { low: '低', medium: '中', high: '高' };
+
+function applyRenderFps(fps) {
+  const target = [15, 24, 30, 60].includes(Number(fps)) ? Number(fps) : 24;
+  if (app && app.ticker) {
+    try { app.ticker.maxFPS = target; } catch (e) {}
+  }
+  const hint = el('renderFpsHint');
+  if (hint) hint.textContent = target + ' fps';
+  document.querySelectorAll('[data-render-fps]').forEach((btn) => {
+    btn.classList.toggle('is-on', Number(btn.dataset.renderFps) === target);
+  });
+}
+
+function applyRenderQuality(quality) {
+  const value = ['low', 'medium', 'high'].includes(quality) ? quality : 'medium';
+  const hint = el('renderQualityHint');
+  if (hint) hint.textContent = RENDER_QUALITY_LABELS[value] || '中';
+  document.querySelectorAll('[data-render-quality]').forEach((btn) => {
+    btn.classList.toggle('is-on', btn.dataset.renderQuality === value);
+  });
+  try {
+    if (app && app.renderer) {
+      // 质量档位是「相对于屏幕像素密度的倍率」，不能直接和 DPR 取 min：
+      // 1080p 的 DPR 就是 1，取 min 之后低/中/高三档会全部塌成 1，等于没调。
+      const multiplier = value === 'low' ? 0.75 : value === 'high' ? 1.5 : 1;
+      const dpr = window.devicePixelRatio || 1;
+      const res = Math.min(2, Math.max(0.75, dpr * multiplier));
+      if (app.renderer.resolution !== res) {
+        app.renderer.resolution = res;
+        // 必须用 Pixi 自己的逻辑尺寸重排缓冲。
+        // 之前这里传的是 window.innerWidth/innerHeight：在带鱼屏（3440 宽）或
+        // 窗口带内边距时，它和 app.screen 的逻辑尺寸对不上，canvas 的 CSS 尺寸
+        // 会被 autoDensity 一起改掉，画面就按比例被拉长——用户看到的就是"面板无限拉伸"。
+        const logicalW = (app.screen && app.screen.width) || window.innerWidth;
+        const logicalH = (app.screen && app.screen.height) || window.innerHeight;
+        app.renderer.resize(logicalW, logicalH);
+      }
+    }
+  } catch (e) {}
+}
+
+function applyMouseFollow(enabled) {
+  renderSettings.mouseFollow = enabled !== false;
+  const hint = el('renderMouseFollowHint');
+  if (hint) hint.textContent = renderSettings.mouseFollow ? '她的视线会跟着鼠标' : '不看鼠标了';
+  const sw = el('renderMouseFollowSwitch');
+  if (sw) sw.setAttribute('aria-checked', renderSettings.mouseFollow ? 'true' : 'false');
+}
+
+async function loadRenderSettings() {
+  if (!window.pet || typeof window.pet.getRender !== 'function') return;
+  try {
+    const snapshot = await window.pet.getRender();
+    if (!snapshot) return;
+    renderSettings.fps = snapshot.fps;
+    renderSettings.quality = snapshot.quality;
+    applyRenderFps(snapshot.fps);
+    applyRenderQuality(snapshot.quality);
+    applyMouseFollow(snapshot.mouseFollow);
+  } catch (e) {}
+}
+
+async function patchRender(patch) {
+  if (!window.pet || typeof window.pet.setRender !== 'function') return;
+  try {
+    const snapshot = await window.pet.setRender(patch);
+    if (!snapshot) return;
+    if ('fps' in patch) applyRenderFps(snapshot.fps);
+    if ('quality' in patch) applyRenderQuality(snapshot.quality);
+    if ('mouseFollow' in patch) applyMouseFollow(snapshot.mouseFollow);
+    renderSettings.fps = snapshot.fps;
+    renderSettings.quality = snapshot.quality;
+  } catch (e) {}
+}
+
+document.querySelectorAll('[data-render-fps]').forEach((btn) => {
+  btn.addEventListener('click', () => patchRender({ fps: Number(btn.dataset.renderFps) }));
+});
+document.querySelectorAll('[data-render-quality]').forEach((btn) => {
+  btn.addEventListener('click', () => patchRender({ quality: btn.dataset.renderQuality }));
+});
+const renderMouseFollowEl = el('renderMouseFollowSwitch');
+if (renderMouseFollowEl) {
+  renderMouseFollowEl.addEventListener('click', () => {
+    patchRender({ mouseFollow: !renderSettings.mouseFollow });
+  });
+}
+if (window.pet && typeof window.pet.onRenderChanged === 'function') {
+  window.pet.onRenderChanged((snapshot) => {
+    if (!snapshot) return;
+    renderSettings.fps = snapshot.fps;
+    renderSettings.quality = snapshot.quality;
+    applyRenderFps(snapshot.fps);
+    applyRenderQuality(snapshot.quality);
+    applyMouseFollow(snapshot.mouseFollow);
+  });
+}
+loadRenderSettings();
+
+// 鼠标跟随：让她的视线跟着光标走
+window.addEventListener('mousemove', (event) => {
+  if (!renderSettings.mouseFollow || !model) return;
+  try {
+    if (typeof model.focus === 'function') model.focus(event.clientX, event.clientY);
+  } catch (e) {}
+});
+
+// ---------- 日历订阅（ICS 多源） ----------
+let calendarFeedState = [];
+
+function renderCalendarFeedList() {
+  const host = el('calendarFeedList');
+  if (!host) return;
+  host.innerHTML = '';
+  if (calendarFeedState.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'proactive-footnote';
+    empty.textContent = '还没有订阅源，点下面的「添加订阅源」。';
+    host.appendChild(empty);
+    return;
+  }
+  calendarFeedState.forEach((feed, index) => {
+    const row = document.createElement('div');
+    row.className = 'calendar-feed-row';
+
+    const nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.className = 'calendar-feed-name';
+    nameInput.placeholder = '名称（如：我的）';
+    nameInput.value = feed.name || '';
+    nameInput.addEventListener('change', () => {
+      calendarFeedState[index].name = nameInput.value.trim() || '日历';
+      saveCalendarConfig();
+    });
+
+    const urlInput = document.createElement('input');
+    urlInput.type = 'text';
+    urlInput.className = 'calendar-feed-url';
+    urlInput.placeholder = 'https://…ics 或本地 .ics 路径';
+    urlInput.value = feed.url || '';
+    urlInput.addEventListener('change', () => {
+      calendarFeedState[index].url = urlInput.value.trim();
+      saveCalendarConfig();
+    });
+
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'calendar-feed-remove';
+    remove.textContent = '×';
+    remove.title = '删除这个订阅源';
+    remove.addEventListener('click', () => {
+      calendarFeedState.splice(index, 1);
+      renderCalendarFeedList();
+      saveCalendarConfig();
+    });
+
+    row.appendChild(nameInput);
+    row.appendChild(urlInput);
+    row.appendChild(remove);
+    host.appendChild(row);
+  });
+}
+
+async function loadCalendarConfig() {
+  if (!window.pet || typeof window.pet.getCalendarConfig !== 'function') return;
+  try {
+    const config = await window.pet.getCalendarConfig();
+    if (!config) return;
+    calendarFeedState = Array.isArray(config.feeds) ? config.feeds.map((f) => ({ ...f })) : [];
+    renderCalendarFeedList();
+    const sw = el('calendarOutlookSwitch');
+    if (sw) sw.setAttribute('aria-checked', config.outlookEnabled ? 'true' : 'false');
+    const hint = el('calendarOutlookHint');
+    if (hint) hint.textContent = config.outlookEnabled ? '会和订阅源合并显示' : '关闭时只用订阅源';
+  } catch (e) {}
+}
+
+async function saveCalendarConfig() {
+  if (!window.pet || typeof window.pet.setCalendarConfig !== 'function') return;
+  try {
+    const sw = el('calendarOutlookSwitch');
+    const outlookEnabled = sw ? sw.getAttribute('aria-checked') === 'true' : false;
+    const config = await window.pet.setCalendarConfig({
+      feeds: calendarFeedState,
+      outlookEnabled,
+    });
+    if (config && Array.isArray(config.feeds)) {
+      calendarFeedState = config.feeds.map((f) => ({ ...f }));
+    }
+  } catch (e) {}
+}
+
+const calendarAddEl = el('calendarFeedAdd');
+if (calendarAddEl) {
+  calendarAddEl.addEventListener('click', () => {
+    calendarFeedState.push({ name: '日历', url: '', enabled: true });
+    renderCalendarFeedList();
+  });
+}
+const calendarOutlookEl = el('calendarOutlookSwitch');
+if (calendarOutlookEl) {
+  calendarOutlookEl.addEventListener('click', () => {
+    const next = calendarOutlookEl.getAttribute('aria-checked') !== 'true';
+    calendarOutlookEl.setAttribute('aria-checked', next ? 'true' : 'false');
+    const hint = el('calendarOutlookHint');
+    if (hint) hint.textContent = next ? '会和订阅源合并显示' : '关闭时只用订阅源';
+    saveCalendarConfig();
+  });
+}
+loadCalendarConfig();
+
+// 「今日」页的日历订阅入口：点一下直接打开设置并滚到订阅区
+const calendarSetupCardEl = el('tdCalendarSetupCard');
+if (calendarSetupCardEl) {
+  calendarSetupCardEl.style.cursor = 'pointer';
+  calendarSetupCardEl.addEventListener('click', () => {
+    try {
+      if (typeof setSettingsOpen === 'function') setSettingsOpen(true);
+      const group = el('calendarSettingsGroup');
+      if (group && typeof group.scrollIntoView === 'function') {
+        setTimeout(() => group.scrollIntoView({ block: 'start', behavior: 'smooth' }), 60);
+      }
+    } catch (e) {}
+  });
+}

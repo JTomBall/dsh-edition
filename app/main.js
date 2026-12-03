@@ -141,6 +141,11 @@ function loadPrefs() {
       windowLayer: normalizeWindowLayer(j.windowLayer),
       activityAwareness: j.activityAwareness !== false,
       voiceEnabled: j.voiceEnabled !== false,
+      targetFps: j.targetFps,
+      renderQuality: j.renderQuality,
+      mouseFollow: j.mouseFollow !== false,
+      calendarFeeds: Array.isArray(j.calendarFeeds) ? j.calendarFeeds : [],
+      calendarOutlook: j.calendarOutlook === true,
     };
   } catch (e) {
     return {
@@ -150,11 +155,21 @@ function loadPrefs() {
       windowLayer: DEFAULT_WINDOW_LAYER,
       activityAwareness: true,
       voiceEnabled: true,
+      targetFps: 24,
+      renderQuality: 'medium',
+      mouseFollow: true,
+      calendarFeeds: [],
+      calendarOutlook: false,
     };
   }
 }
 
 let petPrefs = loadPrefs();
+// 日程数据源配置：ICS 订阅列表 + 是否继续读 Outlook
+calendar.configure({
+  feeds: petPrefs.calendarFeeds,
+  outlookEnabled: petPrefs.calendarOutlook === true,
+});
 const voiceTts = createVoiceTts({
   configFile: VOICE_CONFIG_FILE,
   log: (line) => log('voice ' + line),
@@ -1245,9 +1260,94 @@ ipcMain.on('pet:ignore', (_e, ignore) => {
   else win.setIgnoreMouseEvents(false);
 });
 
+ipcMain.handle('pet:ics-icon', async () => {
+  // 取出系统给 .ics 关联的真实图标（多半是 Outlook 日历图标），转成 dataURL 给界面用
+  let tmpFile = '';
+  try {
+    const fsLocal = require('fs');
+    tmpFile = path.join(app.getPath('temp'), 'fishpet-ics-icon.ics');
+    fsLocal.writeFileSync(tmpFile, 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n', 'utf8');
+    const icon = await app.getFileIcon(tmpFile, { size: 'normal' });
+    const dataUrl = icon.isEmpty() ? '' : icon.toDataURL();
+    return dataUrl ? { ok: true, dataUrl } : { ok: false, error: 'empty-icon' };
+  } catch (error) {
+    return { ok: false, error: String((error && error.message) || error) };
+  } finally {
+    try { if (tmpFile) require('fs').unlinkSync(tmpFile); } catch (e) {}
+  }
+});
+
 ipcMain.handle('pet:get-form', () => petPrefs.form);
-ipcMain.on('pet:set-form', (_e, form) => {
-  petPrefs.form = Math.max(0, Math.min(2, Number(form) || 0));
+
+// ---------- 渲染表现：帧率 / 渲染质量 / 鼠标跟随 ----------
+const RENDER_FPS_OPTIONS = [15, 24, 30, 60];
+const RENDER_QUALITY_OPTIONS = ['low', 'medium', 'high'];
+
+function normalizeRenderFps(value) {
+  const numeric = Number(value);
+  return RENDER_FPS_OPTIONS.includes(numeric) ? numeric : 24;
+}
+
+function normalizeRenderQuality(value) {
+  const text = String(value || '').toLowerCase();
+  return RENDER_QUALITY_OPTIONS.includes(text) ? text : 'medium';
+}
+
+function renderSettingsSnapshot() {
+  return {
+    fps: normalizeRenderFps(petPrefs.targetFps),
+    quality: normalizeRenderQuality(petPrefs.renderQuality),
+    mouseFollow: petPrefs.mouseFollow !== false,
+  };
+}
+
+ipcMain.handle('pet:get-render', () => renderSettingsSnapshot());
+
+ipcMain.handle('pet:set-render', (_event, patch) => {
+  if (patch && typeof patch === 'object') {
+    if ('fps' in patch) petPrefs.targetFps = normalizeRenderFps(patch.fps);
+    if ('quality' in patch) petPrefs.renderQuality = normalizeRenderQuality(patch.quality);
+    if ('mouseFollow' in patch) petPrefs.mouseFollow = patch.mouseFollow !== false;
+    savePrefs();
+  }
+  const snapshot = renderSettingsSnapshot();
+  try {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('pet:render-changed', snapshot);
+    }
+  } catch (e) {}
+  return snapshot;
+});
+// ---------- 日历订阅配置（ICS 多源） ----------
+ipcMain.handle('pet:get-calendar-config', () => calendar.configSnapshot());
+
+ipcMain.handle('pet:set-calendar-config', (_event, patch) => {
+  if (patch && typeof patch === 'object') {
+    if (Array.isArray(patch.feeds)) {
+      petPrefs.calendarFeeds = patch.feeds
+        .filter((item) => item && String(item.url || '').trim())
+        .map((item) => ({
+          name: String(item.name || '').trim() || '日历',
+          url: String(item.url || '').trim(),
+          enabled: item.enabled !== false,
+        }))
+        .slice(0, 8);
+    }
+    if ('outlookEnabled' in patch) {
+      petPrefs.calendarOutlook = patch.outlookEnabled === true;
+    }
+    savePrefs();
+    calendar.configure({
+      feeds: petPrefs.calendarFeeds,
+      outlookEnabled: petPrefs.calendarOutlook === true,
+    });
+    // 订阅源变了，缓存作废，下一次刷新立刻拉新的
+    try { require('./calendar-ics').clearCache(); } catch (e) {}
+  }
+  return calendar.configSnapshot();
+});
+
+ipcMain.on('pet:set-form', (_e, form) => {  petPrefs.form = Math.max(0, Math.min(2, Number(form) || 0));
   savePrefs();
 });
 
@@ -1867,51 +1967,95 @@ ipcMain.handle('pet:agent-unbind', async (_event, payload) => {
   }
   return result;
 });
-// Trigger phrase for an on-demand screen comment.
-// Calendar intents: read today's schedule, or add an appointment.
-const CALENDAR_READ_PATTERN = /今天.*(安排|日程|有什么)|看看日历|明天.*(安排|日程)|这周.*(安排|日程)|我的日程|日程是什么|有什么安排/i;
-const CALENDAR_ADD_PATTERN = /记一下|帮我记|加个日程|提醒我|安排一下/i;
+// Calendar intents: read schedule (injected to DSH) or add appointment / local reminder.
+const CALENDAR_READ_PATTERN = /(今天|明天|后天|这周|本周|接下来几天).*(安排|日程|有什么事|有什么计划)|看看日历|我的日程|日程是什么|有什么安排/i;
+const CALENDAR_ADD_PATTERN = /记一下|帮我记|加个日程|安排一下/i;
 
-async function handleCalendarIntent(text) {
+async function readCalendarContext(text) {
+  const raw = String(text || '');
+  const now = new Date();
+  let label = '今天';
+  let events = [];
+  if (/这周|本周|接下来几天/.test(raw)) {
+    label = '未来7天';
+    const end = new Date(now.getTime() + 6 * 24 * 60 * 60 * 1000);
+    events = await calendar.readRange(now, end);
+  } else if (/后天/.test(raw)) {
+    label = '后天';
+    const d = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000);
+    events = await calendar.readDay(d);
+  } else if (/明天/.test(raw)) {
+    label = '明天';
+    const d = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+    events = await calendar.readDay(d);
+  } else {
+    events = await calendar.readDay(now);
+  }
+  const line = calendar.formatEvents(events);
+  const reminders = [];
+  for (const r of activeReminders.values()) {
+    reminders.push(r.timeText + (r.label ? ' ' + r.label : ''));
+  }
+  const timers = [];
+  for (const t of activeTimers.values()) {
+    if (!t.firedAt) {
+      const left = Math.max(0, Math.round((t.endsAt - Date.now()) / 1000));
+      timers.push(`${t.label}（剩 ${left} 秒）`);
+    }
+  }
+  const parts = [];
+  parts.push(`日历日程（${label}）：${line || '暂无日程安排'}`);
+  if (reminders.length) parts.push('本机定时提醒：' + reminders.join('、'));
+  if (timers.length) parts.push('进行中倒计时：' + timers.join('、'));
+  return parts.join('；');
+}
+
+async function handleCalendarAddIntent(text) {
   try {
-    if (CALENDAR_ADD_PATTERN.test(text)) {
-      const parsed = parseAppointment(text);
-      if (!parsed) {
-        emitChatTurn('你想让我记什么呀？告诉我时间，比如「记一下 明天下午3点 开会」。');
-        return;
-      }
+    const parsed = parseAppointment(text);
+    if (!parsed) {
+      emitChatTurn('你想让我记什么呀？告诉我时间和事情，比如「记一下 明天下午3点 开会」。');
+      return;
+    }
+    const snap = calendar.configSnapshot ? calendar.configSnapshot() : { outlookEnabled: false };
+    if (snap.outlookEnabled) {
       const created = await calendar.createEvent(parsed.subject, parsed.start, parsed.end, '由大肥鱼记录');
       if (created && created.ok) {
         emitChatTurn('记好啦～' + created.start + ' 的「' + created.subject + '」，到时候我会提醒你的。');
-      } else {
-        emitChatTurn('唔……日历那边没记上，待会儿再试一次？');
+        return;
       }
-      return;
     }
-    const events = await calendar.readDay();
-    const line = calendar.formatEvents(events);
-    if (line) {
-      emitChatTurn('今天的安排：' + line + '。别忘了哦。');
+    const delay = parsed.start.getTime() - Date.now();
+    const timeText = calendar.formatDate(parsed.start) + ' ' + calendar.formatTime(parsed.start);
+    if (delay > 0 && delay <= 7 * 24 * 60 * 60 * 1000) {
+      const reminderId = 'reminder-' + parsed.start.getTime();
+      const handle = setTimeout(() => {
+        activeReminders.delete(reminderId);
+        emitChatTurn('「' + parsed.subject + '」时间到啦，现在 ' + calendar.formatTime(parsed.start) + ' 了。');
+        log('local calendar reminder fired ' + parsed.subject);
+      }, delay);
+      activeReminders.set(reminderId, { handle, at: parsed.start.getTime(), timeText: calendar.formatTime(parsed.start), label: parsed.subject });
+      emitChatTurn('好～已设为桌宠提醒：' + timeText + '「' + parsed.subject + '」，到点我会叫你的。');
     } else {
-      emitChatTurn('今天好像没有安排，可以安心摸鱼了～');
+      emitChatTurn('这个时间已经过去或超过 7 天啦，给我一个未来 7 天内的时间我就能准时提醒你～');
     }
   } catch (error) {
-    log('calendar intent failed: ' + ((error && error.message) || 'unknown'));
-    emitChatTurn('（日历那边打不开……）');
+    log('calendar add intent failed: ' + ((error && error.message) || 'unknown'));
+    emitChatTurn('（日历那边记不上……你可以换种说法让我设个本机提醒）');
   }
 }
 
 function parseAppointment(text) {
   // Very small parser: [今天|明天|后天] [上午|下午|晚上] H[:MM|点] subject
-  const m = String(text || '').match(/(今天|明天|后天)?\s*(上午|下午|晚上)?\s*(\d{1,2})\s*(?::\s*(\d{2})|点)?\s*(.+)?/);
+  const m = String(text || '').match(/(今天|明天|后天)?\s*(上午|下午|晚上)?\s*(\d{1,2})\s*(?:[:：]\s*(\d{1,2})|点\s*(\d{1,2})?\s*分?)?\s*(.+)?/);
   if (!m) return null;
   const dayWord = m[1] || '今天';
   const ampm = m[2] || '';
   let hour = Number(m[3]);
-  const minute = Number(m[4] || 0);
-  if (!Number.isFinite(hour)) return null;
+  const minute = Number(m[4] || m[5] || 0);
+  if (!Number.isFinite(hour) || hour > 23 || minute > 59) return null;
   if ((ampm === '下午' || ampm === '晚上') && hour < 12) hour += 12;
-  const subject = String(m[5] || '').replace(/^(提醒我|帮我记|记一下|加个日程|安排一下)[：:\s]*/, '').trim();
+  const subject = String(m[6] || '').replace(/^(提醒我|帮我记|记一下|加个日程|安排一下)[：:\s]*/, '').trim();
   if (!subject) return null;
   const base = new Date();
   if (dayWord === '明天') base.setDate(base.getDate() + 1);
@@ -1921,10 +2065,10 @@ function parseAppointment(text) {
   return { start: base, end, subject };
 }
 
-const SCREEN_LOOK_PATTERN = /看看(我的|一下)?屏幕|看(一下|看)屏幕|看看(这个|那个|我现在)|你看我|我在干嘛|你在看什么|看看我在干嘛|能看看我的屏幕|桌面.*看看|屏幕上|你在做什么/i;
-const SCREEN_LOOK_PROMPT = '这是主人电脑的屏幕截图。你是小肥鱼（一条住在电脑里的蓝鲸少女），'
-  + '用一两句话像朋友一样随口评论一下你看到了什么：语气软软的、有点好奇，'
-  + '不要逐条描述界面，也不要提隐私内容，就像坐在旁边瞄了一眼随口吐槽一句。';
+const SCREEN_LOOK_PATTERN = /看看(我的|一下)?屏幕|看(一下|看)屏幕|帮我看(一下|看)?(屏幕|这个|画面|报错|代码|页面)|看看(这个|那个|我现在)|你看我|我在干嘛|看看我在干嘛|能看看我的屏幕|桌面.*看看|屏幕上/i;
+const SCREEN_LOOK_DESCRIBE_PROMPT = '请客观、简洁地描述这张电脑屏幕截图的主要内容（2~4句，中文）。'
+  + '如果画面里有明显的报错信息、代码、视频、游戏或网页主题，请把关键文字和现象准确总结出来；'
+  + '忽略聊天隐私和密码等敏感信息。';
 
 // Idle screen comment: after 30 minutes without keyboard/mouse input, peek at
 // the screen once and say something. One-hour cooldown between triggers.
@@ -1933,8 +2077,30 @@ const IDLE_COOLDOWN_MS = 60 * 60 * 1000;
 let lastIdleTriggerAt = 0;
 let idleScreenTimer = null;
 
+async function isDshScreenAllowed() {
+  try {
+    const res = await agentTransport.screen();
+    if (res && res.ok !== false && res.value && typeof res.value === 'object') {
+      if (res.value.enabled === false) {
+        return { ok: false, message: '屏幕查看权限目前是关闭的，可以在设置里打开「屏幕按需查看」哦。' };
+      }
+      if (res.value.reason === 'daily-limit') {
+        return { ok: false, message: '今天看屏幕的次数已经用完啦，明天再看哦。' };
+      }
+    }
+  } catch {}
+  return { ok: true };
+}
+
 async function idleScreenComment() {
   try {
+    const gate = await isDshScreenAllowed();
+    if (!gate.ok) {
+      log('idle screen comment skipped (permission closed)');
+      return;
+    }
+    notifyScreenLook({ requestId: 'dsh-idle-' + Date.now() });
+    await new Promise((resolve) => setTimeout(resolve, 350));
     const frame = await captureDisplayForAgent({
       maxWidth: 1280,
       maxHeight: 800,
@@ -2157,8 +2323,33 @@ function endStopwatch() {
 }
 
 
+// 桌宠自己（Electron 各进程）的资源占用，用于「你自己的占用是多少」这类问题。
+function petSelfUsage() {
+  try {
+    const metrics = app.getAppMetrics();
+    if (!Array.isArray(metrics) || metrics.length === 0) return null;
+    let memKB = 0;
+    let cpu = 0;
+    for (const item of metrics) {
+      if (!item) continue;
+      if (item.memory && Number.isFinite(item.memory.workingSetSize)) {
+        memKB += item.memory.workingSetSize;
+      }
+      if (item.cpu && Number.isFinite(item.cpu.percentCPUUsage)) {
+        cpu += item.cpu.percentCPUUsage;
+      }
+    }
+    if (!memKB && !cpu) return null;
+    return {
+      memMB: Math.round(memKB / 1024),
+      cpuPercent: Math.round(cpu * 10) / 10,
+    };
+  } catch {
+    return null;
+  }
+}
 // Hardware monitor: chat queries + automatic overload alerts.
-const HWMON_PATTERN = /(CPU|处理器|内存|硬件|温度|负载|占用).*(多少|温度|状态|占用|使用率|怎么样)|硬件状态|内存占用|CPU 温度/i;
+const HWMON_PATTERN = /(CPU|处理器|内存|硬件|温度|负载|占用|占多少).*(多少|温度|状态|占用|使用率|怎么样)|硬件状态|内存占用|CPU 温度|你.*(占|吃|用).*(多少|内存|CPU|资源)|桌宠.*(占用|内存|CPU)/i;
 let hwAlertLastAt = 0;
 
 async function hwmonReply() {
@@ -2224,8 +2415,8 @@ function startHwAlerts() {
   log('hardware alerts started');
 }
 
-// Absolute-time reminder: "23点38分提醒我" → self-scheduled, no DSH round trip.
-const ABS_REMIND_PATTERN = /(今天|明天|后天)?\s*(\d{1,2})\s*[点:：]\s*(\d{1,2})?\s*分?\s*提醒我/i;
+// Absolute-time reminder: "23点38分提醒我" / "明天下午3点提醒我喝水" → self-scheduled.
+const ABS_REMIND_PATTERN = /(今天|明天|后天)?\s*(上午|下午|晚上)?\s*(\d{1,2})\s*[点:：]\s*(\d{1,2})?\s*分?\s*提醒我(.*)/i;
 const REMINDER_LABEL = '大肥鱼的提醒';
 const activeReminders = new Map();
 
@@ -2233,9 +2424,13 @@ function startAbsoluteReminder(text) {
   const m = String(text || '').match(ABS_REMIND_PATTERN);
   if (!m) return false;
   const dayWord = m[1] || '今天';
-  const hour = Number(m[2]);
-  const minute = Number(m[3] || 0);
+  const ampm = m[2] || '';
+  let hour = Number(m[3]);
+  const minute = Number(m[4] || 0);
   if (!Number.isFinite(hour) || hour > 23 || minute > 59) return false;
+  if ((ampm === '下午' || ampm === '晚上') && hour < 12) hour += 12;
+  const subject = String(m[5] || '').replace(/^[：:\s，,。！!]+/, '').trim();
+  const label = subject || REMINDER_LABEL;
   const base = new Date();
   if (dayWord === '明天') base.setDate(base.getDate() + 1);
   if (dayWord === '后天') base.setDate(base.getDate() + 2);
@@ -2249,13 +2444,25 @@ function startAbsoluteReminder(text) {
   const reminderId = 'reminder-' + base.getTime();
   const handle = setTimeout(() => {
     activeReminders.delete(reminderId);
-    emitChatTurn('「' + REMINDER_LABEL + '」时间到啦，' + timeText + ' 了。');
-    log('absolute reminder fired ' + timeText);
+    emitChatTurn('「' + label + '」时间到啦，' + timeText + ' 了。');
+    log('absolute reminder fired ' + timeText + ' ' + label);
   }, delay);
-  activeReminders.set(reminderId, { handle, at: base.getTime(), timeText });
-  emitChatTurn('好～「' + REMINDER_LABEL + '」' + timeText + ' 会提醒你。');
-  log('absolute reminder set ' + timeText + ' in ' + Math.round(delay / 1000) + 's');
+  activeReminders.set(reminderId, { handle, at: base.getTime(), timeText, label });
+  emitChatTurn('好～「' + label + '」' + timeText + ' 会提醒你。');
+  log('absolute reminder set ' + timeText + ' (' + label + ') in ' + Math.round(delay / 1000) + 's');
   return true;
+}
+
+function formatCurrentTimeTag(now = new Date()) {
+  const y = now.getFullYear();
+  const m = now.getMonth() + 1;
+  const d = now.getDate();
+  const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+  const wd = weekdays[now.getDay()] || '';
+  const hh = now.getHours();
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const period = hh < 5 ? '凌晨' : hh < 9 ? '早上' : hh < 11 ? '上午' : hh < 14 ? '中午' : hh < 18 ? '下午' : hh < 22 ? '晚上' : '深夜';
+  return `[当前本机时间 ${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')} ${wd} ${String(hh).padStart(2, '0')}:${mm} ${period}]`;
 }
 
 // Startup greeting: report the current time + greeting once per launch.
@@ -2316,75 +2523,146 @@ function emitChatTurn(text) {
 ipcMain.handle('pet:agent-send', async (_event, payload) => {
   const channel = normalizeAgentChannel(payload && payload.channel);
   const outbound = { ...(payload || {}), channel };
-  if (channel === 'chat' && (CALENDAR_READ_PATTERN.test(String(outbound.text || '')) || CALENDAR_ADD_PATTERN.test(String(outbound.text || '')))) {
-    (async () => { await handleCalendarIntent(outbound.text); })();
-    return { ok: true, accepted: true, requestId: String((payload && payload.requestId) || ''), channel, binding: { sessionId: 'glm-local', title: '本地 GLM' }, bindings: null };
-  }
-  // Acknowledge the daily brief: the owner dismissed it, answer with voice.
-  const DISMISS_PATTERN = /^(知道了|收到|好的|好滴|嗯嗯|明白|了解)[。！!~～]?$/;
-  if (channel === 'chat' && DISMISS_PATTERN.test(String(outbound.text || '').trim())) {
-    emitChatTurn(['嗯，记得哦～', '那我盯着你哦，别忘了。', '好～记得休息一下'][Math.floor(Math.random() * 3)]);
-    return { ok: true, accepted: true, requestId: String((payload && payload.requestId) || ''), channel, binding: { sessionId: 'glm-local', title: 'local' }, bindings: null };
-  }
-  if (channel === 'chat' && HWMON_PATTERN.test(String(outbound.text || ''))) {
-    (async () => { await hwmonReply(); })();
-    return { ok: true, accepted: true, requestId: String((payload && payload.requestId) || ''), channel, binding: { sessionId: 'local', title: 'local' }, bindings: null };
-  }
-  if (channel === 'chat' && ABS_REMIND_PATTERN.test(String(outbound.text || ''))) {
-    startAbsoluteReminder(outbound.text);
-    return { ok: true, accepted: true, requestId: String((payload && payload.requestId) || ''), channel, binding: { sessionId: 'local', title: 'local' }, bindings: null };
-  }
-  if (channel === 'chat' && (TIMER_PATTERN.test(String(outbound.text || '')) || TIMER_CANCEL.test(String(outbound.text || '')))) {
-    (TIMER_CANCEL.test(String(outbound.text || '')) ? cancelTimers() : startTimer(outbound.text));
-    return { ok: true, accepted: true, requestId: String((payload && payload.requestId) || ''), channel, binding: { sessionId: 'local', title: 'local' }, bindings: null };
-  }
-  if (channel === 'chat' && (STOPWATCH_START.test(String(outbound.text || '')) || STOPWATCH_END.test(String(outbound.text || '')))) {
-    (STOPWATCH_END.test(String(outbound.text || '')) ? endStopwatch() : startStopwatch());
-    return { ok: true, accepted: true, requestId: String((payload && payload.requestId) || ''), channel, binding: { sessionId: 'local', title: 'local' }, bindings: null };
-  }
-  if (channel === 'chat' && SCREEN_LOOK_PATTERN.test(String(outbound.text || ''))) {
-    (async () => {
+  const rawText = String(outbound.text || '');
+  const trimmedText = rawText.trim();
+  const localAck = () => ({
+    ok: true,
+    accepted: true,
+    requestId: String((payload && payload.requestId) || ''),
+    channel,
+    binding: null,
+    bindings: null,
+  });
+
+  if (channel === 'chat') {
+    // 1. 绝对时间提醒优先于日历写入
+    if (ABS_REMIND_PATTERN.test(rawText) && startAbsoluteReminder(rawText)) {
+      return localAck();
+    }
+    // 2. 新建日程 / 本地提醒
+    if (CALENDAR_ADD_PATTERN.test(rawText)) {
+      (async () => { await handleCalendarAddIntent(rawText); })();
+      return localAck();
+    }
+    // 3. 简单确认词快速回应
+    const DISMISS_PATTERN = /^(知道了|收到|好的|好滴|嗯嗯|明白|了解)[。！!~～]?$/;
+    if (DISMISS_PATTERN.test(trimmedText)) {
+      emitChatTurn(['嗯，记得哦～', '那我盯着你哦，别忘了。', '好～记得休息一下'][Math.floor(Math.random() * 3)]);
+      return localAck();
+    }
+    // 4. 秒表与倒计时（秒表运行中优先响应「停止计时」）
+    if (STOPWATCH_START.test(rawText)) {
+      startStopwatch();
+      return localAck();
+    }
+    if (STOPWATCH_END.test(rawText) && stopwatchRunning) {
+      endStopwatch();
+      return localAck();
+    }
+    if (TIMER_PATTERN.test(rawText)) {
+      startTimer(rawText);
+      return localAck();
+    }
+    if (TIMER_CANCEL.test(rawText)) {
+      if (!cancelTimers()) {
+        if (stopwatchRunning) endStopwatch();
+        else emitChatTurn('现在没有正在运行的计时或倒计时哦。');
+      }
+      return localAck();
+    }
+    if (STOPWATCH_END.test(rawText)) {
+      endStopwatch();
+      return localAck();
+    }
+
+    const injected = [formatCurrentTimeTag()];
+
+    // 5. 日程查询 → 注入对应日期范围给 DSH 自然回答
+    if (CALENDAR_READ_PATTERN.test(rawText)) {
       try {
+        const calLine = await readCalendarContext(rawText);
+        if (calLine) {
+          injected.push('[' + calLine + ']');
+          log('calendar injected: ' + calLine);
+        }
+      } catch (error) {
+        log('calendar inject failed: ' + ((error && error.message) || 'unknown'));
+      }
+    }
+
+    // 6. 硬件与桌宠本体占用 → 注入给 DSH
+    if (HWMON_PATTERN.test(rawText)) {
+      try {
+        const hw = await hwmon.readSnapshot();
+        const line = hwmon.formatSnapshot(hw);
+        const parts = [];
+        if (line) parts.push(line);
+        if (hw && hw.memUsedGB != null && hw.memTotalGB != null) {
+          parts.push('内存 ' + hw.memUsedGB + ' / ' + hw.memTotalGB + ' GB');
+        }
+        const self = petSelfUsage();
+        if (self) {
+          parts.push('桌宠本体：内存约 ' + self.memMB + ' MB，CPU 约 ' + self.cpuPercent + '%');
+        }
+        const merged = parts.join('；');
+        if (merged) {
+          injected.push('[本机硬件实时状态：' + merged + ']');
+          log('hardware injected: ' + merged);
+        }
+      } catch (error) {
+        log('hardware inject failed: ' + ((error && error.message) || 'unknown'));
+      }
+    }
+
+    // 7. 天气与未来三天预报 → 注入给 DSH
+    if (weather.wantsWeather(rawText)) {
+      try {
+        const loc = await weather.locateOrDefault();
+        const w = await weather.fetchWeather(loc);
+        let line = weather.formatWeather(w);
+        if (weather.wantsForecast(rawText)) {
+          const forecast = weather.formatForecast(w);
+          if (forecast) line = line ? line + '；' + forecast : forecast;
+        }
+        if (line) {
+          injected.push('[实时天气信息：' + line + ']');
+          log('weather injected: ' + line);
+        }
+      } catch (error) {
+        log('weather fetch failed: ' + ((error && error.message) || 'unknown'));
+      }
+    }
+
+    // 8. 按需看屏幕 → 尊重设置权限，经 GLM-4V-Flash 识图后注入给 DSH 结合问题回答
+    if (SCREEN_LOOK_PATTERN.test(rawText)) {
+      const gate = await isDshScreenAllowed();
+      if (!gate.ok) {
+        emitChatTurn(gate.message);
+        return localAck();
+      }
+      try {
+        notifyScreenLook({ requestId: 'dsh-look-' + Date.now() });
+        await new Promise((resolve) => setTimeout(resolve, 350));
         const frame = await captureDisplayForAgent({
           maxWidth: 1280,
           maxHeight: 800,
           quality: 80,
         });
-        const comment = await vision.describeImage(frame.data, SCREEN_LOOK_PROMPT);
-        log('screen look comment: ' + String(comment || '').slice(0, 80));
-        emitChatTurn(comment || '（屏幕我看了一眼，不过好像没什么特别的。）');
+        const visionPrompt = SCREEN_LOOK_DESCRIBE_PROMPT + '\n主人刚才问的是：「' + trimmedText.slice(0, 120) + '」';
+        const desc = await vision.describeImage(frame.data, visionPrompt);
+        log('screen look vision desc: ' + String(desc || '').slice(0, 100));
+        if (desc) {
+          injected.push('[刚刚截取的主人电脑屏幕画面描述：' + desc + '。请结合画面内容直接回答主人的问题。]');
+        }
       } catch (error) {
         log('screen look failed: ' + ((error && error.message) || 'unknown'));
-        emitChatTurn('（我这边看不清屏幕，抓图失败了……）');
+        injected.push('[尝试看屏幕但抓图失败了，请委婉告诉主人没看清屏幕。]');
       }
-    })();
-    return {
-      ok: true,
-      accepted: true,
-      requestId: String((payload && payload.requestId) || ''),
-      channel,
-      binding: { sessionId: 'glm-local', title: '本地 GLM' },
-      bindings: null,
-    };
-  }
-  if (channel === 'chat' && weather.wantsWeather(outbound.text)) {
-    try {
-      const loc = await weather.locateOrDefault();
-      const w = await weather.fetchWeather(loc);
-      let line = weather.formatWeather(w);
-      if (weather.wantsForecast(outbound.text)) {
-        const forecast = weather.formatForecast(w);
-        if (forecast) line = line ? line + String.fromCharCode(10) + forecast : forecast;
-      }
-      if (line) {
-        outbound.text = '[' + line + ']\n' + String(outbound.text || '');
-        log('weather injected: ' + line);
-      }
-    } catch (error) {
-      log('weather fetch failed: ' + ((error && error.message) || 'unknown'));
     }
-  }
-  if (channel === 'chat') {
+
+    if (injected.length) {
+      outbound.text = injected.join('\n') + '\n' + rawText;
+    }
     const activity = activityMonitor.agentActivity();
     if (activity) outbound.activity = activity;
     else delete outbound.activity;
@@ -2552,6 +2830,26 @@ app.whenReady().then(async () => {
   log('window created');
   await primeAgent();
   updater.scheduleAutomaticCheck();
+  // 启动自检 + 强制更新：发现新版本就告诉她，然后自动装，不再等用户去设置里点。
+  // （设置里的手动更新入口还在，只是这里主动替用户做了。）
+  setTimeout(async () => {
+    try {
+      const result = await updater.check(false);
+      // 自用版（含风扇）不能被强制更新成公开版，用 prefs 关掉这个开关
+      if (petPrefs.autoUpdateForce !== false && result && result.available === 'yes') {
+        const next = result.latest || result.version || '新版本';
+        log('auto update found ' + next + ', forcing install');
+        emitChatTurn('发现新版本 ' + next + '，我先自动更新一下，几分钟后回来～');
+        setTimeout(() => {
+          updater.install().catch((error) => {
+            log('auto update install failed: ' + ((error && error.message) || 'unknown'));
+          });
+        }, 5000);
+      }
+    } catch (error) {
+      log('auto update check failed: ' + ((error && error.message) || 'unknown'));
+    }
+  }, 15000);
   startDshAutoSetup();
   startProactivePresenceHeartbeat();
   startIdleScreenWatch();
@@ -2564,6 +2862,13 @@ app.whenReady().then(async () => {
   setTimeout(() => { refreshTodayCache(false); }, 4000);
   installGoodbye();
   startHwAlerts();
+  // 启动 10 秒后把「本体占用」记一次，方便和任务管理器核对口径
+  setTimeout(() => {
+    try {
+      const usage = petSelfUsage();
+      log('self-usage probe: ' + JSON.stringify(usage));
+    } catch (e) {}
+  }, 10000);
   startDailyBriefWatch();
   startDismissWatch();
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
