@@ -1402,6 +1402,13 @@ async function restorePetForm() {
   selectPetForm(index, false, false);
   setDragEnabled(canDrag !== false, false);
 }
+if (window.pet && typeof window.pet.onFormChanged === 'function') {
+  window.pet.onFormChanged((index) => {
+    selectPetForm(index, true, false);
+    dockAnchorDirty = true;
+    setTimeout(() => { try { refreshOverlayPlacement(); } catch (e) {} }, 360);
+  });
+}
 
 function applyPetForm(core, now) {
   if (!core) return;
@@ -9055,7 +9062,7 @@ function setSettingsOpen(force) {
     settingsMenuEl.scrollTop = 0;
     refreshProactiveStatus();
     refreshScreenStatus();
-    renderVoiceSettings();
+    restoreVoiceSettings();
     loadCalendarConfig();
     if (settingsDoneEl) setTimeout(() => settingsDoneEl.focus(), 30);
   } else if (settingsMenuEl.contains(document.activeElement)) {
@@ -9624,10 +9631,13 @@ async function playVoicePayload(payload, requestSerial) {
 async function synthesizeAndPlayVoice(value, requestSerial) {
   if (
     !voiceEnabled
-    || voiceStatus.available === false
     || !window.pet
     || typeof window.pet.synthesizeSpeech !== 'function'
   ) return 0;
+  if (voiceStatus.available === false) {
+    await restoreVoiceSettings();
+    if (!voiceEnabled || voiceStatus.available === false) return 0;
+  }
   try {
     const payload = await window.pet.synthesizeSpeech({
       text: value,
@@ -9872,7 +9882,6 @@ function speakChatReply(text) {
   if (
     token
     && voiceEnabled
-    && voiceStatus.available !== false
     && window.pet
     && typeof window.pet.synthesizeSpeech === 'function'
   ) {

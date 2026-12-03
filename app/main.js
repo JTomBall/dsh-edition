@@ -22,6 +22,8 @@ const {
   ipcMain,
   screen,
   Menu,
+  Tray,
+  nativeImage,
   globalShortcut,
   shell,
   powerMonitor,
@@ -1040,6 +1042,8 @@ function createWindow() {
 
   startCursorFeed();
   savePos();
+  win.on('focus', touchPetFocus);
+  win.on('blur', touchPetFocus);
   win.on('closed', () => {
     pendingScreenLook = null;
     if (emotionWin && !emotionWin.isDestroyed()) emotionWin.destroy();
@@ -1325,6 +1329,7 @@ ipcMain.handle('pet:set-render', (_event, patch) => {
       win.webContents.send('pet:render-changed', snapshot);
     }
   } catch (e) {}
+  refreshTrayMenu();
   return snapshot;
 });
 // ---------- 日历订阅配置（ICS 多源） ----------
@@ -1356,8 +1361,10 @@ ipcMain.handle('pet:set-calendar-config', (_event, patch) => {
   return calendar.configSnapshot();
 });
 
-ipcMain.on('pet:set-form', (_e, form) => {  petPrefs.form = Math.max(0, Math.min(2, Number(form) || 0));
+ipcMain.on('pet:set-form', (_e, form) => {
+  petPrefs.form = Math.max(0, Math.min(2, Number(form) || 0));
   savePrefs();
+  refreshTrayMenu();
 });
 
 // 记录模型最后在屏幕上的位置，重启后直接恢复，不用每次重新拖。
@@ -2092,8 +2099,13 @@ const SCREEN_LOOK_DESCRIBE_PROMPT = '请客观、简洁地描述这张电脑屏�
 // the screen once and say something. One-hour cooldown between triggers.
 const IDLE_TRIGGER_SECONDS = 30 * 60;
 const IDLE_COOLDOWN_MS = 60 * 60 * 1000;
+let lastPetFocusAt = Date.now();
 let lastIdleTriggerAt = 0;
 let idleScreenTimer = null;
+
+function touchPetFocus() {
+  lastPetFocusAt = Date.now();
+}
 
 async function isDshScreenAllowed() {
   try {
@@ -2126,12 +2138,12 @@ async function idleScreenComment() {
     });
     const comment = await vision.describeImage(
       frame.data,
-      '趁主人不在，你偷偷瞄了一眼电脑屏幕。用一两句话小声嘀咕你看到的内容：'
-      + '像怕被发现似的，语气轻轻的、带点好奇和小小的做贼心虚，'
+      '主人已经半小时没理你了，你趁主人专心忙别的事，偷偷瞄了一眼电脑屏幕。用一两句话小声嘀咕你看到的内容：'
+      + '像怕被发现似的，语气轻轻的、带点好奇、一点小委屈和小小的做贼心虚，'
       + '不要逐条罗列界面元素，也不要提密码、聊天记录等隐私细节。',
     );
     log('idle screen comment: ' + String(comment || '').slice(0, 80));
-    emitChatTurn(comment || '（你去哪儿了呀……屏幕都安静下来了。）');
+    emitChatTurn(comment || '（半小时没理我了……你在忙什么呀？）');
   } catch (error) {
     log('idle screen comment failed: ' + ((error && error.message) || 'unknown'));
   }
@@ -2164,14 +2176,23 @@ function startDailyBrief() {
 
 function startIdleScreenWatch() {
   if (idleScreenTimer) return;
+  lastPetFocusAt = Date.now();
   idleScreenTimer = setInterval(async () => {
     try {
-      if (!powerMonitor) return;
-      const idle = powerMonitor.getSystemIdleTime();
-      if (idle < IDLE_TRIGGER_SECONDS) return;
+      if (win && !win.isDestroyed() && win.isFocused()) {
+        lastPetFocusAt = Date.now();
+        return;
+      }
+      const unfocusedSec = Math.floor((Date.now() - lastPetFocusAt) / 1000);
+      if (unfocusedSec < IDLE_TRIGGER_SECONDS) return;
       if (Date.now() - lastIdleTriggerAt < IDLE_COOLDOWN_MS) return;
+      // 主人真离开电脑（>=5分钟无键鼠）或锁屏/隐私软件时不浪费冷却，等主人在电脑前忙别的事时再偷看
+      const sysIdle = powerMonitor ? powerMonitor.getSystemIdleTime() : 0;
+      if (sysIdle >= 300) return;
+      const blocked = localScreenActivityBlockReason(activityMonitor.agentActivity());
+      if (blocked) return;
       lastIdleTriggerAt = Date.now();
-      log('idle screen trigger (idle=' + idle + 's)');
+      log('idle screen trigger (unfocused=' + unfocusedSec + 's)');
       await idleScreenComment();
     } catch (error) {
       log('idle screen check failed: ' + ((error && error.message) || 'unknown'));
@@ -2180,7 +2201,7 @@ function startIdleScreenWatch() {
   if (idleScreenTimer && typeof idleScreenTimer.unref === 'function') {
     idleScreenTimer.unref();
   }
-  log('idle screen watch started (30min trigger, 60min cooldown)');
+  log('idle screen watch started (30min unfocused trigger, 60min cooldown)');
 }
 
 
@@ -2539,6 +2560,7 @@ function emitChatTurn(text) {
 }
 
 ipcMain.handle('pet:agent-send', async (_event, payload) => {
+  touchPetFocus();
   const channel = normalizeAgentChannel(payload && payload.channel);
   const outbound = { ...(payload || {}), channel };
   const rawText = String(outbound.text || '');
@@ -2807,6 +2829,139 @@ ipcMain.handle('pet:save-shot', async (_e, dataUrl) => {
   } catch (err) { return String(err); }
 });
 
+// ---------- 系统托盘（状态栏图标与快捷抽屉） ----------
+let tray = null;
+let petHidden = false;
+
+function resolveTrayIcon() {
+  const candidates = [
+    path.join(__dirname, '..', 'FishPet.ico'),
+    path.join(__dirname, 'cute-chat-star.png'),
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) {
+        const img = nativeImage.createFromPath(p);
+        if (img && !img.isEmpty()) return img;
+      }
+    } catch (e) {}
+  }
+  return nativeImage.createEmpty();
+}
+
+function togglePetVisibility(forceVisible) {
+  if (!win || win.isDestroyed()) return;
+  const show = typeof forceVisible === 'boolean' ? forceVisible : petHidden;
+  try {
+    if (show) {
+      win.showInactive();
+      win.setSkipTaskbar(true);
+      applyWindowLayer(petPrefs.windowLayer);
+      petHidden = false;
+    } else {
+      if (emotionWin && !emotionWin.isDestroyed()) {
+        try { emotionWin.hide(); } catch (e) {}
+      }
+      win.hide();
+      petHidden = true;
+    }
+  } catch (e) {}
+  refreshTrayMenu();
+}
+
+function setFormFromTray(formIndex) {
+  petPrefs.form = Math.max(0, Math.min(2, Number(formIndex) || 0));
+  savePrefs();
+  try {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('pet:form-changed', petPrefs.form);
+    }
+  } catch (e) {}
+  refreshTrayMenu();
+}
+
+function setRenderFromTray(patch) {
+  if (patch && typeof patch === 'object') {
+    if ('fps' in patch) petPrefs.targetFps = normalizeRenderFps(patch.fps);
+    if ('quality' in patch) petPrefs.renderQuality = normalizeRenderQuality(patch.quality);
+    savePrefs();
+  }
+  const snapshot = renderSettingsSnapshot();
+  try {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('pet:render-changed', snapshot);
+    }
+  } catch (e) {}
+  refreshTrayMenu();
+}
+
+function refreshTrayMenu() {
+  if (!tray || tray.isDestroyed()) return;
+  const render = renderSettingsSnapshot();
+  const curForm = Number.isFinite(Number(petPrefs.form)) ? Number(petPrefs.form) : 1;
+  const menu = Menu.buildFromTemplate([
+    {
+      label: petHidden ? '显示大肥鱼' : '隐藏大肥鱼',
+      click: () => togglePetVisibility(petHidden),
+    },
+    { type: 'separator' },
+    {
+      label: '体型',
+      submenu: [
+        { label: '体型 1', type: 'radio', checked: curForm === 1, click: () => setFormFromTray(1) },
+        { label: '体型 2（Q 版）', type: 'radio', checked: curForm === 2, click: () => setFormFromTray(2) },
+        { label: '体型 3', type: 'radio', checked: curForm === 0, click: () => setFormFromTray(0) },
+      ],
+    },
+    {
+      label: '帧率',
+      submenu: RENDER_FPS_OPTIONS.map((fps) => ({
+        label: fps + ' fps',
+        type: 'radio',
+        checked: render.fps === fps,
+        click: () => setRenderFromTray({ fps }),
+      })),
+    },
+    {
+      label: '渲染等级',
+      submenu: [
+        { label: '低（0.75×）', type: 'radio', checked: render.quality === 'low', click: () => setRenderFromTray({ quality: 'low' }) },
+        { label: '中（1.0×）', type: 'radio', checked: render.quality === 'medium', click: () => setRenderFromTray({ quality: 'medium' }) },
+        { label: '高（1.5×）', type: 'radio', checked: render.quality === 'high', click: () => setRenderFromTray({ quality: 'high' }) },
+      ],
+    },
+    { type: 'separator' },
+    {
+      label: '结束进程',
+      click: () => {
+        try { savePos(); } catch (e) {}
+        destroyTray();
+        if (petHidden) app.exit(0);
+        else app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+}
+
+function createTray() {
+  if (tray && !tray.isDestroyed()) return;
+  try {
+    tray = new Tray(resolveTrayIcon());
+    tray.setToolTip('我的大肥鱼');
+    tray.on('click', () => togglePetVisibility());
+    refreshTrayMenu();
+  } catch (e) {
+    log('tray create failed: ' + ((e && e.message) || e));
+  }
+}
+
+function destroyTray() {
+  if (!tray) return;
+  try { if (!tray.isDestroyed()) tray.destroy(); } catch (e) {}
+  tray = null;
+}
+
 app.whenReady().then(async () => {
   log('ready');
   const initialVoice = voiceStatus();
@@ -2845,6 +3000,7 @@ app.whenReady().then(async () => {
   }
   log('creating window');
   createWindow();
+  createTray();
   log('window created');
   await primeAgent();
   updater.scheduleAutomaticCheck();
@@ -2892,6 +3048,6 @@ app.whenReady().then(async () => {
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
-app.on('before-quit', () => { updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
-app.on('will-quit', () => { globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
-app.on('window-all-closed', () => { updater.dispose(); stopDshAutoSetup(); shutdownAgent(); app.quit(); });
+app.on('before-quit', () => { destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+app.on('will-quit', () => { destroyTray(); globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+app.on('window-all-closed', () => { destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); app.quit(); });

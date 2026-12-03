@@ -815,11 +815,12 @@ class VoiceTts {
         'cloud voice failed provider=' + this.config.provider +
         ' detail=' + detail
       );
-      // BreezeBlue 会突发限流：两版桌宠共用同一个语音账号，短时间连发两条
-      // 很容易撞上 HTTP 429。等一会儿重试一次，别再让整句话静音掉。
-      if (/HTTP 429/.test(detail) && !options._rateLimitRetry) {
-        await new Promise((resolve) => setTimeout(resolve, 1600));
-        return this.synthesize(value, { ...options, _rateLimitRetry: true });
+      // BreezeBlue 会突发限流或瞬时网关抖动（HTTP 429/502/503/504）：
+      // 等一会儿用原音源重试一次，绝不回退到 Edge 语音，若仍失败则安静跳过。
+      if (/HTTP (?:429|502|503|504)/.test(detail) && !options._transientRetry) {
+        const waitMs = /HTTP 429/.test(detail) ? 1600 : 1200;
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        return this.synthesize(value, { ...options, _transientRetry: true });
       }
       return {
         ok: false,

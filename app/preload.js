@@ -82,6 +82,12 @@ contextBridge.exposeInMainWorld('pet', {
   getModelPos: () => ipcRenderer.invoke('pet:get-model-pos'),
   getForm: () => ipcRenderer.invoke('pet:get-form'),
   setForm: (form) => ipcRenderer.send('pet:set-form', form),
+  onFormChanged: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, form) => callback(form);
+    ipcRenderer.on('pet:form-changed', listener);
+    return () => ipcRenderer.removeListener('pet:form-changed', listener);
+  },
   getDragEnabled: () => ipcRenderer.invoke('pet:get-drag'),
   setDragEnabled: (enabled) => ipcRenderer.send('pet:set-drag', !!enabled),
   getModelSize: () => ipcRenderer.invoke('pet:get-model-size'),
