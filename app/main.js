@@ -973,7 +973,8 @@ function createWindow() {
     frame: false,
     resizable: false,
     hasShadow: false,
-    skipTaskbar: false, // 任务栏显示，方便找到窗口
+    skipTaskbar: true, // 从任务栏和 Alt+Tab 隐藏
+    icon: path.join(__dirname, '..', 'FishPet.ico'),
     focusable: false,
     alwaysOnTop: topmost,
     backgroundColor: '#00000000',
@@ -1119,7 +1120,8 @@ function showEmotionWindow(anchor) {
       frame: false,
       resizable: false,
       hasShadow: false,
-      skipTaskbar: false, // 任务栏显示，方便找到窗口
+      skipTaskbar: true, // 从任务栏和 Alt+Tab 隐藏
+    icon: path.join(__dirname, '..', 'FishPet.ico'),
       alwaysOnTop: petPrefs.windowLayer !== 'bottom',
       backgroundColor: '#00000000',
       webPreferences: {
@@ -1241,10 +1243,17 @@ function startCursorFeed() {
       if (!win || win.isDestroyed()) return;
       const p = screen.getCursorScreenPoint();
       const b = win.getBounds();
-      const nx = ((p.x - b.x) / Math.max(1, b.width)) * 2 - 1;
-      const ny = ((p.y - b.y) / Math.max(1, b.height)) * 2 - 1;
+      const lx = p.x - b.x;
+      const ly = p.y - b.y;
+      const nx = (lx / Math.max(1, b.width)) * 2 - 1;
+      const ny = (ly / Math.max(1, b.height)) * 2 - 1;
       const inside = p.x >= b.x && p.x <= b.x + b.width && p.y >= b.y && p.y <= b.y + b.height;
-      win.webContents.send('pet:cursor', { x: nx, y: ny, inside, sx: p.x, sy: p.y });
+      win.webContents.send('pet:cursor', {
+        x: nx, y: ny, inside,
+        sx: p.x, sy: p.y,
+        lx, ly,
+        bx: b.x, by: b.y, bw: b.width, bh: b.height,
+      });
     } catch (e) { }
   }, 16);
 }
@@ -1252,7 +1261,7 @@ function startCursorFeed() {
 // 只有面板需要键盘输入时才接受焦点；其余时间不夺焦，避免打断视频播放
 ipcMain.on('pet:set-focusable', (_e, focusable) => {
   if (!win || win.isDestroyed()) return;
-  try { win.setFocusable(Boolean(focusable)); } catch (e) {}
+  try { win.setFocusable(Boolean(focusable)); win.setSkipTaskbar(true); } catch (e) {}
 });
 ipcMain.on('pet:ignore', (_e, ignore) => {
   if (!win) return;
@@ -1725,45 +1734,54 @@ ipcMain.on('pet:dragMove', (_e, sx, sy) => {
 });
 
 ipcMain.on('pet:move-stage-to', (_e, dir) => {
-  if (!win || win.isDestroyed()) return;
+  if (!win || win.isDestroyed() || !dir) return;
   const b = win.getBounds();
-  const centerX = b.x + Math.round(b.width / 2);
-  const centerY = b.y + Math.round(b.height / 2);
-  const current = screen.getDisplayMatching({ x: b.x, y: b.y, width: b.width, height: b.height });
-  const wa = current.workArea;
-  let dx = 0, dy = 0;
-  if (dir && dir.outLeft) dx = -wa.width;
-  if (dir && dir.outRight) dx = wa.width;
-  if (dir && dir.outTop) dy = -wa.height;
-  if (dir && dir.outBottom) dy = wa.height;
-  if (dx === 0 && dy === 0) return;
-  let next = { x: b.x + dx, y: b.y + dy, width: b.width, height: b.height };
-  // 钳制到目标显示器内，避免跳到屏幕外（多屏边界保护）
-  const targetDisplay = screen.getDisplayMatching(next);
-  const twa = targetDisplay.bounds;
-  next = {
-    x: Math.max(twa.x, Math.min(twa.x + twa.width - b.width, next.x)),
-    y: Math.max(twa.y, Math.min(twa.y + twa.height - b.height, next.y)),
-    width: b.width,
-    height: b.height,
+  const current = screen.getDisplayMatching(b);
+  const all = screen.getAllDisplays();
+  const curCx = current.bounds.x + current.bounds.width / 2;
+  const curCy = current.bounds.y + current.bounds.height / 2;
+
+  let candidates = all.filter((d) => d.id !== current.id);
+  if (dir.outLeft) candidates = candidates.filter((d) => d.bounds.x + d.bounds.width <= current.bounds.x + 10);
+  else if (dir.outRight) candidates = candidates.filter((d) => d.bounds.x >= current.bounds.x + current.bounds.width - 10);
+  else if (dir.outTop) candidates = candidates.filter((d) => d.bounds.y + d.bounds.height <= current.bounds.y + 10);
+  else if (dir.outBottom) candidates = candidates.filter((d) => d.bounds.y >= current.bounds.y + current.bounds.height - 10);
+  else return;
+
+  if (candidates.length === 0) return;
+  candidates.sort((a, c) => {
+    const da = Math.hypot((a.bounds.x + a.bounds.width / 2) - curCx, (a.bounds.y + a.bounds.height / 2) - curCy);
+    const dc = Math.hypot((c.bounds.x + c.bounds.width / 2) - curCx, (c.bounds.y + c.bounds.height / 2) - curCy);
+    return da - dc;
+  });
+  const targetDisplay = candidates[0];
+  const twa = targetDisplay.workArea;
+  const nextW = Math.min(Math.round(twa.width * 0.99), twa.width);
+  const nextH = targetDisplay.bounds.height;
+  const next = {
+    x: twa.x + Math.round((twa.width - nextW) / 2),
+    y: twa.y,
+    width: nextW,
+    height: nextH,
   };
   try { win.setBounds(next); } catch {}
-  // 窗口换了屏，模型框必须同步换屏。否则 savePos() 会把旧屏的矩形写进 pet-pos.json，
-  // 下次启动时窗口又被摆回旧屏，而模型锚点还在新屏——两侧对不上，鱼就看不见了。
-  const modelW = (stageBounds && stageBounds.width) || b.width;
-  const modelH = (stageBounds && stageBounds.height) || b.height;
+  try { win.setSkipTaskbar(true); } catch {}
+  // 窗口换了屏，模型框必须同步换屏，避免 savePos() 写入旧屏矩形。
+  const modelW = (stageBounds && stageBounds.width) || next.width;
+  const modelH = (stageBounds && stageBounds.height) || next.height;
   stageBounds = {
     x: Math.round(next.x + next.width / 2 - modelW / 2),
     y: next.y,
     width: modelW,
     height: modelH,
   };
-  const target = screen.getDisplayMatching(next);
   win.webContents.send('pet:stage-bounds', {
+    bounds: { ...next },
     stageBounds: { ...stageBounds },
-    workArea: target.workArea,
+    workArea: twa,
+    jumpedDir: dir,
   });
-  log('stage jumped to display ' + target.id + ' bounds=' + JSON.stringify(next));
+  log('stage jumped to display ' + targetDisplay.id + ' bounds=' + JSON.stringify(next));
 });
 ipcMain.on('pet:dragEnd', () => { drag = null; savePos(); });
 

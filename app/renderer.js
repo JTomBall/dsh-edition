@@ -5177,7 +5177,8 @@ function updateAttention(now, talking) {
     ATTENTION.next = now + 30_000;
   }
 
-  const cursorLead = mouseNear && now < ATTENTION.seekUntil &&
+  const followEnabled = !(typeof renderSettings === 'object' && renderSettings && renderSettings.mouseFollow === false);
+  const cursorLead = followEnabled && mouseNear && now < ATTENTION.seekUntil &&
     (ATTENTION.mode === 'cursor' || ATTENTION.mode === 'peek');
   let eyeX = 0;
   let eyeY = 0;
@@ -5860,9 +5861,21 @@ function tickerFn(ticker) {
   }
 }
 
-function handleCursorSample(sample, now = performance.now()) {
-  const x = Number(sample.x) || 0;
-  const y = Number(sample.y) || 0;
+function handleCursorSample(sample, now = performance.now(), localX = null, localY = null) {
+  let x = Number(sample.x) || 0;
+  let y = Number(sample.y) || 0;
+  if (Number.isFinite(localX) && Number.isFinite(localY)) {
+    const headX = (modelRect && modelRect.width > 0)
+      ? (modelRect.x + modelRect.width * 0.5)
+      : (petModelStage && Number.isFinite(petModelStage.x) ? petModelStage.x : window.innerWidth * 0.5);
+    const headY = (modelRect && modelRect.height > 0)
+      ? (modelRect.y + modelRect.height * 0.24)
+      : (window.innerHeight * 0.5);
+    const spanX = Math.max(260, window.innerWidth * 0.45);
+    const spanY = Math.max(220, window.innerHeight * 0.45);
+    x = clamp((localX - headX) / spanX, -2.5, 2.5);
+    y = clamp((localY - headY) / spanY, -2.2, 2.2);
+  }
   const inside = !!sample.inside;
   if (!cursorSeen) {
     CURSOR.x = x;
@@ -6098,7 +6111,6 @@ async function boot() {
   if (typeof model.update === 'function') {
     app.ticker.add((ticker) => {
       __frames++;
-      document.title = 'F' + __frames + ' M' + (ticker.lastTime | 0);
       try { tickerFn(ticker); }
       catch (e) {
         if (!window.__petTickerErrorLogged) {
@@ -6111,8 +6123,7 @@ async function boot() {
     app.ticker.add(tickerFn);
   }
 
-  document.title = (document.title.indexOf('ERR') >= 0 ? document.title : 'BOOTED');
-  try { tickerFn({ deltaMS: 16 }); } catch (e) { document.title = 'TICKERR ' + e.message; }
+  try { tickerFn({ deltaMS: 16 }); } catch (e) { console.error('[pet] TICKERR ' + e.message); }
   window.addEventListener('resize', () => {
     if (chatTransitioning) return;
     dockAnchorDirty = true;
@@ -6120,17 +6131,35 @@ async function boot() {
     refreshOverlayPlacement();
   });
   initStageBoundsSync();
+  let latestMainBounds = null;
+  window.__setLatestMainBounds = (b) => { if (b && Number.isFinite(b.x)) latestMainBounds = b; };
+  window.__getLatestMainBounds = () => latestMainBounds;
   if (window.pet && window.pet.onCursor) {
     window.pet.onCursor((d) => {
-      handleCursorSample(d);
+      if (!d) return;
+      if (Number.isFinite(d.bx) && Number.isFinite(d.by) && Number.isFinite(d.bw) && d.bw > 0) {
+        latestMainBounds = { x: d.bx, y: d.by, width: d.bw, height: d.bh };
+      }
+      const localX = (Number.isFinite(d.lx) && Number.isFinite(d.bw) && d.bw > 0)
+        ? (d.lx / d.bw) * window.innerWidth
+        : (Number(d.x) + 1) * window.innerWidth / 2;
+      const localY = (Number.isFinite(d.ly) && Number.isFinite(d.bh) && d.bh > 0)
+        ? (d.ly / d.bh) * window.innerHeight
+        : (Number(d.y) + 1) * window.innerHeight / 2;
+      lastPointer = { x: localX, y: localY };
+      handleCursorSample(d, performance.now(), localX, localY);
+      if (typeof renderSettings === 'object' && renderSettings && renderSettings.mouseFollow !== false && model && typeof model.focus === 'function') {
+        try { model.focus(localX, localY); } catch {}
+      }
+      if (!dragging) {
         if (d.inside) {
-          applyPointerInteraction(
-            (Number(d.x) + 1) * window.innerWidth / 2,
-            (Number(d.y) + 1) * window.innerHeight / 2
-          );
-        } else {
+          if (!(panelEl && panelEl.classList.contains('on'))) {
+            try { applyPointerInteraction(localX, localY); } catch {}
+          }
+        } else if (!(panelEl && panelEl.classList.contains('on'))) {
           setIgnore(true);
         }
+      }
       if (!window.__cursorLogged) { window.__cursorLogged = 1; console.log('[pet] cursor feed ok', d.x.toFixed(2), d.y.toFixed(2)); }
     });
   }
@@ -6149,23 +6178,6 @@ function resetStuckDragState() {
 }
 window.addEventListener('pointerdown', resetStuckDragState, true);
 window.addEventListener('mouseenter', resetStuckDragState, true);
-
-// 主进程推送的真实光标位置：即使截图工具抢走事件流，也能正确恢复穿透状态
-if (window.pet && typeof window.pet.onCursor === 'function') {
-  window.pet.onCursor((pt) => {
-    if (!pt) return;
-    // pt 是归一化坐标（-1..1），换算成窗口内像素坐标
-    // 优先用精确的屏幕坐标换算，避免归一化误差
-    const winX = window.screenX, winY = window.screenY;
-    lastPointer = Number.isFinite(pt.sx)
-      ? { x: pt.sx - winX, y: pt.sy - winY }
-      : { x: (Number(pt.x) + 1) * window.innerWidth / 2, y: (Number(pt.y) + 1) * window.innerHeight / 2 };
-    // 实时更新穿透：不要等 400ms 的定期器，否则刚移动鼠标点下去会穿透
-    if (!(panelEl && panelEl.classList.contains('on'))) {
-      try { applyPointerInteraction(lastPointer.x, lastPointer.y); } catch {}
-    }
-  });
-}
 
 // QQ 等程序会打断 mousemove 事件流，导致整窗穿透状态卡在"忽略鼠标"。
 // 这里定期用最后一次已知鼠标位置重算一次，保证鼠标回到她身上时能立刻恢复点击。
@@ -6286,24 +6298,11 @@ function handleModelStageEdge(x, y, ev) {
   else if (y >= h - margin - 2) dir = { outBottom: true };
   else if (y <= margin + 2) dir = { outTop: true };
   if (!dir) return;
-  PET_DRAG.edgeJumped = true;
+  const nowEdge = performance.now();
+  if (PET_DRAG.lastJumpAttemptAt && nowEdge - PET_DRAG.lastJumpAttemptAt < 350) return;
+  PET_DRAG.lastJumpAttemptAt = nowEdge;
+  PET_DRAG.pendingJumpEv = ev ? { screenX: ev.screenX, screenY: ev.screenY, clientX: ev.clientX, clientY: ev.clientY } : null;
   window.pet.moveStageTo(dir);
-  // 跳屏后把模型放回窗口中央，避免立刻再次触发
-  petModelStage = clampModelStage({ x: w / 2, y: h + Math.round(845 * 0.3728) });
-  // 拖拽起点必须一起挪到新屏。否则起点还停在旧屏，下一帧 dx 仍然超界，
-  // 模型刚被放到中央又被推回边缘——看起来就是「跳过去又贴在边上」。
-  if (ev) {
-    if (pressState) {
-      pressState.screenX = ev.screenX;
-      pressState.screenY = ev.screenY;
-      pressState.clientX = ev.clientX;
-      pressState.clientY = ev.clientY;
-    }
-    PET_DRAG.origin = { x: petModelStage.x, y: petModelStage.y };
-    PET_DRAG.lastScreenX = ev.screenX;
-    PET_DRAG.lastScreenY = ev.screenY;
-  }
-  layout();
 }
 // PET_MODEL_STAGE：把模型锚点夹进当前窗口。
 // 显示器数量/分辨率变化，或旧存档里的坐标来自另一块屏时，锚点会落在窗口外，
@@ -6412,7 +6411,17 @@ function positionChatPanel(info) {
       ? 'left'
       : 'right';
   } else {
-    let leftScreen = info.side === 'left'
+    const leftRoom = Math.max(0, modelScreen.left - viewportLeft - margin);
+    const rightRoom = Math.max(0, viewportRight - modelScreen.right - margin);
+    const needed = width + gap;
+    if (side === 'left' && leftRoom < needed && rightRoom >= needed) {
+      side = 'right';
+    } else if (side === 'right' && rightRoom < needed && leftRoom >= needed) {
+      side = 'left';
+    } else if (leftRoom < needed && rightRoom < needed) {
+      side = rightRoom >= leftRoom ? 'right' : 'left';
+    }
+    let leftScreen = side === 'left'
       ? modelScreen.left - gap - width
       : modelScreen.right + gap;
     leftScreen = Math.max(
@@ -6518,11 +6527,22 @@ function chatLayoutAtCurrentWindow(info) {
   const gap = 12;
   const margin = 8;
   const modelScreen = stableModelScreen(info, b);
+  const leftRoom = Math.max(0, modelScreen.left - info.workArea.x - margin);
+  const rightRoom = Math.max(0, info.workArea.x + info.workArea.width - modelScreen.right - margin);
+  const needed = panelWidth + gap;
+  // 自动避开屏幕边缘：靠左时面板开在右侧（P2），靠右时面板开在左侧（P3），避免遮住模型
+  const side = leftRoom >= needed && leftRoom >= rightRoom
+    ? 'left'
+    : rightRoom >= needed
+      ? 'right'
+      : leftRoom >= needed
+        ? 'left'
+        : (rightRoom >= leftRoom ? 'right' : 'left');
   return {
     baseBounds: info.stageBounds || info.bounds,
     bounds: info.bounds,
     workArea: info.workArea,
-    side: 'left',
+    side,
     panelWidth,
     gap,
     margin,
@@ -6562,14 +6582,51 @@ function positionEmotionDashboard() {
 
 function applyStageBoundsChange(payload) {
   if (!payload || !payload.stageBounds) return;
-  const currentBounds = overlayDisplayInfo && overlayDisplayInfo.bounds
-    ? overlayDisplayInfo.bounds
-    : {
-        x: window.screenX,
-        y: window.screenY,
-        width: window.innerWidth,
-        height: window.innerHeight,
-      };
+  const currentBounds = payload.bounds
+    ? payload.bounds
+    : (overlayDisplayInfo && overlayDisplayInfo.bounds
+      ? overlayDisplayInfo.bounds
+      : {
+          x: window.screenX,
+          y: window.screenY,
+          width: window.innerWidth,
+          height: window.innerHeight,
+        });
+  if (payload.bounds && typeof window.__setLatestMainBounds === 'function') {
+    window.__setLatestMainBounds(payload.bounds);
+  }
+  if (payload.jumpedDir) {
+    PET_DRAG.edgeJumped = true;
+    // 跳屏后重置光标速度基线，避免跨屏坐标突变触发假甩动
+    cursorSeen = false;
+    CURSOR.speed = 0;
+    CURSOR.burstEnergy = 0;
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const maxY = h + Math.round((model ? model.getBounds().height : 845) * 0.3728);
+    const curX = petModelStage && Number.isFinite(petModelStage.x) ? petModelStage.x : w / 2;
+    const curY = petModelStage && Number.isFinite(petModelStage.y) ? petModelStage.y : maxY;
+    let targetX = curX;
+    let targetY = curY;
+    if (payload.jumpedDir.outRight) targetX = Math.min(140, w * 0.25);
+    else if (payload.jumpedDir.outLeft) targetX = Math.max(w - 140, w * 0.75);
+    else if (payload.jumpedDir.outBottom) targetY = Math.min(280, maxY);
+    else if (payload.jumpedDir.outTop) targetY = Math.max(0, maxY - 140);
+    petModelStage = clampModelStage({ x: targetX, y: targetY });
+    const jev = PET_DRAG.pendingJumpEv;
+    if (jev) {
+      if (pressState) {
+        pressState.screenX = jev.screenX;
+        pressState.screenY = jev.screenY;
+        pressState.clientX = jev.clientX;
+        pressState.clientY = jev.clientY;
+      }
+      PET_DRAG.origin = { x: petModelStage.x, y: petModelStage.y };
+      PET_DRAG.lastScreenX = jev.screenX;
+      PET_DRAG.lastScreenY = jev.screenY;
+      PET_DRAG.pendingJumpEv = null;
+    }
+  }
   overlayDisplayInfo = {
     ...(overlayDisplayInfo || {}),
     bounds: currentBounds,
@@ -6716,7 +6773,7 @@ async function refreshOverlayPlacement() {
       ? Math.round(visibleHeight * starCfg.topInset)
       : 60;
     const halfDock = dockSize / 2;
-    const requiredRoom = halfDock + headGap + dockMargin;
+    const requiredRoom = dockSize + headGap + dockMargin;
     const canRight = rightRoom >= requiredRoom;
     const canLeft = leftRoom >= requiredRoom;
     const side = canRight ? 'right' : canLeft ? 'left' : (rightRoom >= leftRoom ? 'right' : 'left');
@@ -8650,9 +8707,12 @@ window.addEventListener('mouseup', (e) => {
     // 记录最后位置（模型锚点的屏幕坐标），重启后恢复
     try {
       if (petModelStage && window.pet && typeof window.pet.setModelPos === 'function') {
+        const mb = typeof window.__getLatestMainBounds === 'function' ? window.__getLatestMainBounds() : null;
+        const winOriginX = mb && Number.isFinite(mb.x) ? mb.x : window.screenX;
+        const winOriginY = mb && Number.isFinite(mb.y) ? mb.y : window.screenY;
         window.pet.setModelPos(
-          Math.round(window.screenX + petModelStage.x),
-          Math.round(window.screenY + petModelStage.y)
+          Math.round(winOriginX + petModelStage.x),
+          Math.round(winOriginY + petModelStage.y)
         );
       }
     } catch (e2) {}
