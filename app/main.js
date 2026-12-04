@@ -50,6 +50,7 @@ const weather = require('./weather');
 const vision = require('./vision');
 const calendar = require('./calendar');
 const { createChatArchiveManager } = require('./chat_archive');
+const { createWhatsNewController } = require('./whats_new');
 const hwmon = require('./hwmon');
 
 if (process.env.PET_USER_DATA) {
@@ -3492,6 +3493,10 @@ function refreshTrayMenu() {
     },
     { type: 'separator' },
     {
+      label: '操作手册与更新列表',
+      click: () => whatsNew.openWindow({ reason: 'tray' }),
+    },
+    {
       label: '重启桌宠',
       click: () => restartPetApp('tray'),
     },
@@ -4327,10 +4332,80 @@ ipcMain.handle('pet:deepseek-clear-history', () => {
   return { ok: true, ...r, state: publicDeepSeekState() };
 });
 
+const CURRENT_PET_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+    const v = String((pkg && pkg.version) || '').trim();
+    return v ? ('fu-v' + v.replace(/^fu-v?/i, '')) : 'fu-v1.2';
+  } catch {
+    return 'fu-v1.2';
+  }
+})();
+
+const whatsNew = createWhatsNewController({
+  appDir: __dirname,
+  rootDir: ROOT,
+  editionTitle: '大肥鱼桌宠（给fu的专属版）',
+  getPort: () => PORT,
+  getVersion: () => CURRENT_PET_VERSION,
+  getLastSeenVersion: () => (petPrefs && petPrefs.lastSeenVersion) || '',
+  setLastSeenVersion: (ver) => {
+    petPrefs.lastSeenVersion = String(ver || '').trim();
+    savePrefs();
+  },
+  BrowserWindow,
+  ipcMain,
+  log,
+});
+
+ipcMain.handle('pet:chat-archive-info', () => ({ ok: true, ...chatArchive.listArchives() }));
+ipcMain.handle('pet:chat-archive-save', (_event, sessions) => chatArchive.archiveExpiredSessions(sessions));
+ipcMain.handle('pet:chat-archive-open', async () => {
+  const dirPath = chatArchive.ensureDir();
+  const err = await shell.openPath(dirPath);
+  return { ok: !err, dir: dirPath, error: err || '' };
+});
+ipcMain.on('pet:chat-archive-turn', (_event, payload) => {
+  if (!payload || typeof payload !== 'object') return;
+  chatArchive.recordTurn(payload.sessionId, payload.role, payload.text, payload.ts);
+});
+
+let systemProxyFetchInstalled = false;
+function installSystemProxyFetch() {
+  if (systemProxyFetchInstalled) return;
+  if (!net || typeof net.fetch !== 'function' || typeof globalThis.fetch !== 'function') return;
+  const rawFetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = async function proxyAwareFetch(input, init) {
+    try {
+      const urlStr = typeof input === 'string'
+        ? input
+        : (input && typeof input.url === 'string' ? input.url : String(input || ''));
+      let isLocal = false;
+      try {
+        const host = new URL(urlStr).hostname.toLowerCase();
+        isLocal = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+      } catch {}
+      if (isLocal) return await rawFetch(input, init);
+      try {
+        return await net.fetch(input, init);
+      } catch (netErr) {
+        if (netErr && (netErr.name === 'AbortError' || netErr.name === 'TimeoutError')) throw netErr;
+        return await rawFetch(input, init);
+      }
+    } catch (err) {
+      throw err;
+    }
+  };
+  systemProxyFetchInstalled = true;
+  log('system-proxy-aware net.fetch installed');
+}
+
 app.whenReady().then(async () => {
   log('ready');
   installSystemProxyFetch();
+  applyDeepSeekConfig();
   applyAppleCaldavConfig();
+  applyMegaBackupConfig();
   const initialVoice = voiceStatus();
   log(
     'cloud voice provider=' + initialVoice.provider +
@@ -4414,7 +4489,12 @@ app.whenReady().then(async () => {
   startDismissWatch();
   reminderCenter.start();
   mobileNotifier.syncPolling();
+  setTimeout(() => {
+    try { whatsNew.maybeShowOnStartup(); } catch (e) { log('whats-new startup err: ' + ((e && e.message) || e)); }
+  }, 1800);
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+}).catch((err) => {
+  log('whenReady fatal: ' + ((err && err.stack) || err));
 });
 
 app.on('before-quit', () => { reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
