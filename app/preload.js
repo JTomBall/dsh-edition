@@ -171,4 +171,11 @@ contextBridge.exposeInMainWorld('pet', {
   getMegaBackup: () => ipcRenderer.invoke('pet:mega-get'),
   saveMegaBackup: (patch) => ipcRenderer.invoke('pet:mega-save', patch),
   testMegaBackup: (payload) => ipcRenderer.invoke('pet:mega-test', payload),
+  getPetName: () => ipcRenderer.invoke('pet:name-get'),
+  setPetName: (name) => ipcRenderer.invoke('pet:name-set', name),
+  onPetNameChanged: (cb) => {
+    const fn = (_e, payload) => { try { cb(payload); } catch {} };
+    ipcRenderer.on('pet:name-changed', fn);
+    return () => { ipcRenderer.removeListener('pet:name-changed', fn); };
+  },
 });

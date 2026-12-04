@@ -7155,7 +7155,7 @@ function createChatEntry(role, text, options = {}) {
   entry.className = 'chat-entry ' + who;
   const meta = document.createElement('div');
   meta.className = 'chat-entry-meta';
-  meta.textContent = who === 'me' ? '我' : who === 'her' ? '大肥鱼' : '提示';
+  meta.textContent = who === 'me' ? '我' : who === 'her' ? currentPetName : '提示';
   const bubble = document.createElement('div');
   bubble.className = 'chat-entry-bubble message-body';
   bubble.textContent = String(text || '');
@@ -11764,3 +11764,47 @@ function initDeepSeekDirectUi() {
   window.pet.getDeepSeekConfig().then((st) => renderDeepSeekState(st)).catch(() => {});
 }
 initDeepSeekDirectUi();
+
+// ---------- 自定义桌宠昵称 ----------
+let currentPetName = '大肥鱼';
+function applyPetNameUi(rawName) {
+  const clean = String(rawName || '').replace(/[\r\n\t]/g, '').trim().slice(0, 16) || '大肥鱼';
+  currentPetName = clean;
+  const titleEl = document.querySelector('#panel .name');
+  if (titleEl) titleEl.textContent = clean;
+  if (panelEl) panelEl.setAttribute('aria-label', clean);
+  document.querySelectorAll('.msg.her .msg-meta').forEach((n) => { n.textContent = clean; });
+  const inp = document.getElementById('petNameInput');
+  if (inp && document.activeElement !== inp) inp.value = clean === '大肥鱼' ? '' : clean;
+  const hint = document.getElementById('petNameHint');
+  if (hint) hint.textContent = clean === '大肥鱼' ? '默认：大肥鱼 · 支持聊天直接改名' : ('当前：' + clean);
+}
+(function initPetNameControl() {
+  const inp = document.getElementById('petNameInput');
+  const saveBtn = document.getElementById('petNameSaveBtn');
+  const resetBtn = document.getElementById('petNameResetBtn');
+  const hint = document.getElementById('petNameHint');
+  if (window.pet && typeof window.pet.getPetName === 'function') {
+    window.pet.getPetName().then((res) => {
+      if (res && res.name) applyPetNameUi(res.name);
+    }).catch(() => {});
+  }
+  if (window.pet && typeof window.pet.onPetNameChanged === 'function') {
+    window.pet.onPetNameChanged((payload) => {
+      if (payload && payload.name) applyPetNameUi(payload.name);
+    });
+  }
+  async function submitName(val) {
+    if (!window.pet || typeof window.pet.setPetName !== 'function') return;
+    try {
+      const res = await window.pet.setPetName(val);
+      if (res && res.name) {
+        applyPetNameUi(res.name);
+        if (hint) hint.textContent = '已保存：' + res.name;
+      }
+    } catch {}
+  }
+  if (saveBtn && inp) saveBtn.addEventListener('click', () => submitName(inp.value));
+  if (resetBtn) resetBtn.addEventListener('click', () => submitName(''));
+  if (inp) inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submitName(inp.value); } });
+})();
