@@ -3377,9 +3377,12 @@ function privateUpdateSafeState() {
     ...base,
     ok: true,
     available: 'no',
-    phase: 'idle',
+    updateAvailable: false,
+    hasUpdate: false,
+    phase: 'current',
     latest: '',
     latestVersion: '',
+    latestTag: '',
     message: '当前为 DSH 自用版（asus-local），已关闭公开版检查以保护私有功能',
   };
 }
