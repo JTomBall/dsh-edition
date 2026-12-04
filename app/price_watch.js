@@ -783,17 +783,45 @@ function createPriceWatch(options = {}) {
 
   function removeItem(idOrQuery) {
     const q = String(idOrQuery || '').trim();
-    if (!q) return { ok: false, removed: null, snapshot: getSnapshot() };
+    if (!q) {
+      if (state.items.length === 1) {
+        const [removed] = state.items.splice(0, 1);
+        save(); onUpdate(getSnapshot());
+        return { ok: true, removed, snapshot: getSnapshot() };
+      }
+      return { ok: false, needChoice: state.items.length > 1, removed: null, snapshot: getSnapshot() };
+    }
     let idx = state.items.findIndex((x) => x.id === q || x.url === q);
     if (idx === -1) {
+      const numM = q.match(/^(?:第)?\s*(\d+)\s*(?:个|条|项)?$/);
+      if (numM) {
+        const n = Number(numM[1]) - 1;
+        if (n >= 0 && n < state.items.length) idx = n;
+      }
+    }
+    if (idx === -1) {
       const ql = q.toLowerCase();
-      idx = state.items.findIndex((x) => (x.title || '').toLowerCase().includes(ql) || (x.url || '').toLowerCase().includes(ql));
+      idx = state.items.findIndex((x) =>
+        (x.title || '').toLowerCase().includes(ql)
+        || (x.url || '').toLowerCase().includes(ql)
+        || (x.siteLabel || '').toLowerCase().includes(ql)
+        || (x.siteId || '').toLowerCase().includes(ql)
+      );
     }
     if (idx === -1) return { ok: false, removed: null, snapshot: getSnapshot() };
     const [removed] = state.items.splice(idx, 1);
     save();
     onUpdate(getSnapshot());
     return { ok: true, removed, snapshot: getSnapshot() };
+  }
+
+  function clearAll() {
+    const count = state.items.length;
+    state.items = [];
+    save();
+    onUpdate(getSnapshot());
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    return { ok: true, count, snapshot: getSnapshot() };
   }
 
   function saveConfig(patch = {}) {
@@ -900,6 +928,7 @@ function createPriceWatch(options = {}) {
     saveConfig,
     addItem,
     removeItem,
+    clearAll,
     checkOne,
     refreshAll,
     formatItemSummary,
@@ -916,10 +945,10 @@ function parsePriceWatchChatIntent(rawText) {
   const urlMatch = s.match(/https?:\/\/[^\s"'<>，。！？）)]+/i);
   if (urlMatch) {
     const url = urlMatch[0].replace(/[.,;!?]+$/, '');
-    const hasWatchCue = /(?:盯|监控|关注|追踪|被买走|售罄|卖掉|下架|补货|到货|有货|没货|涨价|降价|变价|掉价|便宜|提醒|推送|通知|低于|小于|以下|能做到吗|帮我看)/i.test(s);
-    const isKnownShop = /(?:ebay\.|amazon\.|amzn\.to|mercari\.|auctions\.yahoo\.co\.jp|rakuten\.co\.jp|suruga-ya\.|amiami\.)/i.test(url);
+    const hasWatchCue = /(?:盯|监控|关注|追踪|被买走|售罄|卖掉|下架|补货|到货|有货|没货|涨价|降价|变价|掉价|便宜|提醒|推送|通知|低于|小于|以下|能做到吗|帮我看|帮我盯|看着)/i.test(s);
+    const isKnownShop = /(?:ebay\.|amazon\.|amzn\.to|mercari\.|auctions\.yahoo\.co\.jp|rakuten\.co\.jp|suruga-ya\.|amiami\.|tokyokawaiilife\.)/i.test(url);
     if (hasWatchCue || isKnownShop) {
-      if (/(?:取消|停止|删除|别盯|不盯|移除)/.test(s)) {
+      if (/(?:取消|停止|删除|删掉|清除|清空|别盯|不盯|移除)/.test(s)) {
         return { action: 'remove', query: url };
       }
       const targetMatch = s.match(/(?:低于|小于|降到|跌到|不超过|<=?|下于)\s*[¥￥$£€]?\s*(\d+(?:\.\d{1,2})?)/i)
@@ -928,16 +957,43 @@ function parsePriceWatchChatIntent(rawText) {
       return { action: 'add', url, targetPrice: (Number.isFinite(targetPrice) && targetPrice > 0) ? targetPrice : null };
     }
   }
-  if (/^(?:请|帮我)?(?:查看|看看|列出)?(?:商品)?(?:盯梢|商品监控|价格监控)(?:列表|状态)?[吧呀呢哦~～!！。.]*$|^(?:在盯|正在盯)(?:哪些|什么)(?:商品|链接|东西)[呢吗?？]*$/i.test(s)) {
-    return { action: 'list' };
+
+  // 模糊口语触发：排除明显在聊股票/行情/电脑硬件的句子
+  if (/(?:股票|行情|汇率|日元|美元|内存|CPU|显卡|风扇|日历|日程|提醒我)/.test(s)) return null;
+  const hasItemTopic = /(?:盯梢|盯的|商品监控|价格监控|商品盯|商品价格|商品状态|在盯)/.test(s);
+
+  // 1) 清空/清除全部盯梢（如「清除商品盯梢」「清空盯梢」「把盯梢全删了」「全部别盯了」「取消所有商品监控」）
+  if (/(?:清空|清除|全删|全部删|全部取消|全部停止|取消全部|取消所有|停止所有|删掉全部|删掉所有|删除全部|删除所有|都别盯|都不盯|不要盯了|全别盯)/.test(s)
+      && /(?:盯|商品|监控|货|链接)/.test(s)) {
+    return { action: 'clear_all' };
   }
-  if (/^(?:请|帮我)?(?:刷新|查一?下?)(?:商品)?(?:盯梢|商品监控|在盯的商品)[吧呀呢哦~～!！。.]*$/i.test(s)) {
+  if (/^(?:清除|清空)(?:一下)?(?:商品)?(?:盯梢|监控)[吧呀呢哦~～!！。.]*$/i.test(s)) {
+    return { action: 'clear_all' };
+  }
+
+  // 2) 删除/取消单个或模糊指定（如「取消盯梢 1」「别盯ebay了」「删掉商品盯梢」「停止盯梢 围巾」）
+  const rmExplicit = s.match(/(?:取消|停止|删除|删掉|移除|别盯|不要盯|不盯)(?:一下)?(?:那个|这个|刚才的?)?(?:商品)?(?:盯梢|监控)?(?:里的?)?[：:\s]*(.+)$/i);
+  if (rmExplicit && /(?:盯|商品监控|价格监控)/.test(s)) {
+    let q = rmExplicit[1]
+      .replace(/(?:那个|这个|的)?(?:商品)?(?:盯梢|监控)/g, '')
+      .replace(/[了啦吧呀呢哦~～!！。.s]+$/g, '')
+      .replace(/^[了啦的s]+/g, '')
+      .trim();
+    if (/^(?:全部|所有|全|都)$/.test(q)) return { action: 'clear_all' };
+    return { action: 'remove', query: q };
+  }
+  if (/^(?:请|帮我)?(?:把)?(?:那个|这个)?(?:商品)?(?:盯梢|监控)(?:取消|停止|删除|删掉|移除|关掉)(?:掉|一下|吧)?[吧呀呢哦~～!！。.]*$/i.test(s)) {
+    return { action: 'remove', query: '' };
+  }
+
+  // 3) 模糊刷新（如「刷新商品监控」「刷一下盯梢」「复查盯梢」「看看盯的商品怎么样了」「查一下在盯的商品价格」）
+  if (/(?:刷新|刷一下|复查|重查|更新一下|再看一眼|查一?下|看看.*(?:怎么样|降价|涨价|有货|没货|售罄|被买走))/.test(s) && hasItemTopic) {
     return { action: 'refresh' };
   }
-  const rmMatch = s.match(/^(?:请|帮我)?(?:取消|停止|删除|移除)(?:商品)?(?:盯梢|监控)[：:\s]*(.+)$/i);
-  if (rmMatch && rmMatch[1]) {
-    const q = rmMatch[1].replace(/[吧呀呢哦~～!！。.]*$/, '').trim();
-    if (q) return { action: 'remove', query: q };
+
+  // 4) 模糊查看列表（如「查看盯梢」「商品盯梢」「我在盯什么」「看看商品监控」「盯了哪些东西」）
+  if (hasItemTopic && (s.length <= 18 || /(?:查看|看看|列出|列表|状态|哪些|什么|几个|多少|都有)/.test(s))) {
+    return { action: 'list' };
   }
   return null;
 }

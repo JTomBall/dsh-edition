@@ -3189,9 +3189,20 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
         emitChatTurn('🛍 当前海外商品盯梢列表：\n' + priceWatch.formatBriefText());
         return localAck();
       }
+      if (pwIntent.action === 'clear_all') {
+        const r = priceWatch.clearAll();
+        emitChatTurn(r.count > 0 ? ('好哒，已经帮你清空全部 ' + r.count + ' 个商品盯梢啦～') : '当前本来就没有在盯梢的商品哦～');
+        return localAck();
+      }
       if (pwIntent.action === 'remove') {
         const r = priceWatch.removeItem(pwIntent.query);
-        emitChatTurn(r.ok ? ('好哒，已停止盯梢「' + (r.removed.title || r.removed.url) + '」～') : '没在盯梢列表里找到对应商品哦，你可以发「查看盯梢」看看列表。');
+        if (r.ok) {
+          emitChatTurn('好哒，已停止盯梢「' + (r.removed.title || r.removed.url) + '」～');
+        } else if (r.needChoice) {
+          emitChatTurn('当前有多个在盯商品，直接回我「取消盯梢 1」或「清空盯梢」就能删掉哦：\n' + priceWatch.formatBriefText());
+        } else {
+          emitChatTurn('没在盯梢列表里找到对应商品哦，你可以发「查看盯梢」看看列表，或发「清空盯梢」全部清掉～');
+        }
         return localAck();
       }
       if (pwIntent.action === 'refresh') {
