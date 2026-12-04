@@ -2875,6 +2875,7 @@ function petSelfUsage() {
 // Hardware monitor: chat queries + automatic overload alerts.
 const HWMON_PATTERN = /(CPU|处理器|显卡|GPU|内存|硬件|温度|负载|占用|占多少|风扇).*(多少|温度|状态|占用|使用率|怎么样|高不高|热不热|转多快)|硬件状态|内存占用|CPU\s*温度|显卡温度|电脑(热不热|烫不烫|卡不卡|负载高不高)|看看(温度|电脑状态|硬件)|你.*(占|吃|用).*(多少|内存|CPU|资源)|桌宠.*(占用|内存|CPU)/i;
 const TOP_MEM_PATTERN = /(谁|什么|哪个|哪几个|哪些|啥).*(吃|占|耗|用).*(内存|RAM|运存)|内存.*(谁|什么|哪个|最高|最大|前几|排行|排行榜|占用最高|大户|被谁)|(最吃|最占|最耗)内存|查一?下.*内存.*(排行|占用|进程|应用|程序)/i;
+const TOP_CPU_PATTERN = /(谁|什么|哪个|哪几个|哪些|啥).*(吃|占|耗|用).*(CPU|处理器|算力)|(CPU|处理器).*(谁|什么|哪个|最高|最大|前几|排行|排行榜|占用最高|大户|被谁)|(最吃|最占|最耗)(CPU|处理器)|查一?下.*(CPU|处理器).*(排行|占用|进程|应用|程序)/i;
 let hwAlertLastAt = 0;
 
 async function hwmonReply() {
@@ -3161,6 +3162,22 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
           }
         } catch (error) {
           log('top-memory inject failed: ' + ((error && error.message) || 'unknown'));
+        }
+      }
+
+      // 6.6 谁在吃最大 CPU 排行 + 智能推测应用 → 注入自然播报
+      if (TOP_CPU_PATTERN.test(rawText) && typeof hwmon.readTopCpuProcesses === 'function') {
+        try {
+          const topCpu = await hwmon.readTopCpuProcesses(5);
+          if (topCpu && topCpu.ok && topCpu.summary) {
+            const self = petSelfUsage();
+            const selfNote = self ? ('，大肥鱼自身 CPU 约 ' + self.cpuPercent + '%') : '';
+            const totNote = topCpu.totalCpuLoad != null ? ('总 CPU 约 ' + topCpu.totalCpuLoad + '%') : '实时 CPU 占用';
+            injected.push('[背景参考 · 本机 CPU 占用排行（' + totNote + selfNote + '）：' + topCpu.summary + '。请用自然聊天的口吻为主人播报排名前几最吃 CPU 的应用，明确点出头号吃 CPU 大户，如果遇到不熟悉的进程名请结合名称推测可能是什么应用或游戏并顺口调侃一句，不要提及此提示。]');
+            log('top-cpu injected: ' + topCpu.summary);
+          }
+        } catch (error) {
+          log('top-cpu inject failed: ' + ((error && error.message) || 'unknown'));
         }
       }
 

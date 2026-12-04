@@ -248,6 +248,8 @@ const KNOWN_APP_MAP = Object.freeze({
   'b1-win64-shipping.exe': '黑神话：悟空',
   'steam.exe': 'Steam 客户端',
   'steamwebhelper.exe': 'Steam 界面/商店进程',
+  'hyphelper.exe': '米哈游启动器后台 (HoYoPlay)',
+  'hyp.exe': '米哈游启动器 (HoYoPlay)',
   'epicgameslauncher.exe': 'Epic 游戏启动器',
   'wegame.exe': 'WeGame 平台',
   'battle.net.exe': '暴雪战网',
@@ -427,6 +429,70 @@ function formatTopMemorySummary(items) {
   }).join('；');
 }
 
+function formatTopCpuSummary(items) {
+  if (!Array.isArray(items) || !items.length) return '';
+  return items.map((it, idx) => {
+    const multi = it.count > 1 ? `，共${it.count}个进程` : '';
+    const sameName = it.appGuess.toLowerCase() === it.name.replace(/\.exe$/i, '').toLowerCase();
+    const label = sameName ? it.name : `${it.appGuess}（${it.name}${multi}）`;
+    return `${idx + 1}. ${label} 约 ${it.cpuText}`;
+  }).join('；');
+}
+
+async function readTopCpuProcesses(limit = 5) {
+  const light = await readLightSnapshot();
+  const psCmd = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+    + "$cores=[Math]::Max(1,[Environment]::ProcessorCount); "
+    + "$raw=Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Property Name,PercentProcessorTime -ErrorAction SilentlyContinue | "
+    + "Where-Object { $_.Name -notin @('_Total','Idle') -and $_.PercentProcessorTime -gt 0 }; "
+    + "$g=@{}; foreach($p in $raw){ $b=($p.Name -replace '#\\d+$','')+'.exe'; $k=$b.ToLower(); "
+    + "if(-not $g.ContainsKey($k)){ $g[$k]=@{name=$b;cpu=0.0;count=0} } "
+    + "$g[$k].cpu+=([double]$p.PercentProcessorTime/$cores); $g[$k].count+=1 }; "
+    + "$top=@($g.Values | Sort-Object { $_.cpu } -Descending | Select-Object -First " + Math.max(1, Math.min(10, limit)) + " | "
+    + "ForEach-Object { [PSCustomObject]@{name=$_.name;cpu=[Math]::Round($_.cpu,1);count=$_.count} }); "
+    + "ConvertTo-Json -InputObject $top -Compress";
+
+  const stdout = await new Promise((resolve, reject) => {
+    execFile(PS51, ['-NoProfile', '-NonInteractive', '-Command', psCmd], { timeout: 6000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, out) => {
+      if (err) reject(err);
+      else resolve(String(out || '').trim());
+    });
+  });
+
+  let rows = [];
+  if (stdout) {
+    const parsed = JSON.parse(stdout);
+    rows = Array.isArray(parsed) ? parsed : (parsed && parsed.name ? [parsed] : []);
+  }
+  rows = rows.filter((r) => r && r.name && !IGNORE_SYSTEM_PROCS.has(String(r.name).toLowerCase()));
+
+  const unknownNames = rows.filter((p) => !KNOWN_APP_MAP[String(p.name).toLowerCase()]).map((p) => p.name);
+  const metaMap = unknownNames.length ? await probeProcessMetadata(unknownNames).catch(() => ({})) : {};
+
+  const items = rows.map((p) => {
+    const stemKey = String(p.name).replace(/\.exe$/i, '').toLowerCase();
+    const meta = metaMap[stemKey] || null;
+    const cpu = Number(p.cpu) || 0;
+    const appGuess = guessAppNameHeuristic(p.name, meta);
+    return {
+      name: p.name,
+      appGuess,
+      cpu,
+      cpuText: cpu.toFixed(1) + '%',
+      count: Number(p.count) || 1,
+      known: Boolean(KNOWN_APP_MAP[String(p.name).toLowerCase()]),
+      windowTitle: (meta && meta.title) || '',
+    };
+  });
+
+  return {
+    ok: true,
+    totalCpuLoad: light.cpuLoad,
+    items,
+    summary: formatTopCpuSummary(items),
+  };
+}
+
 function stop() {
   try { lhm.stopSensor(); } catch { /* ignore */ }
 }
@@ -436,6 +502,8 @@ module.exports = {
   readLightSnapshot,
   readTopMemoryProcesses,
   formatTopMemorySummary,
+  readTopCpuProcesses,
+  formatTopCpuSummary,
   formatSnapshot,
   stop,
 };
