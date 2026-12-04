@@ -29,6 +29,7 @@ const {
   powerMonitor,
   Notification,
   safeStorage,
+  net,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -47,6 +48,8 @@ const { ensureDshSetup, publicDshStatus } = require('./dsh_setup');
 const weather = require('./weather');
 const vision = require('./vision');
 const calendar = require('./calendar');
+const { createChatArchiveManager } = require('./chat_archive');
+const { createDshTrayController } = require('./dsh_tray');
 const hwmon = require('./hwmon');
 
 if (process.env.PET_USER_DATA) {
@@ -161,6 +164,7 @@ function loadPrefs() {
       mouseFollow: j.mouseFollow !== false,
       calendarFeeds: Array.isArray(j.calendarFeeds) ? j.calendarFeeds : [],
       calendarOutlook: j.calendarOutlook === true,
+      dshAutoHideOnMinimize: j.dshAutoHideOnMinimize !== false,
     };
   } catch (e) {
     return {
@@ -175,6 +179,7 @@ function loadPrefs() {
       mouseFollow: true,
       calendarFeeds: [],
       calendarOutlook: false,
+      dshAutoHideOnMinimize: true,
     };
   }
 }
@@ -182,6 +187,8 @@ function loadPrefs() {
 // 每位 Windows 用户独立的 Apple ICS / 日历账号隔离区（位于 %APPDATA%\<profile>\user-accounts\apple-ics.json）
 // 绝不存放在安装目录 app/ 内，全新安装时默认空白，不随补丁或安装包分发。
 const USER_ACCOUNTS_DIR = path.join(app.getPath('userData'), 'user-accounts');
+const CHAT_ARCHIVE_DIR = path.join(USER_ACCOUNTS_DIR, 'chat-archives');
+const chatArchive = createChatArchiveManager({ archiveDir: CHAT_ARCHIVE_DIR, log });
 const APPLE_ICS_FILE = path.join(USER_ACCOUNTS_DIR, 'apple-ics.json');
 
 function showWindowsSystemNotification(title, body) {
@@ -2435,23 +2442,27 @@ ipcMain.handle('pet:agent-unbind', async (_event, payload) => {
   return result;
 });
 // Calendar intents: read schedule (injected to DSH) or add appointment / local reminder.
-const CALENDAR_READ_PATTERN = /(今天|明天|后天|这周|本周|接下来几天).*(安排|日程|有什么事|有什么计划)|看看日历|我的日程|日程是什么|有什么安排/i;
-const CALENDAR_ADD_PATTERN = /记一下|帮我记|加个日程|安排一下/i;
+const CALENDAR_READ_PATTERN = /(今天|明天|后天|大后天|这周|本周|下周|周末|这几天|最近|接下来几天|待会儿|今晚|明早).*(安排|日程|行程|计划|事情|有啥事|有什么事|有空|忙不忙|开会|会议|约了|课表|什么课|啥课|上课|待办)|看看日历|查一下日历|我的日程|日程是什么|有什么安排|最近有啥安排|今天忙不忙/i;
+const CALENDAR_ADD_PATTERN = /记一下|帮我记|加个?日程|添个?日程|新建日程|写进日历|放进日历|放进日程|记到日历|排进日程|安排一下|帮我排一下/i;
 
 async function readCalendarContext(text) {
   const raw = String(text || '');
   const now = new Date();
   let label = '今天';
   let events = [];
-  if (/这周|本周|接下来几天/.test(raw)) {
-    label = '未来7天';
+  if (/这周|本周|下周|周末|这几天|最近|接下来几天/.test(raw)) {
+    label = '近期';
     const end = new Date(now.getTime() + 6 * 24 * 60 * 60 * 1000);
     events = await calendar.readRange(now, end);
+  } else if (/大后天/.test(raw)) {
+    label = '大后天';
+    const d = new Date(now.getTime() + 3 * 24 * 60 * 60 * 1000);
+    events = await calendar.readDay(d);
   } else if (/后天/.test(raw)) {
     label = '后天';
     const d = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000);
     events = await calendar.readDay(d);
-  } else if (/明天/.test(raw)) {
+  } else if (/明天|明早|明晚/.test(raw)) {
     label = '明天';
     const d = new Date(now.getTime() + 24 * 60 * 60 * 1000);
     events = await calendar.readDay(d);
@@ -2518,29 +2529,39 @@ async function handleCalendarAddIntent(text) {
 }
 
 function parseAppointment(text) {
-  // Very small parser: [今天|明天|后天] [上午|下午|晚上] H[:MM|点] subject
-  const m = String(text || '').match(/(今天|明天|后天)?\s*(上午|下午|晚上)?\s*(\d{1,2})\s*(?:[:：]\s*(\d{1,2})|点\s*(\d{1,2})?\s*分?)?\s*(.+)?/);
+  // 清洗口语触发前缀，并兼容 今晚/明早/明晚 与 点半/点一刻
+  const cleaned = String(text || '')
+    .replace(/^(?:请|麻烦)?(?:帮我)?(?:记一下|帮我记|加个?日程|添个?日程|新建日程|写进日历|放进日历|放进日程|记到日历|排进日程|安排一下|帮我排一下)[：:\s，,]*/i, '')
+    .trim();
+  const m = cleaned.match(/(今天|明天|后天|大后天|今晚|明早|明晚)?\s*(上午|下午|晚上|早上|凌晨)?\s*(\d{1,2})\s*(?:[:：]\s*(\d{1,2})|点\s*(半|一刻|\d{1,2})?\s*分?)\s*(.+)?/);
   if (!m) return null;
-  const dayWord = m[1] || '今天';
-  const ampm = m[2] || '';
+  const rawDay = m[1] || '今天';
+  const dayWord = (rawDay === '明早' || rawDay === '明晚') ? '明天' : (rawDay === '今晚' ? '今天' : rawDay);
+  const inferredAmpm = (rawDay === '今晚' || rawDay === '明晚') ? '晚上' : (rawDay === '明早' ? '早上' : '');
+  const ampm = m[2] || inferredAmpm;
   let hour = Number(m[3]);
-  const minute = Number(m[4] || m[5] || 0);
+  const rawMin = m[4] || m[5] || '';
+  const minute = rawMin === '半' ? 30 : (rawMin === '一刻' ? 15 : Number(rawMin || 0));
   if (!Number.isFinite(hour) || hour > 23 || minute > 59) return null;
   if ((ampm === '下午' || ampm === '晚上') && hour < 12) hour += 12;
-  const subject = String(m[6] || '').replace(/^(提醒我|帮我记|记一下|加个日程|安排一下)[：:\s]*/, '').trim();
+  const subject = String(m[6] || '')
+    .replace(/^(?:提醒我|提醒一下|叫我|喊我|帮我记|记一下|加个?日程|添个?日程|写进日历|放进日历|放进日程|记到日历|排进日程|安排一下|帮我排一下|的)[：:\s，,]*/i, '')
+    .replace(/[。！!~～\s]+$/, '')
+    .trim();
   if (!subject) return null;
   const base = new Date();
   if (dayWord === '明天') base.setDate(base.getDate() + 1);
   if (dayWord === '后天') base.setDate(base.getDate() + 2);
+  if (dayWord === '大后天') base.setDate(base.getDate() + 3);
   base.setHours(hour, minute, 0, 0);
   const end = new Date(base.getTime() + 60 * 60 * 1000);
   return { start: base, end, subject };
 }
 
 const SCREEN_LOOK_PATTERN = /看看(我的|一下)?屏幕|看(一下|看)屏幕|帮我看(一下|看)?(屏幕|这个|画面|报错|代码|页面)|看看(这个|那个|我现在)|你看我|我在干嘛|看看我在干嘛|能看看我的屏幕|桌面.*看看|屏幕上/i;
-const SCREEN_LOOK_DESCRIBE_PROMPT = '请客观、简洁地描述这张电脑屏幕截图的主要内容（2~4句，中文）。'
-  + '如果画面里有明显的报错信息、代码、视频、游戏或网页主题，请把关键文字和现象准确总结出来；'
-  + '忽略聊天隐私和密码等敏感信息。';
+const SCREEN_LOOK_DESCRIBE_PROMPT = '请用自然、简洁的中文概括这张电脑画面的大致主题（2~3句）。'
+  + '重点提炼明显的报错、正在看的内容或页面主题即可；'
+  + '对于任何聊天记录、账号邮箱、密码密钥、个人隐私或具体敏感细节请模糊化略过，不要逐条罗列界面元素。';
 
 // Idle screen comment: after 30 minutes without keyboard/mouse input, peek at
 // the screen once and say something. One-hour cooldown between triggers.
@@ -2585,9 +2606,9 @@ async function idleScreenComment() {
     });
     const comment = await vision.describeImage(
       frame.data,
-      '主人已经半小时没理你了，你趁主人专心忙别的事，偷偷瞄了一眼电脑屏幕。用一两句话小声嘀咕你看到的内容：'
-      + '像怕被发现似的，语气轻轻的、带点好奇、一点小委屈和小小的做贼心虚，'
-      + '不要逐条罗列界面元素，也不要提密码、聊天记录等隐私细节。',
+      '主人已经好一会儿没理你了，你悄悄瞄了一眼电脑画面。用一两句话轻声顺口聊一句你的模糊印象：'
+      + '语气自然柔软，带点好奇或小委屈，像平时陪在旁边随口搭话；'
+      + '不要提具体过了多少分钟，不要逐条念界面元素，也不要提账号、密码或聊天内容等任何私密细节。',
     );
     log('idle screen comment: ' + String(comment || '').slice(0, 80));
     const peekText = comment || '（半小时没理我了……你在忙什么呀？）';
@@ -2715,13 +2736,14 @@ function startDismissWatch() {
 }
 
 // Simple one-shot timers: "计时 5 分钟" / "倒计时 30 秒" / "取消计时".
-const TIMER_PATTERN = /(计时|倒计时|定时)\s*(\d+)\s*(分钟|分|秒|小时)/i;
+const TIMER_PATTERN = /(计时|倒计时|倒数|定时|定个?)\s*(\d+)\s*(个?小时|分钟|分|秒钟|秒)/i;
 const TIMER_CANCEL = /(取消计时|停止计时|取消倒计时|停止倒计时)/i;
 const activeTimers = new Map();
 
 function timerDurationMs(amount, unit) {
-  if (unit === '秒') return amount * 1000;
-  if (unit === '小时') return amount * 3600000;
+  const u = String(unit || '');
+  if (/秒/.test(u)) return amount * 1000;
+  if (/小时|钟头/.test(u)) return amount * 3600000;
   return amount * 60000;
 }
 
@@ -2847,7 +2869,7 @@ function petSelfUsage() {
   }
 }
 // Hardware monitor: chat queries + automatic overload alerts.
-const HWMON_PATTERN = /(CPU|处理器|内存|硬件|温度|负载|占用|占多少).*(多少|温度|状态|占用|使用率|怎么样)|硬件状态|内存占用|CPU 温度|你.*(占|吃|用).*(多少|内存|CPU|资源)|桌宠.*(占用|内存|CPU)/i;
+const HWMON_PATTERN = /(CPU|处理器|显卡|GPU|内存|硬件|温度|负载|占用|占多少|风扇).*(多少|温度|状态|占用|使用率|怎么样|高不高|热不热|转多快)|硬件状态|内存占用|CPU\s*温度|显卡温度|电脑(热不热|烫不烫|卡不卡|负载高不高)|看看(温度|电脑状态|硬件)|你.*(占|吃|用).*(多少|内存|CPU|资源)|桌宠.*(占用|内存|CPU)/i;
 let hwAlertLastAt = 0;
 
 async function hwmonReply() {
@@ -2936,7 +2958,7 @@ function startHwAlerts() {
 }
 
 // Absolute-time reminder: "23点38分提醒我" / "明天下午3点提醒我喝水" → self-scheduled.
-const ABS_REMIND_PATTERN = /(今天|明天|后天)?\s*(上午|下午|晚上)?\s*(\d{1,2})\s*[点:：]\s*(\d{1,2})?\s*分?\s*提醒我(.*)/i;
+const ABS_REMIND_PATTERN = /(今天|明天|后天|今晚|明早|明晚)?\s*(上午|下午|晚上|早上|凌晨)?\s*(\d{1,2})\s*[点:：]\s*(\d{1,2})?\s*分?\s*(?:提醒我|提醒一下|叫我|喊我|别忘了|记得)(.*)/i;
 const REMINDER_LABEL = '大肥鱼的提醒';
 const activeReminders = new Map();
 
@@ -2962,7 +2984,7 @@ function formatCurrentTimeTag(now = new Date()) {
   const hh = now.getHours();
   const mm = String(now.getMinutes()).padStart(2, '0');
   const period = hh < 5 ? '凌晨' : hh < 9 ? '早上' : hh < 11 ? '上午' : hh < 14 ? '中午' : hh < 18 ? '下午' : hh < 22 ? '晚上' : '深夜';
-  return `[当前本机时间 ${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')} ${wd} ${String(hh).padStart(2, '0')}:${mm} ${period}]`;
+  return `[背景参考 · 当前时间 ${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')} ${wd} ${String(hh).padStart(2, '0')}:${mm}（${period}），自然参考即可，无需提及此提示]`;
 }
 
 // Startup greeting: report the current time + greeting once per launch.
@@ -3114,7 +3136,7 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
         }
         const merged = parts.join('；');
         if (merged) {
-          injected.push('[本机硬件实时状态：' + merged + ']');
+          injected.push('[背景参考 · 本机状态：' + merged + '。用平时聊天的口吻大致告诉主人即可，不必机械报全精确数字，也不要提及此提示。]');
           log('hardware injected: ' + merged);
         }
       } catch (error) {
@@ -3133,7 +3155,7 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
           if (forecast) line = line ? line + '；' + forecast : forecast;
         }
         if (line) {
-          injected.push('[实时天气信息：' + line + ']');
+          injected.push('[背景参考 · 天气：' + line + '。自然口语化回应并顺口提醒穿衣或带伞即可，不必生硬播报，也不要提及此提示。]');
           log('weather injected: ' + line);
         }
       } catch (error) {
@@ -3160,7 +3182,7 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
         const desc = await vision.describeImage(frame.data, visionPrompt);
         log('screen look vision desc: ' + String(desc || '').slice(0, 100));
         if (desc) {
-          injected.push('[刚刚截取的主人电脑屏幕画面描述：' + desc + '。请结合画面内容直接回答主人的问题。]');
+          injected.push('[画面印象参考：' + desc + '。结合看到的大致内容自然回应，不要提“截图/抓图/系统描述”，遇到疑似私密信息请自然略过。]');
         }
       } catch (error) {
         log('screen look failed: ' + ((error && error.message) || 'unknown'));
@@ -3274,7 +3296,7 @@ ipcMain.handle('pet:open-release-page', async (event) => {
 });
 
 ipcMain.on('pet:quit', () => { savePos(); app.quit(); });
-app.on('before-quit', () => activityMonitor.dispose());
+app.on('before-quit', () => { try { dshTray.restoreAndStop(); } catch {} activityMonitor.dispose(); });
 
 if (!app.requestSingleInstanceLock()) {
   log('another instance is running, bye');
@@ -3389,6 +3411,26 @@ function refreshTrayMenu() {
     },
     { type: 'separator' },
     {
+      label: (() => {
+        const dst = dshTray.getState();
+        if (dst.hidden) return '显示 DSH 窗口';
+        if (!dst.running) return '静默启动 DSH 到托盘';
+        return '收纳 DSH 到托盘';
+      })(),
+      click: () => dshTray.toggle(),
+    },
+    {
+      label: 'DSH 最小化自动收进托盘',
+      type: 'checkbox',
+      checked: petPrefs.dshAutoHideOnMinimize !== false,
+      click: (item) => {
+        petPrefs.dshAutoHideOnMinimize = Boolean(item && item.checked);
+        savePrefs();
+        dshTray.setAutoHide(petPrefs.dshAutoHideOnMinimize);
+      },
+    },
+    { type: 'separator' },
+    {
       label: '体型',
       submenu: [
         { label: '体型 1', type: 'radio', checked: curForm === 1, click: () => setFormFromTray(1) },
@@ -3422,6 +3464,7 @@ function refreshTrayMenu() {
       label: '结束进程',
       click: () => {
         try { savePos(); } catch (e) {}
+        try { dshTray.restoreAndStop(); } catch (e) {}
         destroyTray();
         if (petHidden) app.exit(0);
         else app.quit();
@@ -3431,7 +3474,7 @@ function refreshTrayMenu() {
   tray.setContextMenu(menu);
 }
 
-const RESTART_PET_PATTERN = /^(?:请|帮我|麻烦)?(?:重启|重新启动|重开|重启下|重开下)(?:一下|下)?(?:桌宠|大肥鱼|自己|程序|你)?[吧呀呢哦~～!！。.]*$/;
+const RESTART_PET_PATTERN = /^(?!.*(?:电脑|系统|机器|主机|路由器|网络|手机|服务器|游戏|浏览器|微信|QQ|软件|服务|IDE|VS\s*Code|DSH))(?:(?:大肥鱼|桌宠|小肥鱼|你)[,，\s]*)?(?:请|帮我|麻烦|卡住了|有点卡)?(?:把?(?:桌宠|大肥鱼|小肥鱼|自己|你))?(?:重启|重新启动|重开|刷新)(?:一下|下)?(?:桌宠|大肥鱼|小肥鱼|自己|程序|你)?[吧呀呢哦~～!！。.]*$/i;
 let petRestarting = false;
 
 function restartPetApp(reason = 'manual') {
@@ -3666,15 +3709,20 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
 
   if (!trimmed) return;
 
-  // B. 备份列表查询（/backups / 我的备份）
-  if (/^\/backups(@\w+)?$/i.test(trimmed) || /^(我的备份|备份列表|查看备份|保险箱)$/i.test(trimmed)) {
+  // B. 备份列表查询（/backups / 口语模糊查询）
+  if (
+    /^\/backups(@\w+)?$/i.test(trimmed)
+    || /^(?:看看|查一下|查看|列出|打开)?(?:我的|最近的?)?(?:备份|备份列表|备份记录|保险箱)(?:里有什么|记录|列表)?[吗呢呀吧？?。]*$/i.test(trimmed)
+    || /^(?:我都?(?:存|备份)了(?:什么|些啥|啥)|看看我(?:存|备份)了(?:什么|啥))[吗呢呀？?。]*$/i.test(trimmed)
+  ) {
     await sendBackupListToTelegram(notifier, chatId, backupVault.list(10));
     return;
   }
 
-  // C. 检索并取回备份（/find 关键词 / 找备份 关键词）
-  if (/^(\/find(@\w+)?|找备份|查备份|取备份|取回备份)\s+(.+)$/i.test(trimmed)) {
-    const kw = trimmed.replace(/^(\/find(@\w+)?|找备份|查备份|取备份|取回备份)\s+/i, '').trim();
+  // C. 检索并取回备份（/find 关键词 / 自然口语查找）
+  const findBackupMatch = trimmed.match(/^(?:\/find(?:@\w+)?|(?:请|麻烦|帮我)?(?:找|查|搜|取|取回|翻)(?:一下|下)?(?:之前|上次|刚才|我)?(?:备份|存|保存|留档)的?|(?:找备份|查备份|取备份|取回备份|搜备份))\s*(.+)$/i);
+  if (findBackupMatch && findBackupMatch[1] && !/^(?:一下|下)?(?:备份|存一下|留档)$/.test(findBackupMatch[1].trim())) {
+    const kw = findBackupMatch[1].replace(/^(?:一下|下|一份|那个|关于|的)+/, '').replace(/(?:发给我|给我看看|在哪|在哪里|给我|吧|呀|呢|哦|[？?。！!])+$/g, '').trim();
     const hits = backupVault.search(kw, 8);
     if (!hits.length) {
       await notifier.sendTelegramMessage(`没找到包含「${kw}」的备份哦～发 /backups 可以看最近全部备份。`, { chatId });
@@ -3688,9 +3736,11 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     return;
   }
 
-  // D. 纯文字备份（/backup 内容 / 帮我备份 内容）
-  if (/^(\/backup(@\w+)?|(?:请|麻烦|帮我)?(?:备份|存一下|留档)(?:一下)?)[：:\s]+([\s\S]+)$/i.test(trimmed)) {
-    const body = trimmed.replace(/^(\/backup(@\w+)?|(?:请|麻烦|帮我)?(?:备份|存一下|留档)(?:一下)?)[：:\s]+/i, '').trim();
+  // D. 纯文字备份（支持 /backup、前置「帮我存一下/留个底/备份 xxx」与后置「xxx 帮我备份一下」）
+  const textBkPrefix = trimmed.match(/^(?:\/backup(?:@\w+)?|(?:请|麻烦|帮我)?(?:把这(?:个|条|段))?(?:备份|存一下|存进保险箱|记到保险箱|留个底|留档|保存一份|收起来)(?:一下)?)[：:\s]*([\s\S]+)$/i);
+  const textBkSuffix = !textBkPrefix ? trimmed.match(/^([\s\S]{2,}?)[，,\s]+(?:请|麻烦)?(?:帮我)?(?:备份|存一下|存进保险箱|记到保险箱|留个底|留档|保存一下)(?:一下)?[吧呀呢哦~～!！。]*$/i) : null;
+  if (textBkPrefix || textBkSuffix) {
+    const body = String((textBkPrefix ? textBkPrefix[1] : textBkSuffix[1]) || '').trim();
     if (body) {
       const rec = backupVault.saveTextNote(body);
       let megaLine = '';
@@ -3724,7 +3774,7 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
   }
 
   // 0. /reminders 查看/管理待触发提醒
-  if (/^\/reminders(@\w+)?$/i.test(trimmed) || /^(我的提醒|提醒列表|查看提醒|有哪些提醒)$/i.test(trimmed)) {
+  if (/^\/reminders(@\w+)?$/i.test(trimmed) || /^(?:看看|查一下|查看)?(?:我的|还有(?:哪些|啥)|我设了哪些)?(?:待办)?提醒(?:列表|事项)?[吗呢呀？?。]*$/i.test(trimmed)) {
     const list = reminderCenter.listUpcoming();
     if (!list.length) {
       await notifier.sendTelegramMessage('目前没有待触发的提醒哦～\n直接发「20分钟后提醒我喝水」或「明天下午3点提醒我开会」就能新建。', { chatId });
@@ -3765,7 +3815,7 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     }
   }
   // 1. /status 或 硬件/温度查询
-  if (/^\/status(@\w+)?$/i.test(trimmed) || /^(状态|温度|硬件|电脑状态|硬件状态)$/i.test(trimmed)) {
+  if (/^\/status(@\w+)?$/i.test(trimmed) || /^(?:看看|查一下)?(?:家里)?(?:电脑|硬件)?(?:状态|温度|热不热|怎么样|硬件状态)[吗呢呀？?。]*$/i.test(trimmed)) {
     const reply = await formatRemoteHwStatus();
     await notifier.sendTelegramMessage(reply, { chatId });
     return;
@@ -3816,7 +3866,7 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
   }
 
   // 3. /screen 远程截屏（受锁屏和隐私软件保护）
-  if (/^\/screen(@\w+)?$/i.test(trimmed) || /^(看屏幕|截屏|截图)$/i.test(trimmed)) {
+  if (/^\/screen(@\w+)?$/i.test(trimmed) || /^(?:请|麻烦|帮我)?(?:看看|发张|截个?)?(?:家里电脑)?(?:屏幕|截屏|截图)(?:看看|给我)?[吧呀呢哦？?。]*$/i.test(trimmed)) {
     try {
       const gate = await isDshScreenAllowed();
       if (!gate.ok) {
@@ -4100,8 +4150,29 @@ ipcMain.handle('pet:notify-get', () => mobileNotifier.publicState());
 ipcMain.handle('pet:notify-save', (_event, patch) => mobileNotifier.updateConfig(patch || {}));
 ipcMain.handle('pet:notify-test', () => mobileNotifier.sendTest());
 
+const dshTray = createDshTrayController({
+  appDir: __dirname,
+  initialAutoHide: petPrefs.dshAutoHideOnMinimize !== false,
+  log,
+  onStateChange: (st) => {
+    refreshTrayMenu();
+    if (win && !win.isDestroyed()) {
+      try { win.webContents.send('pet:dsh-tray-state', st); } catch {}
+    }
+  },
+});
+
+ipcMain.handle('pet:dsh-tray-get', () => dshTray.getState());
+ipcMain.handle('pet:dsh-tray-toggle', () => dshTray.toggle());
+ipcMain.handle('pet:dsh-tray-autohide', (_event, enabled) => {
+  petPrefs.dshAutoHideOnMinimize = enabled === true;
+  savePrefs();
+  return dshTray.setAutoHide(enabled === true);
+});
+
 app.whenReady().then(async () => {
   log('ready');
+  installSystemProxyFetch();
   applyAppleCaldavConfig();
   const initialVoice = voiceStatus();
   log(
@@ -4140,6 +4211,7 @@ app.whenReady().then(async () => {
   log('creating window');
   createWindow();
   createTray();
+  dshTray.start();
   log('window created');
   await primeAgent();
   updater.scheduleAutomaticCheck();

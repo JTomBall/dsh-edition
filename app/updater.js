@@ -26,6 +26,7 @@ const { spawn, execFileSync } = require('node:child_process');
 const RELEASE_API_URL =
   'https://api.github.com/repos/JTomBall/dsh-edition/releases/latest';
 const MIRROR_PREFIX = 'https://gh-proxy.com/';
+const MIRROR_PREFIXES = ['https://gh-proxy.com/', 'https://gh-proxy.org/'];
 const RELEASE_CACHE_MS = 10 * 60 * 1000;
 const METADATA_TIMEOUT_MS = 20 * 1000;
 const DOWNLOAD_TIMEOUT_MS = 20 * 60 * 1000;

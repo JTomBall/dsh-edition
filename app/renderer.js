@@ -7217,6 +7217,10 @@ function appendChatHistory(item, options = {}) {
     chatHistory.push(value);
     if (chatHistory.length > CHAT_STORE_MAX) chatHistory = chatHistory.slice(-CHAT_STORE_MAX);
     saveStoredChat();
+    if (window.pet && typeof window.pet.recordChatArchiveTurn === 'function') {
+      const sid = (typeof chatBinding !== 'undefined' && chatBinding && chatBinding.sessionId) ? String(chatBinding.sessionId) : 'default-chat';
+      window.pet.recordChatArchiveTurn({ sessionId: sid, role: value.role, text: value.text, ts: value.time });
+    }
   }
   if (options.render !== false && (!exists || options.renderAgain === true)) {
     if (value.role === 'user') appendChatEntry('me', value.text, { sentToDsh: true });
@@ -7590,30 +7594,110 @@ function startEmotionDashboardPolling() {
   }, 3000);
 }
 
+const CHAT_SESSION_RETENTION_DAYS = 15;
+const CHAT_SESSION_RETENTION_MS = CHAT_SESSION_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+const CHAT_SESSION_PRUNE_KEY = 'fishpet_chat_session_last_prune_at';
+
+function formatSessionDateBucket(ts, nowMs = Date.now()) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return { key: '0000-00-00', label: '更早 / 未标注日期' };
+  const d = new Date(n);
+  const now = new Date(nowMs);
+  const key = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  const todayKey = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') + '-' + String(now.getDate()).padStart(2, '0');
+  const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  const yestKey = yest.getFullYear() + '-' + String(yest.getMonth() + 1).padStart(2, '0') + '-' + String(yest.getDate()).padStart(2, '0');
+  if (key === todayKey) return { key, label: key + '（今天）' };
+  if (key === yestKey) return { key, label: key + '（昨天）' };
+  return { key, label: key };
+}
+
+function pruneAndGroupChatSessions(list, nowMs = Date.now()) {
+  const cutoff = nowMs - CHAT_SESSION_RETENTION_MS;
+  const kept = [];
+  const expired = [];
+  let prunedCount = 0;
+  const seen = new Set();
+  for (const session of (Array.isArray(list) ? list : [])) {
+    if (!session || !session.sessionId || seen.has(session.sessionId)) continue;
+    seen.add(session.sessionId);
+    const ts = Number(session.updatedAt || session.createdAt || 0);
+    if (Number.isFinite(ts) && ts > 0 && ts < cutoff) {
+      prunedCount += 1;
+      expired.push(session);
+      continue;
+    }
+    kept.push(session);
+  }
+  if (expired.length && window.pet && typeof window.pet.archiveChatSessions === 'function') {
+    window.pet.archiveChatSessions(expired)
+      .then((res) => { if (res && typeof renderChatArchiveSummary === 'function') renderChatArchiveSummary(res); })
+      .catch(() => {});
+  }
+  // 记录 15 天周期清理时间戳
+  try {
+    const lastPrune = Number(localStorage.getItem(CHAT_SESSION_PRUNE_KEY) || 0);
+    if (prunedCount > 0 || !lastPrune || (nowMs - lastPrune >= CHAT_SESSION_RETENTION_MS)) {
+      localStorage.setItem(CHAT_SESSION_PRUNE_KEY, String(nowMs));
+      if (prunedCount > 0) console.log('[pet] companion sessions 15-day cleanup pruned=' + prunedCount);
+    }
+  } catch {}
+  kept.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
+  const groups = new Map();
+  for (const session of kept) {
+    const bucket = formatSessionDateBucket(session.updatedAt || session.createdAt || 0, nowMs);
+    if (!groups.has(bucket.key)) groups.set(bucket.key, { key: bucket.key, label: bucket.label, items: [] });
+    groups.get(bucket.key).items.push(session);
+  }
+  return { kept, prunedCount, groups: [...groups.values()] };
+}
+
 function syncChatSessionPick() {
   if (!chatSessionPickEl) return;
   const id = chatBinding && chatBinding.sessionId ? String(chatBinding.sessionId) : '';
+  const { kept, groups } = pruneAndGroupChatSessions(chatSessions);
   chatSessionPickEl.textContent = '';
+
   const empty = document.createElement('option');
   empty.value = '';
   empty.textContent = '选择陪伴会话';
   chatSessionPickEl.appendChild(empty);
+
   const seen = new Set();
-  for (const session of chatSessions) {
-    if (!session || !session.sessionId || seen.has(session.sessionId)) continue;
-    seen.add(session.sessionId);
-    const option = document.createElement('option');
-    option.value = String(session.sessionId);
-    option.textContent = sessionLabel(session);
-    chatSessionPickEl.appendChild(option);
+  for (const grp of groups) {
+    const og = document.createElement('optgroup');
+    og.label = grp.label;
+    for (const session of grp.items) {
+      seen.add(String(session.sessionId));
+      const option = document.createElement('option');
+      option.value = String(session.sessionId);
+      option.textContent = sessionLabel(session);
+      og.appendChild(option);
+    }
+    chatSessionPickEl.appendChild(og);
   }
+
   if (id && !seen.has(id)) {
+    const fallbackGrp = document.createElement('optgroup');
+    fallbackGrp.label = '当前会话';
     const option = document.createElement('option');
     option.value = id;
     option.textContent = chatSessionTitle() || '当前陪伴会话';
-    chatSessionPickEl.appendChild(option);
+    fallbackGrp.appendChild(option);
+    chatSessionPickEl.appendChild(fallbackGrp);
   }
+
+  if (kept.length > 0) {
+    const note = document.createElement('option');
+    note.value = '__retention_note__';
+    note.disabled = true;
+    note.textContent = '── UI 保留近 15 天，超期自动归档为 .txt ──';
+    chatSessionPickEl.appendChild(note);
+  }
+
   chatSessionPickEl.value = id;
+  const currentTitle = chatSessionTitle();
+  if (currentTitle) chatSessionPickEl.title = '当前陪伴会话：' + currentTitle + '（按日期归类，15 天自动清理）';
 }
 
 function applyChatBinding(raw, options = {}) {
@@ -10016,7 +10100,19 @@ function turnNumber(value) {
   const n = Number(value);
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
 }
-function sessionLabel() { return ''; }
+function sessionLabel(session) {
+  if (!session || typeof session !== 'object') return '';
+  const rawTitle = String(session.shortLabel || session.title || '').trim();
+  const base = rawTitle || (session.sessionId ? ('会话 ' + String(session.sessionId).slice(-6)) : '陪伴会话');
+  const ts = Number(session.updatedAt || session.createdAt || 0);
+  if (Number.isFinite(ts) && ts > 0) {
+    const d = new Date(ts);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    return hh + ':' + mm + ' · ' + base;
+  }
+  return base;
+}
 
 // PET_ALPHA_HIT：直接用 WebGL 读一个像素的 alpha，判断鼠标是否真的落在模型不透明部分
 // （模型包围盒包含透明裙摆/尾巴，只用矩形判断会让透明区域也响应点击）
@@ -11290,7 +11386,7 @@ const PRESET_ERROR_EVENTS = {
     tone: 'auth',
     icon: '🔒',
     title: '用户名与密码不匹配',
-    message: '请核对输入的账号（邮箱）与密码是否正确；若使用 iCloud 请确认填写的是 16 位 App 专用密码，MEGA 请确认未开启 2FA 两步验证。',
+    message: '请核对输入的账号、密码或访问密钥是否正确，确认无误后再试。',
   },
   ERR_FIELD_EMPTY: {
     numCode: 'E-1002',
@@ -11425,3 +11521,109 @@ const PetErrorModal = {
 };
 window.PetErrorModal = PetErrorModal;
 window.showPresetErrorModal = showPresetErrorModal;
+
+
+// ---------- 15 天对话归档（.txt 存用户隔离区）设置入口 ----------
+function renderChatArchiveSummary(info) {
+  const sumEl = el('chatArchiveSummary');
+  if (!sumEl) return;
+  const count = Number(info && info.count) || 0;
+  sumEl.textContent = count > 0
+    ? `UI 仅留存近 15 天；隔离区已归档 ${count} 份 .txt`
+    : 'UI 仅留存近 15 天；超期自动以 .txt 存至用户隔离区';
+}
+
+async function refreshChatArchiveInfo() {
+  if (!window.pet || typeof window.pet.getChatArchiveInfo !== 'function') return;
+  try {
+    const info = await window.pet.getChatArchiveInfo();
+    if (info) renderChatArchiveSummary(info);
+  } catch {}
+}
+
+function initChatArchiveUi() {
+  const btn = el('openChatArchiveBtn');
+  if (btn) {
+    btn.addEventListener('click', async () => {
+      if (!window.pet || typeof window.pet.openChatArchiveDir !== 'function') return;
+      btn.disabled = true;
+      try {
+        const res = await window.pet.openChatArchiveDir();
+        if (res && res.ok === false && res.error) {
+          showPresetErrorModal('ERR_UNKNOWN', {
+            service: '历史对话归档',
+            message: '打开归档目录失败，请确认本机文件管理器可用。',
+            detail: res.error,
+          });
+        }
+        await refreshChatArchiveInfo();
+      } catch (e) {
+        const raw = (e && e.message) ? String(e.message) : String(e || '');
+        showPresetErrorModal(classifyClientErrorCode(raw), { service: '历史对话归档', detail: raw });
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+  refreshChatArchiveInfo();
+}
+initChatArchiveUi();
+
+
+// ---------- DSH 零侵入托盘收纳设置 ----------
+function renderDshTrayState(st) {
+  if (!st || typeof st !== 'object') return;
+  const sw = el('dshTrayAutoSwitch');
+  const btn = el('dshTrayToggleBtn');
+  const sum = el('dshTraySummary');
+  if (sw) sw.setAttribute('aria-checked', st.autoHide !== false ? 'true' : 'false');
+  if (btn) {
+    if (st.hidden) btn.textContent = '显示 DSH';
+    else if (!st.running) btn.textContent = '静默启动';
+    else btn.textContent = '收纳 DSH';
+  }
+  if (sum) {
+    if (st.hidden) sum.textContent = 'DSH 已收纳在托盘后台在线（不占任务栏）';
+    else if (!st.running) sum.textContent = '未检测到 DSH 进程，点左侧可静默启动到托盘';
+    else sum.textContent = st.autoHide !== false ? '点 DSH「最小化（—）」自动收进托盘 · 退出桌宠自动还原' : '已关闭自动收纳（可手动点左侧收纳）';
+  }
+}
+
+function initDshTrayUi() {
+  if (!window.pet || typeof window.pet.getDshTrayState !== 'function') return;
+  const sw = el('dshTrayAutoSwitch');
+  const btn = el('dshTrayToggleBtn');
+  if (sw) {
+    sw.addEventListener('click', async () => {
+      const next = sw.getAttribute('aria-checked') !== 'true';
+      sw.setAttribute('aria-checked', next ? 'true' : 'false');
+      try {
+        const st = await window.pet.setDshTrayAutoHide(next);
+        renderDshTrayState(st);
+      } catch {}
+    });
+  }
+  if (btn) {
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        const res = await window.pet.toggleDshTray();
+        if (res && res.ok === false && res.error) {
+          showPresetErrorModal('ERR_UNKNOWN', { service: 'DSH 托盘收纳', message: res.error });
+        } else if (res && res.state) {
+          renderDshTrayState(res.state);
+        }
+      } catch (e) {
+        const raw = (e && e.message) ? String(e.message) : String(e || '');
+        showPresetErrorModal(classifyClientErrorCode(raw), { service: 'DSH 托盘收纳', detail: raw });
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+  if (typeof window.pet.onDshTrayState === 'function') {
+    window.pet.onDshTrayState((st) => renderDshTrayState(st));
+  }
+  window.pet.getDshTrayState().then((st) => renderDshTrayState(st)).catch(() => {});
+}
+initDshTrayUi();

@@ -776,6 +776,7 @@
   .pet-alert-ok:hover{filter:brightness(1.06)}
   .pet-alert-ok:active{transform:scale(.97)}
 
+
 </style>
 <style>
   /* Abyssal Broadcast：深海主播台视觉层。保留上方旧规则作为回退，
@@ -2476,6 +2477,8 @@
   .chat-session-pick:focus-visible{
     outline:2px solid rgba(72,139,157,.28);outline-offset:2px;
   }
+  .chat-session-pick option,.chat-session-pick optgroup{color:#1e293b;background:#ffffff;font-weight:500}
+  .chat-session-pick optgroup{font-weight:700;color:#475569}
   .chat-new-session{
     width:30px;height:30px;padding:0;flex:0 0 30px;
     border:1px solid rgba(89,137,151,.26);border-radius:50%;cursor:pointer;
@@ -5020,6 +5023,16 @@
           <button id="dshReconnect" class="runtime-action" type="button"
             title="重新发现 DSH 并刷新会话">重连</button>
         </div>
+        <div class="settings-row" title="点 DSH 右上角「最小化（—）」即可无感收进大肥鱼托盘，不占任务栏且不改 DSH 本体文件">
+          <div class="settings-copy">
+            <b>DSH 最小化收进托盘</b>
+            <span id="dshTraySummary">点 DSH「最小化」自动离任务栏 · 退出桌宠自动还原</span>
+          </div>
+          <div style="display:inline-flex;align-items:center;gap:6px">
+            <button id="dshTrayToggleBtn" class="runtime-action" type="button" title="收纳或显示 DSH 窗口">收纳 DSH</button>
+            <button id="dshTrayAutoSwitch" class="switch" type="button" role="switch" aria-checked="true" aria-label="DSH 最小化自动收进托盘"></button>
+          </div>
+        </div>
         <div class="runtime-note">
           没有 DSH 也能正常待机、看鼠标、换表情和说话；她不会反复弹连接错误。
         </div>
@@ -5064,6 +5077,13 @@
             <span id="activityRecentSummary">不显示软件名称</span>
           </div>
           <button id="activityClear" type="button" title="清空最近陪伴节奏记录">清空</button>
+        </div>
+        <div class="settings-row activity-recent-row">
+          <div class="settings-copy">
+            <b>15 天对话归档（.txt）</b>
+            <span id="chatArchiveSummary">UI 仅留存近 15 天；超期自动转存至用户隔离区</span>
+          </div>
+          <button id="openChatArchiveBtn" type="button" title="打开用户隔离区内的历史对话 .txt 归档文件夹">查看归档</button>
         </div>
       </section>
 

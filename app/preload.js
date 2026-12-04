@@ -142,6 +142,18 @@ contextBridge.exposeInMainWorld('pet', {
   getAppleCaldav: () => ipcRenderer.invoke('pet:apple-caldav-get'),
   saveAppleCaldav: (patch) => ipcRenderer.invoke('pet:apple-caldav-save', patch),
   discoverAppleCaldav: (payload) => ipcRenderer.invoke('pet:apple-caldav-discover', payload),
+  getChatArchiveInfo: () => ipcRenderer.invoke('pet:chat-archive-info'),
+  archiveChatSessions: (sessions) => ipcRenderer.invoke('pet:chat-archive-save', sessions),
+  openChatArchiveDir: () => ipcRenderer.invoke('pet:chat-archive-open'),
+  recordChatArchiveTurn: (payload) => ipcRenderer.send('pet:chat-archive-turn', payload),
+  getDshTrayState: () => ipcRenderer.invoke('pet:dsh-tray-get'),
+  toggleDshTray: () => ipcRenderer.invoke('pet:dsh-tray-toggle'),
+  setDshTrayAutoHide: (enabled) => ipcRenderer.invoke('pet:dsh-tray-autohide', enabled),
+  onDshTrayState: (cb) => {
+    const fn = (_e, st) => { try { cb(st); } catch {} };
+    ipcRenderer.on('pet:dsh-tray-state', fn);
+    return () => ipcRenderer.removeListener('pet:dsh-tray-state', fn);
+  },
   getMobileNotify: () => ipcRenderer.invoke('pet:notify-get'),
   saveMobileNotify: (patch) => ipcRenderer.invoke('pet:notify-save', patch),
   testMobileNotify: () => ipcRenderer.invoke('pet:notify-test'),
