@@ -4696,7 +4696,7 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.4 11.4a6.9 6.9 0 0 1-7 6.7H8.2L4.4 20l1-3.8a6.6 6.6 0 0 1-.8-4.4 6.9 6.9 0 0 1 7-6.7 6.9 6.9 0 0 1 7.8 6.3z"/></svg>
         <span>聊天</span>
       </button>
-      <button id="viewBoard" class="view-tab" type="button" role="tab"
+      <button id="viewBoard" class="view-tab" type="button" role="tab" hidden
         aria-selected="false" aria-controls="boardView" data-app-view="board">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4.5h14v15H5zM8 8h8M8 11.5h5M8 15h7"/></svg>
         <span>看板</span>
@@ -5015,26 +5015,36 @@
           <b id="settingsAppTitle">连接与更新</b>
           <span id="appVersionText">版本读取中</span>
         </div>
-        <div class="settings-row" title="安装 DSH 并启用插件后会自动发现本机桥，不需要填写端口或 Token">
+        <div class="settings-row" title="内置 DeepSeek API 直连引擎，无需安装 DSH 客户端">
           <div class="settings-copy">
-            <b>自动连接 DSH</b>
-            <span id="dshAutoSummary">正在检查本机 DSH…</span>
+            <b>DeepSeek 直连（免装 DSH）</b>
+            <span id="dsDirectSummary">未配置 API Key · 填入一次永久本机加密</span>
           </div>
-          <button id="dshReconnect" class="runtime-action" type="button"
-            title="重新发现 DSH 并刷新会话">重连</button>
+          <button id="dsClearHistBtn" class="runtime-action" type="button" title="清空当前本地对话记忆">清空记忆</button>
         </div>
-        <div class="settings-row" title="点 DSH 右上角「最小化（—）」即可无感收进大肥鱼托盘，不占任务栏且不改 DSH 本体文件">
-          <div class="settings-copy">
-            <b>DSH 最小化收进托盘</b>
-            <span id="dshTraySummary">点 DSH「最小化」自动离任务栏 · 退出桌宠自动还原</span>
+        <div class="caldav-card" id="dsDirectCard" style="margin:6px 0 8px">
+          <div class="settings-field">
+            <div class="settings-field-head"><b>DeepSeek API Key</b><span id="dsKeyHint">未填写</span></div>
+            <input id="dsKeyInput" class="caldav-input" type="password"
+              placeholder="粘贴 sk-...（本机 DPAPI 加密隔离）" autocomplete="off">
           </div>
-          <div style="display:inline-flex;align-items:center;gap:6px">
-            <button id="dshTrayToggleBtn" class="runtime-action" type="button" title="收纳或显示 DSH 窗口">收纳 DSH</button>
-            <button id="dshTrayAutoSwitch" class="switch" type="button" role="switch" aria-checked="true" aria-label="DSH 最小化自动收进托盘"></button>
+          <div class="settings-field" style="margin-top:6px">
+            <div class="settings-field-head"><b>接口地址</b><span>OpenAI 兼容</span></div>
+            <input id="dsEndpointInput" class="caldav-input" type="text"
+              value="https://api.deepseek.com/v1/chat/completions" autocomplete="off">
           </div>
-        </div>
-        <div class="runtime-note">
-          没有 DSH 也能正常待机、看鼠标、换表情和说话；她不会反复弹连接错误。
+          <div class="settings-field" style="margin-top:6px">
+            <div class="settings-field-head"><b>模型名称</b><span>默认 deepseek-chat</span></div>
+            <input id="dsModelInput" class="caldav-input" type="text"
+              value="deepseek-chat" autocomplete="off">
+          </div>
+          <div class="caldav-actions" style="margin-top:7px">
+            <button id="dsTestSaveBtn" class="runtime-action" type="button">测试连接并保存</button>
+            <button id="dsClearKeyBtn" class="runtime-action" type="button">清除密钥</button>
+          </div>
+          <div id="dsFeedback" class="caldav-status">
+            凭据经 Windows 本机 DPAPI 加密存于 user-accounts\deepseek-api.json，绝不上传 GitHub；无需安装 DSH 客户端。
+          </div>
         </div>
         <div class="settings-row" title="只从项目 GitHub 正式发布页检查更新，下载安装包后会先校验 SHA-256">
           <div class="settings-copy">

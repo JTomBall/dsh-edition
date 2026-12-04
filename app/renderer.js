@@ -406,7 +406,7 @@ function renderDshAutoStatus() {
     } else if (!appInfo.dshPluginInstalled || appInfo.dshNeedsSetup) {
       text = appInfo.dshSetupState === 'waiting-for-dsh-exit'
         ? '离开 DSH 后自动准备连接'
-        : '正在自动准备 DSH 连接';
+        : '正在自动准备 DeepSeek 直连';
       title = '完全退出 DSH 后会自动安装或更新连接插件；不会改你的模型和聊天设置。';
     } else if (appInfo.bridgeDiscovered) {
       text = '已发现 DSH · 正在等待插件响应';
@@ -6981,7 +6981,7 @@ function chatCanStartNewSession() {
 function offlineModeText() {
   if (!appInfo.dshInstalled) return '桌面吉祥物模式 · 不需要 DSH';
   if (!appInfo.dshProfileFound) return '打开 DSH 后自动连接';
-  if (!appInfo.dshPluginInstalled || appInfo.dshNeedsSetup) return '正在准备 DSH 连接';
+  if (!appInfo.dshPluginInstalled || appInfo.dshNeedsSetup) return '正在准备 DeepSeek 直连';
   return '等待 DSH 启动 · 会自动连接';
 }
 
@@ -7030,7 +7030,7 @@ function renderChatUi() {
     chatNewSessionEl.title = chatNewSessionBusy
       ? '正在准备新聊天'
       : !chatConnected
-        ? 'DSH 连接后才能开始新聊天'
+        ? 'DeepSeek 直连后才能开始新聊天'
         : AGENT_ACTIVE_PHASES.has(chatPhase) || chatSendPending || chatTurnBubble
           ? '等这一轮结束后再开始新聊天'
           : '新聊天：保留旧会话，下一条消息时新建陪伴会话';
@@ -7055,7 +7055,7 @@ function renderChatUi() {
     metaEl.textContent = !chatConnected
       ? '本地待机'
       : title
-        ? (AGENT_ACTIVE_PHASES.has(chatPhase) ? '陪伴中' : 'DSH 在线')
+        ? (AGENT_ACTIVE_PHASES.has(chatPhase) ? '陪伴中' : 'DeepSeek 在线')
         : '可自动建立陪伴会话';
     metaEl.title = title ? `陪伴会话：${title}` : '聊天和工作使用两条独立绑定';
   }
@@ -10228,7 +10228,7 @@ function updateBoardEmptyState() {
   const hint = document.getElementById('emptyHint');
   if (!title) return;
   if (boardBinding && boardBinding.sessionId) {
-    title.textContent = boardBinding.running ? '正在处理' : 'DSH 在线';
+    title.textContent = boardBinding.running ? '正在处理' : 'DeepSeek 在线';
     if (hint) hint.textContent = boardBinding.title || '已连接';
   } else {
     title.textContent = '本地待机';
@@ -11570,60 +11570,102 @@ function initChatArchiveUi() {
 initChatArchiveUi();
 
 
-// ---------- DSH 零侵入托盘收纳设置 ----------
-function renderDshTrayState(st) {
+
+// ---------- fu 版专属：DeepSeek API 直连设置（本机 DPAPI 加密 · 免装 DSH）----------
+let dsHasSavedKey = false;
+function renderDeepSeekState(st) {
   if (!st || typeof st !== 'object') return;
-  const sw = el('dshTrayAutoSwitch');
-  const btn = el('dshTrayToggleBtn');
-  const sum = el('dshTraySummary');
-  if (sw) sw.setAttribute('aria-checked', st.autoHide !== false ? 'true' : 'false');
-  if (btn) {
-    if (st.hidden) btn.textContent = '显示 DSH';
-    else if (!st.running) btn.textContent = '静默启动';
-    else btn.textContent = '收纳 DSH';
-  }
+  dsHasSavedKey = Boolean(st.hasKey);
+  const sum = el('dsDirectSummary');
+  const keyHint = el('dsKeyHint');
+  const keyEl = el('dsKeyInput');
+  const epEl = el('dsEndpointInput');
+  const modEl = el('dsModelInput');
+  if (keyHint) keyHint.textContent = st.hasKey ? (st.encrypted ? '已本机加密' : '已保存') : '未填写';
+  if (keyEl && !keyEl.value && st.hasKey) keyEl.placeholder = '已本机 DPAPI 加密保存（留空保持不变）';
+  if (epEl && st.endpoint && !epEl.matches(':focus')) epEl.value = st.endpoint;
+  if (modEl && st.model && !modEl.matches(':focus')) modEl.value = st.model;
   if (sum) {
-    if (st.hidden) sum.textContent = 'DSH 已收纳在托盘后台在线（不占任务栏）';
-    else if (!st.running) sum.textContent = '未检测到 DSH 进程，点左侧可静默启动到托盘';
-    else sum.textContent = st.autoHide !== false ? '点 DSH「最小化（—）」自动收进托盘 · 退出桌宠自动还原' : '已关闭自动收纳（可手动点左侧收纳）';
+    sum.textContent = st.configured
+      ? `已就绪 · ${st.model || 'deepseek-chat'}（记忆 ${st.historyCount || 0} 条）`
+      : '未配置 API Key · 粘贴一次永久本机加密';
   }
 }
 
-function initDshTrayUi() {
-  if (!window.pet || typeof window.pet.getDshTrayState !== 'function') return;
-  const sw = el('dshTrayAutoSwitch');
-  const btn = el('dshTrayToggleBtn');
-  if (sw) {
-    sw.addEventListener('click', async () => {
-      const next = sw.getAttribute('aria-checked') !== 'true';
-      sw.setAttribute('aria-checked', next ? 'true' : 'false');
+function initDeepSeekDirectUi() {
+  if (!window.pet || typeof window.pet.getDeepSeekConfig !== 'function') return;
+  const keyEl = el('dsKeyInput');
+  const epEl = el('dsEndpointInput');
+  const modEl = el('dsModelInput');
+  const testBtn = el('dsTestSaveBtn');
+  const clearKeyBtn = el('dsClearKeyBtn');
+  const clearHistBtn = el('dsClearHistBtn');
+  const fb = el('dsFeedback');
+
+  if (testBtn) {
+    testBtn.addEventListener('click', async () => {
+      const keyVal = keyEl ? keyEl.value.trim() : '';
+      const epVal = epEl ? epEl.value.trim() : '';
+      const modVal = modEl ? modEl.value.trim() : '';
+      if (!keyVal && !dsHasSavedKey) {
+        const msg = '请先粘贴 DeepSeek API Key（sk-...），再点击测试连接并保存。';
+        if (fb) fb.textContent = '[E-1002] ' + msg;
+        showPresetErrorModal('ERR_FIELD_EMPTY', { service: 'DeepSeek 直连', message: msg });
+        return;
+      }
+      testBtn.disabled = true;
+      if (fb) fb.textContent = '正在向 DeepSeek 接口发送连通测试…';
       try {
-        const st = await window.pet.setDshTrayAutoHide(next);
-        renderDshTrayState(st);
-      } catch {}
-    });
-  }
-  if (btn) {
-    btn.addEventListener('click', async () => {
-      btn.disabled = true;
-      try {
-        const res = await window.pet.toggleDshTray();
-        if (res && res.ok === false && res.error) {
-          showPresetErrorModal('ERR_UNKNOWN', { service: 'DSH 托盘收纳', message: res.error });
-        } else if (res && res.state) {
-          renderDshTrayState(res.state);
+        const res = await window.pet.testDeepSeekConfig({ apiKey: keyVal, endpoint: epVal, model: modVal });
+        if (res && res.state) renderDeepSeekState(res.state);
+        if (res && res.ok) {
+          if (keyEl) keyEl.value = '';
+          const ms = Number(res.latencyMs) || 0;
+          if (fb) fb.textContent = `连接成功！模型 ${res.model || modVal || 'deepseek-chat'}（${ms} ms），密钥已本机加密保存。`;
+          showSpeechBubble('DeepSeek 直连打通啦～以后不用开 DSH 也能一直陪你聊天哦！');
+          if (typeof refreshAgentStatus === 'function') refreshAgentStatus().catch(() => {});
+        } else {
+          const code = (res && res.errorCode) || classifyClientErrorCode(res && res.error);
+          const errMsg = (res && res.error) || '连接测试失败';
+          if (fb) fb.textContent = errMsg;
+          showPresetErrorModal(code, {
+            service: 'DeepSeek 直连',
+            message: errMsg,
+            detail: (res && res.detail) || '',
+          });
         }
       } catch (e) {
         const raw = (e && e.message) ? String(e.message) : String(e || '');
-        showPresetErrorModal(classifyClientErrorCode(raw), { service: 'DSH 托盘收纳', detail: raw });
+        if (fb) fb.textContent = '测试异常：' + raw;
+        showPresetErrorModal(classifyClientErrorCode(raw), { service: 'DeepSeek 直连', detail: raw });
       } finally {
-        btn.disabled = false;
+        testBtn.disabled = false;
       }
     });
   }
-  if (typeof window.pet.onDshTrayState === 'function') {
-    window.pet.onDshTrayState((st) => renderDshTrayState(st));
+
+  if (clearKeyBtn) {
+    clearKeyBtn.addEventListener('click', async () => {
+      try {
+        const st = await window.pet.saveDeepSeekConfig({ apiKey: '__CLEAR__' });
+        if (keyEl) { keyEl.value = ''; keyEl.placeholder = '粘贴 sk-...（本机 DPAPI 加密隔离）'; }
+        renderDeepSeekState(st);
+        if (fb) fb.textContent = '已清除本机保存的 DeepSeek API Key。';
+        if (typeof refreshAgentStatus === 'function') refreshAgentStatus().catch(() => {});
+      } catch {}
+    });
   }
-  window.pet.getDshTrayState().then((st) => renderDshTrayState(st)).catch(() => {});
+
+  if (clearHistBtn) {
+    clearHistBtn.addEventListener('click', async () => {
+      try {
+        const res = await window.pet.clearDeepSeekHistory();
+        if (res && res.state) renderDeepSeekState(res.state);
+        if (fb) fb.textContent = '已清空本地 DeepSeek 对话记忆。';
+      } catch {}
+    });
+  }
+
+  window.pet.getDeepSeekConfig().then((st) => renderDeepSeekState(st)).catch(() => {});
 }
-initDshTrayUi();
+initDeepSeekDirectUi();

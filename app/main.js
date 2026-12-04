@@ -44,12 +44,12 @@ const { createReminderCenter, parseReminderText, formatHm, formatDateTime } = re
 const { createBackupVault } = require('./backup_vault');
 const { createMegaBackupClient } = require('./mega_backup');
 const { createUpdater } = require('./updater');
-const { ensureDshSetup, publicDshStatus } = require('./dsh_setup');
+const publicDshStatus = () => ({ dshInstalled: false, dshProfileFound: false, dshPluginInstalled: false, dshNeedsSetup: false, dshSetupState: 'deepseek-direct' });
+const ensureDshSetup = async () => ({ ok: true, action: 'deepseek-direct' });
 const weather = require('./weather');
 const vision = require('./vision');
 const calendar = require('./calendar');
 const { createChatArchiveManager } = require('./chat_archive');
-const { createDshTrayController } = require('./dsh_tray');
 const hwmon = require('./hwmon');
 
 if (process.env.PET_USER_DATA) {
@@ -400,14 +400,14 @@ function loadAgentTransport() {
   } catch (e) {}
   try {
     return new AgentTransport({
-      endpoint: config.endpoint,
-      token: config.token,
+      dataDir: app.getPath('userData'),
+      getActivity: () => (typeof activityMonitor !== 'undefined' && activityMonitor ? activityMonitor.agentActivity() : null),
       glm: config.glm,
       log: (line) => log('agent ' + line),
     });
   } catch (error) {
-    log('agent bridge config rejected: ' + (error && error.message));
-    return new AgentTransport();
+    log('deepseek transport init failed: ' + (error && error.message));
+    return new AgentTransport({ dataDir: app.getPath('userData') });
   }
 }
 
@@ -1585,6 +1585,7 @@ ipcMain.handle('pet:set-calendar-config', (_event, patch) => {
 
 ipcMain.handle('pet:apple-caldav-get', () => {
   applyAppleCaldavConfig();
+  applyDeepSeekConfig();
   applyMegaBackupConfig();
   return publicAppleCaldavState();
 });
@@ -3296,7 +3297,7 @@ ipcMain.handle('pet:open-release-page', async (event) => {
 });
 
 ipcMain.on('pet:quit', () => { savePos(); app.quit(); });
-app.on('before-quit', () => { try { dshTray.restoreAndStop(); } catch {} activityMonitor.dispose(); });
+app.on('before-quit', () => { try { agentTransport.dispose(); } catch {} activityMonitor.dispose(); });
 
 if (!app.requestSingleInstanceLock()) {
   log('another instance is running, bye');
@@ -3411,26 +3412,6 @@ function refreshTrayMenu() {
     },
     { type: 'separator' },
     {
-      label: (() => {
-        const dst = dshTray.getState();
-        if (dst.hidden) return '显示 DSH 窗口';
-        if (!dst.running) return '静默启动 DSH 到托盘';
-        return '收纳 DSH 到托盘';
-      })(),
-      click: () => dshTray.toggle(),
-    },
-    {
-      label: 'DSH 最小化自动收进托盘',
-      type: 'checkbox',
-      checked: petPrefs.dshAutoHideOnMinimize !== false,
-      click: (item) => {
-        petPrefs.dshAutoHideOnMinimize = Boolean(item && item.checked);
-        savePrefs();
-        dshTray.setAutoHide(petPrefs.dshAutoHideOnMinimize);
-      },
-    },
-    { type: 'separator' },
-    {
       label: '体型',
       submenu: [
         { label: '体型 1', type: 'radio', checked: curForm === 1, click: () => setFormFromTray(1) },
@@ -3464,7 +3445,6 @@ function refreshTrayMenu() {
       label: '结束进程',
       click: () => {
         try { savePos(); } catch (e) {}
-        try { dshTray.restoreAndStop(); } catch (e) {}
         destroyTray();
         if (petHidden) app.exit(0);
         else app.quit();
@@ -4150,24 +4130,147 @@ ipcMain.handle('pet:notify-get', () => mobileNotifier.publicState());
 ipcMain.handle('pet:notify-save', (_event, patch) => mobileNotifier.updateConfig(patch || {}));
 ipcMain.handle('pet:notify-test', () => mobileNotifier.sendTest());
 
-const dshTray = createDshTrayController({
-  appDir: __dirname,
-  initialAutoHide: petPrefs.dshAutoHideOnMinimize !== false,
-  log,
-  onStateChange: (st) => {
-    refreshTrayMenu();
-    if (win && !win.isDestroyed()) {
-      try { win.webContents.send('pet:dsh-tray-state', st); } catch {}
-    }
-  },
-});
+// ── DeepSeek API 直连加密隔离区（仅存本机 %APPDATA%\user-accounts\deepseek-api.json，绝不进仓库）──
+const DEEPSEEK_VAULT_FILE = path.join(USER_ACCOUNTS_DIR, 'deepseek-api.json');
+const DEFAULT_DS_ENDPOINT = 'https://api.deepseek.com/v1/chat/completions';
+const DEFAULT_DS_MODEL = 'deepseek-chat';
 
-ipcMain.handle('pet:dsh-tray-get', () => dshTray.getState());
-ipcMain.handle('pet:dsh-tray-toggle', () => dshTray.toggle());
-ipcMain.handle('pet:dsh-tray-autohide', (_event, enabled) => {
-  petPrefs.dshAutoHideOnMinimize = enabled === true;
-  savePrefs();
-  return dshTray.setAutoHide(enabled === true);
+function emptyDeepSeekVault() {
+  return {
+    apiKeyEnc: '',
+    apiKey: '',
+    endpoint: DEFAULT_DS_ENDPOINT,
+    model: DEFAULT_DS_MODEL,
+  };
+}
+
+function loadDeepSeekVault() {
+  try {
+    if (fs.existsSync(DEEPSEEK_VAULT_FILE)) {
+      const j = JSON.parse(fs.readFileSync(DEEPSEEK_VAULT_FILE, 'utf8'));
+      if (j && typeof j === 'object') {
+        return {
+          apiKeyEnc: String(j.apiKeyEnc || ''),
+          apiKey: String(j.apiKey || ''),
+          endpoint: String(j.endpoint || DEFAULT_DS_ENDPOINT).trim() || DEFAULT_DS_ENDPOINT,
+          model: String(j.model || DEFAULT_DS_MODEL).trim() || DEFAULT_DS_MODEL,
+        };
+      }
+    }
+  } catch (e) {
+    log('deepseek vault load err: ' + ((e && e.message) || e));
+  }
+  return emptyDeepSeekVault();
+}
+
+function saveDeepSeekVault(next) {
+  try {
+    fs.mkdirSync(USER_ACCOUNTS_DIR, { recursive: true });
+    fs.writeFileSync(DEEPSEEK_VAULT_FILE, JSON.stringify(next, null, 2) + '\n', 'utf8');
+  } catch (e) {
+    log('deepseek vault save err: ' + ((e && e.message) || e));
+  }
+}
+
+let deepSeekVaultState = loadDeepSeekVault();
+
+function decryptDeepSeekKey(st = deepSeekVaultState) {
+  if (!st) return '';
+  if (st.apiKeyEnc) {
+    try {
+      if (safeStorage && safeStorage.isEncryptionAvailable && safeStorage.isEncryptionAvailable()) {
+        return safeStorage.decryptString(Buffer.from(st.apiKeyEnc, 'base64')).trim();
+      }
+    } catch {}
+  }
+  return String(st.apiKey || '').trim();
+}
+
+function publicDeepSeekState() {
+  const hasKey = Boolean(deepSeekVaultState.apiKeyEnc || deepSeekVaultState.apiKey);
+  const info = typeof agentTransport.glmInfo === 'function' ? agentTransport.glmInfo() : {};
+  return {
+    configured: Boolean(info.configured || hasKey),
+    hasKey,
+    encrypted: Boolean(deepSeekVaultState.apiKeyEnc),
+    endpoint: deepSeekVaultState.endpoint || DEFAULT_DS_ENDPOINT,
+    model: deepSeekVaultState.model || DEFAULT_DS_MODEL,
+    historyCount: Number(info.historyCount) || 0,
+  };
+}
+
+function applyDeepSeekConfig() {
+  const apiKey = decryptDeepSeekKey(deepSeekVaultState);
+  if (typeof agentTransport.configure === 'function') {
+    agentTransport.configure({
+      apiKey,
+      endpoint: deepSeekVaultState.endpoint || DEFAULT_DS_ENDPOINT,
+      model: deepSeekVaultState.model || DEFAULT_DS_MODEL,
+    });
+  }
+  log('deepseek direct config applied configured=' + Boolean(apiKey) + ' model=' + (deepSeekVaultState.model || DEFAULT_DS_MODEL));
+}
+
+ipcMain.handle('pet:deepseek-get', () => publicDeepSeekState());
+ipcMain.handle('pet:deepseek-save', (_event, payload) => {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const next = { ...deepSeekVaultState };
+  if (typeof p.endpoint === 'string') next.endpoint = p.endpoint.trim() || DEFAULT_DS_ENDPOINT;
+  if (typeof p.model === 'string') next.model = p.model.trim() || DEFAULT_DS_MODEL;
+  if (p.apiKey === '__CLEAR__') {
+    next.apiKeyEnc = '';
+    next.apiKey = '';
+  } else if (typeof p.apiKey === 'string' && p.apiKey.trim() && !p.apiKey.includes('••••')) {
+    const sec = encryptVaultSecret(p.apiKey.trim());
+    next.apiKeyEnc = sec.enc;
+    next.apiKey = sec.plain;
+  }
+  deepSeekVaultState = next;
+  saveDeepSeekVault(deepSeekVaultState);
+  applyDeepSeekConfig();
+  restartAgentStream('chat', 'idle');
+  return publicDeepSeekState();
+});
+ipcMain.handle('pet:deepseek-test', async (_event, payload) => {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const rawKey = typeof p.apiKey === 'string' ? p.apiKey.trim() : '';
+  const apiKey = (rawKey && !rawKey.includes('••••')) ? rawKey : decryptDeepSeekKey(deepSeekVaultState);
+  const endpoint = (typeof p.endpoint === 'string' && p.endpoint.trim()) ? p.endpoint.trim() : (deepSeekVaultState.endpoint || DEFAULT_DS_ENDPOINT);
+  const model = (typeof p.model === 'string' && p.model.trim()) ? p.model.trim() : (deepSeekVaultState.model || DEFAULT_DS_MODEL);
+  if (!apiKey) {
+    return { ok: false, errorCode: 'ERR_FIELD_EMPTY', error: '请先输入 DeepSeek API Key（sk-...）', state: publicDeepSeekState() };
+  }
+  const res = await agentTransport.testConnection({ apiKey, endpoint, model });
+  if (!res || !res.ok) {
+    return {
+      ok: false,
+      errorCode: (res && res.errorCode) || 'ERR_UNKNOWN',
+      error: (res && res.error) || '连接测试失败',
+      detail: (res && res.detail) || '',
+      state: publicDeepSeekState(),
+    };
+  }
+  const sec = encryptVaultSecret(apiKey);
+  deepSeekVaultState = {
+    apiKeyEnc: sec.enc,
+    apiKey: sec.plain,
+    endpoint,
+    model,
+  };
+  saveDeepSeekVault(deepSeekVaultState);
+  applyDeepSeekConfig();
+  restartAgentStream('chat', 'idle');
+  return {
+    ok: true,
+    latencyMs: res.latencyMs,
+    model: res.model || model,
+    state: publicDeepSeekState(),
+  };
+});
+ipcMain.handle('pet:deepseek-clear-history', () => {
+  const r = agentTransport.clearHistory();
+  restartAgentStream('chat', 'idle');
+  return { ok: true, ...r, state: publicDeepSeekState() };
 });
 
 app.whenReady().then(async () => {
@@ -4211,7 +4314,6 @@ app.whenReady().then(async () => {
   log('creating window');
   createWindow();
   createTray();
-  dshTray.start();
   log('window created');
   await primeAgent();
   updater.scheduleAutomaticCheck();
@@ -4235,8 +4337,8 @@ app.whenReady().then(async () => {
       log('auto update check failed: ' + ((error && error.message) || 'unknown'));
     }
   }, 15000);
-  startDshAutoSetup();
-  startProactivePresenceHeartbeat();
+  if (typeof agentTransport.startBackground === 'function') agentTransport.startBackground();
+
   startIdleScreenWatch();
   setTimeout(startupGreeting, 2500);
   // 启动后后台预热 LHM：等状态分页被打开时传感器已就绪，避免首次 10 秒等待
