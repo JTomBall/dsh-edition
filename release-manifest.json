@@ -1,0 +1,35 @@
+{
+    "product": "FishPet-GLM / 大肥鱼（本地版）",
+    "releaseDate": "2026-12-04",
+    "platform": "windows-x64",
+    "desktop": {
+        "name": "glm-fishpet",
+        "version": "1.44"
+    },
+    "installer": {
+        "name": "FishPet-GLM-Setup-1.44.exe",
+        "scope": "current-user",
+        "defaultInstallDir": "%LOCALAPPDATA%\\Programs\\FishPet-GLM",
+        "desktopShortcut": true,
+        "oneClickUpdate": true
+    },
+    "llm": {
+        "provider": "zhipu-glm",
+        "primary": "glm-4.5-flash",
+        "fallback": [
+            "glm-4-flash-250414",
+            "glm-4-flash"
+        ]
+    },
+    "standaloneMode": {
+        "requiresDsh": false,
+        "requiresApiKey": false,
+        "requiresNode": false
+    },
+    "privacy": {
+        "containsApiKeys": false,
+        "containsChatHistory": false,
+        "containsUserLogs": false,
+        "screenCaptureDefault": "off"
+    }
+}

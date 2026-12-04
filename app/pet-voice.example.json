@@ -1,0 +1,27 @@
+{
+  "provider": "edge",
+  "voice": "zh-CN-XiaoyiNeural",
+  "rate": "+8%",
+  "pitch": "+18Hz",
+  "volume": "+0%",
+  "timeoutMs": 12000,
+  "maxChars": 900,
+  "emotionProsody": true,
+  "edge": {
+    "speechVersion": "2-143.0.3650.96",
+    "outputFormat": "audio-24khz-48kbitrate-mono-mp3"
+  },
+  "azure": {
+    "endpoint": "https://YOUR_REGION.tts.speech.microsoft.com/cognitiveservices/v1",
+    "apiKey": "",
+    "outputFormat": "audio-24khz-48kbitrate-mono-mp3"
+  },
+  "openai": {
+    "endpoint": "https://YOUR_CLOUD_HOST/v1/audio/speech",
+    "apiKey": "",
+    "model": "gpt-4o-mini-tts",
+    "voice": "alloy",
+    "format": "mp3",
+    "extraHeaders": {}
+  }
+}

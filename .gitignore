@@ -1,0 +1,6 @@
+# 备份与临时文件不进仓库
+*.bak
+*.bak-*
+*.bench-backup
+*.log
+*.part
