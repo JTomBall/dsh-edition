@@ -7083,10 +7083,17 @@ function createChatEntry(role, text, options = {}) {
   return entry;
 }
 
+function sanitizeUserBubbleText(value) {
+  let text = String(value == null ? '' : value);
+  text = text.replace(/^(?:\[(?:背景参考|当前本机时间|日程参考|硬件参考|天气参考|屏幕参考)[^\]]*\]\s*\r?\n?)+/g, '');
+  return text.trim();
+}
+
 function appendChatEntry(role, text, options = {}) {
   const assistant = role === 'assistant' || role === 'her';
+  const isUser = role === 'user' || role === 'me';
   const value = String(
-    assistant ? humanizeAssistantVoice(text) : text == null ? '' : text
+    assistant ? humanizeAssistantVoice(text) : (isUser ? sanitizeUserBubbleText(text) : (text == null ? '' : text))
   ).trim();
   if (!value && !options.allowEmpty) return null;
   const entry = createChatEntry(role, value, options);
@@ -7296,7 +7303,7 @@ function seedChatTranscript(items) {
   const snapshotContainsPending = Boolean(
     pending
     && lastUser
-    && lastUser.text.trim() === String(pending.text || '').trim()
+    && sanitizeUserBubbleText(lastUser.text) === sanitizeUserBubbleText(pending.text)
   );
   if (pending && pending.node && pending.node.isConnected) pending.node.remove();
   if (!pending || snapshotContainsPending) {
