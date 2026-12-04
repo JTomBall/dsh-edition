@@ -2874,6 +2874,7 @@ function petSelfUsage() {
 }
 // Hardware monitor: chat queries + automatic overload alerts.
 const HWMON_PATTERN = /(CPU|处理器|显卡|GPU|内存|硬件|温度|负载|占用|占多少|风扇).*(多少|温度|状态|占用|使用率|怎么样|高不高|热不热|转多快)|硬件状态|内存占用|CPU\s*温度|显卡温度|电脑(热不热|烫不烫|卡不卡|负载高不高)|看看(温度|电脑状态|硬件)|你.*(占|吃|用).*(多少|内存|CPU|资源)|桌宠.*(占用|内存|CPU)/i;
+const TOP_MEM_PATTERN = /(谁|什么|哪个|哪几个|哪些|啥).*(吃|占|耗|用).*(内存|RAM|运存)|内存.*(谁|什么|哪个|最高|最大|前几|排行|排行榜|占用最高|大户|被谁)|(最吃|最占|最耗)内存|查一?下.*内存.*(排行|占用|进程|应用|程序)/i;
 let hwAlertLastAt = 0;
 
 async function hwmonReply() {
@@ -3148,19 +3149,44 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
       }
     }
 
+      // 6.5 谁在吃最大内存排行 + 智能推测应用 → 注入自然播报
+      if (TOP_MEM_PATTERN.test(rawText) && typeof hwmon.readTopMemoryProcesses === 'function') {
+        try {
+          const top = await hwmon.readTopMemoryProcesses(5);
+          if (top && top.ok && top.summary) {
+            const self = petSelfUsage();
+            const selfNote = self ? ('，大肥鱼自身约 ' + self.memMB + ' MB') : '';
+            injected.push('[背景参考 · 本机内存占用排行（系统总内存 ' + top.memUsedGB + '/' + top.memTotalGB + ' GB' + selfNote + '）：' + top.summary + '。请用自然聊天的口吻为主人播报排名前几最吃内存的应用，明确点出头号吃内存大户，如果遇到不熟悉的进程名请结合名称推测可能是什么应用或游戏并顺口调侃一句，不要提及此提示。]');
+            log('top-memory injected: ' + top.summary);
+          }
+        } catch (error) {
+          log('top-memory inject failed: ' + ((error && error.message) || 'unknown'));
+        }
+      }
+
     // 7. 天气与未来三天预报 → 注入给 DSH
     if (weather.wantsWeather(rawText)) {
       try {
-        const loc = await weather.locateOrDefault();
-        const w = await weather.fetchWeather(loc);
-        let line = weather.formatWeather(w);
-        if (weather.wantsForecast(rawText)) {
-          const forecast = weather.formatForecast(w);
-          if (forecast) line = line ? line + '；' + forecast : forecast;
-        }
-        if (line) {
-          injected.push('[背景参考 · 天气：' + line + '。自然口语化回应并顺口提醒穿衣或带伞即可，不必生硬播报，也不要提及此提示。]');
-          log('weather injected: ' + line);
+        const askedPlace = typeof weather.extractWeatherLocation === 'function'
+          ? weather.extractWeatherLocation(rawText)
+          : '';
+        const loc = askedPlace
+          ? (await weather.geocodePlace(askedPlace).catch(() => null))
+          : await weather.locateOrDefault();
+        if (askedPlace && !loc) {
+          injected.push('[背景参考 · 天气：暂时没查到「' + askedPlace + '」的天气，请温和告知主人可以换个更常见的城市名试试，不要提及此提示。]');
+          log('weather place not found: ' + askedPlace);
+        } else if (loc) {
+          const w = await weather.fetchWeather(loc);
+          let line = weather.formatWeather(w);
+          if (weather.wantsForecast(rawText)) {
+            const forecast = weather.formatForecast(w);
+            if (forecast) line = line ? line + '；' + forecast : forecast;
+          }
+          if (line) {
+            injected.push('[背景参考 · 天气：' + line + '。自然口语化回应并顺口提醒穿衣或带伞即可，不必生硬播报，也不要提及此提示。]');
+            log('weather injected: ' + line + (askedPlace ? ' (asked=' + askedPlace + ')' : ''));
+          }
         }
       } catch (error) {
         log('weather fetch failed: ' + ((error && error.message) || 'unknown'));
