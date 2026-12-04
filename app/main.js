@@ -426,13 +426,19 @@ const updater = createUpdater({
   app,
   installDir: ROOT,
   log,
-  notify: (event) => {
-    if (!win || win.isDestroyed()) return;
-    try {
-      win.webContents.send('pet:update-event', event);
-    } catch (error) {
-      log('update event send failed ' + ((error && error.message) || 'unknown'));
+    notify: (event) => {
+    if (win && !win.isDestroyed()) {
+      try {
+        win.webContents.send('pet:update-event', event);
+      } catch (error) {
+        log('update event send failed ' + ((error && error.message) || 'unknown'));
+      }
     }
+    try {
+      if (event && event.available === 'yes' && event.phase !== 'downloading' && event.phase !== 'installing' && typeof promptUpdateInChat === 'function') {
+        promptUpdateInChat(event);
+      }
+    } catch {}
   },
   relaunch: () => app.quit(),
 });
@@ -2546,6 +2552,86 @@ function emitChatTurn(text) {
   });
 }
 
+const UPDATE_CHECK_CHAT_PATTERN = /^(?!.*(?:windows|win1[01]|系统|显卡|驱动|bios|主板|python|node|chrome|edge|浏览器|微信|qq|游戏|steam|手机|ios|android|安卓)).*(?:检查更新|查一?下?更新|有没有新版本|有新版本吗|有更新吗|能更新吗|检测更新)/i;
+const UPDATE_NOW_CHAT_PATTERN = /^(?!.*(?:windows|win1[01]|系统|显卡|驱动|bios|主板|python|node|chrome|edge|浏览器|微信|qq|游戏|steam|手机|ios|android|安卓)).*(?:(?:开始|立即|马上|现在|帮我|给我)?(?:下载)?(?:更新|升级)(?:补丁|一下|下|吧|桌宠|大肥鱼|小肥鱼)|(?:更新|升级)(?:桌宠|大肥鱼|小肥鱼|补丁)|下载更新补丁|一键更新)/i;
+const UPDATE_CONFIRM_PATTERN = /^(?:好|好的|好呀|好哒|好滴|行|可以|嗯|嗯嗯|同意|确认|要|要的|更新|开始更新|下载更新|更新吧|开始吧|现在更新|下载吧|升级|升级吧|装吧|冲|ok|yes)[啊呀呢吧哦~～!！。.]*$/i;
+const UPDATE_DECLINE_PATTERN = /^(?:不用|不要|暂不|暂时不|先不|先不用|算了|不了|晚点|待会|稍后|以后再说|下次吧|不用更新|先不更新|暂时不用|no|cancel)[啊呀呢吧哦~～!！。.]*$/i;
+const UPDATE_OFFER_TTL_MS = 30 * 60 * 1000;
+let pendingUpdateOffer = null;
+let lastPromptedUpdateVersion = '';
+
+function hasActiveUpdateOffer() {
+  if (!pendingUpdateOffer) return false;
+  if (Date.now() - pendingUpdateOffer.askedAt > UPDATE_OFFER_TTL_MS) {
+    pendingUpdateOffer = null;
+    return false;
+  }
+  return true;
+}
+
+function promptUpdateInChat(stateOrResult, opts = {}) {
+  const st = stateOrResult || (typeof updater !== 'undefined' ? updater.state() : null);
+  if (!st || st.available !== 'yes') return false;
+  const nextVer = String(st.latest || st.version || '').trim();
+  if (!nextVer) return false;
+  if (!opts.force && lastPromptedUpdateVersion === nextVer) return false;
+  lastPromptedUpdateVersion = nextVer;
+  pendingUpdateOffer = {
+    version: nextVer,
+    askedAt: Date.now(),
+    inProgress: false,
+  };
+  const curVer = typeof getPetVersionInfo === 'function' ? getPetVersionInfo().tag : '';
+  const curPart = curVer ? ('（当前 ' + curVer + '）') : '';
+  emitChatTurn('叮咚～刚查到有新版本 ' + nextVer + curPart + '！要不要现在开始下载更新补丁呀？直接回我「更新」或「好」就行，不急的话回「暂不」或「不用」～');
+  log('chat update offer prompted next=' + nextVer);
+  return true;
+}
+
+async function startChatPatchUpdate(targetVer) {
+  if (pendingUpdateOffer && pendingUpdateOffer.inProgress) {
+    emitChatTurn('已经在为你下载更新补丁啦，稍等一小会儿就好～');
+    return;
+  }
+  const ver = String(targetVer || (updater.state() && updater.state().latest) || '新版本').trim();
+  pendingUpdateOffer = { version: ver, askedAt: Date.now(), inProgress: true };
+  emitChatTurn('收到！正在为你下载 ' + ver + ' 更新补丁，下载校验完成后会自动重启回来～');
+  log('chat-triggered update install started target=' + ver);
+  try {
+    const res = await updater.install();
+    if (res && res.ok === false) {
+      if (pendingUpdateOffer) pendingUpdateOffer.inProgress = false;
+      emitChatTurn('哎呀，下载更新补丁失败了（' + (res.message || res.error || '网络异常') + '），稍后可以再跟我说「更新」重试，或在设置里手动检查～');
+    }
+  } catch (error) {
+    if (pendingUpdateOffer) pendingUpdateOffer.inProgress = false;
+    emitChatTurn('更新补丁下载出错了：' + ((error && error.message) || '未知错误') + '，稍后可以再跟我说「更新」重试哦～');
+  }
+}
+
+async function handleChatUpdateCheck(autoInstallIfFound) {
+  try {
+    const res = await updater.check(true);
+    if (res && res.available === 'yes') {
+      const nextVer = String(res.latest || res.version || '新版本').trim();
+      if (autoInstallIfFound) {
+        await startChatPatchUpdate(nextVer);
+      } else {
+        promptUpdateInChat(res, { force: true });
+      }
+      return;
+    }
+    if (res && res.error) {
+      emitChatTurn('检查更新时网络有点卡（' + (res.message || res.error) + '），稍后再试试吧～');
+      return;
+    }
+    const curVer = typeof getPetVersionInfo === 'function' ? getPetVersionInfo().tag : '当前版本';
+    emitChatTurn('刚查过了，' + curVer + ' 已经是最新的啦，暂时不用更新～');
+  } catch (error) {
+    emitChatTurn('检查更新失败了：' + ((error && error.message) || '网络异常') + '，稍后再试一次吧～');
+  }
+}
+
 ipcMain.handle('pet:agent-send', async (_event, payload) => {
   touchPetFocus();
   const channel = normalizeAgentChannel(payload && payload.channel);
@@ -2561,6 +2647,38 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
     emitChatTurn(line);
     setTimeout(() => restartPetApp('chat'), 1400);
     return { ok: true, accepted: true, requestId: String((payload && payload.requestId) || ''), channel, binding: { sessionId: 'glm-local', title: '本地 GLM' }, bindings: null };
+  }
+
+  // 0.5 聊天框确认/取消更新、检查更新或直接下载更新补丁
+  const glmLocalAck = () => ({ ok: true, accepted: true, requestId: String((payload && payload.requestId) || ''), channel, binding: { sessionId: 'glm-local', title: '本地 GLM' }, bindings: null });
+  if (hasActiveUpdateOffer()) {
+    if (UPDATE_CONFIRM_PATTERN.test(trimmedText)) {
+      const targetVer = pendingUpdateOffer.version;
+      startChatPatchUpdate(targetVer);
+      return glmLocalAck();
+    }
+    if (UPDATE_DECLINE_PATTERN.test(trimmedText)) {
+      pendingUpdateOffer = null;
+      const line = '好哒，那这次先不更新～等你想更新的时候直接跟我说「更新」或「检查更新」就行啦。';
+      agentTransport.recordLocalExchange(trimmedText, line);
+      emitChatTurn(line);
+      return glmLocalAck();
+    }
+  }
+  if (UPDATE_CHECK_CHAT_PATTERN.test(trimmedText)) {
+    emitChatTurn('好呀，我这就帮你查一下有没有新版本…');
+    handleChatUpdateCheck(false);
+    return glmLocalAck();
+  }
+  if (UPDATE_NOW_CHAT_PATTERN.test(trimmedText)) {
+    const curState = updater.state();
+    if (curState && curState.available === 'yes') {
+      startChatPatchUpdate(curState.latest || curState.version);
+    } else {
+      emitChatTurn('好呀，我先查一下最新补丁，有的话直接开始下载…');
+      handleChatUpdateCheck(true);
+    }
+    return glmLocalAck();
   }
 
   // 1. 绝对时间提醒优先于日历写入（避免「19点30分提醒我」被日历正则抢走）
@@ -3192,21 +3310,12 @@ app.whenReady().then(async () => {
   log('window created');
   await primeAgent();
   updater.scheduleAutomaticCheck();
-  // 启动自检 + 强制更新：发现新版本就告诉她，然后自动装，不再等用户去设置里点。
-  // （设置里的手动更新入口还在，只是这里主动替用户做了。）
+    // 启动自检：发现新版本后在聊天框主动询问用户是否更新，用户回复「更新 / 好」即开始下载增量补丁
   setTimeout(async () => {
     try {
       const result = await updater.check(false);
-      // 自用版（含风扇）不能被强制更新成公开版，用 prefs 关掉这个开关
-      if (petPrefs.autoUpdateForce !== false && result && result.available === 'yes') {
-        const next = result.latest || result.version || '新版本';
-        log('auto update found ' + next + ', forcing install');
-        emitChatTurn('发现新版本 ' + next + '，我先自动更新一下，几分钟后回来～');
-        setTimeout(() => {
-          updater.install().catch((error) => {
-            log('auto update install failed: ' + ((error && error.message) || 'unknown'));
-          });
-        }, 5000);
+      if (result && result.available === 'yes') {
+        promptUpdateInChat(result);
       }
     } catch (error) {
       log('auto update check failed: ' + ((error && error.message) || 'unknown'));
