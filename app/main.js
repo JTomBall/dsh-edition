@@ -40,6 +40,7 @@ const { createAgentState, reduceAgentState } = require('./agent_state');
 const { createActivityMonitor } = require('./activity_monitor');
 const { createVoiceTts } = require('./voice_tts');
 const { createMobileNotifier } = require('./mobile_notify');
+const { createPriceWatch, parsePriceWatchChatIntent } = require('./price_watch');
 const { createReminderCenter, parseReminderText, formatHm, formatDateTime } = require('./reminder_center');
 const { createBackupVault } = require('./backup_vault');
 const { createMegaBackupClient } = require('./mega_backup');
@@ -3182,6 +3183,40 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
       emitChatTurn(line);
       return localAck();
     }
+    const pwIntent = parsePriceWatchChatIntent(trimmedText);
+    if (pwIntent) {
+      if (pwIntent.action === 'list') {
+        emitChatTurn('🛍 当前海外商品盯梢列表：\n' + priceWatch.formatBriefText());
+        return localAck();
+      }
+      if (pwIntent.action === 'remove') {
+        const r = priceWatch.removeItem(pwIntent.query);
+        emitChatTurn(r.ok ? ('好哒，已停止盯梢「' + (r.removed.title || r.removed.url) + '」～') : '没在盯梢列表里找到对应商品哦，你可以发「查看盯梢」看看列表。');
+        return localAck();
+      }
+      if (pwIntent.action === 'refresh') {
+        emitChatTurn('好呀，正在为你逐个复查盯梢商品的最新价格和库存，稍等几秒…');
+        (async () => {
+          await priceWatch.refreshAll({ emitAlerts: true });
+          emitChatTurn('🛍 复查完成！当前状态：\n' + priceWatch.formatBriefText());
+        })().catch(() => {});
+        return localAck();
+      }
+      if (pwIntent.action === 'add') {
+        emitChatTurn('收到！正在先帮你读取这个商品的当前价格和库存，请稍等几秒…');
+        (async () => {
+          const r = await priceWatch.addItem({ url: pwIntent.url, targetPrice: pwIntent.targetPrice });
+          if (!r || !r.ok) {
+            emitChatTurn((r && r.message) || '添加商品盯梢失败了，请检查链接是否完整～');
+            return;
+          }
+          const it = r.item;
+          const note = it.lastError ? ('\n（提示：' + it.lastError + '）') : '';
+          emitChatTurn('好哒，已经帮你盯上啦！\n' + priceWatch.formatItemSummary(it) + '\n之后每 ' + priceWatch.getSnapshot().config.intervalMinutes + ' 分钟左右会悄悄帮你看一眼，一旦售罄/被买走、补货或价格变动，立刻推消息给你～' + note);
+        })().catch((e) => emitChatTurn('读取商品页面时出错了：' + ((e && e.message) || '网络异常')));
+        return localAck();
+      }
+    }
     // 1. 统一提醒入口（绝对时间 / X分钟后 / 每天循环 / /remind）优先于日历写入
     if (startAbsoluteReminder(trimmedText)) {
       return localAck();
@@ -3740,7 +3775,7 @@ function restartPetApp(reason = 'manual') {
     return false;
   }
 
-  try { if (typeof reminderCenter !== 'undefined' && reminderCenter) reminderCenter.stop(); } catch (e) {}
+  try { if (typeof reminderCenter !== 'undefined' && reminderCenter) reminderCenter.stop(); priceWatch.stop(); } catch (e) {}
   try { if (typeof megaBackup !== 'undefined' && megaBackup) megaBackup.dispose(); } catch (e) {}
   try { if (typeof mobileNotifier !== 'undefined' && mobileNotifier) mobileNotifier.dispose(); } catch (e) {}
   try { destroyTray(); } catch (e) {}
@@ -4284,6 +4319,32 @@ const reminderCenter = createReminderCenter({
 
 async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier }) {
   const parts = String(data || '').split(':');
+  if (parts[0] === 'pw') {
+    const pwAction = parts[1];
+    const pwId = parts.slice(2).join(':');
+    if (pwAction === 'refresh') {
+      await notifier.answerCallbackQuery(callbackQueryId, '正在复查商品最新价格与库存…');
+      if (pwId && pwId !== 'ALL') {
+        const r = await priceWatch.checkOne(pwId, { emitAlerts: false });
+        const line = (r && r.item) ? priceWatch.formatItemSummary(r.item) : '该商品已不在盯梢列表中。';
+        await notifier.sendTelegramMessage('🛍 最新复查结果：\n' + line, { chatId });
+      } else {
+        await priceWatch.refreshAll({ emitAlerts: false });
+        await notifier.sendTelegramMessage('🛍 全部盯梢商品最新状态：\n' + priceWatch.formatBriefText(), { chatId });
+      }
+      return;
+    }
+    if (pwAction === 'remove' && pwId) {
+      const r = priceWatch.removeItem(pwId);
+      await notifier.answerCallbackQuery(callbackQueryId, r.ok ? '已停止盯梢该商品 🛑' : '该商品已不在列表');
+      if (messageId && r.ok) {
+        await notifier.editTelegramMessageText(chatId, messageId, (text || '商品盯梢') + '\n\n🛑 已停止盯梢');
+      }
+      return;
+    }
+    await notifier.answerCallbackQuery(callbackQueryId);
+    return;
+  }
   if (parts[0] === 'mkt') {
     const mAction = parts[1];
     const mSym = parts.slice(2).join(':');
@@ -4392,6 +4453,51 @@ function pushMobileNotification(payload) {
     });
   } catch {}
 }
+const priceWatch = createPriceWatch({
+  dataFile: path.join(USER_ACCOUNTS_DIR, 'price-watch.json'),
+  BrowserWindow,
+  log,
+  onUpdate: (snap) => {
+    if (win && !win.isDestroyed()) {
+      try { win.webContents.send('pet:price-watch-update', snap); } catch {}
+    }
+  },
+  onAlert: (alert) => {
+    log('price-watch alert kind=' + alert.kind + ' url=' + alert.url);
+    emitChatTurn(alert.chatLine);
+    pushMobileNotification({
+      event: 'priceWatch',
+      title: alert.pushTitle,
+      body: alert.pushBody,
+      priority: alert.severe ? 'urgent' : 'normal',
+      barkCall: false,
+      replyMarkup: {
+        inline_keyboard: [
+          [{ text: '🔗 打开商品页', url: alert.url }],
+          [
+            { text: '🔄 立即复查', callback_data: 'pw:refresh:' + (alert.item && alert.item.id ? alert.item.id : 'ALL') },
+            { text: '🛑 停止盯梢', callback_data: 'pw:remove:' + (alert.item && alert.item.id ? alert.item.id : '') },
+          ],
+        ],
+      },
+    });
+  },
+});
+
+ipcMain.handle('pet:price-watch-get', () => priceWatch.getSnapshot());
+ipcMain.handle('pet:price-watch-save', (_e, patch) => priceWatch.saveConfig(patch || {}));
+ipcMain.handle('pet:price-watch-add', async (_e, payload) => await priceWatch.addItem(payload || {}));
+ipcMain.handle('pet:price-watch-remove', (_e, id) => priceWatch.removeItem(id));
+ipcMain.handle('pet:price-watch-refresh', async (_e, id) => {
+  if (id) return await priceWatch.checkOne(id, { emitAlerts: false });
+  return await priceWatch.refreshAll({ emitAlerts: false });
+});
+ipcMain.handle('pet:price-watch-open-url', async (_e, rawUrl) => {
+  const u = String(rawUrl || '').trim();
+  if (!/^https?:\/\//i.test(u)) return { ok: false };
+  await shell.openExternal(u);
+  return { ok: true };
+});
 
 ipcMain.handle('pet:notify-get', () => mobileNotifier.publicState());
 ipcMain.handle('pet:notify-save', (_event, patch) => mobileNotifier.updateConfig(patch || {}));
@@ -4610,10 +4716,11 @@ app.whenReady().then(async () => {
   startDailyBriefWatch();
   startDismissWatch();
   reminderCenter.start();
+  priceWatch.start();
   mobileNotifier.syncPolling();
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
-app.on('before-quit', () => { reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
-app.on('will-quit', () => { reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+app.on('before-quit', () => { reminderCenter.stop(); priceWatch.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+app.on('will-quit', () => { reminderCenter.stop(); priceWatch.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
 app.on('window-all-closed', () => { mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); app.quit(); });

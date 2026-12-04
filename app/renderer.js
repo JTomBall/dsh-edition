@@ -12085,3 +12085,133 @@ function applyPetNameUi(rawName) {
   if (resetBtn) resetBtn.addEventListener('click', () => submitName(''));
   if (inp) inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submitName(inp.value); } });
 })();
+
+// ---------- 海外商品盯梢 UI ----------
+(function initPriceWatchUi() {
+  const enabledSw = document.getElementById('pwEnabledSwitch');
+  const layer2Sw = document.getElementById('pwLayer2Switch');
+  const intervalSel = document.getElementById('pwIntervalSelect');
+  const urlInp = document.getElementById('pwUrlInput');
+  const targetInp = document.getElementById('pwTargetInput');
+  const addBtn = document.getElementById('pwAddBtn');
+  const refreshAllBtn = document.getElementById('pwRefreshAllBtn');
+  const hintEl = document.getElementById('pwStatusHint');
+  const listEl = document.getElementById('pwItemList');
+  if (!listEl || !window.pet || typeof window.pet.getPriceWatch !== 'function') return;
+
+  function fmtAgo(ts) {
+    if (!ts) return '未检查';
+    const sec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+    if (sec < 60) return sec + '秒前';
+    const min = Math.round(sec / 60);
+    if (min < 60) return min + '分钟前';
+    return Math.round(min / 60) + '小时前';
+  }
+
+  function renderSnap(snap) {
+    if (!snap || typeof snap !== 'object') return;
+    const cfg = snap.config || {};
+    if (enabledSw) enabledSw.setAttribute('aria-checked', cfg.enabled !== false ? 'true' : 'false');
+    if (layer2Sw) layer2Sw.setAttribute('aria-checked', cfg.useLayer2 !== false ? 'true' : 'false');
+    if (intervalSel && cfg.intervalMinutes) intervalSel.value = String(cfg.intervalMinutes);
+    const items = Array.isArray(snap.items) ? snap.items : [];
+    listEl.innerHTML = '';
+    if (!items.length) {
+      const empty = document.createElement('div');
+      empty.style.cssText = 'font-size:11px;color:#8a7b96;padding:4px 0';
+      empty.textContent = '暂无盯梢商品。可以直接在聊天框发 eBay / Amazon 等海外商品链接给我～';
+      listEl.appendChild(empty);
+      return;
+    }
+    for (const it of items) {
+      const row = document.createElement('div');
+      row.style.cssText = 'padding:7px 9px;border-radius:9px;background:rgba(255,255,255,.78);border:1px solid rgba(158,137,169,.26);display:flex;flex-direction:column;gap:4px';
+      const top = document.createElement('div');
+      top.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px';
+      const title = document.createElement('div');
+      title.style.cssText = 'font-size:11.5px;font-weight:600;color:#3a2f46;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1';
+      title.title = it.title || it.url;
+      title.textContent = '[' + (it.siteLabel || '海外') + '] ' + (it.title || it.url);
+      const badge = document.createElement('span');
+      const av = it.availability || 'unknown';
+      const bg = av === 'in_stock' ? '#dcfce7' : (av === 'out_of_stock' || av === 'ended') ? '#fee2e2' : av === 'blocked' ? '#fef3c7' : '#f1f5f9';
+      const fg = av === 'in_stock' ? '#166534' : (av === 'out_of_stock' || av === 'ended') ? '#991b1b' : av === 'blocked' ? '#92400e' : '#475569';
+      badge.style.cssText = 'font-size:10.5px;font-weight:600;padding:1px 6px;border-radius:999px;white-space:nowrap;background:' + bg + ';color:' + fg;
+      badge.textContent = it.availabilityText || '状态未知';
+      top.appendChild(title);
+      top.appendChild(badge);
+      const mid = document.createElement('div');
+      mid.style.cssText = 'font-size:11px;color:#5b4a67;display:flex;flex-wrap:wrap;gap:6px;align-items:center';
+      const parts = [it.priceText || '未知价格'];
+      if (it.initialPriceText && it.initialPriceText !== it.priceText) parts.push('初始 ' + it.initialPriceText);
+      if (it.targetPrice) parts.push('目标 ≤ ' + it.targetPrice);
+      if (it.qtyNote) parts.push(it.qtyNote);
+      parts.push('L' + (it.lastLayer || 1) + ' · ' + fmtAgo(it.lastCheckedAt));
+      mid.textContent = parts.join(' ｜ ');
+      row.appendChild(top);
+      row.appendChild(mid);
+      if (it.lastError) {
+        const err = document.createElement('div');
+        err.style.cssText = 'font-size:10.5px;color:#b45309';
+        err.textContent = it.lastError;
+        row.appendChild(err);
+      }
+      const acts = document.createElement('div');
+      acts.style.cssText = 'display:flex;gap:5px;margin-top:2px';
+      const mkBtn = (label, fn) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'fan-preset'; b.style.cssText = 'padding:2px 8px;font-size:10.5px';
+        b.textContent = label; b.addEventListener('click', fn); return b;
+      };
+      acts.appendChild(mkBtn('打开', () => window.pet.openPriceWatchUrl(it.url)));
+      acts.appendChild(mkBtn('刷新', async () => { if (hintEl) hintEl.textContent = '正在刷新 ' + (it.siteLabel || '') + '…'; const r = await window.pet.refreshPriceWatch(it.id); if (r && r.snapshot) renderSnap(r.snapshot); if (hintEl) hintEl.textContent = '刷新完成'; }));
+      acts.appendChild(mkBtn('删除', async () => { const r = await window.pet.removePriceWatch(it.id); if (r && r.snapshot) renderSnap(r.snapshot); }));
+      row.appendChild(acts);
+      listEl.appendChild(row);
+    }
+  }
+
+  window.pet.getPriceWatch().then(renderSnap).catch(() => {});
+  if (typeof window.pet.onPriceWatchUpdate === 'function') window.pet.onPriceWatchUpdate(renderSnap);
+  if (enabledSw) enabledSw.addEventListener('click', async () => {
+    const next = enabledSw.getAttribute('aria-checked') !== 'true';
+    const snap = await window.pet.savePriceWatch({ enabled: next });
+    renderSnap(snap);
+  });
+  if (layer2Sw) layer2Sw.addEventListener('click', async () => {
+    const next = layer2Sw.getAttribute('aria-checked') !== 'true';
+    const snap = await window.pet.savePriceWatch({ useLayer2: next });
+    renderSnap(snap);
+  });
+  if (intervalSel) intervalSel.addEventListener('change', async () => {
+    const snap = await window.pet.savePriceWatch({ intervalMinutes: Number(intervalSel.value) || 15 });
+    renderSnap(snap);
+  });
+  if (addBtn && urlInp) addBtn.addEventListener('click', async () => {
+    const url = urlInp.value.trim();
+    if (!url) { if (hintEl) hintEl.textContent = '请先粘贴商品链接'; return; }
+    const tp = targetInp && targetInp.value ? Number(targetInp.value) : null;
+    addBtn.disabled = true;
+    if (hintEl) hintEl.textContent = '正在首次抓取价格与库存，请稍等…';
+    try {
+      const res = await window.pet.addPriceWatch({ url, targetPrice: tp });
+      if (!res || !res.ok) {
+        if (hintEl) hintEl.textContent = (res && res.message) || '添加失败';
+      } else {
+        urlInp.value = '';
+        if (targetInp) targetInp.value = '';
+        if (res.snapshot) renderSnap(res.snapshot);
+        if (hintEl) hintEl.textContent = res.existed ? '已更新现有盯梢项' : '已加入盯梢！';
+      }
+    } finally { addBtn.disabled = false; }
+  });
+  if (refreshAllBtn) refreshAllBtn.addEventListener('click', async () => {
+    refreshAllBtn.disabled = true;
+    if (hintEl) hintEl.textContent = '正在巡检全部盯梢商品…';
+    try {
+      const snap = await window.pet.refreshPriceWatch();
+      if (snap) renderSnap(snap);
+      if (hintEl) hintEl.textContent = '全部刷新完成';
+    } finally { refreshAllBtn.disabled = false; }
+  });
+})();

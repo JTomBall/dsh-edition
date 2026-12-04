@@ -5542,6 +5542,44 @@
         </div>
       </section>
 
+            <section class="settings-group" aria-labelledby="pwGroupTitle">
+        <div class="settings-group-head">
+          <b id="pwGroupTitle">海外商品盯梢（价格 / 售罄 / 补货）</b>
+          <span>eBay / Amazon / Mercari / 通用海外站</span>
+        </div>
+        <div class="settings-field">
+          <div class="settings-field-head"><b>启用后台盯梢</b><span>变动自动推送至 Bark / Telegram</span></div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:4px">
+            <span style="font-size:11.5px;color:#5b4a67">开启定时巡检（含随机防风控抖动）</span>
+            <button id="pwEnabledSwitch" class="switch" type="button" role="switch" aria-checked="true" aria-label="开启海外商品盯梢"></button>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px">
+            <span style="font-size:11.5px;color:#5b4a67">按需启用 Layer 2 隐藏渲染（读完即销毁）</span>
+            <button id="pwLayer2Switch" class="switch" type="button" role="switch" aria-checked="true" aria-label="开启Layer 2隐藏渲染"></button>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px">
+            <span style="font-size:11.5px;color:#5b4a67">巡检频率</span>
+            <select id="pwIntervalSelect" style="padding:3px 8px;border:1px solid rgba(158,137,169,.38);border-radius:7px;background:rgba(255,255,255,.88);color:#3a2f46;font-size:11.5px">
+              <option value="10">每 10 分钟</option>
+              <option value="15" selected>每 15 分钟</option>
+              <option value="30">每 30 分钟</option>
+              <option value="60">每 60 分钟</option>
+            </select>
+          </div>
+        </div>
+        <div class="settings-field">
+          <div class="settings-field-head"><b>添加商品链接</b><span>也可直接在聊天框丢链接</span></div>
+          <input id="pwUrlInput" type="url" placeholder="https://www.ebay.com/itm/... 或 Amazon / Mercari 链接" style="width:100%;box-sizing:border-box;padding:5px 9px;border:1px solid rgba(158,137,169,.38);border-radius:8px;background:rgba(255,255,255,.86);color:#3a2f46;font-size:11.5px;outline:none;margin-top:4px" />
+          <div style="display:flex;gap:6px;align-items:center;margin-top:6px">
+            <input id="pwTargetInput" type="number" step="0.01" min="0" placeholder="目标价（可选，低于此价强提醒）" style="flex:1;min-width:0;padding:5px 9px;border:1px solid rgba(158,137,169,.38);border-radius:8px;background:rgba(255,255,255,.86);color:#3a2f46;font-size:11.5px;outline:none" />
+            <button id="pwAddBtn" type="button" class="fan-preset">添加盯梢</button>
+            <button id="pwRefreshAllBtn" type="button" class="fan-preset">刷新</button>
+          </div>
+          <div id="pwStatusHint" style="font-size:11px;color:#6f5f7a;margin-top:5px"></div>
+          <div id="pwItemList" style="display:flex;flex-direction:column;gap:6px;margin-top:6px"></div>
+        </div>
+      </section>
+
       <div class="settings-exit-row">
         <button id="fQuit" class="danger" type="button" title="退出桌宠">退出桌宠</button>
       </div>
