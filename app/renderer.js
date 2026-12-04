@@ -6279,28 +6279,43 @@ const PANEL_DESKTOP_WIDTH = 430;
 const PANEL_DESKTOP_HEIGHT = 566;
 const EMOTION_DASHBOARD_WIDTH = 440;
 
+function getMainWindowOrigin(layout) {
+  const lb = layout && layout.bounds && Number.isFinite(layout.bounds.x) ? layout.bounds : null;
+  const mb = typeof window.__getLatestMainBounds === 'function' ? window.__getLatestMainBounds() : null;
+  const b = lb || (mb && Number.isFinite(mb.x) ? mb : null);
+  return {
+    x: b ? b.x : window.screenX,
+    y: b ? b.y : window.screenY,
+    width: (b && Number.isFinite(b.width) && b.width > 0) ? b.width : window.innerWidth,
+    height: (b && Number.isFinite(b.height) && b.height > 0) ? b.height : window.innerHeight,
+  };
+}
+
 function clampChatPanelPosition(left, top, width, height) {
   const margin = 8;
   const layout = chatLayoutInfo || overlayDisplayInfo;
+  const origin = getMainWindowOrigin(layout);
   const hasWorkArea = layout && layout.workArea;
+  const viewW = origin.width || window.innerWidth;
+  const viewH = origin.height || window.innerHeight;
   const minLeft = hasWorkArea
-    ? Math.max(margin, layout.workArea.x - window.screenX + margin)
+    ? Math.max(margin, layout.workArea.x - origin.x + margin)
     : margin;
   const minTop = hasWorkArea
-    ? Math.max(margin, layout.workArea.y - window.screenY + margin)
+    ? Math.max(margin, layout.workArea.y - origin.y + margin)
     : margin;
   const maxLeft = hasWorkArea
     ? Math.min(
-        window.innerWidth - width - margin,
-        layout.workArea.x + layout.workArea.width - window.screenX - width - margin
+        viewW - width - margin,
+        layout.workArea.x + layout.workArea.width - origin.x - width - margin
       )
-    : window.innerWidth - width - margin;
+    : viewW - width - margin;
   const maxTop = hasWorkArea
     ? Math.min(
-        window.innerHeight - height - margin,
-        layout.workArea.y + layout.workArea.height - window.screenY - height - margin
+        viewH - height - margin,
+        layout.workArea.y + layout.workArea.height - origin.y - height - margin
       )
-    : window.innerHeight - height - margin;
+    : viewH - height - margin;
   return {
     left: Math.round(Math.max(minLeft, Math.min(Math.max(minLeft, maxLeft), left))),
     top: Math.round(Math.max(minTop, Math.min(Math.max(minTop, maxTop), top))),
@@ -6404,8 +6419,10 @@ function positionChatPanel(info) {
   const gap = info.gap || 12;
   const viewportLeft = Math.max(workArea.x, bounds.x);
   const viewportTop = Math.max(workArea.y, bounds.y);
-  const viewportRight = Math.min(workArea.x + workArea.width, bounds.x + window.innerWidth);
-  const viewportBottom = Math.min(workArea.y + workArea.height, bounds.y + window.innerHeight);
+    const winW = (bounds && Number.isFinite(bounds.width) && bounds.width > 0) ? bounds.width : window.innerWidth;
+  const winH = (bounds && Number.isFinite(bounds.height) && bounds.height > 0) ? bounds.height : window.innerHeight;
+  const viewportRight = Math.min(workArea.x + workArea.width, bounds.x + winW);
+  const viewportBottom = Math.min(workArea.y + workArea.height, bounds.y + winH);
   const width = Math.min(
     info.panelWidth || PANEL_DESKTOP_WIDTH,
     Math.max(1, viewportRight - viewportLeft - margin * 2)
@@ -6472,19 +6489,40 @@ let chatPanelCanvasExpansion = null;
 
 function applyChatPanelDragPosition(screenX, screenY) {
   if (!chatPanelDrag) return;
+  const origin = getMainWindowOrigin(chatLayoutInfo || overlayDisplayInfo);
   const screenLeft =
     chatPanelDrag.panelScreenLeft + screenX - chatPanelDrag.startScreenX;
   const screenTop =
     chatPanelDrag.panelScreenTop + screenY - chatPanelDrag.startScreenY;
+  const rawLeft = screenLeft - origin.x;
+  const rawTop = screenTop - origin.y;
   const next = clampChatPanelPosition(
-    screenLeft - window.screenX,
-    screenTop - window.screenY,
+    rawLeft,
+    rawTop,
     chatPanelDrag.width,
     chatPanelDrag.height
   );
   manualChatPanelPosition = next;
   panelEl.style.left = next.left + 'px';
   panelEl.style.top = next.top + 'px';
+  syncEmotionWindowPosition();
+  // 拖着聊天/设置面板顶到屏幕边缘继续拉时，带动窗口一起跳到相邻显示器
+  if (window.pet && typeof window.pet.moveStageTo === 'function' && !chatPanelDrag.edgeJumped) {
+    let jumpDir = null;
+    const pushPad = 24;
+    if (screenX <= origin.x + 6 || rawLeft <= next.left - pushPad) jumpDir = { outLeft: true };
+    else if (screenX >= origin.x + origin.width - 6 || rawLeft >= next.left + pushPad) jumpDir = { outRight: true };
+    else if (screenY <= origin.y + 6 || rawTop <= next.top - pushPad) jumpDir = { outTop: true };
+    else if (screenY >= origin.y + origin.height - 6 || rawTop >= next.top + pushPad) jumpDir = { outBottom: true };
+    if (jumpDir) {
+      const nowEdge = performance.now();
+      if (!chatPanelDrag.lastJumpAttemptAt || nowEdge - chatPanelDrag.lastJumpAttemptAt >= 350) {
+        chatPanelDrag.lastJumpAttemptAt = nowEdge;
+        chatPanelDrag.pendingJump = { screenX, screenY };
+        window.pet.moveStageTo(jumpDir);
+      }
+    }
+  }
 }
 
 async function expandChatCanvasForPanelDrag() {
@@ -6501,27 +6539,37 @@ function finishChatPanelDrag() {
 
 function initChatPanelDrag() {
   if (!panelHeadEl || !panelEl) return;
-  panelHeadEl.addEventListener('pointerdown', (event) => {
+  const startPanelDrag = (handleEl) => (event) => {
     if (event.button !== 0 || !panelEl.classList.contains('on')) return;
     if (event.target.closest('button, input, textarea, select, .view-tabs, .header-actions, [role="tab"]')) {
       return;
     }
     const rect = panelEl.getBoundingClientRect();
+    const origin = getMainWindowOrigin(chatLayoutInfo || overlayDisplayInfo);
     chatPanelDrag = {
       pointerId: event.pointerId,
       startScreenX: event.screenX,
       startScreenY: event.screenY,
-      panelScreenLeft: window.screenX + rect.left,
-      panelScreenTop: window.screenY + rect.top,
+      panelScreenLeft: origin.x + rect.left,
+      panelScreenTop: origin.y + rect.top,
       lastScreenX: event.screenX,
       lastScreenY: event.screenY,
       width: rect.width,
       height: rect.height,
       moved: false,
+      edgeJumped: false,
+      lastJumpAttemptAt: 0,
+      pendingJump: null,
     };
-    try { panelHeadEl.setPointerCapture(event.pointerId); } catch (e) {}
+    try { handleEl.setPointerCapture(event.pointerId); } catch (e) {}
     event.stopPropagation();
-  });
+  };
+  panelHeadEl.addEventListener('pointerdown', startPanelDrag(panelHeadEl));
+  const settingsHeadingEl = document.querySelector('#settingsMenu .settings-heading');
+  if (settingsHeadingEl) {
+    settingsHeadingEl.style.cursor = 'grab';
+    settingsHeadingEl.addEventListener('pointerdown', startPanelDrag(settingsHeadingEl));
+  }
   window.addEventListener('pointermove', (event) => {
     if (!chatPanelDrag || event.pointerId !== chatPanelDrag.pointerId) return;
     if (!chatPanelDrag.moved) {
@@ -6594,9 +6642,10 @@ function positionEmotionDashboard() {
     !window.pet.moveEmotionWindow
   ) return;
   const panelRect = panelEl.getBoundingClientRect();
+    const emOrigin = getMainWindowOrigin(chatLayoutInfo || overlayDisplayInfo);
   window.pet.moveEmotionWindow({
-    left: Math.round(window.screenX + panelRect.left),
-    top: Math.round(window.screenY + panelRect.top),
+    left: Math.round(emOrigin.x + panelRect.left),
+    top: Math.round(emOrigin.y + panelRect.top),
     width: EMOTION_DASHBOARD_WIDTH,
     height: Math.round(panelRect.height),
   });
@@ -6617,24 +6666,27 @@ function applyStageBoundsChange(payload) {
   if (payload.bounds && typeof window.__setLatestMainBounds === 'function') {
     window.__setLatestMainBounds(payload.bounds);
   }
+  const newW = (currentBounds && Number.isFinite(currentBounds.width) && currentBounds.width > 0) ? currentBounds.width : window.innerWidth;
+  const newH = (currentBounds && Number.isFinite(currentBounds.height) && currentBounds.height > 0) ? currentBounds.height : window.innerHeight;
   if (payload.jumpedDir) {
     PET_DRAG.edgeJumped = true;
     // 跳屏后重置光标速度基线，避免跨屏坐标突变触发假甩动
     cursorSeen = false;
     CURSOR.speed = 0;
     CURSOR.burstEnergy = 0;
-    const w = window.innerWidth;
-    const h = window.innerHeight;
-    const maxY = h + Math.round((model ? model.getBounds().height : 845) * 0.3728);
-    const curX = petModelStage && Number.isFinite(petModelStage.x) ? petModelStage.x : w / 2;
+    const maxY = newH + Math.round((model ? model.getBounds().height : 845) * 0.3728);
+    const curX = petModelStage && Number.isFinite(petModelStage.x) ? petModelStage.x : newW / 2;
     const curY = petModelStage && Number.isFinite(petModelStage.y) ? petModelStage.y : maxY;
     let targetX = curX;
     let targetY = curY;
-    if (payload.jumpedDir.outRight) targetX = Math.min(140, w * 0.25);
-    else if (payload.jumpedDir.outLeft) targetX = Math.max(w - 140, w * 0.75);
+    if (payload.jumpedDir.outRight) targetX = Math.min(140, newW * 0.25);
+    else if (payload.jumpedDir.outLeft) targetX = Math.max(newW - 140, newW * 0.75);
     else if (payload.jumpedDir.outBottom) targetY = Math.min(280, maxY);
     else if (payload.jumpedDir.outTop) targetY = Math.max(0, maxY - 140);
-    petModelStage = clampModelStage({ x: targetX, y: targetY });
+    petModelStage = {
+      x: clamp(targetX, 40, Math.max(40, newW - 40)),
+      y: clamp(targetY, 0, maxY),
+    };
     const jev = PET_DRAG.pendingJumpEv;
     if (jev) {
       if (pressState) {
@@ -6648,6 +6700,28 @@ function applyStageBoundsChange(payload) {
       PET_DRAG.lastScreenY = jev.screenY;
       PET_DRAG.pendingJumpEv = null;
     }
+    if (chatPanelDrag) {
+      chatPanelDrag.edgeJumped = true;
+      const margin = 12;
+      const pw = chatPanelDrag.width || PANEL_DESKTOP_WIDTH;
+      const ph = chatPanelDrag.height || PANEL_DESKTOP_HEIGHT;
+      let entryLeft = Math.round((newW - pw) / 2);
+      let entryTop = Math.round(Math.max(margin, (newH - ph) / 2));
+      if (payload.jumpedDir.outRight) entryLeft = margin;
+      else if (payload.jumpedDir.outLeft) entryLeft = Math.max(margin, newW - pw - margin);
+      else if (payload.jumpedDir.outBottom) entryTop = margin;
+      else if (payload.jumpedDir.outTop) entryTop = Math.max(margin, newH - ph - margin);
+      manualChatPanelPosition = { left: entryLeft, top: entryTop };
+      const pj = chatPanelDrag.pendingJump || { screenX: chatPanelDrag.lastScreenX, screenY: chatPanelDrag.lastScreenY };
+      chatPanelDrag.startScreenX = pj.screenX;
+      chatPanelDrag.startScreenY = pj.screenY;
+      chatPanelDrag.panelScreenLeft = currentBounds.x + entryLeft;
+      chatPanelDrag.panelScreenTop = currentBounds.y + entryTop;
+      chatPanelDrag.pendingJump = null;
+    } else {
+      // 拖着桌宠跳屏时清除旧屏的手动面板坐标，让打开的聊天/设置面板跟着一起跳到新屏
+      manualChatPanelPosition = null;
+    }
   }
   overlayDisplayInfo = {
     ...(overlayDisplayInfo || {}),
@@ -6656,10 +6730,12 @@ function applyStageBoundsChange(payload) {
     workArea: payload.workArea || (overlayDisplayInfo && overlayDisplayInfo.workArea),
   };
   dockAnchorDirty = true;
+  layout();
   if (chatLayoutInfo) {
     const b = model ? model.getBounds() : null;
     chatLayoutInfo = {
       ...chatLayoutInfo,
+      bounds: currentBounds,
       baseBounds: payload.stageBounds,
       workArea: payload.workArea || chatLayoutInfo.workArea,
       modelScreen: b
@@ -6667,9 +6743,20 @@ function applyStageBoundsChange(payload) {
         : chatLayoutInfo.modelScreen,
     };
   }
-  layout();
   if (panelEl.classList.contains('on') && chatLayoutInfo) {
     positionChatPanel(chatLayoutInfo);
+    syncEmotionWindowPosition();
+    if (payload.jumpedDir) {
+      requestAnimationFrame(() => {
+        layout();
+        if (panelEl.classList.contains('on') && chatLayoutInfo) {
+          const b2 = model ? model.getBounds() : null;
+          if (b2) chatLayoutInfo = { ...chatLayoutInfo, bounds: currentBounds, modelScreen: stableModelScreen({ bounds: currentBounds }, b2) };
+          positionChatPanel(chatLayoutInfo);
+          syncEmotionWindowPosition();
+        }
+      });
+    }
   }
   positionSpeechBubble();
   positionPhaseCapsule();
@@ -8948,9 +9035,10 @@ function toggleEmotionDashboard(force) {
     if (!panelEl.classList.contains('on')) return false;
     setSettingsOpen(false);
     const rect = panelEl.getBoundingClientRect();
+        const emOrigin = getMainWindowOrigin(chatLayoutInfo || overlayDisplayInfo);
     api.openEmotionWindow({
-      left: Math.round(window.screenX + rect.left),
-      top: Math.round(window.screenY + rect.top),
+      left: Math.round(emOrigin.x + rect.left),
+      top: Math.round(emOrigin.y + rect.top),
       width: EMOTION_DASHBOARD_WIDTH,
       panelWidth: Math.round(rect.width),
       height: Math.round(rect.height),
