@@ -3317,9 +3317,12 @@ function privateUpdateSafeState() {
     ...base,
     ok: true,
     available: 'no',
-    phase: 'idle',
+    updateAvailable: false,
+    hasUpdate: false,
+    phase: 'current',
     latest: '',
     latestVersion: '',
+    latestTag: '',
     message: '当前为给fu的专属版，已关闭公开版检查以保护专属功能',
   };
 }
