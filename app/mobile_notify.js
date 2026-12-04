@@ -607,7 +607,7 @@ class MobileNotifier {
     }
     // 硬件紧急告警随时推送；提醒在「提醒始终推手机」开启时也绕过离席限制
     const bypassAway = priority === 'urgent'
-      || (eventKey === 'reminder' && this.config.reminderAlwaysPush !== false);
+      || eventKey === 'priceWatch' || (eventKey === 'reminder' && this.config.reminderAlwaysPush !== false);
     if (!bypassAway && this.config.onlyWhenAway) {
       const idleSec = Number(this.getIdleSeconds()) || 0;
       if (idleSec < this.config.awaySeconds) return false;

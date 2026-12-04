@@ -178,4 +178,15 @@ contextBridge.exposeInMainWorld('pet', {
     ipcRenderer.on('pet:name-changed', fn);
     return () => { ipcRenderer.removeListener('pet:name-changed', fn); };
   },
+  getPriceWatch: () => ipcRenderer.invoke('pet:price-watch-get'),
+  savePriceWatch: (patch) => ipcRenderer.invoke('pet:price-watch-save', patch),
+  addPriceWatch: (payload) => ipcRenderer.invoke('pet:price-watch-add', payload),
+  removePriceWatch: (id) => ipcRenderer.invoke('pet:price-watch-remove', id),
+  refreshPriceWatch: (id) => ipcRenderer.invoke('pet:price-watch-refresh', id),
+  openPriceWatchUrl: (url) => ipcRenderer.invoke('pet:price-watch-open-url', url),
+  onPriceWatchUpdate: (cb) => {
+    const fn = (_e, snap) => { try { cb(snap); } catch {} };
+    ipcRenderer.on('pet:price-watch-update', fn);
+    return () => { ipcRenderer.removeListener('pet:price-watch-update', fn); };
+  },
 });

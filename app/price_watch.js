@@ -1,0 +1,908 @@
+/* ===========================================================================
+ * 大肥鱼桌宠（自用版 / 给fu的专属版）—— 海外商品盯梢模块（Layer 1 HTTP + Layer 2 按需渲染）
+ * ---------------------------------------------------------------------------
+ * - 支持海外站点：eBay / Amazon（美日欧等）/ Mercari / Yahoo Auctions / Rakuten / Suruga-ya / 通用独立站
+ * - Layer 1：轻量 fetch（自动继承 electron.net.fetch 系统代理），解析 JSON-LD + OpenGraph + 站点规则（0 MB 常驻）
+ * - Layer 2：按需拉起隐藏 Electron BrowserWindow（独立 persist:pricewatch，禁用图片，读完即 destroy 归零内存）
+ * - 严守合规边界：遇验证码/反爬拦截绝不尝试绕过，标记 blocked 并温和提醒用户
+ * - 监控事件：售罄/被买走（sold_out）、补货上架（restock）、触达目标价（target_hit）、降价/涨价
+ * =========================================================================== */
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const DEFAULT_CONFIG = {
+  enabled: true,
+  intervalMinutes: 15,
+  useLayer2: true,
+  minDropPct: 1.0,
+  minRisePct: 2.0,
+  maxItems: 20,
+};
+
+const DOMESTIC_BLOCKED_HOSTS = [
+  /(?:^|\.)taobao\.com$/i,
+  /(?:^|\.)tmall\.com$/i,
+  /(?:^|\.)tmall\.hk$/i,
+  /(?:^|\.)jd\.com$/i,
+  /(?:^|\.)jd\.hk$/i,
+  /(?:^|\.)pinduoduo\.com$/i,
+  /(?:^|\.)yangkeduo\.com$/i,
+  /(?:^|\.)1688\.com$/i,
+];
+
+const CAPTCHA_RE = /Pardon Our Interruption|Enter the characters you see below|Type the characters you see in this image|Verify you are human|Checking if the site connection is secure|Just a moment\.\.\.|cf-challenge|are you a robot|Robot Check|Access Denied.*Reference #|unusual traffic from your computer|\/splashui\/captcha|hcaptcha|g-recaptcha/i;
+
+function detectSite(rawUrl) {
+  let u;
+  try { u = new URL(String(rawUrl || '').trim()); } catch { return { id: 'invalid', label: '无效链接', host: '', blockedDomestic: false }; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    return { id: 'invalid', label: '仅支持 http/https', host: u.hostname, blockedDomestic: false };
+  }
+  const host = u.hostname.toLowerCase();
+  for (const re of DOMESTIC_BLOCKED_HOSTS) {
+    if (re.test(host)) {
+      return { id: 'domestic_unsupported', label: '国内站点', host, blockedDomestic: true };
+    }
+  }
+  if (/(?:^|\.)ebay\.[a-z.]+$/i.test(host)) return { id: 'ebay', label: 'eBay', host, blockedDomestic: false };
+  if (/(?:^|\.)amazon\.[a-z.]+$/i.test(host) || /(?:^|\.)amzn\.to$/i.test(host)) return { id: 'amazon', label: 'Amazon', host, blockedDomestic: false };
+  if (/(?:^|\.)mercari\.(?:com|jp)$/i.test(host)) return { id: 'mercari', label: 'Mercari', host, blockedDomestic: false };
+  if (/auctions\.yahoo\.co\.jp$/i.test(host)) return { id: 'yahoo_auction', label: 'Yahoo拍卖', host, blockedDomestic: false };
+  if (/(?:^|\.)rakuten\.co\.jp$/i.test(host)) return { id: 'rakuten', label: '乐天', host, blockedDomestic: false };
+  if (/(?:^|\.)suruga-ya\.(?:jp|com)$/i.test(host)) return { id: 'surugaya', label: '骏河屋', host, blockedDomestic: false };
+  if (/(?:^|\.)amiami\.(?:com|jp)$/i.test(host)) return { id: 'amiami', label: 'AmiAmi', host, blockedDomestic: false };
+  return { id: 'generic', label: host.replace(/^www\./, ''), host, blockedDomestic: false };
+}
+
+function normalizeUrl(rawUrl) {
+  const u = new URL(String(rawUrl || '').trim());
+  // Strip noisy tracking params while preserving essential item identity params
+  const dropPrefix = ['utm_', 'fbclid', 'gclid', 'mkcid', 'mkrid', 'campid', 'toolid', 'customid', '_trkparms', '_trksid', 'hash', 'ref_'];
+  for (const k of [...u.searchParams.keys()]) {
+    if (dropPrefix.some((p) => k.toLowerCase().startsWith(p))) u.searchParams.delete(k);
+  }
+  // Canonicalize eBay /itm/slug/123456789 -> /itm/123456789
+  if (/(?:^|\.)ebay\.[a-z.]+$/i.test(u.hostname)) {
+    const m = u.pathname.match(/\/itm\/(?:[^/]+\/)?(\d{8,16})/);
+    if (m) return `${u.protocol}//${u.hostname}/itm/${m[1]}`;
+  }
+  // Canonicalize Amazon /.../dp/ASIN -> /dp/ASIN
+  if (/(?:^|\.)amazon\.[a-z.]+$/i.test(u.hostname)) {
+    const m = u.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})/i);
+    if (m) return `${u.protocol}//${u.hostname}/dp/${m[1].toUpperCase()}`;
+  }
+  return u.toString();
+}
+
+function decodeHtmlEntities(str) {
+  return String(str || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => { try { return String.fromCodePoint(parseInt(h, 16)); } catch { return ''; } })
+    .replace(/&#(\d+);/g, (_, d) => { try { return String.fromCodePoint(parseInt(d, 10)); } catch { return ''; } })
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseNumericPrice(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  // Detect currency symbol if present
+  const m = s.match(/(\d{1,3}(?:[,\s]\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)/);
+  if (!m) return null;
+  const n = Number(m[1].replace(/[,\s]/g, ''));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function detectCurrency(raw, host = '') {
+  const s = String(raw || '').toUpperCase();
+  if (/\bUSD\b|US\s*\$|\$/.test(s) && !/CAD|AUD|HKD|NT\$|S\$/.test(s)) return 'USD';
+  if (/\bJPY\b|¥|￥|円/.test(s)) return 'JPY';
+  if (/\bEUR\b|€/.test(s)) return 'EUR';
+  if (/\bGBP\b|£/.test(s)) return 'GBP';
+  if (/\bCAD\b|C\$/.test(s)) return 'CAD';
+  if (/\bAUD\b|AU\s*\$/.test(s)) return 'AUD';
+  if (/\bCNY\b|\bRMB\b/.test(s)) return 'CNY';
+  if (/\.co\.jp$|\.jp$/i.test(host)) return 'JPY';
+  if (/\.co\.uk$/i.test(host)) return 'GBP';
+  if (/\.de$|\.fr$|\.it$|\.es$/i.test(host)) return 'EUR';
+  if (/\.com\.au$/i.test(host)) return 'AUD';
+  if (/\.ca$/i.test(host)) return 'CAD';
+  return 'USD';
+}
+
+function formatPriceText(price, currency) {
+  if (!Number.isFinite(price) || price <= 0) return '未知价格';
+  const cur = String(currency || '').toUpperCase();
+  const sym = cur === 'JPY' ? '¥' : cur === 'USD' ? '$' : cur === 'GBP' ? '£' : cur === 'EUR' ? '€' : (cur ? cur + ' ' : '');
+  const digits = cur === 'JPY' ? 0 : 2;
+  return sym + price.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+function normalizeAvailability(raw) {
+  const s = String(raw || '').toLowerCase();
+  if (!s) return 'unknown';
+  if (/outofstock|soldout|sold_out|discontinued|ended|unavailable|no longer available|売り切れ|在庫切れ|在庫なし|終了|販売終了|已售罄|已下架|无货/.test(s)) {
+    return /ended|終了/.test(s) ? 'ended' : 'out_of_stock';
+  }
+  if (/instock|in_stock|limitedavailability|preorder|onlineonly|available|在庫あり|購入手続きへ|buy it now|add to cart|add to basket|カートに入れる/.test(s)) {
+    return 'in_stock';
+  }
+  return 'unknown';
+}
+
+function availabilityLabel(av) {
+  if (av === 'in_stock') return '有货';
+  if (av === 'out_of_stock') return '已售罄/缺货';
+  if (av === 'ended') return '已结束/下架';
+  if (av === 'blocked') return '需人工验证';
+  return '状态未知';
+}
+
+function extractFromJsonLd(html, host) {
+  const blocks = [...String(html || '').matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)];
+  let title = '';
+  let price = null;
+  let currency = '';
+  let availability = 'unknown';
+
+  function visit(node) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(visit); return; }
+    if (Array.isArray(node['@graph'])) visit(node['@graph']);
+    const t = String(node['@type'] || '').toLowerCase();
+    if (t.includes('product')) {
+      if (!title && node.name) title = decodeHtmlEntities(node.name);
+      if (node.offers) visit(node.offers);
+    }
+    if (t.includes('offer') || node.price != null || node.lowPrice != null) {
+      if (price == null) {
+        const p = parseNumericPrice(node.price != null ? node.price : node.lowPrice);
+        if (p != null) price = p;
+      }
+      if (!currency && node.priceCurrency) currency = String(node.priceCurrency).trim().toUpperCase();
+      if (availability === 'unknown' && node.availability) {
+        availability = normalizeAvailability(node.availability);
+      }
+      if (Array.isArray(node.offers)) visit(node.offers);
+    }
+  }
+
+  for (const m of blocks) {
+    try {
+      const parsed = JSON.parse(m[1].trim());
+      visit(parsed);
+    } catch {}
+  }
+  if (price != null && !currency) currency = detectCurrency('', host);
+  return { title, price, currency, availability };
+}
+
+function extractMetaTag(html, key) {
+  const re1 = new RegExp('<meta[^>]+(?:property|name)=["\']' + key + '["\'][^>]+content=["\']([^"\']+)["\']', 'i');
+  const re2 = new RegExp('<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']' + key + '["\']', 'i');
+  const m = html.match(re1) || html.match(re2);
+  return m ? decodeHtmlEntities(m[1]) : '';
+}
+
+function parseHtmlLayer1(html, url, site) {
+  const s = String(html || '');
+  if (!s || s.length < 200) return { ok: false, reason: 'empty_html', layer: 1 };
+  if (CAPTCHA_RE.test(s)) {
+    return { ok: false, blocked: true, reason: 'captcha_or_challenge', layer: 1 };
+  }
+
+  const ld = extractFromJsonLd(s, site.host);
+  let title = ld.title || extractMetaTag(s, 'og:title') || decodeHtmlEntities((s.match(/<title[^>]*>([^<]+)<\/title>/i) || [])[1] || '');
+  let price = ld.price;
+  let currency = ld.currency;
+  let availability = ld.availability;
+  let qtyNote = '';
+
+  // OpenGraph / Meta fallback
+  if (price == null) {
+    const mp = extractMetaTag(s, 'product:price:amount') || extractMetaTag(s, 'og:price:amount');
+    if (mp) {
+      price = parseNumericPrice(mp);
+      currency = extractMetaTag(s, 'product:price:currency') || extractMetaTag(s, 'og:price:currency') || detectCurrency(mp, site.host);
+    }
+  }
+  if (availability === 'unknown') {
+    const ma = extractMetaTag(s, 'product:availability') || extractMetaTag(s, 'og:availability');
+    if (ma) availability = normalizeAvailability(ma);
+  }
+
+  // Site-specific refinements
+  if (site.id === 'ebay') {
+    title = title.replace(/\s*\|\s*eBay\s*$/i, '').trim();
+    if (/This listing has ended|Bidding has ended|The listing you(?:'|&#39;)re looking for has ended|This listing was ended by the seller|This item is out of stock/i.test(s)) {
+      availability = /out of stock/i.test(s) ? 'out_of_stock' : 'ended';
+    } else if (/binBtn_btn|atcBtn_btn|Buy It Now|Add to cart/i.test(s) && availability === 'unknown') {
+      availability = 'in_stock';
+    }
+    if (price == null) {
+      const mPrice = s.match(/class="x-price-primary"[^>]*>[\s\S]{0,300}?<span[^>]*>([^<]+)<\/span>/i)
+        || s.match(/"convertedFromValue"\s*:\s*([\d.]+)/i)
+        || s.match(/"price"\s*:\s*\{\s*"value"\s*:\s*"?([\d.]+)"?\s*,\s*"currency"\s*:\s*"([A-Z]{3})"/i);
+      if (mPrice) {
+        price = parseNumericPrice(mPrice[1]);
+        currency = mPrice[2] || detectCurrency(mPrice[1], site.host);
+      }
+    }
+    const qm = s.match(/(\d+)\s+available|Last one/i);
+    if (qm) qtyNote = /last one/i.test(qm[0]) ? '仅剩 1 件' : ('剩余 ' + qm[1] + ' 件');
+  } else if (site.id === 'amazon') {
+    const tAmz = s.match(/id="productTitle"[^>]*>([\s\S]*?)<\/span>/i);
+    if (tAmz) title = decodeHtmlEntities(tAmz[1]);
+    title = title.replace(/^Amazon\.[^:]+:\s*/i, '').trim();
+    if (/Currently unavailable|現在在庫切れです|一時的に在庫切れ|We don't know when or if this item will be back/i.test(s)) {
+      availability = 'out_of_stock';
+    } else if (/id="add-to-cart-button"|In Stock\.|在庫あり|Only \d+ left in stock|残り\d+点/i.test(s)) {
+      availability = 'in_stock';
+    }
+    if (price == null) {
+      const mAmt = s.match(/"priceAmount"\s*:\s*([\d.]+)/i)
+        || s.match(/corePriceDisplay_desktop_feature_div[\s\S]{0,1200}?class="a-offscreen"[^>]*>([^<]+)<\/span>/i)
+        || s.match(/class="a-price[^"]*"[^>]*>\s*<span class="a-offscreen"[^>]*>([^<]+)<\/span>/i);
+      if (mAmt) {
+        price = parseNumericPrice(mAmt[1]);
+        currency = detectCurrency(mAmt[1], site.host);
+      }
+    }
+    const qm = s.match(/Only\s+(\d+)\s+left in stock|残り(\d+)点/i);
+    if (qm) qtyNote = '仅剩 ' + (qm[1] || qm[2]) + ' 件';
+  } else if (site.id === 'mercari' || site.id === 'yahoo_auction' || site.id === 'rakuten' || site.id === 'surugaya') {
+    if (/売り切れました|SOLD OUT|このオークションは終了しています|販売終了|在庫切れ/i.test(s)) {
+      availability = /終了/.test(s) ? 'ended' : 'out_of_stock';
+    }
+  }
+
+  if (price != null && !currency) currency = detectCurrency('', site.host);
+
+  const gotUseful = price != null || availability !== 'unknown';
+  return {
+    ok: gotUseful,
+    blocked: false,
+    layer: 1,
+    title: title.slice(0, 90),
+    price,
+    currency: currency || detectCurrency('', site.host),
+    availability,
+    qtyNote,
+    reason: gotUseful ? '' : 'incomplete_layer1',
+  };
+}
+
+// Script injected into hidden Layer 2 BrowserWindow (read-only DOM extraction, zero clicks/bypass)
+const LAYER2_EXTRACT_JS = `(() => {
+  const bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
+  const title = (document.title || '').trim();
+  const captchaRe = /Pardon Our Interruption|Enter the characters you see below|Type the characters you see in this image|Verify you are human|Checking if the site connection is secure|Just a moment\\.\\.\\.|are you a robot|Robot Check|unusual traffic from your computer/i;
+  if (captchaRe.test(title) || captchaRe.test(bodyText.slice(0, 2500)) || document.querySelector('iframe[src*="captcha"], iframe[src*="hcaptcha"], #captcha-form')) {
+    return { blocked: true, title };
+  }
+  const ldScripts = Array.from(document.querySelectorAll('script[type="application/ld+json"]')).map(s => s.textContent || '');
+  const getText = (sel) => {
+    const el = document.querySelector(sel);
+    return el ? (el.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+  };
+  const host = (location.hostname || '').toLowerCase();
+  const out = {
+    blocked: false,
+    host,
+    finalUrl: location.href,
+    title,
+    h1: getText('h1'),
+    ogTitle: (document.querySelector('meta[property="og:title"]') || {}).content || '',
+    ldScripts: ldScripts.slice(0, 6),
+    priceCandidates: [],
+    statusText: '',
+    hasBuyButton: false,
+    qtyText: '',
+  };
+  const pushPrice = (txt) => {
+    const t = String(txt || '').replace(/\\s+/g, ' ').trim();
+    if (t && t.length <= 60) out.priceCandidates.push(t);
+  };
+  if (host.includes('ebay.')) {
+    out.title = getText('h1.x-item-title__mainTitle') || out.h1 || out.title;
+    pushPrice(getText('.x-price-primary'));
+    pushPrice(getText('[data-testid="x-price-primary"]'));
+    out.statusText = [
+      getText('.d-statusmessage'),
+      getText('[data-testid="d-statusmessage"]'),
+      getText('.ux-message__title'),
+      getText('.x-quantity__availability'),
+    ].filter(Boolean).join(' | ');
+    out.qtyText = getText('.x-quantity__availability');
+    out.hasBuyButton = Boolean(document.querySelector('#binBtn_btn_1, #atcBtn_btn_1, [data-testid="x-bin-action"], [data-testid="x-atc-action"]'));
+  } else if (host.includes('amazon.')) {
+    out.title = getText('#productTitle') || out.h1 || out.title;
+    pushPrice(getText('#corePriceDisplay_desktop_feature_div .a-price .a-offscreen'));
+    pushPrice(getText('#corePrice_feature_div .a-price .a-offscreen'));
+    pushPrice(getText('.a-price .a-offscreen'));
+    out.statusText = getText('#availability') || getText('#outOfStock');
+    out.hasBuyButton = Boolean(document.querySelector('#add-to-cart-button, #buy-now-button'));
+  } else if (host.includes('mercari.')) {
+    out.title = out.h1 || out.title;
+    pushPrice(getText('[data-testid="price"]'));
+    pushPrice(getText('mer-price'));
+    out.statusText = getText('[data-testid="checkout-button"]') + ' | ' + bodyText.slice(0, 1200);
+    out.hasBuyButton = /購入手続きへ|Add to cart|Buy now/i.test(bodyText.slice(0, 2500)) && !/売り切れました|SOLD/i.test(getText('[data-testid="checkout-button"]'));
+  } else if (host.includes('auctions.yahoo.co.jp')) {
+    out.title = getText('.ProductTitle__text') || out.h1 || out.title;
+    pushPrice(getText('.Price__value'));
+    out.statusText = getText('.ClosedHeader__tag') || getText('.ProductNotice') || bodyText.slice(0, 1000);
+    out.hasBuyButton = Boolean(document.querySelector('.Price__button, .BidButton'));
+  } else {
+    pushPrice(getText('[itemprop="price"]'));
+    pushPrice(getText('.price, .product-price, [data-price]'));
+    out.statusText = bodyText.slice(0, 1200);
+    out.hasBuyButton = Boolean(document.querySelector('button[name="add"], .add-to-cart, [data-testid*="add-to-cart"]'));
+  }
+  return out;
+})()`;
+
+function interpretLayer2Result(dom, site) {
+  if (!dom) return { ok: false, reason: 'layer2_empty', layer: 2 };
+  if (dom.blocked) return { ok: false, blocked: true, reason: 'captcha_or_challenge', layer: 2 };
+
+  // Check JSON-LD first
+  const fakeHtml = (dom.ldScripts || []).map((s) => `<script type="application/ld+json">${s}</script>`).join('\n');
+  const ld = extractFromJsonLd(fakeHtml, site.host);
+
+  let title = decodeHtmlEntities(dom.title || ld.title || dom.ogTitle || dom.h1 || '')
+    .replace(/\s*\|\s*eBay\s*$/i, '')
+    .replace(/^Amazon\.[^:]+:\s*/i, '')
+    .trim();
+  let price = ld.price;
+  let currency = ld.currency;
+  let availability = ld.availability;
+  let qtyNote = '';
+
+  if (price == null && Array.isArray(dom.priceCandidates)) {
+    for (const c of dom.priceCandidates) {
+      const p = parseNumericPrice(c);
+      if (p != null) {
+        price = p;
+        currency = detectCurrency(c, site.host);
+        break;
+      }
+    }
+  }
+
+  const st = String(dom.statusText || '');
+  if (/This listing has ended|Bidding has ended|ended by the seller|このオークションは終了|販売終了/i.test(st)) {
+    availability = 'ended';
+  } else if (/out of stock|Currently unavailable|現在在庫切れ|一時的に在庫切れ|売り切れました|SOLD OUT|在庫なし/i.test(st)) {
+    availability = 'out_of_stock';
+  } else if (availability === 'unknown' && dom.hasBuyButton) {
+    availability = 'in_stock';
+  } else if (availability === 'unknown' && st) {
+    availability = normalizeAvailability(st);
+  }
+
+  const qm = String(dom.qtyText || st).match(/(\d+)\s+available|Last one|Only\s+(\d+)\s+left|残り(\d+)点/i);
+  if (qm) {
+    qtyNote = /last one/i.test(qm[0]) ? '仅剩 1 件' : ('剩余 ' + (qm[1] || qm[2] || qm[3]) + ' 件');
+  }
+
+  if (price != null && !currency) currency = detectCurrency('', site.host);
+  const gotUseful = price != null || availability !== 'unknown';
+  return {
+    ok: gotUseful,
+    blocked: false,
+    layer: 2,
+    title: title.slice(0, 90),
+    price,
+    currency: currency || detectCurrency('', site.host),
+    availability,
+    qtyNote,
+    reason: gotUseful ? '' : 'incomplete_layer2',
+  };
+}
+
+function createPriceWatch(options = {}) {
+  const dataFile = String(options.dataFile || '');
+  const BrowserWindow = options.BrowserWindow || null;
+  const log = typeof options.log === 'function' ? options.log : () => {};
+  const onUpdate = typeof options.onUpdate === 'function' ? options.onUpdate : () => {};
+  const onAlert = typeof options.onAlert === 'function' ? options.onAlert : () => {};
+
+  let state = {
+    config: { ...DEFAULT_CONFIG },
+    items: [],
+  };
+  let pollTimer = null;
+  let refreshing = false;
+  let layer2Chain = Promise.resolve();
+
+  function load() {
+    try {
+      if (dataFile && fs.existsSync(dataFile)) {
+        const j = JSON.parse(fs.readFileSync(dataFile, 'utf8').replace(/^\uFEFF/, '')) || {};
+        state = {
+          config: { ...DEFAULT_CONFIG, ...(j.config || {}) },
+          items: Array.isArray(j.items) ? j.items : [],
+        };
+      }
+    } catch (e) {
+      log('price-watch load err: ' + ((e && e.message) || e));
+    }
+  }
+
+  function save() {
+    if (!dataFile) return;
+    try {
+      fs.mkdirSync(path.dirname(dataFile), { recursive: true });
+      fs.writeFileSync(dataFile, JSON.stringify(state, null, 2) + '\n', 'utf8');
+    } catch (e) {
+      log('price-watch save err: ' + ((e && e.message) || e));
+    }
+  }
+
+  load();
+
+  function fetchLayer2(url, site) {
+    if (!BrowserWindow) return Promise.resolve({ ok: false, reason: 'no_browser_window', layer: 2 });
+    const run = async () => {
+      let win = null;
+      let timer = null;
+      try {
+        win = new BrowserWindow({
+          show: false,
+          width: 1280,
+          height: 860,
+          webPreferences: {
+            partition: 'persist:pricewatch',
+            nodeIntegration: false,
+            contextIsolation: true,
+            sandbox: true,
+            images: false,
+          },
+        });
+        try {
+          const ua = win.webContents.getUserAgent()
+            .replace(/\s*Electron\/[^\s]+/i, '')
+            .replace(/\s*dsh-fishpet\/[^\s]+/i, '');
+          win.webContents.setUserAgent(ua);
+        } catch {}
+
+        await new Promise((resolve, reject) => {
+          let done = false;
+          const finish = (err) => {
+            if (done) return;
+            done = true;
+            if (timer) { clearTimeout(timer); timer = null; }
+            if (err) reject(err); else resolve();
+          };
+          timer = setTimeout(() => finish(new Error('layer2_timeout')), 18000);
+          win.webContents.once('did-finish-load', () => {
+            setTimeout(() => finish(), 1600);
+          });
+          win.webContents.once('did-fail-load', (_e, code, desc, _u, isMainFrame) => {
+            if (isMainFrame && code !== -3) finish(new Error('load_fail_' + code + '_' + desc));
+          });
+          win.loadURL(url).catch((e) => finish(e));
+        });
+
+        const dom = await win.webContents.executeJavaScript(LAYER2_EXTRACT_JS, true);
+        return interpretLayer2Result(dom, site);
+      } catch (e) {
+        return { ok: false, reason: (e && e.message) || 'layer2_err', layer: 2 };
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (win && !win.isDestroyed()) {
+          try { win.destroy(); } catch {}
+        }
+      }
+    };
+    const next = layer2Chain.then(run, run);
+    layer2Chain = next.catch(() => {});
+    return next;
+  }
+
+  async function fetchProductSnapshot(url) {
+    const site = detectSite(url);
+    if (site.id === 'invalid') return { ok: false, error: 'INVALID_URL', message: '链接格式无效' };
+    if (site.blockedDomestic) {
+      return { ok: false, error: 'DOMESTIC_UNSUPPORTED', message: '当前商品盯梢仅支持海外站点（eBay / Amazon / Mercari / 雅虎拍卖 / 乐天 / 独立站等），暂不支持淘宝/京东。' };
+    }
+
+    // Layer 1: lightweight HTTP fetch (via Chromium net.fetch when inside Electron)
+    let r1 = { ok: false, reason: 'fetch_skipped', layer: 1 };
+    let httpStatus = 0;
+    try {
+      const res = await fetch(url, {
+        redirect: 'follow',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': site.host.endsWith('.jp') ? 'ja-JP,ja;q=0.9,en;q=0.8' : 'en-US,en;q=0.9,ja;q=0.8',
+        },
+        signal: AbortSignal.timeout(15000),
+      });
+      httpStatus = res.status;
+      if (res.status === 404 || res.status === 410) {
+        return {
+          ok: true,
+          blocked: false,
+          layer: 1,
+          site,
+          title: '',
+          price: null,
+          currency: detectCurrency('', site.host),
+          availability: 'ended',
+          qtyNote: '页面已不存在 (HTTP ' + res.status + ')',
+        };
+      }
+      const html = await res.text();
+      if (res.status >= 200 && res.status < 400) {
+        r1 = parseHtmlLayer1(html, res.url || url, site);
+      } else {
+        r1 = { ok: false, blocked: CAPTCHA_RE.test(html), reason: 'http_' + res.status, layer: 1 };
+      }
+    } catch (e) {
+      r1 = { ok: false, reason: (e && e.message) || 'fetch_err', layer: 1 };
+    }
+
+    if (r1.ok) return { ...r1, site };
+
+    // Layer 2 fallback (only if enabled, BrowserWindow available, and Layer 1 wasn't a hard CAPTCHA page)
+    if (state.config.useLayer2 !== false && BrowserWindow && !r1.blocked) {
+      log('price-watch layer1 incomplete (' + (r1.reason || httpStatus) + '), trying layer2 for ' + url);
+      const r2 = await fetchLayer2(url, site);
+      if (r2.ok || r2.blocked) return { ...r2, site };
+      return { ok: false, blocked: false, layer: 2, site, reason: r2.reason || r1.reason };
+    }
+    return { ...r1, site };
+  }
+
+  function evaluateAndEmitAlerts(item, snap, emitAlerts) {
+    const prevAv = item.availability;
+    const prevPrice = item.lastPrice;
+    const nextAv = snap.blocked ? 'blocked' : (snap.availability || 'unknown');
+    const nextPrice = snap.price;
+
+    if (snap.blocked) {
+      item.consecutiveBlocked = (Number(item.consecutiveBlocked) || 0) + 1;
+      item.lastError = '遇到站点人机验证/访问限制';
+      item.lastCheckedAt = Date.now();
+      item.lastLayer = snap.layer || 1;
+      const now = Date.now();
+      if (emitAlerts && item.consecutiveBlocked >= 2 && (!item.lastBlockedAlertAt || now - item.lastBlockedAlertAt > 6 * 3600 * 1000)) {
+        item.lastBlockedAlertAt = now;
+        onAlert({
+          kind: 'blocked',
+          severe: false,
+          item: { ...item },
+          url: item.url,
+          chatLine: `【商品盯梢提醒】${item.title || item.siteLabel} 连续遇到站点人机验证，暂时无法自动读取，已降频等待，你可以点链接自己看一眼～`,
+          pushTitle: `🛡 商品盯梢需确认 · ${item.siteLabel}`,
+          pushBody: `${item.title || item.url}\n连续遇到人机验证，已自动降频等待，不会误报售罄。`,
+        });
+      }
+      return;
+    }
+
+    item.consecutiveBlocked = 0;
+    item.lastError = '';
+    item.lastCheckedAt = Date.now();
+    item.lastLayer = snap.layer || 1;
+    if (snap.title && (!item.title || item.title === item.url)) item.title = snap.title;
+    if (snap.currency) item.currency = snap.currency;
+    if (snap.qtyNote !== undefined) item.qtyNote = snap.qtyNote || '';
+
+    const alerts = [];
+    const name = item.title || item.siteLabel || item.url;
+    const priceStr = formatPriceText(nextPrice != null ? nextPrice : item.lastPrice, item.currency);
+
+    // 1. Sold out / Ended alert
+    if (prevAv === 'in_stock' && (nextAv === 'out_of_stock' || nextAv === 'ended')) {
+      alerts.push({
+        kind: 'sold_out',
+        severe: true,
+        chatLine: `⚠️【商品售罄提醒】你盯着的「${name}」刚刚变成【${availabilityLabel(nextAv)}】了！（最后价 ${priceStr}）`,
+        pushTitle: `🚨 商品被买走/售罄 · ${item.siteLabel}`,
+        pushBody: `${name}\n状态：有货 → ${availabilityLabel(nextAv)}\n价格：${priceStr}`,
+      });
+    }
+
+    // 2. Restock alert
+    if ((prevAv === 'out_of_stock' || prevAv === 'ended') && nextAv === 'in_stock') {
+      alerts.push({
+        kind: 'restock',
+        severe: true,
+        chatLine: `🎉【补货上架提醒】你盯着的「${name}」重新有货啦！当前 ${priceStr}${item.qtyNote ? '（' + item.qtyNote + '）' : ''}，快去看看～`,
+        pushTitle: `🎉 商品补货到货 · ${item.siteLabel}`,
+        pushBody: `${name}\n状态：重新有货！\n当前价：${priceStr}${item.qtyNote ? '\n库存：' + item.qtyNote : ''}`,
+      });
+    }
+
+    // 3. Target price / Price change alert
+    if (nextPrice != null) {
+      if (item.initialPrice == null) item.initialPrice = nextPrice;
+      const target = Number(item.targetPrice);
+      if (emitAlerts && Number.isFinite(target) && target > 0 && nextPrice <= target && !item.targetNotifiedAt) {
+        item.targetNotifiedAt = Date.now();
+        alerts.push({
+          kind: 'target_hit',
+          severe: true,
+          chatLine: `🎯【目标价达成】「${name}」降到 ${priceStr} 了（目标 ≤ ${formatPriceText(target, item.currency)}）！快去下单～`,
+          pushTitle: `🎯 达到目标价 · ${priceStr}`,
+          pushBody: `${name}\n当前价：${priceStr}（目标 ≤ ${formatPriceText(target, item.currency)}）\n状态：${availabilityLabel(nextAv !== 'unknown' ? nextAv : prevAv)}`,
+        });
+      } else if (emitAlerts && prevPrice != null && prevPrice > 0 && nextPrice !== prevPrice) {
+        const pct = ((nextPrice - prevPrice) / prevPrice) * 100;
+        const dropTh = Math.max(0.1, Number(state.config.minDropPct) || 1.0);
+        const riseTh = Math.max(0.1, Number(state.config.minRisePct) || 2.0);
+        if (pct <= -dropTh) {
+          alerts.push({
+            kind: 'price_drop',
+            severe: Math.abs(pct) >= 10,
+            chatLine: `📉【商品降价】「${name}」从 ${formatPriceText(prevPrice, item.currency)} 降到 ${priceStr}（${pct.toFixed(1)}%）！`,
+            pushTitle: `📉 降价 ${pct.toFixed(1)}% · ${priceStr}`,
+            pushBody: `${name}\n${formatPriceText(prevPrice, item.currency)} → ${priceStr}\n状态：${availabilityLabel(nextAv !== 'unknown' ? nextAv : prevAv)}`,
+          });
+        } else if (pct >= riseTh) {
+          alerts.push({
+            kind: 'price_rise',
+            severe: false,
+            chatLine: `📈【商品涨价】「${name}」从 ${formatPriceText(prevPrice, item.currency)} 涨到 ${priceStr}（+${pct.toFixed(1)}%）`,
+            pushTitle: `📈 涨价 +${pct.toFixed(1)}% · ${priceStr}`,
+            pushBody: `${name}\n${formatPriceText(prevPrice, item.currency)} → ${priceStr}\n状态：${availabilityLabel(nextAv !== 'unknown' ? nextAv : prevAv)}`,
+          });
+        }
+      }
+      item.lastPrice = nextPrice;
+    }
+
+    if (nextAv !== 'unknown') item.availability = nextAv;
+
+    if (emitAlerts) {
+      for (const a of alerts) {
+        onAlert({ ...a, item: { ...item }, url: item.url });
+      }
+    }
+  }
+
+  async function addItem({ url, targetPrice = null, customTitle = '' } = {}) {
+    const raw = String(url || '').trim();
+    const site = detectSite(raw);
+    if (site.id === 'invalid') return { ok: false, error: 'INVALID_URL', message: '链接格式不正确，请输入完整的 http/https 商品链接。' };
+    if (site.blockedDomestic) {
+      return { ok: false, error: 'DOMESTIC_UNSUPPORTED', message: '当前商品盯梢仅支持海外站点（eBay / Amazon / Mercari / 雅虎拍卖 / 乐天 / 独立站等），暂不支持淘宝/京东。' };
+    }
+    const cleanUrl = normalizeUrl(raw);
+    const existing = state.items.find((x) => x.url === cleanUrl);
+    if (existing) {
+      if (targetPrice != null && Number(targetPrice) > 0) existing.targetPrice = Number(targetPrice);
+      if (customTitle) existing.title = String(customTitle).trim().slice(0, 90);
+      await checkOne(existing.id, { emitAlerts: false });
+      save();
+      onUpdate(getSnapshot());
+      return { ok: true, existed: true, item: { ...existing }, snapshot: getSnapshot() };
+    }
+    if (state.items.length >= (Number(state.config.maxItems) || 20)) {
+      return { ok: false, error: 'MAX_ITEMS', message: '最多同时盯梢 ' + (state.config.maxItems || 20) + ' 个商品，请先删掉旧的再添加。' };
+    }
+
+    const item = {
+      id: 'pw_' + crypto.randomBytes(4).toString('hex'),
+      url: cleanUrl,
+      siteId: site.id,
+      siteLabel: site.label,
+      title: String(customTitle || '').trim().slice(0, 90),
+      currency: detectCurrency('', site.host),
+      initialPrice: null,
+      lastPrice: null,
+      targetPrice: (targetPrice != null && Number(targetPrice) > 0) ? Number(targetPrice) : null,
+      targetNotifiedAt: 0,
+      availability: 'unknown',
+      qtyNote: '',
+      enabled: true,
+      createdAt: Date.now(),
+      lastCheckedAt: 0,
+      lastLayer: 0,
+      lastError: '',
+      consecutiveBlocked: 0,
+      lastBlockedAlertAt: 0,
+    };
+
+    const snap = await fetchProductSnapshot(cleanUrl);
+    if (snap.ok) {
+      evaluateAndEmitAlerts(item, snap, false);
+    } else if (snap.blocked) {
+      item.availability = 'blocked';
+      item.consecutiveBlocked = 1;
+      item.lastError = '首次抓取遇到站点人机验证（已加入列表，后续会自动重试）';
+      item.lastCheckedAt = Date.now();
+    } else {
+      item.lastError = '首次抓取未取到完整价格/库存（' + (snap.reason || '网络波动') + '），后续会继续重试';
+      item.lastCheckedAt = Date.now();
+    }
+
+    state.items.unshift(item);
+    save();
+    onUpdate(getSnapshot());
+    scheduleNext();
+    return { ok: true, existed: false, item: { ...item }, initialSnap: snap, snapshot: getSnapshot() };
+  }
+
+  function removeItem(idOrQuery) {
+    const q = String(idOrQuery || '').trim();
+    if (!q) return { ok: false, removed: null, snapshot: getSnapshot() };
+    let idx = state.items.findIndex((x) => x.id === q || x.url === q);
+    if (idx === -1) {
+      const ql = q.toLowerCase();
+      idx = state.items.findIndex((x) => (x.title || '').toLowerCase().includes(ql) || (x.url || '').toLowerCase().includes(ql));
+    }
+    if (idx === -1) return { ok: false, removed: null, snapshot: getSnapshot() };
+    const [removed] = state.items.splice(idx, 1);
+    save();
+    onUpdate(getSnapshot());
+    return { ok: true, removed, snapshot: getSnapshot() };
+  }
+
+  function saveConfig(patch = {}) {
+    const next = { ...state.config };
+    if (typeof patch.enabled === 'boolean') next.enabled = patch.enabled;
+    if (typeof patch.useLayer2 === 'boolean') next.useLayer2 = patch.useLayer2;
+    if (patch.intervalMinutes != null) {
+      const m = Math.max(5, Math.min(240, Math.round(Number(patch.intervalMinutes) || 15)));
+      next.intervalMinutes = m;
+    }
+    if (patch.minDropPct != null) next.minDropPct = Math.max(0.1, Math.min(50, Number(patch.minDropPct) || 1));
+    if (patch.minRisePct != null) next.minRisePct = Math.max(0.1, Math.min(50, Number(patch.minRisePct) || 2));
+    state.config = next;
+    save();
+    onUpdate(getSnapshot());
+    scheduleNext();
+    return getSnapshot();
+  }
+
+  async function checkOne(id, { emitAlerts = true } = {}) {
+    const item = state.items.find((x) => x.id === id);
+    if (!item) return { ok: false, error: 'NOT_FOUND' };
+    const snap = await fetchProductSnapshot(item.url);
+    if (snap.ok || snap.blocked) {
+      evaluateAndEmitAlerts(item, snap, emitAlerts);
+    } else {
+      item.lastCheckedAt = Date.now();
+      item.lastError = '抓取失败：' + (snap.reason || '网络异常');
+    }
+    save();
+    onUpdate(getSnapshot());
+    return { ok: snap.ok, blocked: Boolean(snap.blocked), item: { ...item }, snapshot: getSnapshot() };
+  }
+
+  async function refreshAll({ emitAlerts = true } = {}) {
+    if (refreshing) return getSnapshot();
+    const active = state.items.filter((x) => x.enabled !== false);
+    if (!active.length) return getSnapshot();
+    refreshing = true;
+    try {
+      for (let i = 0; i < active.length; i++) {
+        await checkOne(active[i].id, { emitAlerts });
+        if (i < active.length - 1) {
+          await new Promise((r) => setTimeout(r, 1500 + Math.floor(Math.random() * 1500)));
+        }
+      }
+    } finally {
+      refreshing = false;
+    }
+    return getSnapshot();
+  }
+
+  function scheduleNext() {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    if (!state.config.enabled || !state.items.some((x) => x.enabled !== false)) return;
+    const baseMs = Math.max(5, Number(state.config.intervalMinutes) || 15) * 60 * 1000;
+    // Polite ±20% jitter to avoid mechanical bot cadence
+    const jitter = baseMs * (0.8 + Math.random() * 0.4);
+    pollTimer = setTimeout(async () => {
+      try { await refreshAll({ emitAlerts: true }); } catch (e) { log('price-watch poll err: ' + ((e && e.message) || e)); }
+      scheduleNext();
+    }, Math.round(jitter));
+  }
+
+  function start() {
+    scheduleNext();
+    log('price-watch started items=' + state.items.length + ' interval=' + state.config.intervalMinutes + 'm');
+  }
+
+  function stop() {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  }
+
+  function formatItemSummary(item) {
+    const name = item.title || item.siteLabel || item.url;
+    const priceText = formatPriceText(item.lastPrice, item.currency);
+    const avText = availabilityLabel(item.availability);
+    const targetText = item.targetPrice ? ('，目标 ≤ ' + formatPriceText(item.targetPrice, item.currency)) : '';
+    const qtyText = item.qtyNote ? ('，' + item.qtyNote) : '';
+    return `[${item.siteLabel}] ${name}：${priceText}（${avText}${qtyText}${targetText}）`;
+  }
+
+  function formatBriefText() {
+    if (!state.items.length) return '当前没有在盯梢的商品。直接把 eBay / Amazon 等海外商品链接发给我就能开始盯哦～';
+    return state.items.map((it, i) => `${i + 1}. ${formatItemSummary(it)}`).join('\n');
+  }
+
+  function getSnapshot() {
+    return {
+      config: { ...state.config },
+      items: state.items.map((it) => ({
+        ...it,
+        priceText: formatPriceText(it.lastPrice, it.currency),
+        initialPriceText: it.initialPrice != null ? formatPriceText(it.initialPrice, it.currency) : '',
+        availabilityText: availabilityLabel(it.availability),
+      })),
+    };
+  }
+
+  return {
+    start,
+    stop,
+    getSnapshot,
+    saveConfig,
+    addItem,
+    removeItem,
+    checkOne,
+    refreshAll,
+    formatItemSummary,
+    formatBriefText,
+    detectSite,
+    normalizeUrl,
+  };
+}
+
+// Parse natural-language chat intent for adding/listing/refreshing/removing overseas price watch
+function parsePriceWatchChatIntent(rawText) {
+  const s = String(rawText || '').trim();
+  if (!s) return null;
+  const urlMatch = s.match(/https?:\/\/[^\s"'<>，。！？）)]+/i);
+  if (urlMatch) {
+    const url = urlMatch[0].replace(/[.,;!?]+$/, '');
+    const hasWatchCue = /(?:盯|监控|关注|追踪|被买走|售罄|卖掉|下架|补货|到货|有货|没货|涨价|降价|变价|掉价|便宜|提醒|推送|通知|低于|小于|以下|能做到吗|帮我看)/i.test(s);
+    const isKnownShop = /(?:ebay\.|amazon\.|amzn\.to|mercari\.|auctions\.yahoo\.co\.jp|rakuten\.co\.jp|suruga-ya\.|amiami\.)/i.test(url);
+    if (hasWatchCue || isKnownShop) {
+      if (/(?:取消|停止|删除|别盯|不盯|移除)/.test(s)) {
+        return { action: 'remove', query: url };
+      }
+      const targetMatch = s.match(/(?:低于|小于|降到|跌到|不超过|<=?|下于)\s*[¥￥$£€]?\s*(\d+(?:\.\d{1,2})?)/i)
+        || s.match(/[¥￥$£€]\s*(\d+(?:\.\d{1,2})?)\s*以下/i);
+      const targetPrice = targetMatch ? Number(targetMatch[1]) : null;
+      return { action: 'add', url, targetPrice: (Number.isFinite(targetPrice) && targetPrice > 0) ? targetPrice : null };
+    }
+  }
+  if (/^(?:请|帮我)?(?:查看|看看|列出)?(?:商品)?(?:盯梢|商品监控|价格监控)(?:列表|状态)?[吧呀呢哦~～!！。.]*$|^(?:在盯|正在盯)(?:哪些|什么)(?:商品|链接|东西)[呢吗?？]*$/i.test(s)) {
+    return { action: 'list' };
+  }
+  if (/^(?:请|帮我)?(?:刷新|查一?下?)(?:商品)?(?:盯梢|商品监控|在盯的商品)[吧呀呢哦~～!！。.]*$/i.test(s)) {
+    return { action: 'refresh' };
+  }
+  const rmMatch = s.match(/^(?:请|帮我)?(?:取消|停止|删除|移除)(?:商品)?(?:盯梢|监控)[：:\s]*(.+)$/i);
+  if (rmMatch && rmMatch[1]) {
+    const q = rmMatch[1].replace(/[吧呀呢哦~～!！。.]*$/, '').trim();
+    if (q) return { action: 'remove', query: q };
+  }
+  return null;
+}
+
+module.exports = {
+  createPriceWatch,
+  parsePriceWatchChatIntent,
+  detectSite,
+  normalizeUrl,
+  parseHtmlLayer1,
+  formatPriceText,
+  availabilityLabel,
+};
