@@ -298,6 +298,8 @@ function trimSpeech(value, maxChars) {
 function cleanSpeechText(value, maxChars) {
   const cleaned = String(value == null ? '' : value)
     .replace(/\r\n?/g, '\n')
+    .replace(/<[｜|\s]+DSML[｜|\s]+calls>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+calls>/gi, ' ')
+    .replace(/<\/?[｜|\s]+DSML[｜|\s]+[^>]*>/gi, ' ')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/`([^`\n]+)`/g, '$1')
     .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')

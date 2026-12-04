@@ -23,6 +23,7 @@
 const { execFile } = require('child_process');
 const path = require('path');
 const ics = require('./calendar-ics');
+const appleCaldav = require('./apple_caldav');
 
 const PS51 = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
 
@@ -41,6 +42,9 @@ function configure(next) {
       : [],
     outlookEnabled: value.outlookEnabled === true,
   };
+  if (value.appleCaldav && typeof value.appleCaldav === 'object') {
+    appleCaldav.client.configure(value.appleCaldav);
+  }
   return config;
 }
 
@@ -123,6 +127,16 @@ async function readRangeInternal(startDate, endDate) {
     }
   }
 
+  if (appleCaldav.client.isConfigured()) {
+    try {
+      const icEvents = await appleCaldav.client.readRange(startOf, endOf);
+      for (const event of icEvents) {
+        collected.push({ ...icsEventToShape(event), source: 'icloud' });
+      }
+    } catch (error) {
+      // iCloud 暂时不可用时静默跳过
+    }
+  }
   if (config.outlookEnabled) {
     try {
       const result = await runCalendar('read', {
@@ -152,6 +166,28 @@ async function readRange(startDate, endDate) {
 }
 
 async function createEvent(subject, start, end, body, reminderMinutes) {
+  if (appleCaldav.client.canWrite()) {
+    const startDate = start instanceof Date ? start : new Date(start);
+    const endDate = end instanceof Date ? end : new Date(startDate.getTime() + 30 * 60000);
+    const res = await appleCaldav.client.createEvent({
+      subject: String(subject || '').trim(),
+      start: startDate,
+      end: endDate,
+      notes: body ? String(body) : '由大肥鱼同步写入',
+      alarmMinutes: Number.isFinite(Number(reminderMinutes)) ? Number(reminderMinutes) : 0,
+    });
+    if (res && res.ok) {
+      return {
+        ok: true,
+        source: 'icloud',
+        subject: String(subject || '').trim(),
+        start: formatDateTime(startDate),
+        uid: res.uid,
+        eventUrl: res.eventUrl,
+        calendarName: res.calendarName,
+      };
+    }
+  }
   if (!config.outlookEnabled) {
     const error = new Error('calendar is read-only (no Outlook enabled)');
     error.code = 'CALENDAR_READ_ONLY';
@@ -202,6 +238,7 @@ function formatEvents(events) {
 module.exports = {
   configure,
   configSnapshot,
+  appleCaldav: appleCaldav.client,
   readDay,
   readRange,
   createEvent,

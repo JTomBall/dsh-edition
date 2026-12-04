@@ -139,4 +139,13 @@ contextBridge.exposeInMainWorld('pet', {
     return () => { ipcRenderer.removeListener('pet:emotion-window-open', handler); };
   },
   dismissEmotionWindow: () => ipcRenderer.send('pet:emotion-window-dismissed'),
+  getAppleCaldav: () => ipcRenderer.invoke('pet:apple-caldav-get'),
+  saveAppleCaldav: (patch) => ipcRenderer.invoke('pet:apple-caldav-save', patch),
+  discoverAppleCaldav: (payload) => ipcRenderer.invoke('pet:apple-caldav-discover', payload),
+  getMobileNotify: () => ipcRenderer.invoke('pet:notify-get'),
+  saveMobileNotify: (patch) => ipcRenderer.invoke('pet:notify-save', patch),
+  testMobileNotify: () => ipcRenderer.invoke('pet:notify-test'),
+  getMegaBackup: () => ipcRenderer.invoke('pet:mega-get'),
+  saveMegaBackup: (patch) => ipcRenderer.invoke('pet:mega-save', patch),
+  testMegaBackup: (payload) => ipcRenderer.invoke('pet:mega-test', payload),
 });

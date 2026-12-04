@@ -194,7 +194,7 @@ function parseIcs(text, feed) {
 function httpGet(url) {
   return new Promise((resolve, reject) => {
     const lib = url.startsWith('https:') ? https : http;
-    const req = lib.get(url, { timeout: FETCH_TIMEOUT_MS }, (res) => {
+    const req = lib.get(url, { timeout: FETCH_TIMEOUT_MS, headers: { 'User-Agent': 'FishPet-Calendar/1.0' } }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         httpGet(new URL(res.headers.location, url).toString()).then(resolve, reject);
@@ -223,9 +223,17 @@ function httpGet(url) {
   });
 }
 
+// 兼容 Apple iCloud 公共日历复制出来的 webcal:// / webcals:// 协议
+function normalizeFeedUrl(raw) {
+  const s = String(raw || '').trim();
+  if (/^webcals?:\/\//i.test(s)) return s.replace(/^webcals?:\/\//i, 'https://');
+  return s;
+}
+
 async function readIcsText(url) {
-  if (/^https?:/i.test(url)) return httpGet(url);
-  const filePath = url.startsWith('file://') ? decodeURIComponent(url.slice(7)) : url;
+  const target = normalizeFeedUrl(url);
+  if (/^https?:/i.test(target)) return httpGet(target);
+  const filePath = target.startsWith('file://') ? decodeURIComponent(target.slice(7)) : target;
   return fs.readFileSync(filePath, 'utf8');
 }
 

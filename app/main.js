@@ -27,6 +27,8 @@ const {
   globalShortcut,
   shell,
   powerMonitor,
+  Notification,
+  safeStorage,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -36,6 +38,10 @@ const { AgentTransport, readBridgeDiscovery } = require('./agent_transport');
 const { createAgentState, reduceAgentState } = require('./agent_state');
 const { createActivityMonitor } = require('./activity_monitor');
 const { createVoiceTts } = require('./voice_tts');
+const { createMobileNotifier } = require('./mobile_notify');
+const { createReminderCenter, parseReminderText, formatHm, formatDateTime } = require('./reminder_center');
+const { createBackupVault } = require('./backup_vault');
+const { createMegaBackupClient } = require('./mega_backup');
 const { createUpdater } = require('./updater');
 const { ensureDshSetup, publicDshStatus } = require('./dsh_setup');
 const weather = require('./weather');
@@ -99,6 +105,13 @@ let petModelPos = null; // 模型在屏幕上的最后位置（用于重启后�
 const PREFS_FILE = path.join(app.getPath('userData'), 'pet-prefs.json');
 const AGENT_CONFIG_FILE = path.join(app.getPath('userData'), 'agent-bridge.json');
 const VOICE_CONFIG_FILE = path.join(app.getPath('userData'), 'pet-voice.json');
+const NOTIFY_CONFIG_FILE = path.join(app.getPath('userData'), 'pet-notify.json');
+const REMINDERS_FILE = path.join(app.getPath('userData'), 'pet-reminders.json');
+const BACKUP_VAULT_DIR = fs.existsSync('F:\\DSH')
+  ? 'F:\\DSH\\FishPet-Vault'
+  : fs.existsSync('E:\\DSH')
+    ? 'E:\\DSH\\FishPet-Vault'
+    : path.join(app.getPath('documents'), 'FishPet-Vault');
 const DEFAULT_W = 460;
 const DEFAULT_H = 660;
 const CHAT_RESERVE = 360;   // 左右各留一张聊天卡的透明画布空间
@@ -166,11 +179,195 @@ function loadPrefs() {
   }
 }
 
+// 每位 Windows 用户独立的 Apple ICS / 日历账号隔离区（位于 %APPDATA%\<profile>\user-accounts\apple-ics.json）
+// 绝不存放在安装目录 app/ 内，全新安装时默认空白，不随补丁或安装包分发。
+const USER_ACCOUNTS_DIR = path.join(app.getPath('userData'), 'user-accounts');
+const APPLE_ICS_FILE = path.join(USER_ACCOUNTS_DIR, 'apple-ics.json');
+
+function showWindowsSystemNotification(title, body) {
+  try {
+    if (!Notification || !Notification.isSupported || !Notification.isSupported()) return false;
+    const iconPath = path.join(__dirname, '..', 'FishPet.ico');
+    const n = new Notification({
+      title: String(title || '大肥鱼').slice(0, 80),
+      body: String(body || '').slice(0, 240),
+      icon: fs.existsSync(iconPath) ? iconPath : undefined,
+      silent: false,
+    });
+    n.on('click', () => {
+      try {
+        if (typeof togglePetVisibility === 'function' && petHidden) togglePetVisibility(true);
+      } catch {}
+    });
+    n.show();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function encryptVaultSecret(plain) {
+  const s = String(plain || '').trim();
+  if (!s) return { enc: '', plain: '' };
+  try {
+    if (safeStorage && typeof safeStorage.isEncryptionAvailable === 'function' && safeStorage.isEncryptionAvailable()) {
+      return { enc: safeStorage.encryptString(s).toString('base64'), plain: '' };
+    }
+  } catch {}
+  return { enc: '', plain: s };
+}
+
+function decryptVaultSecret(entry) {
+  if (!entry || typeof entry !== 'object') return '';
+  if (entry.appPasswordEnc) {
+    try {
+      if (safeStorage && typeof safeStorage.isEncryptionAvailable === 'function' && safeStorage.isEncryptionAvailable()) {
+        return safeStorage.decryptString(Buffer.from(String(entry.appPasswordEnc), 'base64'));
+      }
+    } catch {}
+  }
+  return String(entry.appPassword || '').trim();
+}
+
+function emptyAppleCaldav() {
+  return {
+    enabled: false,
+    appleId: '',
+    appPasswordEnc: '',
+    appPassword: '',
+    calendarHomeUrl: '',
+    writeCalendarUrl: '',
+    writeCalendarName: '',
+    calendars: [],
+  };
+}
+
+function loadCalendarAccountVault() {
+  const blank = { feeds: [], outlookEnabled: false, appleCaldav: emptyAppleCaldav() };
+  try {
+    if (fs.existsSync(APPLE_ICS_FILE)) {
+      const j = JSON.parse(fs.readFileSync(APPLE_ICS_FILE, 'utf8').replace(/^\uFEFF/, '')) || {};
+      const ac = j.appleCaldav && typeof j.appleCaldav === 'object' ? j.appleCaldav : {};
+      return {
+        feeds: Array.isArray(j.feeds) ? j.feeds : [],
+        outlookEnabled: j.outlookEnabled === true,
+        appleCaldav: {
+          ...emptyAppleCaldav(),
+          enabled: ac.enabled === true,
+          appleId: String(ac.appleId || '').trim(),
+          appPasswordEnc: String(ac.appPasswordEnc || '').trim(),
+          appPassword: String(ac.appPassword || '').trim(),
+          calendarHomeUrl: String(ac.calendarHomeUrl || '').trim(),
+          writeCalendarUrl: String(ac.writeCalendarUrl || '').trim(),
+          writeCalendarName: String(ac.writeCalendarName || '').trim(),
+          calendars: Array.isArray(ac.calendars) ? ac.calendars : [],
+        },
+      };
+    }
+  } catch (e) {}
+  return blank;
+}
+
+function saveCalendarAccountVault(next) {
+  try {
+    fs.mkdirSync(USER_ACCOUNTS_DIR, { recursive: true, mode: 0o700 });
+    const ac = next.appleCaldav && typeof next.appleCaldav === 'object' ? next.appleCaldav : emptyAppleCaldav();
+    const payload = {
+      version: 2,
+      updatedAt: Date.now(),
+      feeds: Array.isArray(next.feeds) ? next.feeds : [],
+      outlookEnabled: next.outlookEnabled === true,
+      appleCaldav: {
+        enabled: ac.enabled === true,
+        appleId: String(ac.appleId || '').trim(),
+        appPasswordEnc: String(ac.appPasswordEnc || '').trim(),
+        appPassword: ac.appPasswordEnc ? '' : String(ac.appPassword || '').trim(),
+        calendarHomeUrl: String(ac.calendarHomeUrl || '').trim(),
+        writeCalendarUrl: String(ac.writeCalendarUrl || '').trim(),
+        writeCalendarName: String(ac.writeCalendarName || '').trim(),
+        calendars: Array.isArray(ac.calendars) ? ac.calendars : [],
+      },
+    };
+    fs.writeFileSync(APPLE_ICS_FILE, JSON.stringify(payload, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function applyAppleCaldavConfig() {
+  const ac = calendarAccountVault.appleCaldav || emptyAppleCaldav();
+  const pw = decryptVaultSecret(ac);
+  if (calendar.appleCaldav && typeof calendar.appleCaldav.configure === 'function') {
+    calendar.appleCaldav.configure({
+      enabled: ac.enabled === true,
+      appleId: ac.appleId,
+      appPassword: pw,
+      calendarHomeUrl: ac.calendarHomeUrl,
+      writeCalendarUrl: ac.writeCalendarUrl,
+      writeCalendarName: ac.writeCalendarName,
+      calendars: ac.calendars,
+    });
+  }
+}
+
+function publicAppleCaldavState() {
+  const ac = calendarAccountVault.appleCaldav || emptyAppleCaldav();
+  const hasPassword = Boolean(ac.appPasswordEnc || ac.appPassword);
+  return {
+    enabled: ac.enabled === true,
+    appleId: ac.appleId,
+    hasPassword,
+    encrypted: Boolean(ac.appPasswordEnc),
+    writeCalendarUrl: ac.writeCalendarUrl,
+    writeCalendarName: ac.writeCalendarName,
+    calendars: Array.isArray(ac.calendars) ? ac.calendars : [],
+    canWrite: Boolean(calendar.appleCaldav && calendar.appleCaldav.canWrite()),
+  };
+}
+
+async function syncReminderToAppleCalendar({ id = '', label, at, notes = '由大肥鱼同步写入' }) {
+  try {
+    if (!calendar.appleCaldav || !calendar.appleCaldav.canWrite()) return null;
+    const startDate = new Date(Number(at));
+    if (!Number.isFinite(startDate.getTime())) return null;
+    const endDate = new Date(startDate.getTime() + 30 * 60000);
+    const res = await calendar.appleCaldav.createEvent({
+      subject: String(label || '大肥鱼的提醒'),
+      start: startDate,
+      end: endDate,
+      notes,
+      alarmMinutes: 0,
+    });
+    if (res && res.ok) {
+      log('apple caldav synced reminder -> ' + (res.calendarName || 'iCloud') + ' ' + label);
+      if (id && typeof reminderCenter !== 'undefined' && reminderCenter) {
+        reminderCenter.setIcloudEventUrl(id, res.eventUrl);
+      }
+      return res;
+    }
+  } catch (error) {
+    log('apple caldav sync failed: ' + ((error && error.message) || 'unknown'));
+  }
+  return null;
+}
+
 let petPrefs = loadPrefs();
-// 日程数据源配置：ICS 订阅列表 + 是否继续读 Outlook
+let calendarAccountVault = loadCalendarAccountVault();
+// 一次性平滑迁移：若旧版 pet-prefs.json 里残留订阅链接，迁入独立隔离区并清空旧字段
+if (!fs.existsSync(APPLE_ICS_FILE) && Array.isArray(petPrefs.calendarFeeds) && petPrefs.calendarFeeds.length > 0) {
+  calendarAccountVault = {
+    feeds: petPrefs.calendarFeeds,
+    outlookEnabled: petPrefs.calendarOutlook === true,
+  };
+  saveCalendarAccountVault(calendarAccountVault);
+  petPrefs.calendarFeeds = [];
+  savePrefs();
+}
+// 日程数据源配置：仅从用户独立隔离区读取 ICS 订阅列表 + Outlook 开关
 calendar.configure({
-  feeds: petPrefs.calendarFeeds,
-  outlookEnabled: petPrefs.calendarOutlook === true,
+  feeds: calendarAccountVault.feeds,
+  outlookEnabled: calendarAccountVault.outlookEnabled === true,
 });
 const voiceTts = createVoiceTts({
   configFile: VOICE_CONFIG_FILE,
@@ -391,6 +588,15 @@ function emitAgentNotify(notify, channel = 'work') {
     detail: notify.detail || '',
     id: notify.id == null ? '' : String(notify.id),
   });
+  if (name === 'work' && /^(completed|done|failed|error|approval)$/i.test(String(notify.notifyKind || ''))) {
+    const body = String(notify.detail || '').trim() || ('看板任务状态：' + notify.notifyKind);
+    pushMobileNotification({
+      event: 'workDone',
+      title: '大肥鱼 · 看板任务通知',
+      body,
+      priority: 'normal',
+    });
+  }
 }
 
 const recentScreenRequests = new Map();
@@ -632,7 +838,10 @@ function handleAgentMessage(message) {
   const nextState = agentStates[channel];
 
   const isStateFrame = tagged.kind === 'state';
-  if (!isStateFrame) sendAgentEvent(tagged);
+  if (!isStateFrame) {
+    sendAgentEvent(tagged);
+    if (channel === 'chat') captureTelegramChatFrame(tagged);
+  }
 
   // 脉冲是一次性动作：只有产生 pulse effect 的那一帧带 pulse，其余帧一律 null。
   let pulse = null;
@@ -844,6 +1053,7 @@ function applyWindowLayer(layer) {
     if (next === 'bottom') emotionWin.setAlwaysOnTop(false);
     else emotionWin.setAlwaysOnTop(true, 'screen-saver');
   }
+  if (!petHidden) enforceSkipTaskbar(win);
   log('window-layer ' + next);
   return next;
 }
@@ -1044,6 +1254,7 @@ function createWindow() {
   savePos();
   win.on('focus', touchPetFocus);
   win.on('blur', touchPetFocus);
+  win.on('show', () => enforceSkipTaskbar(win));
   win.on('closed', () => {
     pendingScreenLook = null;
     if (emotionWin && !emotionWin.isDestroyed()) emotionWin.destroy();
@@ -1338,7 +1549,7 @@ ipcMain.handle('pet:get-calendar-config', () => calendar.configSnapshot());
 ipcMain.handle('pet:set-calendar-config', (_event, patch) => {
   if (patch && typeof patch === 'object') {
     if (Array.isArray(patch.feeds)) {
-      petPrefs.calendarFeeds = patch.feeds
+      calendarAccountVault.feeds = patch.feeds
         .filter((item) => item && String(item.url || '').trim())
         .map((item) => ({
           name: String(item.name || '').trim() || '日历',
@@ -1348,17 +1559,231 @@ ipcMain.handle('pet:set-calendar-config', (_event, patch) => {
         .slice(0, 8);
     }
     if ('outlookEnabled' in patch) {
-      petPrefs.calendarOutlook = patch.outlookEnabled === true;
+      calendarAccountVault.outlookEnabled = patch.outlookEnabled === true;
     }
-    savePrefs();
+    saveCalendarAccountVault(calendarAccountVault);
+    if (Array.isArray(petPrefs.calendarFeeds) && petPrefs.calendarFeeds.length) {
+      petPrefs.calendarFeeds = [];
+      savePrefs();
+    }
     calendar.configure({
-      feeds: petPrefs.calendarFeeds,
-      outlookEnabled: petPrefs.calendarOutlook === true,
+      feeds: calendarAccountVault.feeds,
+      outlookEnabled: calendarAccountVault.outlookEnabled === true,
     });
     // 订阅源变了，缓存作废，下一次刷新立刻拉新的
     try { require('./calendar-ics').clearCache(); } catch (e) {}
   }
   return calendar.configSnapshot();
+});
+
+ipcMain.handle('pet:apple-caldav-get', () => {
+  applyAppleCaldavConfig();
+  applyMegaBackupConfig();
+  return publicAppleCaldavState();
+});
+
+const MEGA_VAULT_FILE = path.join(USER_ACCOUNTS_DIR, 'mega-vault.json');
+const megaBackup = createMegaBackupClient({ log: (line) => log(line) });
+
+function loadMegaVault() {
+  const blank = { enabled: false, email: '', passwordEnc: '', password: '', remoteRoot: 'FishPet-Vault', lastQuota: '' };
+  try {
+    if (fs.existsSync(MEGA_VAULT_FILE)) {
+      const j = JSON.parse(fs.readFileSync(MEGA_VAULT_FILE, 'utf8').replace(/^\uFEFF/, '')) || {};
+      return {
+        ...blank,
+        enabled: j.enabled === true,
+        email: String(j.email || '').trim(),
+        passwordEnc: String(j.passwordEnc || '').trim(),
+        password: String(j.password || '').trim(),
+        remoteRoot: String(j.remoteRoot || 'FishPet-Vault').trim() || 'FishPet-Vault',
+        lastQuota: String(j.lastQuota || '').trim(),
+      };
+    }
+  } catch {}
+  return blank;
+}
+
+let megaVaultState = loadMegaVault();
+
+function saveMegaVault(next) {
+  try {
+    fs.mkdirSync(USER_ACCOUNTS_DIR, { recursive: true, mode: 0o700 });
+    const payload = {
+      version: 1,
+      updatedAt: Date.now(),
+      enabled: next.enabled === true,
+      email: String(next.email || '').trim(),
+      passwordEnc: String(next.passwordEnc || '').trim(),
+      password: next.passwordEnc ? '' : String(next.password || '').trim(),
+      remoteRoot: String(next.remoteRoot || 'FishPet-Vault').trim() || 'FishPet-Vault',
+      lastQuota: String(next.lastQuota || '').trim(),
+    };
+    fs.writeFileSync(MEGA_VAULT_FILE, JSON.stringify(payload, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function decryptMegaPassword(st) {
+  if (!st || typeof st !== 'object') return '';
+  if (st.passwordEnc) {
+    try {
+      if (safeStorage && typeof safeStorage.isEncryptionAvailable === 'function' && safeStorage.isEncryptionAvailable()) {
+        return safeStorage.decryptString(Buffer.from(String(st.passwordEnc), 'base64'));
+      }
+    } catch {}
+  }
+  return String(st.password || '').trim();
+}
+
+function applyMegaBackupConfig() {
+  megaBackup.configure({
+    enabled: megaVaultState.enabled === true,
+    email: megaVaultState.email,
+    password: decryptMegaPassword(megaVaultState),
+    remoteRoot: megaVaultState.remoteRoot,
+  });
+}
+
+function publicMegaState() {
+  return {
+    enabled: megaVaultState.enabled === true,
+    available: megaBackup.available(),
+    configured: megaBackup.isConfigured(),
+    email: megaVaultState.email,
+    hasPassword: Boolean(megaVaultState.passwordEnc || megaVaultState.password),
+    encrypted: Boolean(megaVaultState.passwordEnc),
+    remoteRoot: megaVaultState.remoteRoot || 'FishPet-Vault',
+    localRoot: BACKUP_VAULT_DIR,
+    lastQuota: megaVaultState.lastQuota || '',
+  };
+}
+
+ipcMain.handle('pet:mega-get', () => {
+  applyMegaBackupConfig();
+  return publicMegaState();
+});
+
+ipcMain.handle('pet:mega-save', (_event, patch) => {
+  const p = patch && typeof patch === 'object' ? patch : {};
+  const next = { ...megaVaultState };
+  if (typeof p.enabled === 'boolean') next.enabled = p.enabled;
+  if (typeof p.email === 'string') next.email = p.email.trim();
+  if (typeof p.password === 'string') {
+    const trimmed = p.password.trim();
+    if (trimmed === '__CLEAR__') {
+      next.passwordEnc = '';
+      next.password = '';
+      next.lastQuota = '';
+    } else if (trimmed && !trimmed.includes('••••')) {
+      const sec = encryptVaultSecret(trimmed);
+      next.passwordEnc = sec.enc;
+      next.password = sec.plain;
+    }
+  }
+  megaVaultState = next;
+  saveMegaVault(megaVaultState);
+  applyMegaBackupConfig();
+  return publicMegaState();
+});
+
+ipcMain.handle('pet:mega-test', async (_event, payload) => {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const email = String(typeof p.email === 'string' ? p.email : (megaVaultState.email || '')).trim();
+  const rawPass = String(p.password || '').trim();
+  const password = (rawPass && !rawPass.includes('••••')) ? rawPass : decryptMegaPassword(megaVaultState);
+  log('mega test start email=' + (email ? email.replace(/(^..).+(@.*$)/, '$1***$2') : '(empty)'));
+  const res = await megaBackup.testConnection(email, password);
+  log('mega test result ok=' + !!(res && res.ok) + (res && res.errorCode ? (' code=' + res.errorCode) : '') + (res && res.error ? (' err=' + res.error) : ''));
+  if (!res || !res.ok) {
+    return {
+      ok: false,
+      errorCode: (res && res.errorCode) || 'ERR_UNKNOWN',
+      error: (res && res.error) || '连接失败',
+      detail: (res && res.detail) || '',
+      state: publicMegaState(),
+    };
+  }
+  const sec = encryptVaultSecret(password);
+  const quota = (res.usedGB && res.totalGB) ? `已用 ${res.usedGB} / ${res.totalGB} GB` : '';
+  megaVaultState = {
+    ...megaVaultState,
+    enabled: true,
+    email,
+    passwordEnc: sec.enc,
+    password: sec.plain,
+    lastQuota: quota,
+  };
+  saveMegaVault(megaVaultState);
+  applyMegaBackupConfig();
+  return { ok: true, quota, remoteRoot: res.remoteRoot, state: publicMegaState() };
+});
+
+ipcMain.handle('pet:apple-caldav-discover', async (_event, payload) => {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const ac = calendarAccountVault.appleCaldav || emptyAppleCaldav();
+  const appleId = String(typeof p.appleId === 'string' ? p.appleId : (ac.appleId || '')).trim();
+  const rawPass = String(p.appPassword || '').trim();
+  const appPassword = (rawPass && !rawPass.includes('••••')) ? rawPass : decryptVaultSecret(ac);
+  const res = await calendar.appleCaldav.discover(appleId, appPassword);
+  if (!res || !res.ok) {
+    return {
+      ok: false,
+      errorCode: (res && res.errorCode) || 'ERR_UNKNOWN',
+      error: (res && res.error) || '连接失败',
+      detail: (res && res.detail) || '',
+      state: publicAppleCaldavState(),
+    };
+  }
+  const sec = encryptVaultSecret(appPassword);
+  const pickUrl = (ac.writeCalendarUrl && res.calendars.some((c) => c.url === ac.writeCalendarUrl))
+    ? ac.writeCalendarUrl
+    : (res.calendars[0] ? res.calendars[0].url : '');
+  const pickCal = res.calendars.find((c) => c.url === pickUrl) || res.calendars[0] || null;
+  calendarAccountVault.appleCaldav = {
+    enabled: true,
+    appleId,
+    appPasswordEnc: sec.enc,
+    appPassword: sec.plain,
+    calendarHomeUrl: res.calendarHomeUrl,
+    writeCalendarUrl: pickCal ? pickCal.url : '',
+    writeCalendarName: pickCal ? pickCal.name : '',
+    calendars: res.calendars,
+  };
+  saveCalendarAccountVault(calendarAccountVault);
+  applyAppleCaldavConfig();
+  try { refreshTodayCache(true); } catch {}
+  return { ok: true, calendars: res.calendars, state: publicAppleCaldavState() };
+});
+
+ipcMain.handle('pet:apple-caldav-save', (_event, patch) => {
+  const p = patch && typeof patch === 'object' ? patch : {};
+  const ac = { ...(calendarAccountVault.appleCaldav || emptyAppleCaldav()) };
+  if (typeof p.enabled === 'boolean') ac.enabled = p.enabled;
+  if (typeof p.appleId === 'string') ac.appleId = p.appleId.trim();
+  if (typeof p.appPassword === 'string') {
+    const trimmed = p.appPassword.trim();
+    if (trimmed === '__CLEAR__') {
+      ac.appPasswordEnc = '';
+      ac.appPassword = '';
+    } else if (trimmed && !trimmed.includes('••••')) {
+      const sec = encryptVaultSecret(trimmed);
+      ac.appPasswordEnc = sec.enc;
+      ac.appPassword = sec.plain;
+    }
+  }
+  if (typeof p.writeCalendarUrl === 'string') {
+    ac.writeCalendarUrl = p.writeCalendarUrl.trim();
+    const found = (ac.calendars || []).find((c) => c.url === ac.writeCalendarUrl);
+    ac.writeCalendarName = found ? found.name : String(p.writeCalendarName || ac.writeCalendarName || '');
+  }
+  calendarAccountVault.appleCaldav = ac;
+  saveCalendarAccountVault(calendarAccountVault);
+  applyAppleCaldavConfig();
+  try { refreshTodayCache(true); } catch {}
+  return publicAppleCaldavState();
 });
 
 ipcMain.on('pet:set-form', (_e, form) => {
@@ -1484,8 +1909,22 @@ function buildTodaySnapshot() {
     timers.push({ id, label: entry.label, remainMs: entry.endsAt - now });
   }
   const reminders = [];
+  const seenRemIds = new Set();
+  if (typeof reminderCenter !== 'undefined' && reminderCenter) {
+    for (const r of reminderCenter.listUpcoming()) {
+      seenRemIds.add(r.id);
+      reminders.push({
+        id: r.id,
+        at: r.at,
+        timeText: r.repeat === 'daily' ? ('每天 ' + r.timeText) : r.timeText,
+        label: r.label,
+        inMs: Math.max(0, r.at - now),
+      });
+    }
+  }
   for (const [id, entry] of activeReminders) {
-    reminders.push({ id, at: entry.at, timeText: entry.timeText, inMs: Math.max(0, entry.at - now) });
+    if (seenRemIds.has(id)) continue;
+    reminders.push({ id, at: entry.at, timeText: entry.timeText, label: entry.label, inMs: Math.max(0, entry.at - now) });
   }
   reminders.sort((a, b) => a.at - b.at);
   return {
@@ -1559,7 +1998,10 @@ ipcMain.handle('pet:timer-start', (_event, seconds) => {
   const handle = setTimeout(() => {
     const entry = activeTimers.get(id);
     if (entry) entry.firedAt = Date.now();
-    emitChatTurn('叮咚～' + label + ' 的倒计时到了！');
+    const msg = '叮咚～' + label + ' 的倒计时到了！';
+    emitChatTurn(msg);
+    pushMobileNotification({ event: 'reminder', title: '大肥鱼 · 倒计时到点', body: msg, priority: 'normal' });
+    showWindowsSystemNotification('大肥鱼 · 倒计时到点', '叮咚～' + label + ' 的倒计时到了！');
     log('timer fired (ui) ' + total + 's');
   }, durationMs);
   activeTimers.set(id, { handle, endsAt: Date.now() + durationMs, label });
@@ -2018,6 +2460,11 @@ async function readCalendarContext(text) {
   }
   const line = calendar.formatEvents(events);
   const reminders = [];
+  if (typeof reminderCenter !== 'undefined' && reminderCenter) {
+    for (const r of reminderCenter.listUpcoming()) {
+      reminders.push((r.repeat === 'daily' ? '每天 ' : '') + r.dateTimeText + (r.label ? ' ' + r.label : ''));
+    }
+  }
   for (const r of activeReminders.values()) {
     reminders.push(r.timeText + (r.label ? ' ' + r.label : ''));
   }
@@ -2043,7 +2490,7 @@ async function handleCalendarAddIntent(text) {
       return;
     }
     const snap = calendar.configSnapshot ? calendar.configSnapshot() : { outlookEnabled: false };
-    if (snap.outlookEnabled) {
+    if (snap.outlookEnabled || (calendar.appleCaldav && calendar.appleCaldav.canWrite())) {
       const created = await calendar.createEvent(parsed.subject, parsed.start, parsed.end, '由大肥鱼记录');
       if (created && created.ok) {
         emitChatTurn('记好啦～' + created.start + ' 的「' + created.subject + '」，到时候我会提醒你的。');
@@ -2053,14 +2500,14 @@ async function handleCalendarAddIntent(text) {
     const delay = parsed.start.getTime() - Date.now();
     const timeText = calendar.formatDate(parsed.start) + ' ' + calendar.formatTime(parsed.start);
     if (delay > 0 && delay <= 7 * 24 * 60 * 60 * 1000) {
-      const reminderId = 'reminder-' + parsed.start.getTime();
-      const handle = setTimeout(() => {
-        activeReminders.delete(reminderId);
-        emitChatTurn('「' + parsed.subject + '」时间到啦，现在 ' + calendar.formatTime(parsed.start) + ' 了。');
-        log('local calendar reminder fired ' + parsed.subject);
-      }, delay);
-      activeReminders.set(reminderId, { handle, at: parsed.start.getTime(), timeText: calendar.formatTime(parsed.start), label: parsed.subject });
-      emitChatTurn('好～已设为桌宠提醒：' + timeText + '「' + parsed.subject + '」，到点我会叫你的。');
+      reminderCenter.add({
+        at: parsed.start.getTime(),
+        label: parsed.subject,
+        repeat: 'none',
+        urgent: /(务必|强提醒|重要|紧急|吃药|出门|赶车|航班|面试|会议)/i.test(text),
+        source: 'calendar-chat',
+      });
+      emitChatTurn('好～已设为持久化提醒：' + timeText + '「' + parsed.subject + '」，到点电脑和手机都会提醒你。');
     } else {
       emitChatTurn('这个时间已经过去或超过 7 天啦，给我一个未来 7 天内的时间我就能准时提醒你～');
     }
@@ -2143,7 +2590,14 @@ async function idleScreenComment() {
       + '不要逐条罗列界面元素，也不要提密码、聊天记录等隐私细节。',
     );
     log('idle screen comment: ' + String(comment || '').slice(0, 80));
-    emitChatTurn(comment || '（半小时没理我了……你在忙什么呀？）');
+    const peekText = comment || '（半小时没理我了……你在忙什么呀？）';
+    emitChatTurn(peekText);
+    pushMobileNotification({
+      event: 'idlePeek',
+      title: '大肥鱼偷偷看了一眼屏幕',
+      body: peekText,
+      priority: 'quiet',
+    });
   } catch (error) {
     log('idle screen comment failed: ' + ((error && error.message) || 'unknown'));
   }
@@ -2221,7 +2675,9 @@ function startDailyBriefWatch() {
         const events = Array.isArray(data.events) ? data.events : [];
         const line = events.map((e) => String(e.start || '').slice(11, 16) + ' ' + String(e.subject || '')).join('；');
         log('daily brief: ' + (line || 'empty'));
-        emitChatTurn(line ? '今天的安排：' + line + '。' : '今天没有安排，悠闲的一天呢～');
+        const briefMsg = line ? '今天的安排：' + line + '。' : '今天没有安排，悠闲的一天呢～';
+        emitChatTurn(briefMsg);
+        pushMobileNotification({ event: 'dailyBrief', title: '大肥鱼 · 今日安排', body: briefMsg, priority: 'normal' });
       } catch (error) {
         log('daily brief read failed: ' + ((error && error.message) || 'unknown'));
       }
@@ -2281,7 +2737,10 @@ function startTimer(text) {
     // 不删除：保留条目让界面继续正计时（超时多久）
     const entry = activeTimers.get(id);
     if (entry) entry.firedAt = Date.now();
-    emitChatTurn('叮咚～' + amount + unit + '到了！');
+    const msg = '叮咚～' + amount + unit + '到了！';
+    emitChatTurn(msg);
+    pushMobileNotification({ event: 'reminder', title: '大肥鱼 · 倒计时到点', body: msg, priority: 'normal' });
+    showWindowsSystemNotification('大肥鱼 · 倒计时到点', '叮咚～' + amount + unit + '到了！');
     log('timer fired ' + amount + unit);
   }, durationMs);
   // 记下到期时间与标签，「今日」分页据此算剩余秒数
@@ -2438,13 +2897,35 @@ function startHwAlerts() {
       if (now - hwAlertLastAt < 10 * 60 * 1000) return;
       const cpu = Number(hw.cpuLoad);
       const memRatio = Number(hw.memUsedGB) / Math.max(1, Number(hw.memTotalGB));
-      if (Number.isFinite(cpu) && cpu >= 95) {
+      const cpuTemp = Number(hw.maxTemp);
+      const gpuTemp = Number(hw.gpuTemp);
+      if (Number.isFinite(cpuTemp) && cpuTemp >= 90) {
         hwAlertLastAt = now;
-        emitChatTurn('警报！CPU 已经 ' + cpu + '% 了，你是不是开太多了？');
+        const msg = '警报！CPU 温度已经飙到 ' + Math.round(cpuTemp) + '°C 了，快看看散热或风扇！';
+        emitChatTurn(msg);
+        pushMobileNotification({ event: 'hardwareAlert', title: '大肥鱼 · 高温警报', body: msg, priority: 'urgent' });
+        showWindowsSystemNotification('大肥鱼 · CPU 高温警报', msg);
+        log('hw alert: cpu temp ' + cpuTemp + 'C');
+      } else if (Number.isFinite(gpuTemp) && gpuTemp >= 85) {
+        hwAlertLastAt = now;
+        const msg = '警报！显卡温度已经 ' + Math.round(gpuTemp) + '°C 了，注意一下机箱散热哦。';
+        emitChatTurn(msg);
+        pushMobileNotification({ event: 'hardwareAlert', title: '大肥鱼 · 显卡高温警报', body: msg, priority: 'urgent' });
+        showWindowsSystemNotification('大肥鱼 · 显卡高温警报', msg);
+        log('hw alert: gpu temp ' + gpuTemp + 'C');
+      } else if (Number.isFinite(cpu) && cpu >= 95) {
+        hwAlertLastAt = now;
+        const msg = '警报！CPU 已经 ' + cpu + '% 了，你是不是开太多了？';
+        emitChatTurn(msg);
+        pushMobileNotification({ event: 'hardwareAlert', title: '大肥鱼 · CPU 过载警报', body: msg, priority: 'urgent' });
+        showWindowsSystemNotification('大肥鱼 · CPU 过载警报', msg);
         log('hw alert: cpu ' + cpu + '%');
       } else if (Number.isFinite(memRatio) && memRatio >= 0.92) {
         hwAlertLastAt = now;
-        emitChatTurn('警报！内存快满了，' + hw.memUsedGB + '/' + hw.memTotalGB + ' GB 了。');
+        const msg = '警报！内存快满了，' + hw.memUsedGB + '/' + hw.memTotalGB + ' GB 了。';
+        emitChatTurn(msg);
+        pushMobileNotification({ event: 'hardwareAlert', title: '大肥鱼 · 内存爆满警报', body: msg, priority: 'urgent' });
+        showWindowsSystemNotification('大肥鱼 · 内存爆满警报', msg);
         log('hw alert: memory ' + hw.memUsedGB + '/' + hw.memTotalGB + 'GB');
       }
     } catch (error) {
@@ -2460,35 +2941,15 @@ const REMINDER_LABEL = '大肥鱼的提醒';
 const activeReminders = new Map();
 
 function startAbsoluteReminder(text) {
-  const m = String(text || '').match(ABS_REMIND_PATTERN);
-  if (!m) return false;
-  const dayWord = m[1] || '今天';
-  const ampm = m[2] || '';
-  let hour = Number(m[3]);
-  const minute = Number(m[4] || 0);
-  if (!Number.isFinite(hour) || hour > 23 || minute > 59) return false;
-  if ((ampm === '下午' || ampm === '晚上') && hour < 12) hour += 12;
-  const subject = String(m[5] || '').replace(/^[：:\s，,。！!]+/, '').trim();
-  const label = subject || REMINDER_LABEL;
-  const base = new Date();
-  if (dayWord === '明天') base.setDate(base.getDate() + 1);
-  if (dayWord === '后天') base.setDate(base.getDate() + 2);
-  base.setHours(hour, minute, 0, 0);
-  let delay = base.getTime() - Date.now();
-  if (delay <= 0) {
-    base.setDate(base.getDate() + 1);
-    delay = base.getTime() - Date.now();
-  }
-  const timeText = String(hour).padStart(2, '0') + ':' + String(minute).padStart(2, '0');
-  const reminderId = 'reminder-' + base.getTime();
-  const handle = setTimeout(() => {
-    activeReminders.delete(reminderId);
-    emitChatTurn('「' + label + '」时间到啦，' + timeText + ' 了。');
-    log('absolute reminder fired ' + timeText + ' ' + label);
-  }, delay);
-  activeReminders.set(reminderId, { handle, at: base.getTime(), timeText, label });
-  emitChatTurn('好～「' + label + '」' + timeText + ' 会提醒你。');
-  log('absolute reminder set ' + timeText + ' (' + label + ') in ' + Math.round(delay / 1000) + 's');
+  const parsed = parseReminderText(text);
+  if (!parsed) return false;
+  const item = reminderCenter.add({ ...parsed, source: 'chat' });
+  if (item) syncReminderToAppleCalendar(item).catch(() => {});
+  if (!item) return false;
+  const whenText = (item.repeat === 'daily' ? '每天 ' : '') + formatDateTime(item.at);
+  const tag = item.urgent ? '（重要强提醒）' : '';
+  emitChatTurn('好～「' + item.label + '」' + whenText + ' 会同步提醒你' + tag + '。');
+  log('reminder set id=' + item.id + ' at=' + whenText + ' repeat=' + item.repeat + ' urgent=' + item.urgent + ' label=' + item.label);
   return true;
 }
 
@@ -2575,8 +3036,14 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
   });
 
   if (channel === 'chat') {
-    // 1. 绝对时间提醒优先于日历写入
-    if (ABS_REMIND_PATTERN.test(rawText) && startAbsoluteReminder(rawText)) {
+    // 0. 聊天快捷重启桌宠
+    if (RESTART_PET_PATTERN.test(trimmedText)) {
+      emitChatTurn('好呀，我先眨个眼重启一下，马上回来～');
+      setTimeout(() => restartPetApp('chat'), 1400);
+      return localAck();
+    }
+    // 1. 统一提醒入口（绝对时间 / X分钟后 / 每天循环 / /remind）优先于日历写入
+    if (startAbsoluteReminder(trimmedText)) {
       return localAck();
     }
     // 2. 新建日程 / 本地提醒
@@ -2587,6 +3054,7 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
     // 3. 简单确认词快速回应
     const DISMISS_PATTERN = /^(知道了|收到|好的|好滴|嗯嗯|明白|了解)[。！!~～]?$/;
     if (DISMISS_PATTERN.test(trimmedText)) {
+      try { reminderCenter.acknowledge(); } catch {}
       emitChatTurn(['嗯，记得哦～', '那我盯着你哦，别忘了。', '好～记得休息一下'][Math.floor(Math.random() * 3)]);
       return localAck();
     }
@@ -2849,14 +3317,29 @@ function resolveTrayIcon() {
   return nativeImage.createEmpty();
 }
 
+function enforceSkipTaskbar(targetWin) {
+  if (!targetWin || targetWin.isDestroyed()) return;
+  const apply = () => {
+    if (!targetWin || targetWin.isDestroyed()) return;
+    try {
+      // 绕过 Electron 内部 skip_taskbar_ 缓存短路，强制触发 Windows DeleteTab 隐藏任务栏图标
+      targetWin.setSkipTaskbar(false);
+      targetWin.setSkipTaskbar(true);
+    } catch (e) {}
+  };
+  apply();
+  setTimeout(apply, 80);
+  setTimeout(apply, 260);
+}
+
 function togglePetVisibility(forceVisible) {
   if (!win || win.isDestroyed()) return;
   const show = typeof forceVisible === 'boolean' ? forceVisible : petHidden;
   try {
     if (show) {
       win.showInactive();
-      win.setSkipTaskbar(true);
       applyWindowLayer(petPrefs.windowLayer);
+      enforceSkipTaskbar(win);
       petHidden = false;
     } else {
       if (emotionWin && !emotionWin.isDestroyed()) {
@@ -2932,6 +3415,10 @@ function refreshTrayMenu() {
     },
     { type: 'separator' },
     {
+      label: '重启桌宠',
+      click: () => restartPetApp('tray'),
+    },
+    {
       label: '结束进程',
       click: () => {
         try { savePos(); } catch (e) {}
@@ -2942,6 +3429,81 @@ function refreshTrayMenu() {
     },
   ]);
   tray.setContextMenu(menu);
+}
+
+const RESTART_PET_PATTERN = /^(?:请|帮我|麻烦)?(?:重启|重新启动|重开|重启下|重开下)(?:一下|下)?(?:桌宠|大肥鱼|自己|程序|你)?[吧呀呢哦~～!！。.]*$/;
+let petRestarting = false;
+
+function restartPetApp(reason = 'manual') {
+  if (petRestarting) return false;
+  petRestarting = true;
+  try { savePos(); } catch (e) {}
+  try {
+    const osMod = require('os');
+    const cp = require('child_process');
+    const installDir = path.resolve(__dirname, '..');
+    const workRoot = path.join(
+      process.env.LOCALAPPDATA || path.join(osMod.homedir(), 'AppData', 'Local'),
+      'FishPet-Updates',
+    );
+    fs.mkdirSync(workRoot, { recursive: true });
+    const srcScript = path.join(__dirname, 'restart-pet.ps1');
+    const dstScript = path.join(workRoot, 'restart-pet.ps1');
+    fs.copyFileSync(srcScript, dstScript);
+
+    const safeReason = String(reason || 'manual').replace(/[^a-zA-Z0-9_-]/g, '') || 'manual';
+    const psCmd = 'powershell.exe -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'
+      + dstScript + '" -ParentPid ' + String(process.pid)
+      + ' -InstallDir "' + installDir + '" -Reason ' + safeReason;
+    const isGlm = /FishPet-GLM$/i.test(path.basename(installDir));
+    const taskName = isGlm ? 'FishPet-GLM-Manual-Restart' : 'FishPet-Manual-Restart';
+    const vbsPath = path.join(workRoot, taskName + '-run.vbs');
+    const vbs = [
+      'Set sh = CreateObject("WScript.Shell")',
+      'sh.Run "' + psCmd.replace(/"/g, '""') + '", 0, False',
+      '',
+    ].join('\r\n');
+    fs.writeFileSync(vbsPath, vbs, 'ascii');
+
+    let launched = false;
+    try {
+      cp.execFileSync('schtasks', [
+        '/create', '/tn', taskName, '/tr', 'wscript.exe //B //Nologo "' + vbsPath + '"',
+        '/sc', 'once', '/st', '00:00', '/f',
+      ], { stdio: 'ignore', windowsHide: true });
+      cp.execFileSync('schtasks', ['/run', '/tn', taskName], {
+        stdio: 'ignore', windowsHide: true,
+      });
+      launched = true;
+    } catch (taskErr) {
+      log('restart schtasks fallback: ' + ((taskErr && taskErr.message) || taskErr));
+    }
+    if (!launched) {
+      const child = cp.spawn('wscript.exe', ['//B', '//Nologo', vbsPath], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      child.unref();
+    }
+    log('restart-pet scheduled reason=' + safeReason + ' pid=' + process.pid);
+  } catch (error) {
+    petRestarting = false;
+    log('restart-pet launch failed: ' + ((error && error.message) || error));
+    return false;
+  }
+
+  try { if (typeof reminderCenter !== 'undefined' && reminderCenter) reminderCenter.stop(); } catch (e) {}
+  try { if (typeof megaBackup !== 'undefined' && megaBackup) megaBackup.dispose(); } catch (e) {}
+  try { if (typeof mobileNotifier !== 'undefined' && mobileNotifier) mobileNotifier.dispose(); } catch (e) {}
+  try { destroyTray(); } catch (e) {}
+  try { globalShortcut.unregisterAll(); } catch (e) {}
+  try { updater.dispose(); } catch (e) {}
+  try { if (typeof stopDshAutoSetup === 'function') stopDshAutoSetup(); } catch (e) {}
+  try { shutdownAgent(); } catch (e) {}
+  try { activityMonitor.dispose(); } catch (e) {}
+  setTimeout(() => { app.exit(0); }, 180);
+  return true;
 }
 
 function createTray() {
@@ -2962,8 +3524,585 @@ function destroyTray() {
   tray = null;
 }
 
+// ---------- 自用版专属：iOS 推送通知与 Telegram 远程互动（Bark + Telegram Bot） ----------
+let pendingTelegramChat = null;
+
+async function synthesizeBreezeOnlyAudio(text) {
+  try {
+    const st = voiceTts.status(true);
+    // 严格遵守：绝不使用 Edge 语音，仅当主音源为 BreezeBlue 且已配置时合成语音条
+    if (!st || st.provider !== 'breeze' || !st.available) return null;
+    const res = await voiceTts.synthesize(text, { enabled: true });
+    if (res && res.ok && res.audio && res.audio.length) {
+      return { audio: res.audio, mime: res.mime || 'audio/mpeg' };
+    }
+  } catch (error) {
+    log('notify breeze audio failed: ' + ((error && error.message) || 'unknown'));
+  }
+  return null;
+}
+
+function stripDsmlArtifacts(value) {
+  return String(value == null ? '' : value)
+    .replace(/<[｜|\s]+DSML[｜|\s]+calls>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+calls>/gi, '')
+    .replace(/<\/?[｜|\s]+DSML[｜|\s]+[^>]*>/gi, '')
+    .trim();
+}
+
+function captureTelegramChatFrame(frame) {
+  if (!pendingTelegramChat || !frame || frame.kind !== 'event') return;
+  const type = String(frame.type || '');
+  const data = frame.data && typeof frame.data === 'object' ? frame.data : {};
+  if (type === 'assistant/message' && typeof data.text === 'string' && data.text.trim()) {
+    const clean = stripDsmlArtifacts(data.text);
+    if (clean) pendingTelegramChat.messages.push(clean);
+  } else if (type === 'assistant/delta' && typeof data.delta === 'string') {
+    pendingTelegramChat.delta += data.delta;
+  } else if (type === 'turn/end' || type === 'turn/error') {
+    const pending = pendingTelegramChat;
+    pendingTelegramChat = null;
+    clearTimeout(pending.timer);
+    const replyText = stripDsmlArtifacts(pending.messages.length ? pending.messages.join('\n\n') : pending.delta);
+    if (replyText) {
+      pending.deliver(replyText).catch(() => {});
+    } else if (type === 'turn/error') {
+      pending.deliver('家里电脑这边刚刚回复出错了，过会儿再试试吧～').catch(() => {});
+    }
+  }
+}
+
+async function formatRemoteHwStatus() {
+  const parts = [];
+  try {
+    const hw = await hwmon.readSnapshot();
+    if (hw && hw.ok) {
+      if (hw.maxTemp != null) parts.push(`CPU 温度：${Math.round(hw.maxTemp)}°C`);
+      if (hw.cpuLoad != null) parts.push(`CPU 占用：${Math.round(hw.cpuLoad)}%`);
+      if (hw.cpuPower != null) parts.push(`CPU 功耗：${Math.round(hw.cpuPower)}W`);
+      if (hw.gpuTemp != null) parts.push(`显卡温度：${Math.round(hw.gpuTemp)}°C`);
+      if (hw.gpuLoad != null) parts.push(`显卡占用：${Math.round(hw.gpuLoad)}%`);
+      if (hw.gpuPower != null) parts.push(`显卡功耗：${Math.round(hw.gpuPower)}W`);
+      if (hw.memUsedGB != null && hw.memTotalGB != null) {
+        parts.push(`内存：${hw.memUsedGB} / ${hw.memTotalGB} GB`);
+      }
+    }
+  } catch {}
+  try {
+    const fanRes = await runFanCtl(['list']);
+    if (fanRes && fanRes.ok && Array.isArray(fanRes.value) && fanRes.value.length) {
+      const fanLines = fanRes.value.map((f) => {
+        const rpm = f.rpm != null ? `${Math.round(f.rpm)} RPM` : '';
+        const pct = f.value != null ? `${Math.round(f.value)}%` : '';
+        return `• ${f.name}: ${[rpm, pct].filter(Boolean).join(' / ') || '在线'}`;
+      });
+      parts.push('ASUS 风扇：\n' + fanLines.join('\n'));
+    }
+  } catch {}
+  return parts.length ? ('家里电脑当前状态：\n' + parts.join('\n')) : '传感器暂时读不到数据呢……';
+}
+
+async function handleTelegramRemoteCommand({ chatId, text, caption, photo, document, notifier }) {
+  const trimmed = String(text || '').trim();
+  const capText = String(caption || '').trim();
+
+  // A. 收到图片或文件 → 自动走本机安全备份回路（绝不传给外部 AI/视觉模型）
+  if (photo || document) {
+    const isDoc = Boolean(document);
+    const fileId = isDoc ? document.file_id : photo.file_id;
+    const dl = await notifier.downloadTelegramFile(fileId);
+    if (!dl || !dl.ok) {
+      await notifier.sendTelegramMessage('下载附件失败了，没备份成功：' + ((dl && dl.error) || '未知错误'), { chatId });
+      return;
+    }
+    try {
+      const originalName = isDoc ? String(document.file_name || '') : path.basename(dl.filePath || 'photo.jpg');
+      const ext = path.extname(originalName) || path.extname(dl.filePath || '') || (isDoc ? '.bin' : '.jpg');
+      const rec = backupVault.saveBuffer({
+        buffer: dl.buffer,
+        kind: isDoc ? 'file' : 'photo',
+        label: capText,
+        caption: capText,
+        originalName,
+        ext,
+        mime: isDoc ? String(document.mime_type || '') : 'image/jpeg',
+      });
+      let megaLine = '';
+      if (megaBackup.isConfigured()) {
+        const up = await megaBackup.uploadBuffer({ relPath: rec.relPath, fileName: rec.fileName, buffer: dl.buffer });
+        if (up && up.ok) {
+          backupVault.setMegaInfo(rec.id, { nodeId: up.nodeId, remotePath: up.remotePath });
+          megaLine = `\n• ☁️ MEGA 双重备份：已加密同步至 ${up.remotePath}`;
+        } else {
+          megaLine = `\n• ⚠️ MEGA 暂未同步（本地已安全保存）：${(up && up.error) || '网络异常'}`;
+        }
+      }
+      const privacyTip = rec.sensitive
+        ? '\n🔒 识别为敏感资料，已归入本机 sensitive 隔离区，全程未发给任何外部 AI。'
+        : '';
+      await notifier.sendTelegramMessage(
+        `✅ 已安全备份到家里电脑啦！\n`
+        + `• 标签：${rec.label}\n`
+        + `• 文件：${rec.fileName}（${rec.sizeText}）\n`
+        + `• 校验：sha256 ${rec.sha256.slice(0, 12)}…\n`
+        + `• 本地：${rec.fullPath}`
+        + megaLine
+        + privacyTip,
+        {
+          chatId,
+          replyMarkup: {
+            inline_keyboard: [[
+              { text: '📋 查看最近备份', callback_data: 'bk:list' },
+              { text: '🗑 删除这份备份', callback_data: 'bk:del:' + rec.id },
+            ]],
+          },
+        }
+      );
+      emitChatTurn('收到你在手机发来的「' + rec.label + '」，已经安全存进电脑备份箱啦～');
+    } catch (error) {
+      await notifier.sendTelegramMessage('本地写入备份失败：' + ((error && error.message) || '未知错误'), { chatId });
+    }
+    return;
+  }
+
+  if (!trimmed) return;
+
+  // B. 备份列表查询（/backups / 我的备份）
+  if (/^\/backups(@\w+)?$/i.test(trimmed) || /^(我的备份|备份列表|查看备份|保险箱)$/i.test(trimmed)) {
+    await sendBackupListToTelegram(notifier, chatId, backupVault.list(10));
+    return;
+  }
+
+  // C. 检索并取回备份（/find 关键词 / 找备份 关键词）
+  if (/^(\/find(@\w+)?|找备份|查备份|取备份|取回备份)\s+(.+)$/i.test(trimmed)) {
+    const kw = trimmed.replace(/^(\/find(@\w+)?|找备份|查备份|取备份|取回备份)\s+/i, '').trim();
+    const hits = backupVault.search(kw, 8);
+    if (!hits.length) {
+      await notifier.sendTelegramMessage(`没找到包含「${kw}」的备份哦～发 /backups 可以看最近全部备份。`, { chatId });
+      return;
+    }
+    if (hits.length === 1) {
+      await sendBackupItemToTelegram(notifier, chatId, hits[0].id);
+    } else {
+      await sendBackupListToTelegram(notifier, chatId, hits, `找到 ${hits.length} 条包含「${kw}」的备份：`);
+    }
+    return;
+  }
+
+  // D. 纯文字备份（/backup 内容 / 帮我备份 内容）
+  if (/^(\/backup(@\w+)?|(?:请|麻烦|帮我)?(?:备份|存一下|留档)(?:一下)?)[：:\s]+([\s\S]+)$/i.test(trimmed)) {
+    const body = trimmed.replace(/^(\/backup(@\w+)?|(?:请|麻烦|帮我)?(?:备份|存一下|留档)(?:一下)?)[：:\s]+/i, '').trim();
+    if (body) {
+      const rec = backupVault.saveTextNote(body);
+      let megaLine = '';
+      if (megaBackup.isConfigured()) {
+        const loaded = backupVault.readFile(rec.id);
+        if (loaded) {
+          const up = await megaBackup.uploadBuffer({ relPath: rec.relPath, fileName: rec.fileName, buffer: loaded.buffer });
+          if (up && up.ok) {
+            backupVault.setMegaInfo(rec.id, { nodeId: up.nodeId, remotePath: up.remotePath });
+            megaLine = `\n• ☁️ MEGA 双重备份：已同步至 ${up.remotePath}`;
+          } else {
+            megaLine = `\n• ⚠️ MEGA 暂未同步（本地已保存）：${(up && up.error) || '网络异常'}`;
+          }
+        }
+      }
+      const privacyTip = rec.sensitive ? '\n🔒 已归入本机 sensitive 隔离区，未发给外部 AI。' : '';
+      await notifier.sendTelegramMessage(
+        `✅ 文字已备份到家里电脑！\n• 文件：${rec.fileName}（${rec.sizeText}）\n• 本地：${rec.fullPath}${megaLine}${privacyTip}`,
+        {
+          chatId,
+          replyMarkup: {
+            inline_keyboard: [[
+              { text: '📋 查看最近备份', callback_data: 'bk:list' },
+              { text: '🗑 删除这份备份', callback_data: 'bk:del:' + rec.id },
+            ]],
+          },
+        }
+      );
+      return;
+    }
+  }
+
+  // 0. /reminders 查看/管理待触发提醒
+  if (/^\/reminders(@\w+)?$/i.test(trimmed) || /^(我的提醒|提醒列表|查看提醒|有哪些提醒)$/i.test(trimmed)) {
+    const list = reminderCenter.listUpcoming();
+    if (!list.length) {
+      await notifier.sendTelegramMessage('目前没有待触发的提醒哦～\n直接发「20分钟后提醒我喝水」或「明天下午3点提醒我开会」就能新建。', { chatId });
+      return;
+    }
+    const lines = list.map((r, i) => {
+      const rep = r.repeat === 'daily' ? ' [每天]' : '';
+      const urg = r.urgent ? ' 🔔强提醒' : '';
+      return `${i + 1}. ${r.dateTimeText}${rep}${urg} — ${r.label}`;
+    });
+    const buttons = list.slice(0, 8).map((r, i) => ([{
+      text: `🗑 取消 #${i + 1}（${r.timeText} ${r.label.slice(0, 10)}）`,
+      callback_data: 'rem:del:' + r.id,
+    }]));
+    await notifier.sendTelegramMessage('当前待触发提醒：\n' + lines.join('\n'), {
+      chatId,
+      replyMarkup: { inline_keyboard: buttons },
+    });
+    return;
+  }
+
+  // 0.5 /remind 或自然语言设定提醒（双向同步到桌面「今日」页 + 重启持久化）
+  const parsedRem = parseReminderText(trimmed);
+  if (parsedRem) {
+    const item = reminderCenter.add({ ...parsedRem, source: 'telegram' });
+    if (item) syncReminderToAppleCalendar(item).catch(() => {});
+    if (item) {
+      const whenText = (item.repeat === 'daily' ? '每天 ' : '') + formatDateTime(item.at);
+      const urgText = item.urgent ? '（已标为重要强提醒：Bark 连续响铃 + 未确认 5 分钟追催）' : '';
+      await notifier.sendTelegramMessage(
+        `记好啦～会在 ${whenText} 提醒你：「${item.label}」${urgText}\n已同步到家里电脑的大肥鱼「今日」列表。`,
+        {
+          chatId,
+          replyMarkup: { inline_keyboard: [[{ text: '🗑 撤销这条提醒', callback_data: 'rem:del:' + item.id }]] },
+        }
+      );
+      return;
+    }
+  }
+  // 1. /status 或 硬件/温度查询
+  if (/^\/status(@\w+)?$/i.test(trimmed) || /^(状态|温度|硬件|电脑状态|硬件状态)$/i.test(trimmed)) {
+    const reply = await formatRemoteHwStatus();
+    await notifier.sendTelegramMessage(reply, { chatId });
+    return;
+  }
+
+  // 2. /fan 查看或调节 ASUS 风扇
+  if (/^\/fan(@\w+)?(\s+.*)?$/i.test(trimmed)) {
+    const arg = trimmed.replace(/^\/fan(@\w+)?/i, '').trim();
+    const listRes = await runFanCtl(['list']);
+    const fans = listRes && listRes.ok && Array.isArray(listRes.value) ? listRes.value : [];
+    if (!fans.length) {
+      await notifier.sendTelegramMessage('没有读到可控制的 ASUS 风扇通道（确认 lhm-fanctl.exe 可用）。', { chatId });
+      return;
+    }
+    if (!arg) {
+      const lines = fans.map((f) => `• ${f.name}: ${f.rpm != null ? Math.round(f.rpm) + ' RPM' : ''}${f.value != null ? ' (' + Math.round(f.value) + '%)' : ''}`);
+      await notifier.sendTelegramMessage('当前 ASUS 风扇：\n' + lines.join('\n') + '\n\n用法：/fan 65（全部设为 65%）或 /fan Fan #1 70', { chatId });
+      return;
+    }
+    const numOnly = arg.match(/^(\d{1,3})%?$/);
+    if (numOnly) {
+      const target = Math.max(0, Math.min(100, Number(numOnly[1])));
+      const okNames = [];
+      for (const f of fans) {
+        if (!f || !f.name) continue;
+        const r = await runFanCtl(['set', f.name, String(target)]);
+        if (r && r.ok) okNames.push(f.name);
+      }
+      await notifier.sendTelegramMessage(
+        okNames.length ? `已把 ${okNames.join('、')} 调整到 ${target}% 啦～` : '风扇调整失败，请检查管理员权限。',
+        { chatId }
+      );
+      return;
+    }
+    const named = arg.match(/^(.+?)\s+(\d{1,3})%?$/);
+    if (named) {
+      const name = named[1].trim();
+      const target = Math.max(0, Math.min(100, Number(named[2])));
+      const r = await runFanCtl(['set', name, String(target)]);
+      await notifier.sendTelegramMessage(
+        r && r.ok ? `已把 ${name} 调整到 ${target}%～` : `调节 ${name} 失败：${(r && r.error) || '未知错误'}`,
+        { chatId }
+      );
+      return;
+    }
+    await notifier.sendTelegramMessage('格式不太对哦～请发 /fan 查看列表，或发 /fan 65 / /fan Fan #1 70。', { chatId });
+    return;
+  }
+
+  // 3. /screen 远程截屏（受锁屏和隐私软件保护）
+  if (/^\/screen(@\w+)?$/i.test(trimmed) || /^(看屏幕|截屏|截图)$/i.test(trimmed)) {
+    try {
+      const gate = await isDshScreenAllowed();
+      if (!gate.ok) {
+        await notifier.sendTelegramMessage(gate.message || '屏幕查看权限当前已关闭。', { chatId });
+        return;
+      }
+      const frame = await captureDisplayForAgent({ maxWidth: 1280, maxHeight: 800, quality: 78 });
+      await notifier.sendTelegramPhoto(frame.data, '家里电脑当前屏幕（' + formatCurrentTimeTag() + '）', { chatId });
+    } catch (error) {
+      const reason = String((error && error.message) || 'unknown');
+      const tip = reason === 'screen-locked'
+        ? '电脑目前锁屏了，不能截屏哦。'
+        : reason === 'private-app'
+          ? '前台是隐私应用，已自动保护不截屏。'
+          : '截屏失败：' + reason;
+      await notifier.sendTelegramMessage(tip, { chatId });
+    }
+    return;
+  }
+
+  // 4. /say 让电脑上的大肥鱼当场说话
+  if (/^\/say(@\w+)?\s+(.+)/i.test(trimmed)) {
+    const sentence = trimmed.replace(/^\/say(@\w+)?\s+/i, '').trim();
+    emitChatTurn(sentence);
+    await notifier.sendTelegramMessage('已经让家里电脑上的我说出口啦：「' + sentence + '」', { chatId });
+    return;
+  }
+
+  // 4.5 /restart 远程重启家里电脑上的大肥鱼
+  if (/^\/restart(@\w+)?$/i.test(trimmed) || RESTART_PET_PATTERN.test(trimmed)) {
+    await notifier.sendTelegramMessage('收到，家里电脑上的大肥鱼这就重启，几秒后回来～', { chatId });
+    setTimeout(() => restartPetApp('telegram'), 700);
+    return;
+  }
+
+  // 5. 普通文字：转发给家里大肥鱼 DSH 陪伴会话，把回复（+ 可选 BreezeBlue 语音）送回 iPhone Telegram
+  try {
+    const st = await agentTransport.status();
+    if (!st || !st.connected) {
+      await notifier.sendTelegramMessage('家里电脑的 DSH 暂时没连上，不过 /status、/fan、/screen 都可以正常用哦～', { chatId });
+      return;
+    }
+    if (!agentStreams.chat && st.bindings && st.bindings.chat) {
+      startAgentStream('chat');
+    }
+    if (pendingTelegramChat) {
+      clearTimeout(pendingTelegramChat.timer);
+      pendingTelegramChat = null;
+    }
+    const deliver = async (replyText) => {
+      await notifier.sendTelegramMessage(replyText, { chatId });
+      if (notifier.config.telegram.sendVoice) {
+        const voiceRes = await synthesizeBreezeOnlyAudio(replyText);
+        if (voiceRes && voiceRes.audio) {
+          await notifier.sendTelegramAudio(voiceRes.audio, '大肥鱼回复', { chatId, mime: voiceRes.mime });
+        }
+      }
+    };
+    const timer = setTimeout(() => {
+      if (!pendingTelegramChat) return;
+      const p = pendingTelegramChat;
+      pendingTelegramChat = null;
+      const partial = p.messages.length ? p.messages.join('\n\n') : p.delta.trim();
+      if (partial) p.deliver(partial).catch(() => {});
+      else notifier.sendTelegramMessage('等待回复超时了，待会儿再试一下吧～', { chatId }).catch(() => {});
+    }, 35000);
+    pendingTelegramChat = { chatId, messages: [], delta: '', timer, deliver };
+
+    const timeTag = formatCurrentTimeTag();
+    const res = await agentTransport.send({
+      channel: 'chat',
+      text: `${timeTag}\n[主人正通过 iPhone Telegram 远程发来消息]\n${trimmed}`,
+    });
+    if (!res || res.ok === false) {
+      clearTimeout(timer);
+      pendingTelegramChat = null;
+      await notifier.sendTelegramMessage('发送给家里大肥鱼失败了，请确认桌宠聊天会话在线。', { chatId });
+    }
+  } catch (error) {
+    await notifier.sendTelegramMessage('远程对话出错：' + ((error && error.message) || 'unknown'), { chatId });
+  }
+}
+
+const backupVault = createBackupVault({
+  rootDir: BACKUP_VAULT_DIR,
+  log: (line) => log(line),
+});
+
+async function sendBackupItemToTelegram(notifier, chatId, itemId) {
+  const loaded = backupVault.readFile(itemId);
+  if (!loaded) {
+    await notifier.sendTelegramMessage('这份备份文件已经不在磁盘上了。', { chatId });
+    return false;
+  }
+  const { record, buffer } = loaded;
+  const cap = `📦 ${record.label}（${record.timeText} · ${record.sizeText}）`;
+  if (record.kind === 'photo') {
+    await notifier.sendTelegramPhoto(buffer, cap, { chatId });
+  } else {
+    await notifier.sendTelegramDocument(buffer, record.fileName, cap, { chatId, mime: record.mime || undefined });
+  }
+  return true;
+}
+
+async function sendBackupListToTelegram(notifier, chatId, list, heading = '家里电脑最近的备份：') {
+  if (!list.length) {
+    await notifier.sendTelegramMessage('备份保险箱里还没有内容哦～\n直接发任意图片/文件给我，或发「/backup 内容」就会自动安全归档到家里电脑。', { chatId });
+    return;
+  }
+  const lines = list.map((it, i) => {
+    const icon = it.sensitive ? '🔒' : (it.kind === 'photo' ? '🖼' : it.kind === 'note' ? '📝' : '📄');
+    return `${i + 1}. ${icon} [${it.timeText}] ${it.label}（${it.sizeText}）`;
+  });
+  const buttons = list.slice(0, 8).map((it, i) => ([
+    { text: `📤 取回 #${i + 1}（${it.label.slice(0, 10)}）`, callback_data: 'bk:get:' + it.id },
+    { text: '🗑', callback_data: 'bk:del:' + it.id },
+  ]));
+  await notifier.sendTelegramMessage(heading + '\n' + lines.join('\n'), {
+    chatId,
+    replyMarkup: { inline_keyboard: buttons },
+  });
+}
+
+function buildReminderButtons(remId) {
+  return {
+    inline_keyboard: [[
+      { text: '✅ 知道了', callback_data: 'rem:ack:' + remId },
+      { text: '⏰ 10分钟后', callback_data: 'rem:snooze:' + remId + ':10' },
+      { text: '⏰ 30分钟后', callback_data: 'rem:snooze:' + remId + ':30' },
+    ]],
+  };
+}
+
+const reminderCenter = createReminderCenter({
+  storageFile: REMINDERS_FILE,
+  log: (line) => log(line),
+  readCalendarDay: (d) => calendar.readDay(d),
+  calendarLeadMinutes: 10,
+  onFire: async (item) => {
+    const hm = formatHm(item.at);
+    const msg = item.missed
+      ? `刚才错过了 ${hm} 的提醒：「${item.label}」，记得处理一下哦～`
+      : `「${item.label}」时间到啦，现在 ${hm} 了。${item.repeat === 'daily' ? '（每日提醒已自动排到明天）' : ''}`;
+    emitChatTurn(msg);
+    showWindowsSystemNotification(item.urgent ? '大肥鱼 · 重要提醒' : '大肥鱼 · 定时提醒', msg);
+    let audio = null;
+    if (mobileNotifier && mobileNotifier.config.enabled && mobileNotifier.config.telegram.sendVoice) {
+      audio = await synthesizeBreezeOnlyAudio(msg);
+    }
+    pushMobileNotification({
+      event: 'reminder',
+      title: item.urgent ? '大肥鱼 · 重要提醒' : '大肥鱼 · 定时提醒',
+      body: msg,
+      priority: 'reminder',
+      barkCall: item.urgent === true,
+      replyMarkup: buildReminderButtons(item.id),
+      audioBytes: audio ? audio.audio : null,
+      audioMime: audio ? audio.mime : 'audio/mpeg',
+    });
+    log('reminder fired id=' + item.id + ' missed=' + !!item.missed + ' label=' + item.label);
+  },
+  onFollowup: async (item) => {
+    const msg = `再轻轻催你一次～「${item.label}」还没点确认哦，别忘啦！`;
+    emitChatTurn(msg);
+    showWindowsSystemNotification('大肥鱼 · 二次追催', msg);
+    pushMobileNotification({
+      event: 'reminder',
+      title: '大肥鱼 · 二次追催',
+      body: msg,
+      priority: 'urgent',
+      barkCall: true,
+      replyMarkup: buildReminderButtons(item.id),
+    });
+    log('reminder followup fired id=' + item.id + ' label=' + item.label);
+  },
+  onCalendarDue: async (ev) => {
+    const msg = ev.minsLeft > 0
+      ? `还有 ${ev.minsLeft} 分钟（${ev.timeText}）有日程：「${ev.label}」，提前准备一下哦～`
+      : `日程「${ev.label}」到点了（${ev.timeText}）！`;
+    emitChatTurn(msg);
+    showWindowsSystemNotification('大肥鱼 · 日程即将开始', msg);
+    pushMobileNotification({
+      event: 'reminder',
+      title: '大肥鱼 · 日程即将开始',
+      body: msg,
+      priority: 'reminder',
+      barkCall: ev.urgent === true,
+    });
+    log('calendar pre-alert fired ' + ev.timeText + ' ' + ev.label);
+  },
+});
+
+async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier }) {
+  const parts = String(data || '').split(':');
+  if (parts[0] === 'bk') {
+    const bkAction = parts[1];
+    const bkId = parts[2] || '';
+    if (bkAction === 'list') {
+      await notifier.answerCallbackQuery(callbackQueryId, '正在列出最近备份…');
+      await sendBackupListToTelegram(notifier, chatId, backupVault.list(10));
+      return;
+    }
+    if (bkAction === 'get') {
+      await notifier.answerCallbackQuery(callbackQueryId, '正在把原件发回你手机…');
+      await sendBackupItemToTelegram(notifier, chatId, bkId);
+      return;
+    }
+    if (bkAction === 'del') {
+      const oldBk = backupVault.get(bkId);
+      const ok = backupVault.remove(bkId);
+      if (oldBk && oldBk.megaNodeId && megaBackup.isConfigured()) {
+        megaBackup.deleteNode(oldBk.megaNodeId).catch(() => {});
+      }
+      await notifier.answerCallbackQuery(callbackQueryId, ok ? '已删除该备份 🗑' : '该备份已不存在');
+      if (messageId) {
+        await notifier.editTelegramMessageText(chatId, messageId, (text || '备份') + (ok ? '\n\n🗑 已从家里电脑删除' : ''));
+      }
+      return;
+    }
+    await notifier.answerCallbackQuery(callbackQueryId);
+    return;
+  }
+  if (parts[0] !== 'rem') {
+    await notifier.answerCallbackQuery(callbackQueryId);
+    return;
+  }
+  const action = parts[1];
+  const remId = parts[2] || '';
+  if (action === 'ack') {
+    reminderCenter.acknowledge(remId);
+    await notifier.answerCallbackQuery(callbackQueryId, '收到确认啦 ✅');
+    if (messageId) {
+      await notifier.editTelegramMessageText(chatId, messageId, (text || '提醒') + '\n\n✅ 已确认');
+    }
+    emitChatTurn('好滴，手机上收到你的确认啦～');
+    return;
+  }
+  if (action === 'snooze') {
+    const mins = Math.max(1, Number(parts[3]) || 10);
+    const next = reminderCenter.snooze(remId, mins);
+    const nextHm = next ? formatHm(next.at) : (mins + '分钟后');
+    await notifier.answerCallbackQuery(callbackQueryId, `已延后 ${mins} 分钟 ⏰`);
+    if (messageId) {
+      await notifier.editTelegramMessageText(chatId, messageId, (text || '提醒') + `\n\n⏰ 已贪睡，将于 ${nextHm} 再次提醒`);
+    }
+    return;
+  }
+  if (action === 'del') {
+    const oldRec = reminderCenter.get(remId);
+    const ok = reminderCenter.remove(remId);
+    if (oldRec && oldRec.icloudEventUrl && calendar.appleCaldav) {
+      calendar.appleCaldav.deleteEvent(oldRec.icloudEventUrl).catch(() => {});
+    }
+    await notifier.answerCallbackQuery(callbackQueryId, ok ? '已取消该提醒 🗑' : '该提醒已不存在');
+    if (messageId) {
+      await notifier.editTelegramMessageText(chatId, messageId, (text || '提醒') + (ok ? '\n\n🗑 已取消' : ''));
+    }
+    return;
+  }
+  await notifier.answerCallbackQuery(callbackQueryId);
+}
+const mobileNotifier = createMobileNotifier({
+  configFile: NOTIFY_CONFIG_FILE,
+  log: (line) => log(line),
+  getIdleSeconds: () => {
+    try { return powerMonitor ? powerMonitor.getSystemIdleTime() : 0; } catch { return 0; }
+  },
+  onTelegramCommand: handleTelegramRemoteCommand,
+  onTelegramCallback: handleTelegramCallback,
+});
+
+function pushMobileNotification(payload) {
+  try {
+    mobileNotifier.notify(payload).catch((error) => {
+      log('notify dispatch failed: ' + ((error && error.message) || 'unknown'));
+    });
+  } catch {}
+}
+
+ipcMain.handle('pet:notify-get', () => mobileNotifier.publicState());
+ipcMain.handle('pet:notify-save', (_event, patch) => mobileNotifier.updateConfig(patch || {}));
+ipcMain.handle('pet:notify-test', () => mobileNotifier.sendTest());
+
 app.whenReady().then(async () => {
   log('ready');
+  applyAppleCaldavConfig();
   const initialVoice = voiceStatus();
   log(
     'cloud voice provider=' + initialVoice.provider +
@@ -3009,8 +4148,8 @@ app.whenReady().then(async () => {
   setTimeout(async () => {
     try {
       const result = await updater.check(false);
-      // 自用版（含风扇）不能被强制更新成公开版，用 prefs 关掉这个开关
-      if (petPrefs.autoUpdateForce !== false && result && result.available === 'yes') {
+      // 自用版（含风扇与个人私有功能）严禁被公开版强制自动覆盖（仅当显式设为 true 时允许）
+      if (petPrefs.autoUpdateForce === true && result && result.available === 'yes') {
         const next = result.latest || result.version || '新版本';
         log('auto update found ' + next + ', forcing install');
         emitChatTurn('发现新版本 ' + next + '，我先自动更新一下，几分钟后回来～');
@@ -3045,9 +4184,11 @@ app.whenReady().then(async () => {
   }, 10000);
   startDailyBriefWatch();
   startDismissWatch();
+  reminderCenter.start();
+  mobileNotifier.syncPolling();
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
-app.on('before-quit', () => { destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
-app.on('will-quit', () => { destroyTray(); globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
-app.on('window-all-closed', () => { destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); app.quit(); });
+app.on('before-quit', () => { reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+app.on('will-quit', () => { reminderCenter.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+app.on('window-all-closed', () => { mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); app.quit(); });

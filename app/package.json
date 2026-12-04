@@ -1,7 +1,7 @@
 {
   "name": "dsh-fishpet",
   "productName": "fishpet",
-  "version": "1.42",
+  "version": "1.43",
   "private": true,
   "description": "DSH desktop companion: a Live2D front end with cloud voice and a local DSH agent session",
   "main": "main.js"

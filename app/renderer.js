@@ -631,6 +631,7 @@ async function checkForUpdatesManually() {
   if (updateActionBusy) return updateStatus;
   if (!window.pet || typeof window.pet.checkForUpdates !== 'function') {
     applyUpdateStatus({ phase: 'error', error: 'updater-unavailable' });
+    showPresetErrorModal('ERR_UNKNOWN', { service: '版本更新', message: '当前环境未启用更新模块。', detail: 'updater-unavailable' });
     return updateStatus;
   }
   updateActionBusy = true;
@@ -638,11 +639,27 @@ async function checkForUpdatesManually() {
   try {
     const status = await window.pet.checkForUpdates();
     applyUpdateStatus(status);
+    if (status && (status.phase === 'error' || status.error)) {
+      const rawErr = String(status.error || '检查更新失败');
+      const code = classifyClientErrorCode(rawErr);
+      showPresetErrorModal(code === 'ERR_UNKNOWN' ? 'ERR_NETWORK' : code, {
+        service: '版本更新',
+        message: '检查新版本失败，请确认网络可访问 GitHub 发布页后重试。',
+        detail: rawErr,
+      });
+    }
   } catch (error) {
+    const rawErr = (error && error.message) || 'update-check-failed';
     applyUpdateStatus({
       phase: 'error',
       checking: false,
-      error: (error && error.message) || 'update-check-failed',
+      error: rawErr,
+    });
+    const code = classifyClientErrorCode(rawErr);
+    showPresetErrorModal(code === 'ERR_UNKNOWN' ? 'ERR_NETWORK' : code, {
+      service: '版本更新',
+      message: '检查新版本时出现网络或接口异常，请稍后重试。',
+      detail: rawErr,
     });
   } finally {
     updateActionBusy = false;
@@ -655,6 +672,7 @@ async function installAvailableUpdate() {
   if (updateActionBusy || !updateStatus.updateAvailable) return updateStatus;
   if (!window.pet || typeof window.pet.installUpdate !== 'function') {
     applyUpdateStatus({ phase: 'error', error: 'updater-unavailable' });
+    showPresetErrorModal('ERR_UNKNOWN', { service: '一键更新', message: '当前环境不支持自动安装更新。', detail: 'updater-unavailable' });
     return updateStatus;
   }
   updateActionBusy = true;
@@ -666,10 +684,19 @@ async function installAvailableUpdate() {
       throw new Error((result && result.error) || 'update-install-failed');
     }
   } catch (error) {
+    const rawErr = (error && error.message) || 'update-install-failed';
     applyUpdateStatus({
       phase: 'error',
       downloading: false,
-      error: (error && error.message) || 'update-install-failed',
+      error: rawErr,
+    });
+    const code = classifyClientErrorCode(rawErr);
+    showPresetErrorModal(code, {
+      service: '一键更新',
+      message: code === 'ERR_NETWORK'
+        ? '下载更新包失败或连接超时，请检查网络/代理后重试。'
+        : '安装更新时遇到异常，请查看下方详情或手动下载安装包。',
+      detail: rawErr,
     });
   } finally {
     updateActionBusy = false;
@@ -7085,6 +7112,11 @@ function chatTranscriptKey(item) {
 function humanizeAssistantVoice(value, options = {}) {
   let text = typeof value === 'string' ? value : '';
   if (!text) return '';
+  text = text
+    .replace(/<[｜|\s]+DSML[｜|\s]+calls>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+calls>/gi, '')
+    .replace(/<[｜|\s]+DSML[｜|\s]+calls>[\s\S]*$/gi, '')
+    .replace(/<\/?[｜|\s]+DSML[｜|\s]+[^>]*>/gi, '');
+  if (!text.trim()) return '';
   const partial = options && options.partial === true;
 
   const isActionNarration = (raw) => {
@@ -9064,6 +9096,9 @@ function setSettingsOpen(force) {
     refreshScreenStatus();
     restoreVoiceSettings();
     loadCalendarConfig();
+    if (typeof loadAppleCaldavSettings === 'function') loadAppleCaldavSettings();
+    if (typeof loadMobileNotifySettings === 'function') loadMobileNotifySettings();
+    if (typeof loadMegaBackupSettings === 'function') loadMegaBackupSettings();
     if (settingsDoneEl) setTimeout(() => settingsDoneEl.focus(), 30);
   } else if (settingsMenuEl.contains(document.activeElement)) {
     settingsButtonEl.focus();
@@ -9248,6 +9283,23 @@ if (dshReconnectEl) {
       await prepareDshConnection();
       loadSessions();
       loadChatSessions();
+      const pendingSetup = appInfo && (appInfo.dshSetupState === 'installed' || appInfo.dshSetupState === 'waiting-for-dsh-exit');
+      if (!pendingSetup && !(agentStatus && agentStatus.connected)) {
+        const rawErr = (agentStatus && agentStatus.error) || '';
+        const code = rawErr ? classifyClientErrorCode(rawErr) : 'ERR_NETWORK';
+        showPresetErrorModal(code === 'ERR_UNKNOWN' ? 'ERR_NETWORK' : code, {
+          service: 'DSH 桥接连接',
+          title: '未检测到 DSH 本机桥',
+          message: '重连未能接上正在运行的 DSH 客户端，请确认 DSH 已启动后再点击重连。',
+          detail: rawErr,
+        });
+      }
+    } catch (err) {
+      const rawErr = (err && err.message) ? String(err.message) : String(err || '');
+      showPresetErrorModal(classifyClientErrorCode(rawErr), {
+        service: 'DSH 桥接连接',
+        detail: rawErr,
+      });
     } finally {
       dshReconnectEl.disabled = false;
     }
@@ -9866,7 +9918,10 @@ function holdSpeechBubbleForVoice(token, voicePromise) {
 }
 
 function speakChatReply(text) {
-  const value = humanizeAssistantVoice(text).trim();
+  const cleaned = String(text || '')
+    .replace(/<[｜|\s]+DSML[｜|\s]+calls>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+calls>/gi, '')
+    .replace(/<\/?[｜|\s]+DSML[｜|\s]+[^>]*>/gi, '');
+  const value = humanizeAssistantVoice(cleaned).trim();
   if (!value) return 0;
   const now = performance.now();
   if (value === lastChatSpeechText && now - lastChatSpeechAt < 5000) {
@@ -10648,7 +10703,16 @@ function renderCalendarFeedList() {
     urlInput.placeholder = 'https://…ics 或本地 .ics 路径';
     urlInput.value = feed.url || '';
     urlInput.addEventListener('change', () => {
-      calendarFeedState[index].url = urlInput.value.trim();
+      const nextUrl = urlInput.value.trim();
+      if (nextUrl && !/^(https?|webcals?):\/\//i.test(nextUrl) && !/^[a-zA-Z]:[\\/]/.test(nextUrl) && !/\.ics(\?.*)?$/i.test(nextUrl)) {
+        showPresetErrorModal('ERR_UNKNOWN', {
+          service: '日历订阅源',
+          title: '订阅链接格式不正确',
+          message: '请输入以 https://、webcal:// 开头的日历订阅地址，或本地 .ics 文件路径。',
+          detail: nextUrl,
+        });
+      }
+      calendarFeedState[index].url = nextUrl;
       saveCalendarConfig();
     });
 
@@ -10696,7 +10760,13 @@ async function saveCalendarConfig() {
     if (config && Array.isArray(config.feeds)) {
       calendarFeedState = config.feeds.map((f) => ({ ...f }));
     }
-  } catch (e) {}
+  } catch (e) {
+    showPresetErrorModal(classifyClientErrorCode(e), {
+      service: '日历订阅源',
+      message: '保存日历订阅配置时发生异常，请重试。',
+      detail: (e && e.message) ? String(e.message) : String(e || ''),
+    });
+  }
 }
 
 const calendarAddEl = el('calendarFeedAdd');
@@ -10732,3 +10802,626 @@ if (calendarSetupCardEl) {
     } catch (e) {}
   });
 }
+
+// ---------- 自用版专属：iOS 手机推送设置（Bark + Telegram Bot） ----------
+let mobileNotifyState = null;
+
+function renderMobileNotifyState(st) {
+  if (!st || typeof st !== 'object') return;
+  mobileNotifyState = st;
+  const enabledSw = el('notifyEnabledSwitch');
+  const awaySw = el('notifyAwaySwitch');
+  const remAlwaysSw = el('notifyReminderAlwaysSwitch');
+  const voiceSw = el('notifyVoiceSwitch');
+  const summaryEl = el('mobileNotifySummary');
+  const barkStateEl = el('notifyBarkState');
+  const tgStateEl = el('notifyTgState');
+  const barkInputEl = el('notifyBarkInput');
+  const tgInputEl = el('notifyTgTokenInput');
+
+  if (enabledSw) enabledSw.setAttribute('aria-checked', st.enabled ? 'true' : 'false');
+  if (awaySw) awaySw.setAttribute('aria-checked', st.onlyWhenAway !== false ? 'true' : 'false');
+  if (remAlwaysSw) remAlwaysSw.setAttribute('aria-checked', st.reminderAlwaysPush !== false ? 'true' : 'false');
+  if (voiceSw) voiceSw.setAttribute('aria-checked', st.telegram && st.telegram.sendVoice !== false ? 'true' : 'false');
+
+  const barkOk = Boolean(st.bark && st.bark.configured);
+  const tgCfg = Boolean(st.telegram && st.telegram.configured);
+  const tgBound = Boolean(st.telegram && st.telegram.bound);
+  if (barkStateEl) {
+    barkStateEl.textContent = barkOk ? ('已配置 ' + (st.bark.deviceKeyMasked || '')) : '未填';
+  }
+  if (tgStateEl) {
+    if (tgBound) {
+      tgStateEl.textContent = '已绑定' + (st.telegram.botUsername ? (' @' + st.telegram.botUsername) : '');
+    } else if (tgCfg) {
+      tgStateEl.textContent = '待绑定（请发 /start）';
+    } else {
+      tgStateEl.textContent = '未填';
+    }
+  }
+  if (summaryEl) {
+    if (!st.enabled) {
+      summaryEl.textContent = (barkOk || tgCfg) ? '已暂停推送' : '尚未配置';
+    } else {
+      const ch = [];
+      if (barkOk) ch.push('Bark');
+      if (tgBound) ch.push('Telegram 已绑定');
+      else if (tgCfg) ch.push('Telegram 待 /start');
+      summaryEl.textContent = ch.length ? ('运行中 · ' + ch.join(' + ')) : '已开启，请填写 Key / Token';
+    }
+  }
+  if (barkInputEl && !barkInputEl.value && barkOk && st.bark.deviceKeyMasked) {
+    barkInputEl.placeholder = '已保存：' + st.bark.server + '/' + st.bark.deviceKeyMasked + '（留空保持不变）';
+  }
+  if (tgInputEl && !tgInputEl.value && tgCfg && st.telegram.botTokenMasked) {
+    tgInputEl.placeholder = '已保存：' + st.telegram.botTokenMasked + '（留空保持不变）';
+  }
+}
+
+async function loadMobileNotifySettings() {
+  if (!window.pet || typeof window.pet.getMobileNotify !== 'function') return;
+  try {
+    const st = await window.pet.getMobileNotify();
+    renderMobileNotifyState(st);
+  } catch {}
+}
+
+async function saveMobileNotifyFromUi(extraPatch) {
+  if (!window.pet || typeof window.pet.saveMobileNotify !== 'function') return null;
+  const enabledSw = el('notifyEnabledSwitch');
+  const awaySw = el('notifyAwaySwitch');
+  const remAlwaysSw = el('notifyReminderAlwaysSwitch');
+  const voiceSw = el('notifyVoiceSwitch');
+  const barkInputEl = el('notifyBarkInput');
+  const tgInputEl = el('notifyTgTokenInput');
+  const fbEl = el('notifyFeedback');
+
+  const barkVal = barkInputEl ? barkInputEl.value.trim() : '';
+  const tgVal = tgInputEl ? tgInputEl.value.trim() : '';
+  const patch = {
+    enabled: enabledSw ? enabledSw.getAttribute('aria-checked') === 'true' : false,
+    onlyWhenAway: awaySw ? awaySw.getAttribute('aria-checked') === 'true' : true,
+    reminderAlwaysPush: remAlwaysSw ? remAlwaysSw.getAttribute('aria-checked') === 'true' : true,
+    bark: barkVal ? { url: barkVal } : {},
+    telegram: {
+      sendVoice: voiceSw ? voiceSw.getAttribute('aria-checked') === 'true' : true,
+      ...(tgVal ? { botToken: tgVal } : {}),
+    },
+    ...(extraPatch || {}),
+  };
+  // 如果用户新填了 Key/Token 且还没点总开关，保存时自动帮忙开启
+  if ((barkVal || tgVal) && !patch.enabled && !(extraPatch && typeof extraPatch.enabled === 'boolean')) {
+    patch.enabled = true;
+  }
+  try {
+    const st = await window.pet.saveMobileNotify(patch);
+    if (barkInputEl && barkVal) barkInputEl.value = '';
+    if (tgInputEl && tgVal) tgInputEl.value = '';
+    renderMobileNotifyState(st);
+    if (fbEl) {
+      if (st.telegram && st.telegram.configured && !st.telegram.bound) {
+        fbEl.textContent = '配置已保存！请在 iPhone Telegram 里打开你的 Bot 发一句 /start 完成自动绑定。';
+      } else {
+        fbEl.textContent = '配置已保存到本机 pet-notify.json。';
+      }
+    }
+    return st;
+  } catch (e) {
+    if (fbEl) fbEl.textContent = '保存失败：' + ((e && e.message) || e);
+    return null;
+  }
+}
+
+(function initMobileNotifyUi() {
+  if (!el('mobileNotifyGroup')) return;
+  for (const id of ['notifyEnabledSwitch', 'notifyAwaySwitch', 'notifyReminderAlwaysSwitch', 'notifyVoiceSwitch']) {
+    const sw = el(id);
+    if (!sw) continue;
+    sw.addEventListener('click', () => {
+      const next = sw.getAttribute('aria-checked') !== 'true';
+      sw.setAttribute('aria-checked', next ? 'true' : 'false');
+      saveMobileNotifyFromUi(id === 'notifyEnabledSwitch' ? { enabled: next } : undefined);
+    });
+  }
+  const saveBtn = el('notifySaveBtn');
+  if (saveBtn) {
+    saveBtn.addEventListener('click', async () => {
+      try {
+        await saveMobileNotifyFromUi();
+      } catch (e) {
+        showPresetErrorModal(classifyClientErrorCode(e), {
+          service: 'iOS 手机推送',
+          message: '保存推送配置时发生异常，请稍后重试。',
+          detail: (e && e.message) ? String(e.message) : String(e || ''),
+        });
+      }
+    });
+  }
+  const testBtn = el('notifyTestBtn');
+  if (testBtn) {
+    testBtn.addEventListener('click', async () => {
+      const fbEl = el('notifyFeedback');
+      const barkInputEl = el('notifyBarkInput');
+      const tgInputEl = el('notifyTgTokenInput');
+      const hasBarkInput = Boolean(barkInputEl && barkInputEl.value.trim());
+      const hasTgInput = Boolean(tgInputEl && tgInputEl.value.trim());
+      const hasSavedBark = Boolean(mobileNotifyState && mobileNotifyState.bark && mobileNotifyState.bark.configured);
+      const hasSavedTg = Boolean(mobileNotifyState && mobileNotifyState.telegram && mobileNotifyState.telegram.hasToken);
+      if (!hasBarkInput && !hasTgInput && !hasSavedBark && !hasSavedTg) {
+        const emptyMsg = '请先填写 Bark 推送地址或 Telegram Bot Token 中的至少一项，再发送测试通知。';
+        if (fbEl) fbEl.textContent = '[E-1002] ' + emptyMsg;
+        showPresetErrorModal('ERR_FIELD_EMPTY', { service: 'iOS 手机推送', message: emptyMsg });
+        return;
+      }
+      testBtn.disabled = true;
+      try {
+        await saveMobileNotifyFromUi();
+        if (fbEl) fbEl.textContent = '正在发送测试通知到 iPhone…';
+        const res = await window.pet.testMobileNotify();
+        if (res && res.state) renderMobileNotifyState(res.state);
+        const parts = [];
+        const failedDetails = [];
+        let okCount = 0;
+        if (res && res.results) {
+          if (res.results.bark) {
+            if (res.results.bark.ok) {
+              okCount++;
+              parts.push('Bark：已送达 ✅');
+            } else {
+              const bErr = String(res.results.bark.error || res.results.bark.skipped || '发送失败');
+              parts.push('Bark：失败（' + bErr + '）');
+              failedDetails.push('Bark: ' + bErr);
+            }
+          }
+          if (res.results.telegram) {
+            if (res.results.telegram.ok) {
+              okCount++;
+              parts.push('Telegram：已送达 ✅');
+            } else {
+              const tErr = String(res.results.telegram.error || res.results.telegram.skipped || '发送失败');
+              parts.push('Telegram：' + tErr);
+              failedDetails.push('Telegram: ' + tErr);
+            }
+          }
+        }
+        if (fbEl) {
+          fbEl.textContent = parts.length ? parts.join(' ｜ ') : '请先填写 Bark 地址或 Telegram Bot Token 再测试。';
+        }
+        if (!parts.length) {
+          showPresetErrorModal('ERR_FIELD_EMPTY', {
+            service: 'iOS 手机推送',
+            message: '请先填写 Bark 地址或 Telegram Bot Token 再测试。',
+          });
+        } else if (failedDetails.length > 0) {
+          const joined = failedDetails.join(' ; ');
+          const code = /401|403|unauthorized|invalid|token|key|not found/i.test(joined)
+            ? 'ERR_AUTH_MISMATCH'
+            : classifyClientErrorCode(joined);
+          showPresetErrorModal(code, {
+            service: okCount > 0 ? 'iOS 手机推送（部分通道异常）' : 'iOS 手机推送',
+            message: parts.join(' ｜ '),
+            detail: joined,
+          });
+        }
+      } catch (e) {
+        const raw = (e && e.message) ? String(e.message) : String(e || '');
+        if (fbEl) fbEl.textContent = '测试失败：' + raw;
+        showPresetErrorModal(classifyClientErrorCode(raw), { service: 'iOS 手机推送', detail: raw });
+      } finally {
+        testBtn.disabled = false;
+      }
+    });
+  }
+  loadMobileNotifySettings();
+})();
+
+
+// ---------- Apple iCloud CalDAV 双向日历配置（独立加密隔离区） ----------
+let appleCaldavHasSavedPassword = false;
+function renderAppleCaldavState(st) {
+  if (!st || typeof st !== 'object') return;
+  appleCaldavHasSavedPassword = Boolean(st.hasPassword);
+  const sw = el('appleCaldavSwitch');
+  const sumEl = el('appleCaldavSummary');
+  const emailEl = el('appleCaldavEmail');
+  const passEl = el('appleCaldavPass');
+  const passHintEl = el('appleCaldavPassHint');
+  const selEl = el('appleCaldavSelect');
+  if (sw) sw.setAttribute('aria-checked', st.enabled ? 'true' : 'false');
+  if (emailEl && st.appleId && !emailEl.value) emailEl.value = st.appleId;
+  if (passHintEl) passHintEl.textContent = st.hasPassword ? (st.encrypted ? '已加密保存' : '已保存') : '未填写';
+  if (passEl && !passEl.value && st.hasPassword) passEl.placeholder = '已本机加密保存（留空保持不变）';
+  if (selEl) {
+    selEl.textContent = '';
+    const list = Array.isArray(st.calendars) ? st.calendars : [];
+    if (!list.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '连接后自动列出你的 iCloud 日历';
+      selEl.appendChild(opt);
+    } else {
+      for (const c of list) {
+        const opt = document.createElement('option');
+        opt.value = c.url;
+        opt.textContent = c.name;
+        if (c.url === st.writeCalendarUrl) opt.selected = true;
+        selEl.appendChild(opt);
+      }
+    }
+  }
+  if (sumEl) {
+    if (st.canWrite) {
+      sumEl.textContent = '双向已连通 · 写入：' + (st.writeCalendarName || '默认日历');
+    } else if (st.enabled && st.appleId && st.hasPassword) {
+      sumEl.textContent = '已保存，请点「连接并拉取日历」';
+    } else if (st.appleId) {
+      sumEl.textContent = '已暂停同步';
+    } else {
+      sumEl.textContent = '未连接（独立加密隔离区）';
+    }
+  }
+}
+
+async function loadAppleCaldavSettings() {
+  if (!window.pet || typeof window.pet.getAppleCaldav !== 'function') return;
+  try {
+    const st = await window.pet.getAppleCaldav();
+    renderAppleCaldavState(st);
+  } catch {}
+}
+
+(function initAppleCaldavUi() {
+  if (!el('appleCaldavBlock')) return;
+  const sw = el('appleCaldavSwitch');
+  const emailEl = el('appleCaldavEmail');
+  const passEl = el('appleCaldavPass');
+  const selEl = el('appleCaldavSelect');
+  const connectBtn = el('appleCaldavConnect');
+  const clearBtn = el('appleCaldavClear');
+  const fbEl = el('appleCaldavFeedback');
+
+  if (sw) {
+    sw.addEventListener('click', async () => {
+      const next = sw.getAttribute('aria-checked') !== 'true';
+      sw.setAttribute('aria-checked', next ? 'true' : 'false');
+      try {
+        const st = await window.pet.saveAppleCaldav({
+          enabled: next,
+          appleId: emailEl ? emailEl.value.trim() : undefined,
+          appPassword: passEl && passEl.value.trim() ? passEl.value.trim() : undefined,
+        });
+        if (passEl && passEl.value.trim()) passEl.value = '';
+        renderAppleCaldavState(st);
+      } catch {}
+    });
+  }
+  if (selEl) {
+    selEl.addEventListener('change', async () => {
+      if (!selEl.value) return;
+      try {
+        const st = await window.pet.saveAppleCaldav({ writeCalendarUrl: selEl.value });
+        renderAppleCaldavState(st);
+        if (fbEl) fbEl.textContent = '已切换写入目标日历为：' + (st.writeCalendarName || '选定日历');
+      } catch {}
+    });
+  }
+  if (connectBtn) {
+    connectBtn.addEventListener('click', async () => {
+      const appleIdVal = emailEl ? emailEl.value.trim() : '';
+      const passVal = passEl ? passEl.value.trim() : '';
+      if (!appleIdVal || (!passVal && !appleCaldavHasSavedPassword)) {
+        const emptyMsg = !appleIdVal && !passVal
+          ? 'Apple ID 邮箱与 16 位 App 专用密码均不能为空，请填写后再连接。'
+          : (!appleIdVal ? 'Apple ID 邮箱不能为空，请填写后再连接。' : '16 位 App 专用密码不能为空，请填写后再连接。');
+        if (fbEl) fbEl.textContent = '[E-1002] ' + emptyMsg;
+        showPresetErrorModal('ERR_FIELD_EMPTY', { service: 'Apple iCloud 日历', message: emptyMsg });
+        return;
+      }
+      connectBtn.disabled = true;
+      if (fbEl) fbEl.textContent = '正在连接 iCloud CalDAV 并拉取日历列表…';
+      try {
+        const res = await window.pet.discoverAppleCaldav({
+          appleId: appleIdVal,
+          appPassword: passVal,
+        });
+        if (res && res.state) renderAppleCaldavState(res.state);
+        if (res && res.ok) {
+          if (passEl) passEl.value = '';
+          if (fbEl) fbEl.textContent = '连接成功！已发现 ' + (res.calendars ? res.calendars.length : 0) + ' 本 iCloud 日历，后续提醒将自动无感同步到 iPhone 原生日历。';
+        } else {
+          const code = (res && res.errorCode) || classifyClientErrorCode(res && res.error);
+          const preset = PRESET_ERROR_EVENTS[code] || PRESET_ERROR_EVENTS.ERR_UNKNOWN;
+          const errMsg = (res && res.error) || preset.message;
+          if (fbEl) fbEl.textContent = '[' + preset.numCode + '] ' + errMsg;
+          showPresetErrorModal(code, {
+            service: 'Apple iCloud 日历',
+            message: errMsg,
+            detail: (res && res.detail) || '',
+          });
+        }
+      } catch (e) {
+        const code = classifyClientErrorCode(e);
+        const preset = PRESET_ERROR_EVENTS[code] || PRESET_ERROR_EVENTS.ERR_UNKNOWN;
+        const raw = (e && e.message) ? String(e.message) : String(e || '');
+        if (fbEl) fbEl.textContent = '[' + preset.numCode + '] ' + preset.title + (raw ? ('：' + raw) : '');
+        showPresetErrorModal(code, { service: 'Apple iCloud 日历', detail: raw });
+      } finally {
+        connectBtn.disabled = false;
+      }
+    });
+  }
+  if (clearBtn) {
+    clearBtn.addEventListener('click', async () => {
+      try {
+        const st = await window.pet.saveAppleCaldav({ enabled: false, appleId: '', appPassword: '__CLEAR__', writeCalendarUrl: '', writeCalendarName: '' });
+        if (emailEl) emailEl.value = '';
+        if (passEl) { passEl.value = ''; passEl.placeholder = '在 account.apple.com 生成的 16 位专用密码'; }
+        renderAppleCaldavState(st);
+        if (fbEl) fbEl.textContent = '已清除本机保存的 Apple iCloud 账号与加密密码。';
+      } catch {}
+    });
+  }
+  loadAppleCaldavSettings();
+})();
+
+
+// ---------- 自用版专属：MEGA 云端双重备份配置 ----------
+let megaHasSavedPassword = false;
+function renderMegaBackupState(st) {
+  if (!st || typeof st !== 'object') return;
+  megaHasSavedPassword = Boolean(st.hasPassword);
+  const sw = el('megaBackupSwitch');
+  const sumEl = el('megaBackupSummary');
+  const emailEl = el('megaEmailInput');
+  const passEl = el('megaPassInput');
+  const passHintEl = el('megaPassHint');
+  if (sw) sw.setAttribute('aria-checked', st.enabled ? 'true' : 'false');
+  if (emailEl && st.email && !emailEl.value) emailEl.value = st.email;
+  if (passHintEl) passHintEl.textContent = st.hasPassword ? (st.encrypted ? '已加密保存' : '已保存') : '未填写';
+  if (passEl && !passEl.value && st.hasPassword) passEl.placeholder = '已本机加密保存（留空保持不变）';
+  if (sumEl) {
+    if (st.configured) {
+      sumEl.textContent = '双重备份已开启' + (st.lastQuota ? (' · ' + st.lastQuota) : (' · /' + (st.remoteRoot || 'FishPet-Vault')));
+    } else if (st.email) {
+      sumEl.textContent = '已暂停云端双写（本地：' + (st.localRoot || 'F:\\DSH\\FishPet-Vault') + '）';
+    } else {
+      sumEl.textContent = '未连接（本地：' + (st.localRoot || 'F:\\DSH\\FishPet-Vault') + '）';
+    }
+  }
+}
+
+async function loadMegaBackupSettings() {
+  if (!window.pet || typeof window.pet.getMegaBackup !== 'function') return;
+  try {
+    const st = await window.pet.getMegaBackup();
+    renderMegaBackupState(st);
+  } catch {}
+}
+
+(function initMegaBackupUi() {
+  if (!el('megaBackupBlock')) return;
+  const sw = el('megaBackupSwitch');
+  const emailEl = el('megaEmailInput');
+  const passEl = el('megaPassInput');
+  const testBtn = el('megaTestBtn');
+  const clearBtn = el('megaClearBtn');
+  const fbEl = el('megaFeedback');
+
+  if (sw) {
+    sw.addEventListener('click', async () => {
+      const next = sw.getAttribute('aria-checked') !== 'true';
+      sw.setAttribute('aria-checked', next ? 'true' : 'false');
+      try {
+        const st = await window.pet.saveMegaBackup({
+          enabled: next,
+          email: emailEl ? emailEl.value.trim() : undefined,
+          password: passEl && passEl.value.trim() ? passEl.value.trim() : undefined,
+        });
+        if (passEl && passEl.value.trim()) passEl.value = '';
+        renderMegaBackupState(st);
+      } catch {}
+    });
+  }
+  if (testBtn) {
+    testBtn.addEventListener('click', async () => {
+      const emailVal = emailEl ? emailEl.value.trim() : '';
+      const passVal = passEl ? passEl.value.trim() : '';
+      if (!emailVal || (!passVal && !megaHasSavedPassword)) {
+        const emptyMsg = !emailVal && !passVal
+          ? 'MEGA 邮箱和密码均不能为空，请完整填写后再点击测试连接。'
+          : (!emailVal ? 'MEGA 登录邮箱不能为空，请填写后再点击测试连接。' : 'MEGA 登录密码不能为空，请填写后再点击测试连接。');
+        if (fbEl) fbEl.textContent = '[E-1002] ' + emptyMsg;
+        showPresetErrorModal('ERR_FIELD_EMPTY', { service: 'MEGA 云盘双重备份', message: emptyMsg });
+        return;
+      }
+      testBtn.disabled = true;
+      if (fbEl) fbEl.textContent = '正在端到端登录 MEGA 并检查 /FishPet-Vault 目录…';
+      try {
+        const res = await window.pet.testMegaBackup({
+          email: emailVal,
+          password: passVal,
+        });
+        if (res && res.state) renderMegaBackupState(res.state);
+        if (res && res.ok) {
+          if (passEl) passEl.value = '';
+          if (fbEl) fbEl.textContent = 'MEGA 连接成功！' + (res.quota ? (res.quota + '，') : '') + '云端目录 ' + (res.remoteRoot || '/FishPet-Vault') + ' 已就绪，以后发备份会自动双写。';
+        } else {
+          const code = (res && res.errorCode) || classifyClientErrorCode(res && res.error);
+          const preset = PRESET_ERROR_EVENTS[code] || PRESET_ERROR_EVENTS.ERR_UNKNOWN;
+          const errMsg = (res && res.error) || preset.message;
+          if (fbEl) fbEl.textContent = '[' + preset.numCode + '] ' + errMsg;
+          showPresetErrorModal(code, {
+            service: 'MEGA 云盘双重备份',
+            message: errMsg,
+            detail: (res && res.detail) || '',
+          });
+        }
+      } catch (e) {
+        const code = classifyClientErrorCode(e);
+        const preset = PRESET_ERROR_EVENTS[code] || PRESET_ERROR_EVENTS.ERR_UNKNOWN;
+        const raw = (e && e.message) ? String(e.message) : String(e || '');
+        if (fbEl) fbEl.textContent = '[' + preset.numCode + '] ' + preset.title + (raw ? ('：' + raw) : '');
+        showPresetErrorModal(code, { service: 'MEGA 云盘双重备份', detail: raw });
+      } finally {
+        testBtn.disabled = false;
+      }
+    });
+  }
+  if (clearBtn) {
+    clearBtn.addEventListener('click', async () => {
+      try {
+        const st = await window.pet.saveMegaBackup({ enabled: false, email: '', password: '__CLEAR__' });
+        if (emailEl) emailEl.value = '';
+        if (passEl) { passEl.value = ''; passEl.placeholder = '输入 MEGA 登录密码（本机加密存储）'; }
+        renderMegaBackupState(st);
+        if (fbEl) fbEl.textContent = '已清除本机保存的 MEGA 账号与加密密码。';
+      } catch {}
+    });
+  }
+  loadMegaBackupSettings();
+})();
+
+
+/* ── 通用预设事件错误弹窗接口 (window.PetErrorModal) ── */
+const PRESET_ERROR_EVENTS = {
+  ERR_AUTH_MISMATCH: {
+    numCode: 'E-1001',
+    code: 'ERR_AUTH_MISMATCH',
+    tone: 'auth',
+    icon: '🔒',
+    title: '用户名与密码不匹配',
+    message: '请核对输入的账号（邮箱）与密码是否正确；若使用 iCloud 请确认填写的是 16 位 App 专用密码，MEGA 请确认未开启 2FA 两步验证。',
+  },
+  ERR_FIELD_EMPTY: {
+    numCode: 'E-1002',
+    code: 'ERR_FIELD_EMPTY',
+    tone: 'empty',
+    icon: '✎',
+    title: '用户名或密码为空',
+    message: '账号（邮箱）和密码均不能为空，请补全缺失项后再点击连接测试。',
+  },
+  ERR_NETWORK: {
+    numCode: 'E-1003',
+    code: 'ERR_NETWORK',
+    tone: 'network',
+    icon: '📡',
+    title: '网络连接异常',
+    message: '无法连接到目标服务器或请求超时，请检查当前网络、代理/VPN 设置，稍后再试。',
+  },
+  ERR_UNKNOWN: {
+    numCode: 'E-1099',
+    code: 'ERR_UNKNOWN',
+    tone: 'unknown',
+    icon: '⚠',
+    title: '未知错误（其他）',
+    message: '连接过程中遇到未预期的异常，请查看下方详情或桌宠日志进行排查。',
+  },
+};
+
+function classifyClientErrorCode(err) {
+  const msg = String((err && err.message) || err || '');
+  if (/超时|timeout|ETIMEDOUT|ENOTFOUND|ECONN|EAI_AGAIN|fetch failed|network|socket|TLS|CERT|EHOSTUNREACH|AbortError/i.test(msg)) {
+    return 'ERR_NETWORK';
+  }
+  if (/401|403|ENOENT|EACCESS|wrong|invalid|EMFAO|2FA|two-factor|auth|不匹配|密码错误/i.test(msg)) {
+    return 'ERR_AUTH_MISMATCH';
+  }
+  return 'ERR_UNKNOWN';
+}
+
+let petAlertModalReady = false;
+let petAlertOnClose = null;
+function hidePresetErrorModal() {
+  const modal = document.getElementById('petAlertModal');
+  if (!modal) return;
+  modal.classList.remove('open');
+  modal.setAttribute('aria-hidden', 'true');
+  const cb = petAlertOnClose;
+  petAlertOnClose = null;
+  if (typeof cb === 'function') {
+    try { cb(); } catch {}
+  }
+}
+
+function initPresetErrorModal() {
+  if (petAlertModalReady) return;
+  const modal = document.getElementById('petAlertModal');
+  if (!modal) return;
+  petAlertModalReady = true;
+  const okBtn = document.getElementById('petAlertOk');
+  const closeBtn = document.getElementById('petAlertClose');
+  if (okBtn) okBtn.addEventListener('click', hidePresetErrorModal);
+  if (closeBtn) closeBtn.addEventListener('click', hidePresetErrorModal);
+  modal.addEventListener('click', (ev) => {
+    if (ev.target === modal) hidePresetErrorModal();
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && modal.classList.contains('open')) hidePresetErrorModal();
+  });
+}
+
+function showPresetErrorModal(errorCode, opts = {}) {
+  initPresetErrorModal();
+  const modal = document.getElementById('petAlertModal');
+  const card = document.getElementById('petAlertCard');
+  if (!modal || !card) return;
+  const key = PRESET_ERROR_EVENTS[errorCode] ? errorCode : 'ERR_UNKNOWN';
+  const preset = PRESET_ERROR_EVENTS[key];
+  card.setAttribute('data-tone', preset.tone);
+  const iconEl = document.getElementById('petAlertIcon');
+  const codeEl = document.getElementById('petAlertCode');
+  const svcEl = document.getElementById('petAlertService');
+  const titleEl = document.getElementById('petAlertTitle');
+  const msgEl = document.getElementById('petAlertMsg');
+  const detailEl = document.getElementById('petAlertDetail');
+  if (iconEl) iconEl.textContent = preset.icon;
+  if (codeEl) codeEl.textContent = preset.numCode + ' · ' + preset.code;
+  if (svcEl) svcEl.textContent = (opts && opts.service) ? String(opts.service) : '连接检查';
+  if (titleEl) titleEl.textContent = (opts && opts.title) ? String(opts.title) : preset.title;
+  if (msgEl) msgEl.textContent = (opts && opts.message) ? String(opts.message) : preset.message;
+  const rawDetail = opts && opts.detail ? String(opts.detail).trim() : '';
+  if (detailEl) {
+    if (rawDetail && rawDetail !== (msgEl ? msgEl.textContent : '')) {
+      detailEl.textContent = rawDetail;
+      detailEl.hidden = false;
+    } else {
+      detailEl.textContent = '';
+      detailEl.hidden = true;
+    }
+  }
+  modal.classList.add('open');
+  modal.setAttribute('aria-hidden', 'false');
+  const okBtn = document.getElementById('petAlertOk');
+  if (okBtn) {
+    okBtn.textContent = (opts && opts.okText) ? String(opts.okText) : '我知道了';
+    try { okBtn.focus(); } catch {}
+  }
+  petAlertOnClose = (opts && typeof opts.onClose === 'function') ? opts.onClose : null;
+}
+
+const PetErrorModal = {
+  CODES: Object.freeze({
+    AUTH_MISMATCH: 'ERR_AUTH_MISMATCH',
+    FIELD_EMPTY: 'ERR_FIELD_EMPTY',
+    NETWORK: 'ERR_NETWORK',
+    UNKNOWN: 'ERR_UNKNOWN',
+  }),
+  presets: PRESET_ERROR_EVENTS,
+  show: showPresetErrorModal,
+  hide: hidePresetErrorModal,
+  classify: classifyClientErrorCode,
+  register(code, preset) {
+    if (!code || !preset || typeof preset !== 'object') return false;
+    PRESET_ERROR_EVENTS[String(code)] = {
+      numCode: String(preset.numCode || 'E-1099'),
+      code: String(code),
+      tone: String(preset.tone || 'unknown'),
+      icon: String(preset.icon || '⚠'),
+      title: String(preset.title || '操作异常'),
+      message: String(preset.message || ''),
+    };
+    return true;
+  },
+};
+window.PetErrorModal = PetErrorModal;
+window.showPresetErrorModal = showPresetErrorModal;

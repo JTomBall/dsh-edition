@@ -1,0 +1,864 @@
+/* ===========================================================================
+ * 大肥鱼桌宠（自用版专属）—— iOS 手机推送与远程互动模块（Bark + Telegram Bot）
+ * ---------------------------------------------------------------------------
+ * 仅用于自用版（asus-local），所有密钥仅存放在本机 %APPDATA%\fishpet\pet-notify.json，
+ * 不进入源码、不进入安装包；绝不触发或回退到 Edge 语音。
+ * =========================================================================== */
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+const DEFAULT_NOTIFY_CONFIG = Object.freeze({
+  enabled: false,
+  onlyWhenAway: true,
+  reminderAlwaysPush: true,
+  awaySeconds: 180,
+  bark: {
+    enabled: true,
+    server: 'https://api.day.app',
+    deviceKey: '',
+    icon: '',
+    group: '大肥鱼',
+    sound: '',
+    openTelegramOnTap: true,
+  },
+  telegram: {
+    enabled: true,
+    botToken: '',
+    chatId: '',
+    botUsername: '',
+    polling: true,
+    sendVoice: true,
+  },
+  events: {
+    hardwareAlert: true,
+    reminder: true,
+    dailyBrief: true,
+    idlePeek: true,
+    workDone: true,
+  },
+});
+
+function str(v, fallback = '') {
+  return typeof v === 'string' ? v.trim() : fallback;
+}
+
+function obj(v) {
+  return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+}
+
+function clampInt(v, min, max, fallback) {
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+// 支持用户直接粘贴 iOS Bark App 里复制出来的整条 URL，或只填 deviceKey
+function parseBarkInput(rawInput, fallbackServer = 'https://api.day.app') {
+  const input = str(rawInput);
+  const defServer = str(fallbackServer, 'https://api.day.app').replace(/\/+$/, '');
+  if (!input) return { server: defServer, deviceKey: '' };
+  if (/^https?:\/\//i.test(input)) {
+    try {
+      const u = new URL(input);
+      const segments = u.pathname.split('/').filter(Boolean);
+      const server = u.origin;
+      const deviceKey = segments[0] && segments[0].toLowerCase() !== 'push'
+        ? decodeURIComponent(segments[0])
+        : '';
+      return { server, deviceKey };
+    } catch {
+      return { server: defServer, deviceKey: '' };
+    }
+  }
+  return { server: defServer, deviceKey: input.replace(/^\/+|\/+$/g, '') };
+}
+
+function normalizeConfig(rawValue) {
+  const raw = obj(rawValue);
+  const rawBark = obj(raw.bark);
+  const rawTg = obj(raw.telegram);
+  const rawEvents = obj(raw.events);
+
+  let barkServer = str(rawBark.server, DEFAULT_NOTIFY_CONFIG.bark.server).replace(/\/+$/, '');
+  let barkKey = str(rawBark.deviceKey);
+  if (rawBark.url) {
+    const parsed = parseBarkInput(rawBark.url, barkServer);
+    barkServer = parsed.server;
+    barkKey = parsed.deviceKey;
+  } else if (/^https?:\/\//i.test(barkKey)) {
+    const parsed = parseBarkInput(barkKey, barkServer);
+    barkServer = parsed.server;
+    barkKey = parsed.deviceKey;
+  }
+
+  return {
+    enabled: raw.enabled === true,
+    onlyWhenAway: raw.onlyWhenAway !== false,
+    reminderAlwaysPush: raw.reminderAlwaysPush !== false,
+    awaySeconds: clampInt(raw.awaySeconds, 30, 3600, DEFAULT_NOTIFY_CONFIG.awaySeconds),
+    bark: {
+      enabled: rawBark.enabled !== false,
+      server: barkServer || DEFAULT_NOTIFY_CONFIG.bark.server,
+      deviceKey: barkKey,
+      icon: str(rawBark.icon),
+      group: str(rawBark.group, DEFAULT_NOTIFY_CONFIG.bark.group),
+      sound: str(rawBark.sound),
+      openTelegramOnTap: rawBark.openTelegramOnTap !== false,
+    },
+    telegram: {
+      enabled: rawTg.enabled !== false,
+      botToken: str(rawTg.botToken),
+      chatId: str(rawTg.chatId),
+      botUsername: str(rawTg.botUsername).replace(/^@+/, ''),
+      polling: rawTg.polling !== false,
+      sendVoice: rawTg.sendVoice !== false,
+    },
+    events: {
+      hardwareAlert: rawEvents.hardwareAlert !== false,
+      reminder: rawEvents.reminder !== false,
+      dailyBrief: rawEvents.dailyBrief !== false,
+      idlePeek: rawEvents.idlePeek !== false,
+      workDone: rawEvents.workDone !== false,
+    },
+  };
+}
+
+function maskSecret(value, head = 4, tail = 4) {
+  const s = str(value);
+  if (!s) return '';
+  if (s.length <= head + tail + 2) return s.slice(0, 2) + '••••';
+  return s.slice(0, head) + '••••' + s.slice(-tail);
+}
+
+function readJsonSafe(file) {
+  if (!file) return {};
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) || {};
+  } catch {
+    return {};
+  }
+}
+
+function writeJsonSafe(file, data) {
+  if (!file) return false;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+class MobileNotifier {
+  constructor(options = {}) {
+    this.configFile = str(options.configFile);
+    this.log = typeof options.log === 'function' ? options.log : () => {};
+    this.getIdleSeconds = typeof options.getIdleSeconds === 'function'
+      ? options.getIdleSeconds
+      : () => 0;
+    this.onTelegramCommand = typeof options.onTelegramCommand === 'function'
+      ? options.onTelegramCommand
+      : null;
+    this.onTelegramCallback = typeof options.onTelegramCallback === 'function'
+      ? options.onTelegramCallback
+      : null;
+    this.onConfigSaved = typeof options.onConfigSaved === 'function'
+      ? options.onConfigSaved
+      : null;
+
+    this.config = normalizeConfig(readJsonSafe(this.configFile));
+    this.pollingActive = false;
+    this.pollAbort = null;
+    this.pollTimer = null;
+    this.lastUpdateId = 0;
+    this.pollRunning = false;
+    this.lastError = '';
+    this.lastPushAt = 0;
+  }
+
+  saveConfig() {
+    const ok = writeJsonSafe(this.configFile, this.config);
+    if (ok && this.onConfigSaved) {
+      try { this.onConfigSaved(this.publicState()); } catch {}
+    }
+    return ok;
+  }
+
+  barkConfigured() {
+    return Boolean(this.config.bark.enabled && this.config.bark.server && this.config.bark.deviceKey);
+  }
+
+  telegramConfigured() {
+    return Boolean(this.config.telegram.enabled && this.config.telegram.botToken);
+  }
+
+  telegramReady() {
+    return Boolean(this.telegramConfigured() && this.config.telegram.chatId);
+  }
+
+  publicState() {
+    const c = this.config;
+    return {
+      enabled: c.enabled,
+      onlyWhenAway: c.onlyWhenAway,
+      reminderAlwaysPush: c.reminderAlwaysPush,
+      awaySeconds: c.awaySeconds,
+      configFile: this.configFile,
+      lastError: this.lastError,
+      lastPushAt: this.lastPushAt,
+      bark: {
+        enabled: c.bark.enabled,
+        configured: this.barkConfigured(),
+        server: c.bark.server,
+        deviceKeyMasked: maskSecret(c.bark.deviceKey, 4, 4),
+        group: c.bark.group,
+        icon: c.bark.icon,
+        openTelegramOnTap: c.bark.openTelegramOnTap,
+      },
+      telegram: {
+        enabled: c.telegram.enabled,
+        configured: this.telegramConfigured(),
+        bound: Boolean(c.telegram.chatId),
+        botTokenMasked: maskSecret(c.telegram.botToken, 6, 4),
+        chatId: c.telegram.chatId,
+        botUsername: c.telegram.botUsername,
+        polling: c.telegram.polling,
+        pollingActive: this.pollingActive,
+        sendVoice: c.telegram.sendVoice,
+      },
+      events: { ...c.events },
+    };
+  }
+
+  async updateConfig(patch = {}) {
+    const p = obj(patch);
+    const next = JSON.parse(JSON.stringify(this.config));
+
+    if (typeof p.enabled === 'boolean') next.enabled = p.enabled;
+    if (typeof p.onlyWhenAway === 'boolean') next.onlyWhenAway = p.onlyWhenAway;
+    if (typeof p.reminderAlwaysPush === 'boolean') next.reminderAlwaysPush = p.reminderAlwaysPush;
+    if (p.awaySeconds != null) next.awaySeconds = clampInt(p.awaySeconds, 30, 3600, next.awaySeconds);
+
+    if (p.bark && typeof p.bark === 'object') {
+      if (typeof p.bark.enabled === 'boolean') next.bark.enabled = p.bark.enabled;
+      if (typeof p.bark.openTelegramOnTap === 'boolean') next.bark.openTelegramOnTap = p.bark.openTelegramOnTap;
+      if (typeof p.bark.group === 'string') next.bark.group = str(p.bark.group, '大肥鱼');
+      if (typeof p.bark.icon === 'string') next.bark.icon = str(p.bark.icon);
+      if (typeof p.bark.sound === 'string') next.bark.sound = str(p.bark.sound);
+      if (typeof p.bark.server === 'string' && str(p.bark.server)) {
+        next.bark.server = str(p.bark.server).replace(/\/+$/, '');
+      }
+      // 仅当用户显式输入新值（非空且不含脱敏符号）时才覆盖 deviceKey
+      const rawUrlOrKey = typeof p.bark.url === 'string' ? p.bark.url : p.bark.deviceKey;
+      if (typeof rawUrlOrKey === 'string') {
+        const trimmed = rawUrlOrKey.trim();
+        if (trimmed === '__CLEAR__') {
+          next.bark.deviceKey = '';
+        } else if (trimmed && !trimmed.includes('••••')) {
+          const parsed = parseBarkInput(trimmed, next.bark.server);
+          next.bark.server = parsed.server;
+          next.bark.deviceKey = parsed.deviceKey;
+        }
+      }
+    }
+
+    if (p.telegram && typeof p.telegram === 'object') {
+      if (typeof p.telegram.enabled === 'boolean') next.telegram.enabled = p.telegram.enabled;
+      if (typeof p.telegram.polling === 'boolean') next.telegram.polling = p.telegram.polling;
+      if (typeof p.telegram.sendVoice === 'boolean') next.telegram.sendVoice = p.telegram.sendVoice;
+      if (typeof p.telegram.chatId === 'string') next.telegram.chatId = str(p.telegram.chatId);
+      if (typeof p.telegram.botToken === 'string') {
+        const trimmed = p.telegram.botToken.trim();
+        if (trimmed === '__CLEAR__') {
+          next.telegram.botToken = '';
+          next.telegram.botUsername = '';
+        } else if (trimmed && !trimmed.includes('••••')) {
+          if (trimmed !== next.telegram.botToken) {
+            next.telegram.botToken = trimmed;
+            next.telegram.botUsername = '';
+          }
+        }
+      }
+    }
+
+    if (p.events && typeof p.events === 'object') {
+      for (const k of Object.keys(next.events)) {
+        if (typeof p.events[k] === 'boolean') next.events[k] = p.events[k];
+      }
+    }
+
+    this.config = normalizeConfig(next);
+    this.saveConfig();
+
+    if (this.config.enabled && this.telegramConfigured()) {
+      await this.refreshTelegramMe();
+      this.syncPolling();
+    } else {
+      this.stopPolling();
+    }
+    return this.publicState();
+  }
+
+  barkTapUrl() {
+    if (!this.config.bark.openTelegramOnTap || !this.config.telegram.enabled) return '';
+    if (this.config.telegram.botUsername) {
+      return 'https://t.me/' + encodeURIComponent(this.config.telegram.botUsername);
+    }
+    return 'tg://';
+  }
+
+  async sendBark({ title, body, priority = 'normal', group = '', url = '', call = false }) {
+    if (!this.barkConfigured()) return { ok: false, skipped: 'bark-not-configured' };
+    const endpoint = this.config.bark.server.replace(/\/+$/, '') + '/push';
+    const level = (priority === 'urgent' || priority === 'reminder')
+      ? 'timeSensitive'
+      : priority === 'quiet'
+        ? 'passive'
+        : 'active';
+    const payload = {
+      device_key: this.config.bark.deviceKey,
+      title: str(title, '大肥鱼'),
+      body: str(body).slice(0, 1000),
+      group: str(group) || (priority === 'urgent'
+        ? (this.config.bark.group + '-告警')
+        : priority === 'reminder'
+          ? (this.config.bark.group + '-提醒')
+          : this.config.bark.group),
+      level,
+    };
+    if (priority === 'urgent') {
+      payload.sound = this.config.bark.sound || 'alarm';
+      payload.badge = 1;
+    } else if (this.config.bark.sound) {
+      payload.sound = this.config.bark.sound;
+    }
+    if (call === true) {
+      payload.call = '1';
+      payload.badge = 1;
+    }
+    if (this.config.bark.icon) payload.icon = this.config.bark.icon;
+    const tapUrl = str(url) || this.barkTapUrl();
+    if (tapUrl) payload.url = tapUrl;
+
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(12000),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || (json && json.code && json.code !== 200)) {
+        const msg = 'Bark HTTP ' + res.status + (json.message ? ' ' + json.message : '');
+        this.lastError = msg;
+        this.log('notify bark failed: ' + msg);
+        return { ok: false, error: msg };
+      }
+      this.lastPushAt = Date.now();
+      return { ok: true };
+    } catch (error) {
+      const msg = 'Bark ' + ((error && error.message) || 'network-error');
+      this.lastError = msg;
+      this.log('notify bark failed: ' + msg);
+      return { ok: false, error: msg };
+    }
+  }
+
+  tgApiUrl(method) {
+    return 'https://api.telegram.org/bot' + this.config.telegram.botToken + '/' + method;
+  }
+
+  async refreshTelegramMe() {
+    if (!this.telegramConfigured()) return null;
+    try {
+      const res = await fetch(this.tgApiUrl('getMe'), {
+        signal: AbortSignal.timeout(10000),
+      });
+      const json = await res.json().catch(() => null);
+      if (res.ok && json && json.ok && json.result && json.result.username) {
+        const name = String(json.result.username).trim();
+        if (name && name !== this.config.telegram.botUsername) {
+          this.config.telegram.botUsername = name;
+          this.saveConfig();
+        }
+        return json.result;
+      }
+    } catch (error) {
+      this.log('notify telegram getMe failed: ' + ((error && error.message) || 'unknown'));
+    }
+    return null;
+  }
+
+  async sendTelegramMessage(text, options = {}) {
+    const chatId = str(options.chatId) || this.config.telegram.chatId;
+    if (!this.telegramConfigured() || !chatId) {
+      return { ok: false, skipped: 'telegram-not-ready' };
+    }
+    const payload = {
+      chat_id: chatId,
+      text: str(text).slice(0, 4000),
+      disable_notification: options.silent === true,
+    };
+    if (options.replyMarkup && typeof options.replyMarkup === 'object') {
+      payload.reply_markup = options.replyMarkup;
+    }
+    try {
+      const res = await fetch(this.tgApiUrl('sendMessage'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(12000),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.ok) {
+        const msg = 'Telegram HTTP ' + res.status + (json.description ? ' ' + json.description : '');
+        this.lastError = msg;
+        this.log('notify telegram sendMessage failed: ' + msg);
+        return { ok: false, error: msg };
+      }
+      this.lastPushAt = Date.now();
+      return { ok: true, messageId: json.result && json.result.message_id };
+    } catch (error) {
+      const msg = 'Telegram ' + ((error && error.message) || 'network-error');
+      this.lastError = msg;
+      this.log('notify telegram sendMessage failed: ' + msg);
+      return { ok: false, error: msg };
+    }
+  }
+
+  async answerCallbackQuery(callbackQueryId, text = '') {
+    if (!this.telegramConfigured() || !callbackQueryId) return { ok: false };
+    try {
+      const res = await fetch(this.tgApiUrl('answerCallbackQuery'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({
+          callback_query_id: String(callbackQueryId),
+          text: str(text).slice(0, 180),
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      return { ok: res.ok };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async editTelegramMessageText(chatId, messageId, text, replyMarkup = null) {
+    const cid = str(chatId) || this.config.telegram.chatId;
+    if (!this.telegramConfigured() || !cid || !messageId) return { ok: false };
+    const payload = {
+      chat_id: cid,
+      message_id: Number(messageId),
+      text: str(text).slice(0, 4000),
+    };
+    if (replyMarkup && typeof replyMarkup === 'object') {
+      payload.reply_markup = replyMarkup;
+    } else {
+      payload.reply_markup = { inline_keyboard: [] };
+    }
+    try {
+      const res = await fetch(this.tgApiUrl('editMessageText'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10000),
+      });
+      return { ok: res.ok };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async sendTelegramPhoto(bufferOrBase64, caption = '', options = {}) {
+    const chatId = str(options.chatId) || this.config.telegram.chatId;
+    if (!this.telegramConfigured() || !chatId) {
+      return { ok: false, skipped: 'telegram-not-ready' };
+    }
+    try {
+      const buf = Buffer.isBuffer(bufferOrBase64)
+        ? bufferOrBase64
+        : Buffer.from(String(bufferOrBase64 || '').replace(/^data:[^,]+,/, ''), 'base64');
+      if (!buf.length) return { ok: false, error: 'empty-photo' };
+      const form = new FormData();
+      form.append('chat_id', chatId);
+      if (caption) form.append('caption', str(caption).slice(0, 1000));
+      form.append('photo', new Blob([buf], { type: 'image/jpeg' }), 'screen.jpg');
+      const res = await fetch(this.tgApiUrl('sendPhoto'), {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(25000),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.ok) {
+        const msg = 'Telegram photo HTTP ' + res.status + (json.description ? ' ' + json.description : '');
+        this.log('notify telegram sendPhoto failed: ' + msg);
+        return { ok: false, error: msg };
+      }
+      this.lastPushAt = Date.now();
+      return { ok: true };
+    } catch (error) {
+      const msg = 'Telegram photo ' + ((error && error.message) || 'network-error');
+      this.log('notify telegram sendPhoto failed: ' + msg);
+      return { ok: false, error: msg };
+    }
+  }
+
+  async sendTelegramAudio(audioBytes, title = '大肥鱼语音', options = {}) {
+    const chatId = str(options.chatId) || this.config.telegram.chatId;
+    if (!this.telegramConfigured() || !chatId) {
+      return { ok: false, skipped: 'telegram-not-ready' };
+    }
+    try {
+      const buf = Buffer.isBuffer(audioBytes) ? audioBytes : Buffer.from(audioBytes || []);
+      if (!buf.length) return { ok: false, error: 'empty-audio' };
+      const mime = str(options.mime, 'audio/mpeg');
+      const ext = mime.includes('wav') ? 'wav' : mime.includes('ogg') ? 'ogg' : 'mp3';
+      const form = new FormData();
+      form.append('chat_id', chatId);
+      form.append('title', str(title, '大肥鱼语音').slice(0, 64));
+      form.append('performer', '大肥鱼');
+      form.append('audio', new Blob([buf], { type: mime }), 'fishpet.' + ext);
+      const res = await fetch(this.tgApiUrl('sendAudio'), {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(25000),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.ok) {
+        const msg = 'Telegram audio HTTP ' + res.status + (json.description ? ' ' + json.description : '');
+        this.log('notify telegram sendAudio failed: ' + msg);
+        return { ok: false, error: msg };
+      }
+      this.lastPushAt = Date.now();
+      return { ok: true };
+    } catch (error) {
+      const msg = 'Telegram audio ' + ((error && error.message) || 'network-error');
+      this.log('notify telegram sendAudio failed: ' + msg);
+      return { ok: false, error: msg };
+    }
+  }
+
+  async sendTelegramDocument(buffer, fileName = 'backup.bin', caption = '', options = {}) {
+    const chatId = str(options.chatId) || this.config.telegram.chatId;
+    if (!this.telegramConfigured() || !chatId) {
+      return { ok: false, skipped: 'telegram-not-ready' };
+    }
+    try {
+      const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || []);
+      if (!buf.length) return { ok: false, error: 'empty-document' };
+      const mime = str(options.mime, 'application/octet-stream');
+      const form = new FormData();
+      form.append('chat_id', chatId);
+      if (caption) form.append('caption', str(caption).slice(0, 1000));
+      form.append('document', new Blob([buf], { type: mime }), str(fileName, 'backup.bin'));
+      const res = await fetch(this.tgApiUrl('sendDocument'), {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(30000),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.ok) {
+        const msg = 'Telegram doc HTTP ' + res.status + (json.description ? ' ' + json.description : '');
+        this.log('notify telegram sendDocument failed: ' + msg);
+        return { ok: false, error: msg };
+      }
+      this.lastPushAt = Date.now();
+      return { ok: true };
+    } catch (error) {
+      const msg = 'Telegram doc ' + ((error && error.message) || 'network-error');
+      this.log('notify telegram sendDocument failed: ' + msg);
+      return { ok: false, error: msg };
+    }
+  }
+
+  async downloadTelegramFile(fileId) {
+    if (!this.telegramConfigured() || !fileId) {
+      return { ok: false, error: 'telegram-not-configured' };
+    }
+    try {
+      const r1 = await fetch(this.tgApiUrl('getFile') + '?file_id=' + encodeURIComponent(String(fileId)), {
+        signal: AbortSignal.timeout(12000),
+      });
+      const j1 = await r1.json().catch(() => null);
+      if (!r1.ok || !j1 || !j1.ok || !j1.result || !j1.result.file_path) {
+        return { ok: false, error: 'getFile failed' };
+      }
+      const filePath = String(j1.result.file_path);
+      const fileUrl = 'https://api.telegram.org/file/bot' + this.config.telegram.botToken + '/' + filePath;
+      const r2 = await fetch(fileUrl, { signal: AbortSignal.timeout(30000) });
+      if (!r2.ok) return { ok: false, error: 'file download HTTP ' + r2.status };
+      const buf = Buffer.from(await r2.arrayBuffer());
+      if (buf.length > 20 * 1024 * 1024) return { ok: false, error: 'file too large (>20MB)' };
+      return { ok: true, buffer: buf, filePath, size: buf.length };
+    } catch (error) {
+      return { ok: false, error: (error && error.message) || 'download-error' };
+    }
+  }
+
+  shouldPushEvent(eventKey, priority, force) {
+    if (force) return true;
+    if (!this.config.enabled) return false;
+    if (eventKey && Object.prototype.hasOwnProperty.call(this.config.events, eventKey)) {
+      if (!this.config.events[eventKey]) return false;
+    }
+    // 硬件紧急告警随时推送；提醒在「提醒始终推手机」开启时也绕过离席限制
+    const bypassAway = priority === 'urgent'
+      || (eventKey === 'reminder' && this.config.reminderAlwaysPush !== false);
+    if (!bypassAway && this.config.onlyWhenAway) {
+      const idleSec = Number(this.getIdleSeconds()) || 0;
+      if (idleSec < this.config.awaySeconds) return false;
+    }
+    return true;
+  }
+
+  async notify({ event = '', title = '大肥鱼', body = '', priority = 'normal', force = false, photoBase64 = '', audioBytes = null, audioMime = 'audio/mpeg', replyMarkup = null, barkCall = false }) {
+    const cleanBody = str(body);
+    if (!cleanBody) return { ok: false, skipped: 'empty-body' };
+    if (!this.shouldPushEvent(event, priority, force)) {
+      return { ok: false, skipped: 'filtered' };
+    }
+    const results = { bark: null, telegram: null };
+    const tasks = [];
+
+    if (this.barkConfigured()) {
+      tasks.push(
+        this.sendBark({ title, body: cleanBody, priority, call: barkCall === true })
+          .then((r) => { results.bark = r; })
+      );
+    }
+    if (this.telegramReady()) {
+      const tgText = title && title !== '大肥鱼' ? `【${title}】\n${cleanBody}` : cleanBody;
+      tasks.push((async () => {
+        if (photoBase64) {
+          results.telegram = await this.sendTelegramPhoto(photoBase64, tgText);
+        } else {
+          results.telegram = await this.sendTelegramMessage(tgText, {
+            silent: priority === 'quiet',
+            replyMarkup,
+          });
+        }
+        if (audioBytes && this.config.telegram.sendVoice) {
+          await this.sendTelegramAudio(audioBytes, title || '大肥鱼', { mime: audioMime });
+        }
+      })());
+    }
+
+    if (!tasks.length) {
+      return { ok: false, skipped: 'no-channel-ready', results };
+    }
+    await Promise.all(tasks);
+    const anyOk = Boolean((results.bark && results.bark.ok) || (results.telegram && results.telegram.ok));
+    if (anyOk) this.lastError = '';
+    return { ok: anyOk, results };
+  }
+
+  async sendTest() {
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    const results = { bark: null, telegram: null };
+    if (this.barkConfigured()) {
+      results.bark = await this.sendBark({
+        title: '大肥鱼 · iOS 推送测试',
+        body: `测试成功（${hh}:${mm}）！点这条通知可以直接跳到 Telegram 找我聊天～`,
+        priority: 'normal',
+      });
+    }
+    if (this.telegramReady()) {
+      results.telegram = await this.sendTelegramMessage(
+        `【大肥鱼 · iOS 推送测试】\n测试成功（${hh}:${mm}）！你可以直接在这里回复我，或发送 /status 查看家里电脑的温度和风扇。`
+      );
+    } else if (this.telegramConfigured() && !this.config.telegram.chatId) {
+      results.telegram = {
+        ok: false,
+        error: '已填 Bot Token，请在 iPhone Telegram 里给你的 Bot 发一句 /start 完成自动绑定',
+      };
+    }
+    const ok = Boolean((results.bark && results.bark.ok) || (results.telegram && results.telegram.ok));
+    return { ok, results, state: this.publicState() };
+  }
+
+  syncPolling() {
+    if (this.config.enabled && this.telegramConfigured() && this.config.telegram.polling) {
+      this.startPolling();
+    } else {
+      this.stopPolling();
+    }
+  }
+
+  startPolling() {
+    if (this.pollingActive) return;
+    if (!this.telegramConfigured()) return;
+    this.pollingActive = true;
+    this.log('notify telegram polling started');
+    this.refreshTelegramMe().catch(() => {});
+    this.scheduleNextPoll(200);
+  }
+
+  stopPolling() {
+    this.pollingActive = false;
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (this.pollAbort) {
+      try { this.pollAbort.abort(); } catch {}
+      this.pollAbort = null;
+    }
+  }
+
+  scheduleNextPoll(delayMs) {
+    if (!this.pollingActive) return;
+    if (this.pollTimer) clearTimeout(this.pollTimer);
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = null;
+      this.pollOnce();
+    }, delayMs);
+    if (this.pollTimer && typeof this.pollTimer.unref === 'function') {
+      this.pollTimer.unref();
+    }
+  }
+
+  async pollOnce() {
+    if (!this.pollingActive || this.pollRunning) return;
+    this.pollRunning = true;
+    let nextDelay = 600;
+    try {
+      this.pollAbort = new AbortController();
+      const timeoutId = setTimeout(() => {
+        try { this.pollAbort && this.pollAbort.abort(); } catch {}
+      }, 32000);
+      const url = this.tgApiUrl('getUpdates')
+        + '?timeout=25&allowed_updates=' + encodeURIComponent(JSON.stringify(['message', 'callback_query']))
+        + (this.lastUpdateId ? '&offset=' + (this.lastUpdateId + 1) : '');
+      const res = await fetch(url, { signal: this.pollAbort.signal });
+      clearTimeout(timeoutId);
+      const json = await res.json().catch(() => null);
+      if (res.ok && json && json.ok && Array.isArray(json.result)) {
+        for (const upd of json.result) {
+          if (typeof upd.update_id === 'number' && upd.update_id > this.lastUpdateId) {
+            this.lastUpdateId = upd.update_id;
+          }
+          await this.handleIncomingUpdate(upd);
+        }
+      } else {
+        nextDelay = 5000;
+        if (json && json.description) {
+          this.log('notify telegram poll error: ' + json.description);
+        }
+      }
+    } catch (error) {
+      if (this.pollingActive && (!error || error.name !== 'AbortError')) {
+        nextDelay = 5000;
+      }
+    } finally {
+      this.pollRunning = false;
+      this.pollAbort = null;
+      if (this.pollingActive) this.scheduleNextPoll(nextDelay);
+    }
+  }
+
+  async handleIncomingUpdate(upd) {
+    // 1. 处理内联按钮点击（callback_query：知道了 / 贪睡 / 取消提醒）
+    const cb = upd && upd.callback_query;
+    if (cb && cb.id) {
+      const cbChatId = String((cb.message && cb.message.chat && cb.message.chat.id) || (cb.from && cb.from.id) || '');
+      if (!this.config.telegram.chatId || cbChatId !== this.config.telegram.chatId) {
+        await this.answerCallbackQuery(cb.id, '无权限');
+        return;
+      }
+      if (this.onTelegramCallback) {
+        try {
+          await this.onTelegramCallback({
+            chatId: cbChatId,
+            messageId: cb.message && cb.message.message_id,
+            text: (cb.message && cb.message.text) || '',
+            callbackQueryId: cb.id,
+            data: String(cb.data || ''),
+            notifier: this,
+          });
+        } catch (error) {
+          this.log('notify telegram callback error: ' + ((error && error.message) || 'unknown'));
+          await this.answerCallbackQuery(cb.id, '处理失败');
+        }
+      } else {
+        await this.answerCallbackQuery(cb.id);
+      }
+      return;
+    }
+
+    const msg = upd && upd.message;
+    if (!msg || !msg.chat) return;
+    const chatId = String(msg.chat.id);
+    const text = String(msg.text || '').trim();
+    const caption = String(msg.caption || '').trim();
+    const photos = Array.isArray(msg.photo) && msg.photo.length ? msg.photo : null;
+    const document = msg.document && msg.document.file_id ? msg.document : null;
+    if (!text && !photos && !document) return;
+
+    // 自动首次绑定（绑定后锁定只接受你本人的 chatId，拒绝陌生人）
+    if (!this.config.telegram.chatId) {
+      this.config.telegram.chatId = chatId;
+      this.saveConfig();
+      this.log('notify telegram auto-bound chatId=' + chatId);
+      await this.sendTelegramMessage(
+        '绑定成功啦！以后家里电脑的大肥鱼会在这里给你发提醒、陪你聊天、还能帮你安全备份图片和文件。\n'
+        + '输入 /help 查看全部快捷指令～',
+        { chatId }
+      );
+      return;
+    }
+
+    if (chatId !== this.config.telegram.chatId) {
+      this.log('notify telegram ignored unauthorized chatId=' + chatId);
+      return;
+    }
+
+    if (text && (/^\/start(@\w+)?$/i.test(text) || /^\/help(@\w+)?$/i.test(text))) {
+      await this.sendTelegramMessage(
+        '大肥鱼远程助手在线！\n'
+        + '📦 备份保险箱：直接发图片/文件给我就自动安全备份到家里电脑（绝不上传云端 AI）；也可发 /backup 文本、/backups 查看列表、/find 关键词 找回原件\n'
+        + '⏰ 提醒同步：/remind 18:30 买牛奶 或直接发「明天下午3点提醒我开会」；/reminders 查看/取消\n'
+        + '🖥 电脑状态：/status 查温度风扇；/fan 65 调风扇；/screen 看屏幕；/say 内容；/restart 重启\n'
+        + '💬 直接发任意文字：远程和大肥鱼聊天（支持回传原声语音）',
+        { chatId }
+      );
+      return;
+    }
+
+    if (this.onTelegramCommand) {
+      try {
+        await this.onTelegramCommand({
+          chatId,
+          text,
+          caption,
+          photo: photos ? photos[photos.length - 1] : null,
+          document,
+          notifier: this,
+        });
+      } catch (error) {
+        this.log('notify telegram handler error: ' + ((error && error.message) || 'unknown'));
+        await this.sendTelegramMessage('刚刚处理消息时卡了一下：' + ((error && error.message) || '未知错误'), { chatId });
+      }
+    }
+  }
+
+  dispose() {
+    this.stopPolling();
+  }
+}
+
+function createMobileNotifier(options) {
+  return new MobileNotifier(options);
+}
+
+module.exports = {
+  createMobileNotifier,
+  parseBarkInput,
+  normalizeConfig,
+  MobileNotifier,
+};
