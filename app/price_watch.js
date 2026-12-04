@@ -192,6 +192,47 @@ function extractMetaTag(html, key) {
   return m ? decodeHtmlEntities(m[1]) : '';
 }
 
+function normalizeCharsetName(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (/^(?:shift[-_]?jis|sjis|x-sjis|cp932|windows-31j|ms932)$/.test(s)) return 'shift_jis';
+  if (/^(?:euc[-_]?jp|x-euc-jp)$/.test(s)) return 'euc-jp';
+  if (/^(?:gbk|gb2312|gb18030)$/.test(s)) return 'gb18030';
+  if (/^(?:utf[-_]?8)$/.test(s)) return 'utf-8';
+  return s;
+}
+
+async function decodeResponseHtml(res, host = '') {
+  const buf = Buffer.from(await res.arrayBuffer());
+  const ct = String((res.headers && res.headers.get && res.headers.get('content-type')) || '');
+  const ctMatch = ct.match(/charset\s*=\s*["']?([a-zA-Z0-9_-]+)/i);
+  const headAscii = buf.subarray(0, Math.min(buf.length, 4096)).toString('latin1');
+  const metaMatch = headAscii.match(/<meta[^>]+charset\s*=\s*["']?([a-zA-Z0-9_-]+)/i)
+    || headAscii.match(/<meta[^>]+content\s*=\s*["'][^"']*charset\s*=\s*([a-zA-Z0-9_-]+)/i);
+  const declared = normalizeCharsetName((ctMatch && ctMatch[1]) || (metaMatch && metaMatch[1]) || '');
+  const tryDecode = (enc) => {
+    try { return new TextDecoder(enc, { fatal: false }).decode(buf); } catch { return null; }
+  };
+  if (declared && declared !== 'utf-8') {
+    const dec = tryDecode(declared);
+    if (dec != null) return dec;
+  }
+  const utf8 = tryDecode('utf-8') || buf.toString('utf8');
+  // Fallback auto-detection when Japanese site omits charset header/meta
+  const badUtf8 = (utf8.match(/\uFFFD/g) || []).length;
+  if (badUtf8 >= 4 && /\.jp$/i.test(String(host || ''))) {
+    let best = utf8;
+    let bestBad = badUtf8;
+    for (const enc of ['shift_jis', 'euc-jp']) {
+      const cand = tryDecode(enc);
+      if (!cand) continue;
+      const bad = (cand.match(/\uFFFD/g) || []).length;
+      if (bad < bestBad) { best = cand; bestBad = bad; }
+    }
+    return best;
+  }
+  return utf8;
+}
 function parseHtmlLayer1(html, url, site) {
   const s = String(html || '');
   if (!s || s.length < 200) return { ok: false, reason: 'empty_html', layer: 1 };
@@ -258,9 +299,13 @@ function parseHtmlLayer1(html, url, site) {
     }
     const qm = s.match(/Only\s+(\d+)\s+left in stock|残り(\d+)点/i);
     if (qm) qtyNote = '仅剩 ' + (qm[1] || qm[2]) + ' 件';
-  } else if (site.id === 'mercari' || site.id === 'yahoo_auction' || site.id === 'rakuten' || site.id === 'surugaya') {
-    if (/売り切れました|SOLD OUT|このオークションは終了しています|販売終了|在庫切れ/i.test(s)) {
-      availability = /終了/.test(s) ? 'ended' : 'out_of_stock';
+  } else {
+    // 通用海外 / 日站（Mercari / 雅虎拍卖 / 乐天 / 骏河屋 / 日系官网如 FutureShop 等）库存识别
+    const hasCartBtn = /カートに入れる|買い物かごに入れる|購入手続きへ|今すぐ購入|Add to Cart|Add to Bag|Buy Now/i.test(s);
+    const hasSoldOut = /売り切れました|この商品は売り切れ|品切れ中|SOLD\s*OUT|完売しました|このオークションは終了しています|販売終了|在庫切れ|在庫なし|Out of Stock|Currently Unavailable/i.test(s);
+    if (availability === 'unknown') {
+      if (hasCartBtn) availability = 'in_stock';
+      else if (hasSoldOut) availability = /終了/.test(s) ? 'ended' : 'out_of_stock';
     }
   }
 
@@ -543,7 +588,7 @@ function createPriceWatch(options = {}) {
           qtyNote: '页面已不存在 (HTTP ' + res.status + ')',
         };
       }
-      const html = await res.text();
+      const html = await decodeResponseHtml(res, site.host);
       if (res.status >= 200 && res.status < 400) {
         r1 = parseHtmlLayer1(html, res.url || url, site);
       } else {
@@ -596,7 +641,7 @@ function createPriceWatch(options = {}) {
     item.lastError = '';
     item.lastCheckedAt = Date.now();
     item.lastLayer = snap.layer || 1;
-    if (snap.title && (!item.title || item.title === item.url)) item.title = snap.title;
+    if (snap.title && (!item.title || item.title === item.url || (item.title.includes('\uFFFD') && !snap.title.includes('\uFFFD')))) item.title = snap.title;
     if (snap.currency) item.currency = snap.currency;
     if (snap.qtyNote !== undefined) item.qtyNote = snap.qtyNote || '';
 
