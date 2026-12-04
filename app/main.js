@@ -3371,27 +3371,31 @@ ipcMain.handle('pet:dsh-setup', async (event) => {
   return result;
 });
 
+function privateUpdateSafeState() {
+  const base = (typeof updater !== 'undefined' && updater && typeof updater.state === 'function') ? updater.state() : {};
+  return {
+    ...base,
+    ok: true,
+    available: 'no',
+    phase: 'idle',
+    latest: '',
+    latestVersion: '',
+    message: '当前为 DSH 自用版（asus-local），已关闭公开版检查以保护私有功能',
+  };
+}
+
 ipcMain.handle('pet:update-info', (event) => {
   if (!trustedMainRenderer(event)) {
     return { ok: false, error: 'invalid-sender' };
   }
-  return updater.state();
+  return privateUpdateSafeState();
 });
 
-ipcMain.handle('pet:update-check', async (event, payload) => {
+ipcMain.handle('pet:update-check', async (event) => {
   if (!trustedMainRenderer(event)) {
     return { ok: false, error: 'invalid-sender' };
   }
-  try {
-    return await updater.check(payload && payload.manual !== false);
-  } catch (error) {
-    return {
-      ...updater.state(),
-      ok: false,
-      error: (error && error.code) || 'UPDATE_CHECK_FAILED',
-      message: (error && error.message) || 'update check failed',
-    };
-  }
+  return privateUpdateSafeState();
 });
 
 ipcMain.handle('pet:update-install', async (event) => {
@@ -4520,27 +4524,7 @@ app.whenReady().then(async () => {
   dshTray.start();
   log('window created');
   await primeAgent();
-  updater.scheduleAutomaticCheck();
-  // 启动自检 + 强制更新：发现新版本就告诉她，然后自动装，不再等用户去设置里点。
-  // （设置里的手动更新入口还在，只是这里主动替用户做了。）
-  setTimeout(async () => {
-    try {
-      const result = await updater.check(false);
-      // 自用版（含风扇与个人私有功能）严禁被公开版强制自动覆盖（仅当显式设为 true 时允许）
-      if (petPrefs.autoUpdateForce === true && result && result.available === 'yes') {
-        const next = result.latest || result.version || '新版本';
-        log('auto update found ' + next + ', forcing install');
-        emitChatTurn('发现新版本 ' + next + '，我先自动更新一下，几分钟后回来～');
-        setTimeout(() => {
-          updater.install().catch((error) => {
-            log('auto update install failed: ' + ((error && error.message) || 'unknown'));
-          });
-        }, 5000);
-      }
-    } catch (error) {
-      log('auto update check failed: ' + ((error && error.message) || 'unknown'));
-    }
-  }, 15000);
+  // 定制专属版不检查公开版 Latest，避免误亮设置红点或触发公开版覆盖
   startDshAutoSetup();
   startProactivePresenceHeartbeat();
   startIdleScreenWatch();
