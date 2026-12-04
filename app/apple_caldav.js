@@ -14,6 +14,7 @@
 const ics = require('./calendar-ics');
 
 const ICLOUD_ROOT = 'https://caldav.icloud.com/';
+const ICLOUD_ROOTS = ['https://caldav.icloud.com/', 'https://caldav.icloud.com.cn/'];
 const TIMEOUT_MS = 18000;
 const CACHE_TTL_MS = 3 * 60 * 1000;
 
@@ -247,19 +248,37 @@ class AppleCalDavClient {
     };
 
     try {
-      // 1. 查当前用户 principal
-      const r1 = await davRequest(ICLOUD_ROOT, {
-        method: 'PROPFIND',
-        auth,
-        depth: 0,
-        body: '<?xml version="1.0" encoding="utf-8"?>'
-          + '<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>',
-      });
-      if (!r1.ok && r1.status !== 207) {
-        return classifyHttp(r1.status, 'iCloud CalDAV 连接');
+      // 1. 查当前用户 principal（自动兼容全球区 .com 与中国大陆云上贵州 .com.cn）
+      let r1 = null;
+      let activeRoot = ICLOUD_ROOT;
+      let lastNetErr = null;
+      const principalBody = '<?xml version="1.0" encoding="utf-8"?>'
+        + '<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>';
+      for (const rootCandidate of ICLOUD_ROOTS) {
+        try {
+          const resp = await davRequest(rootCandidate, {
+            method: 'PROPFIND',
+            auth,
+            depth: 0,
+            body: principalBody,
+          });
+          r1 = resp;
+          activeRoot = rootCandidate;
+          if (resp.ok || resp.status === 207) {
+            lastNetErr = null;
+            break;
+          }
+          // 若全球区遇到 401/403/5xx，继续尝试中国大陆区 .com.cn 兜底
+        } catch (err) {
+          lastNetErr = err;
+        }
+      }
+      if (!r1 && lastNetErr) throw lastNetErr;
+      if (!r1 || (!r1.ok && r1.status !== 207)) {
+        return classifyHttp(r1 ? r1.status : 0, 'iCloud CalDAV 连接');
       }
       const principalBlock = extractFirstTag(r1.text, 'current-user-principal');
-      const principalUrl = resolveHref(r1.url || ICLOUD_ROOT, extractFirstTag(principalBlock, 'href'));
+      const principalUrl = resolveHref(r1.url || activeRoot, extractFirstTag(principalBlock, 'href'));
       if (!principalUrl) {
         return {
           ok: false,

@@ -67,23 +67,46 @@ const DEFAULT_LOCATION = {
 let cachedLocation = null;
 async function locateByIp() {
   if (cachedLocation) return cachedLocation;
-  const url = 'http://ip-api.com/json/?fields=status,country,city,lat,lon,timezone';
-  const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
-  if (!response.ok) throw new Error('geo HTTP ' + response.status);
-  const data = await response.json();
-  if (!data || data.status !== 'success') throw new Error('geo unavailable');
-  const lat = Number(data.lat);
-  const lon = Number(data.lon);
-  if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
-    throw new Error('geo invalid coordinates');
+  const providers = [
+    async () => {
+      const r = await fetch('http://ip-api.com/json/?fields=status,country,city,lat,lon,timezone', { signal: AbortSignal.timeout(4500) });
+      if (!r.ok) throw new Error('ip-api HTTP ' + r.status);
+      const d = await r.json();
+      if (!d || d.status !== 'success') throw new Error('ip-api unavailable');
+      return { lat: Number(d.lat), lon: Number(d.lon), label: String(d.city || d.country || '当地'), timezone: d.timezone };
+    },
+    async () => {
+      const r = await fetch('https://api.ip.sb/geoip', { headers: { 'User-Agent': 'FishPet/1.0' }, signal: AbortSignal.timeout(4500) });
+      if (!r.ok) throw new Error('ipsb HTTP ' + r.status);
+      const d = await r.json();
+      return { lat: Number(d.latitude), lon: Number(d.longitude), label: String(d.city || d.country || '当地'), timezone: d.timezone };
+    },
+    async () => {
+      const r = await fetch('https://ipwho.is/', { headers: { 'User-Agent': 'FishPet/1.0' }, signal: AbortSignal.timeout(4500) });
+      if (!r.ok) throw new Error('ipwho HTTP ' + r.status);
+      const d = await r.json();
+      if (!d || d.success === false) throw new Error('ipwho failed');
+      return { lat: Number(d.latitude), lon: Number(d.longitude), label: String(d.city || d.country || '当地'), timezone: d.timezone && d.timezone.id };
+    },
+  ];
+  let lastErr = null;
+  for (const probe of providers) {
+    try {
+      const p = await probe();
+      if (Number.isFinite(p.lat) && Number.isFinite(p.lon)) {
+        cachedLocation = {
+          latitude: p.lat,
+          longitude: p.lon,
+          label: p.label || '当地',
+          timezone: String(p.timezone || DEFAULT_LOCATION.timezone),
+        };
+        return cachedLocation;
+      }
+    } catch (e) {
+      lastErr = e;
+    }
   }
-  cachedLocation = {
-    latitude: lat,
-    longitude: lon,
-    label: String(data.city || data.country || '当地'),
-    timezone: String(data.timezone || DEFAULT_LOCATION.timezone),
-  };
-  return cachedLocation;
+  throw lastErr || new Error('geo unavailable');
 }
 
 // Windows Geolocation (WiFi/network based, usually tens of metres to a few

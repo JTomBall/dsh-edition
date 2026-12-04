@@ -776,6 +776,68 @@
   .pet-alert-ok:hover{filter:brightness(1.06)}
   .pet-alert-ok:active{transform:scale(.97)}
 
+
+  /* ── 自用版：今日行情卡片 & 设置区 ── */
+  .mkt-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px}
+  .mkt-head-acts{display:inline-flex;align-items:center;gap:4px}
+  .mkt-mini-btn{
+    border:none;background:rgba(15,23,42,.06);color:#475569;border-radius:7px;
+    padding:2px 6px;font-size:11px;cursor:pointer;line-height:1.3;
+  }
+  .mkt-mini-btn:hover{background:rgba(37,99,235,.12);color:#1d4ed8}
+  .mkt-list{display:flex;flex-direction:column;gap:5px;margin-top:4px}
+  .mkt-row{
+    display:flex;align-items:center;justify-content:space-between;gap:8px;
+    padding:6px 8px;border-radius:10px;
+    background:rgba(255,255,255,.68);border:1px solid rgba(148,163,184,.22);
+  }
+  .mkt-left{display:flex;flex-direction:column;min-width:0;gap:1px}
+  .mkt-name{font-size:12px;font-weight:700;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .mkt-sub{font-size:10px;color:#64748b;display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+  .mkt-trend-chip{
+    padding:0 5px;border-radius:999px;font-size:9.5px;font-weight:700;
+    background:rgba(245,158,11,.14);color:#b45309;
+  }
+  .mkt-right{display:flex;flex-direction:column;align-items:flex-end;gap:1px;flex:0 0 auto}
+  .mkt-price{font-size:12.5px;font-weight:700;color:#0f172a;font-variant-numeric:tabular-nums}
+  .mkt-pct{
+    font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:999px;font-variant-numeric:tabular-nums;
+    background:rgba(100,116,139,.12);color:#475569;
+  }
+  [data-mkt-scheme="cn-jp"] .mkt-pct.up{background:rgba(220,38,38,.12);color:#dc2626}
+  [data-mkt-scheme="cn-jp"] .mkt-pct.down{background:rgba(22,163,74,.12);color:#15803d}
+  [data-mkt-scheme="intl"] .mkt-pct.up{background:rgba(22,163,74,.12);color:#15803d}
+  [data-mkt-scheme="intl"] .mkt-pct.down{background:rgba(220,38,38,.12);color:#dc2626}
+  .mkt-grid-2{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:8px}
+  .mkt-num-field{display:flex;flex-direction:column;gap:3px}
+  .mkt-num-field label{font-size:10.5px;color:#475569;font-weight:600}
+  .mkt-num-field input{
+    width:100%;padding:5px 7px;border-radius:8px;font-size:12px;
+    border:1px solid rgba(148,163,184,.36);background:rgba(255,255,255,.88);color:#0f172a;
+  }
+  .mkt-presets{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
+  .mkt-preset-btn{
+    border:1px solid rgba(148,163,184,.32);background:rgba(255,255,255,.78);
+    color:#334155;border-radius:999px;padding:2px 8px;font-size:10.5px;cursor:pointer;
+  }
+  .mkt-preset-btn:hover{border-color:#3b82f6;color:#1d4ed8;background:#eff6ff}
+  .mkt-sym-list{display:flex;flex-direction:column;gap:4px;margin-top:6px}
+  .mkt-sym-item{
+    display:flex;align-items:center;justify-content:space-between;gap:6px;
+    padding:4px 8px;border-radius:8px;background:rgba(255,255,255,.72);
+    border:1px solid rgba(148,163,184,.24);font-size:11.5px;color:#1e293b;
+  }
+  .mkt-sym-del{border:none;background:transparent;color:#94a3b8;cursor:pointer;font-size:14px;padding:0 4px}
+  .mkt-sym-del:hover{color:#e11d48}
+  .mkt-add-row{display:flex;gap:5px;margin-top:6px}
+  .mkt-add-row input{min-width:0;flex:1;padding:5px 7px;border-radius:8px;font-size:11.5px;border:1px solid rgba(148,163,184,.36);background:rgba(255,255,255,.9)}
+  .mkt-scheme-row{display:flex;gap:6px;margin-top:7px}
+  .mkt-scheme-btn{
+    flex:1;padding:5px 8px;border-radius:8px;font-size:11px;font-weight:600;cursor:pointer;
+    border:1px solid rgba(148,163,184,.32);background:rgba(255,255,255,.76);color:#475569;
+  }
+  .mkt-scheme-btn.active{border-color:#2563eb;background:#eff6ff;color:#1d4ed8}
+
 </style>
 <style>
   /* Abyssal Broadcast：深海主播台视觉层。保留上方旧规则作为回退，
@@ -2476,6 +2538,8 @@
   .chat-session-pick:focus-visible{
     outline:2px solid rgba(72,139,157,.28);outline-offset:2px;
   }
+  .chat-session-pick option,.chat-session-pick optgroup{color:#1e293b;background:#ffffff;font-weight:500}
+  .chat-session-pick optgroup{font-weight:700;color:#475569}
   .chat-new-session{
     width:30px;height:30px;padding:0;flex:0 0 30px;
     border:1px solid rgba(89,137,151,.26);border-radius:50%;cursor:pointer;
@@ -4891,6 +4955,18 @@
         <b id="tdReminder">—</b>
         <em id="tdReminderSub"></em>
       </div>
+      <div class="today-card wide" id="tdMarketCard" data-mkt-scheme="cn-jp">
+        <div class="mkt-head">
+          <span>行情关注</span>
+          <span class="mkt-head-acts">
+            <button id="tdMarketRefreshBtn" class="mkt-mini-btn" type="button" title="刷新行情">⟳ 刷新</button>
+            <button id="tdMarketSettingsBtn" class="mkt-mini-btn" type="button" title="调节指数与灵敏度">⚙ 设置</button>
+          </span>
+        </div>
+        <div id="tdMarketList" class="mkt-list">
+          <em style="font-size:11px;color:#64748b">正在拉取实时行情…</em>
+        </div>
+      </div>
     </div>
 
     <div class="today-card wide" id="tdTimerCard">
@@ -5020,6 +5096,16 @@
           <button id="dshReconnect" class="runtime-action" type="button"
             title="重新发现 DSH 并刷新会话">重连</button>
         </div>
+        <div class="settings-row" title="点 DSH 右上角「最小化（—）」即可无感收进大肥鱼托盘，不占任务栏且不改 DSH 本体文件">
+          <div class="settings-copy">
+            <b>DSH 最小化收进托盘</b>
+            <span id="dshTraySummary">点 DSH「最小化」自动离任务栏 · 退出桌宠自动还原</span>
+          </div>
+          <div style="display:inline-flex;align-items:center;gap:6px">
+            <button id="dshTrayToggleBtn" class="runtime-action" type="button" title="收纳或显示 DSH 窗口">收纳 DSH</button>
+            <button id="dshTrayAutoSwitch" class="switch" type="button" role="switch" aria-checked="true" aria-label="DSH 最小化自动收进托盘"></button>
+          </div>
+        </div>
         <div class="runtime-note">
           没有 DSH 也能正常待机、看鼠标、换表情和说话；她不会反复弹连接错误。
         </div>
@@ -5064,6 +5150,13 @@
             <span id="activityRecentSummary">不显示软件名称</span>
           </div>
           <button id="activityClear" type="button" title="清空最近陪伴节奏记录">清空</button>
+        </div>
+        <div class="settings-row activity-recent-row">
+          <div class="settings-copy">
+            <b>15 天对话归档（.txt）</b>
+            <span id="chatArchiveSummary">UI 仅留存近 15 天；超期自动转存至用户隔离区</span>
+          </div>
+          <button id="openChatArchiveBtn" type="button" title="打开用户隔离区内的历史对话 .txt 归档文件夹">查看归档</button>
         </div>
       </section>
 
@@ -5343,6 +5436,92 @@
           </div>
           <div id="megaFeedback" class="caldav-status">
             凭据经 Windows 本机 DPAPI 加密存于 user-accounts\mega-vault.json，不落明文、不进 GitHub；本地落盘永远优先。
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-group" id="marketWatchGroup">
+        <div class="settings-group-title">行情监控与异动推送（自用）</div>
+        <div class="settings-row">
+          <div class="settings-copy">
+            <b>开启指数 / 股票监控</b>
+            <span id="mktSummary">日经225 等 3 个标的 · 仅推桌宠与手机</span>
+          </div>
+          <button id="mktEnabledSwitch" class="switch" type="button" role="switch" aria-checked="true" aria-label="开启行情监控"></button>
+        </div>
+        <div class="caldav-card" style="margin-top:8px">
+          <div class="settings-field-head"><b>涨跌配色</b><span style="font-size:10.5px;color:#64748b">不走 Win 系统通知</span></div>
+          <div class="mkt-scheme-row">
+            <button id="mktSchemeCnJp" class="mkt-scheme-btn active" type="button">红涨绿跌（中日）</button>
+            <button id="mktSchemeIntl" class="mkt-scheme-btn" type="button">绿涨红跌（欧美）</button>
+          </div>
+          <div class="mkt-grid-2">
+            <div class="mkt-num-field">
+              <label for="mktPollMin">轮询间隔（分钟）</label>
+              <input id="mktPollMin" type="number" min="1" max="30" step="1" value="2">
+            </div>
+            <div class="mkt-num-field">
+              <label for="mktDailyPct">日内大幅阈值（%）</label>
+              <input id="mktDailyPct" type="number" min="0.3" max="15" step="0.1" value="1.5">
+            </div>
+            <div class="mkt-num-field">
+              <label for="mktFlashMin">短时急变窗口（分）</label>
+              <input id="mktFlashMin" type="number" min="4" max="30" step="1" value="10">
+            </div>
+            <div class="mkt-num-field">
+              <label for="mktFlashPct">短时急变幅度（%）</label>
+              <input id="mktFlashPct" type="number" min="0.2" max="10" step="0.1" value="0.8">
+            </div>
+            <div class="mkt-num-field">
+              <label for="mktTrendMin">持续涨跌窗口（分）</label>
+              <input id="mktTrendMin" type="number" min="6" max="30" step="1" value="12">
+            </div>
+            <div class="mkt-num-field">
+              <label for="mktTrendPct">持续累计幅度（%）</label>
+              <input id="mktTrendPct" type="number" min="0.15" max="10" step="0.05" value="0.5">
+            </div>
+          </div>
+          <div class="settings-field-head" style="margin-top:9px"><b>外汇高灵敏度阈值（=X 汇率专用）</b><span style="font-size:10px;color:#64748b">独立于股指</span></div>
+          <div class="mkt-grid-2" style="margin-top:5px">
+            <div class="mkt-num-field">
+              <label for="mktFxDailyPct">外汇日内阈值（%）</label>
+              <input id="mktFxDailyPct" type="number" min="0.05" max="5" step="0.05" value="0.45">
+            </div>
+            <div class="mkt-num-field">
+              <label for="mktFxFlashPct">外汇急变幅度（%）</label>
+              <input id="mktFxFlashPct" type="number" min="0.03" max="3" step="0.02" value="0.22">
+            </div>
+            <div class="mkt-num-field">
+              <label for="mktFxTrendPct">外汇持续幅度（%）</label>
+              <input id="mktFxTrendPct" type="number" min="0.03" max="3" step="0.02" value="0.15">
+            </div>
+            <div class="mkt-num-field">
+              <label for="mktCooldownMin">同类推送冷却（分）</label>
+              <input id="mktCooldownMin" type="number" min="5" max="180" step="5" value="25">
+            </div>
+          </div>
+
+          <div class="settings-field-head" style="margin-top:10px"><b>监控标的列表</b><span style="font-size:10.5px;color:#64748b">Yahoo 代码全球通用</span></div>
+          <div id="mktSymList" class="mkt-sym-list"></div>
+          <div class="mkt-presets">
+            <button class="mkt-preset-btn" type="button" data-sym="1346.T" data-name="MX225">+ MX225</button>
+            <button class="mkt-preset-btn" type="button" data-sym="632A.T" data-name="GX225">+ GX225</button>
+            <button class="mkt-preset-btn" type="button" data-sym="1698.T" data-name="上場高配当">+ 上場高配当</button>
+            <button class="mkt-preset-btn" type="button" data-sym="^N225" data-name="日经平均">+ 日经平均</button>
+            <button class="mkt-preset-btn" type="button" data-sym="^DJI" data-name="DJI指数">+ DJI指数</button>
+            <button class="mkt-preset-btn" type="button" data-sym="JPYCNY=X" data-name="日元→人民币">+ 日元→人民币</button>
+          </div>
+          <div class="mkt-add-row">
+            <input id="mktAddCode" type="text" placeholder="代码如 ^N225 / 7203.T" autocomplete="off">
+            <input id="mktAddName" type="text" placeholder="昵称（可选）" autocomplete="off">
+            <button id="mktAddBtn" class="runtime-action" type="button" style="flex:0 0 auto">添加</button>
+          </div>
+          <div class="caldav-actions" style="margin-top:8px">
+            <button id="mktSaveBtn" class="runtime-action" type="button">保存参数并刷新</button>
+            <button id="mktTestBtn" class="runtime-action" type="button">测试异动推送</button>
+          </div>
+          <div id="mktFeedback" class="caldav-status">
+            提示：日股个股加 .T（如 7203.T 丰田），美股直接填代码（如 NVDA、^GSPC）。推送只走桌宠与 iOS，不弹 Win 系统通知。
           </div>
         </div>
       </section>

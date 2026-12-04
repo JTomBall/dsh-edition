@@ -11,10 +11,24 @@ const fs = require('fs');
 const path = require('path');
 
 const URGENT_HINT_RE = /(务必|强提醒|重要|紧急|吃药|服药|出门|赶车|航班|火车|飞机|面试|答辩|开会|会议|周会|例会|截止|deadline)/i;
-const DAILY_REMIND_RE = /^每天\s*(上午|下午|晚上|早上|凌晨)?\s*(\d{1,2})\s*(?:[:：]\s*(\d{1,2})|点\s*(\d{1,2})?\s*分?)?\s*(?:提醒我|叫我)?(.*)$/i;
-const REL_REMIND_RE = /^(?:过|再过)?\s*(半个?小时|\d+(?:\.\d+)?\s*(?:小时|钟头|分钟|分|秒钟|秒))\s*(?:后|之后|以后)\s*(?:提醒我|叫我)(.*)$/i;
-const ABS_REMIND_RE = /(今天|明天|后天)?\s*(上午|下午|晚上|早上|凌晨)?\s*(\d{1,2})\s*(?:[:：]\s*(\d{1,2})|点\s*(\d{1,2})?\s*分?)\s*(?:提醒我|叫我)(.*)/i;
+const DAILY_REMIND_RE = /^(?:帮我|请|麻烦)?每天\s*(上午|下午|晚上|早上|早|晚|凌晨)?\s*(\d{1,2})\s*(?:[:：]\s*(\d{1,2})|点\s*(半|一刻|\d{1,2})?\s*分?)?\s*(?:提醒我|提醒一下|叫我|喊我|别忘了|记得)?(.*)$/i;
+const REL_REMIND_RE = /^(?:帮我|请|麻烦)?(?:过|再过|等)?\s*(半个?小时|一刻钟|\d+(?:\.\d+)?\s*(?:个?小时|钟头|分钟|分|秒钟|秒))\s*(?:后|之后|以后)?\s*(?:提醒我|提醒一下|叫我|喊我|别忘了|记得)(.*)$/i;
+const ABS_REMIND_RE = /(今天|明天|后天|今晚|明早|明晚)?\s*(上午|下午|晚上|早上|早|晚|凌晨)?\s*(\d{1,2})\s*(?:[:：]\s*(\d{1,2})|点\s*(半|一刻|\d{1,2})?\s*分?)\s*(?:提醒我|提醒一下|叫我|喊我|别忘了|记得)(.*)/i;
 const CMD_REMIND_RE = /^\/remind(?:@\w+)?\s+(.+)$/i;
+
+function normalizeChineseReminderClock(raw) {
+  let s = String(raw || '');
+  const cnMap = { '十二': '12', '十一': '11', '十': '10', '九': '9', '八': '8', '七': '7', '六': '6', '五': '5', '四': '4', '三': '3', '两': '2', '二': '2', '一': '1' };
+  s = s.replace(/(十二|十一|十|[一二两三四五六七八九])\s*(?=点|个?小时|分钟|分)/g, (_m, k) => cnMap[k] || k);
+  return s;
+}
+
+function parseMinuteToken(minColon, minDot) {
+  const tok = minColon || minDot || '';
+  if (tok === '半') return 30;
+  if (tok === '一刻') return 15;
+  return Number(tok || 0);
+}
 
 function pad2(n) {
   return String(Math.floor(Number(n) || 0)).padStart(2, '0');
@@ -50,7 +64,7 @@ function cleanLabel(raw, fallback = '大肥鱼的提醒') {
 }
 
 function parseReminderText(rawText, nowMs = Date.now()) {
-  const text = String(rawText || '').trim();
+  const text = normalizeChineseReminderClock(String(rawText || '').trim());
   if (!text) return null;
   const urgent = URGENT_HINT_RE.test(text);
 
@@ -119,9 +133,9 @@ function parseReminderText(rawText, nowMs = Date.now()) {
   if (dailyM) {
     const ampm = dailyM[1] || '';
     let hour = Number(dailyM[2]);
-    const minute = Number(dailyM[3] || dailyM[4] || 0);
+    const minute = parseMinuteToken(dailyM[3], dailyM[4]);
     if (Number.isFinite(hour) && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
-      if ((ampm === '下午' || ampm === '晚上') && hour < 12) hour += 12;
+      if ((ampm === '下午' || ampm === '晚上' || ampm === '晚') && hour < 12) hour += 12;
       const base = new Date(nowMs);
       base.setHours(hour, minute, 0, 0);
       if (base.getTime() <= nowMs) base.setDate(base.getDate() + 1);
@@ -141,12 +155,14 @@ function parseReminderText(rawText, nowMs = Date.now()) {
     let deltaMs = 0;
     if (/^半个?小时$/.test(durRaw)) {
       deltaMs = 30 * 60 * 1000;
+    } else if (/^一刻钟$/.test(durRaw)) {
+      deltaMs = 15 * 60 * 1000;
     } else {
-      const m = durRaw.match(/^(\d+(?:\.\d+)?)(小时|钟头|分钟|分|秒钟|秒)$/);
+      const m = durRaw.match(/^(\d+(?:\.\d+)?)(个?小时|钟头|分钟|分|秒钟|秒)$/);
       if (m) {
         const val = Number(m[1]);
         const u = m[2];
-        if (u === '小时' || u === '钟头') deltaMs = Math.round(val * 3600000);
+        if (u === '小时' || u === '个小时' || u === '钟头') deltaMs = Math.round(val * 3600000);
         else if (u === '分钟' || u === '分') deltaMs = Math.round(val * 60000);
         else deltaMs = Math.round(val * 1000);
       }
@@ -164,12 +180,14 @@ function parseReminderText(rawText, nowMs = Date.now()) {
   // 4. 绝对时间提醒: "明天下午3点15分提醒我开会" / "23:30提醒我睡觉"
   const absM = text.match(ABS_REMIND_RE);
   if (absM) {
-    const dayWord = absM[1] || '今天';
-    const ampm = absM[2] || '';
+    const rawDay = absM[1] || '今天';
+    const dayWord = (rawDay === '明早' || rawDay === '明晚') ? '明天' : (rawDay === '今晚' ? '今天' : rawDay);
+    const inferredAmpm = (rawDay === '今晚' || rawDay === '明晚') ? '晚上' : (rawDay === '明早' ? '早上' : '');
+    const ampm = absM[2] || inferredAmpm;
     let hour = Number(absM[3]);
-    const minute = Number(absM[4] || absM[5] || 0);
+    const minute = parseMinuteToken(absM[4], absM[5]);
     if (!Number.isFinite(hour) || hour > 23 || minute > 59) return null;
-    if ((ampm === '下午' || ampm === '晚上') && hour < 12) hour += 12;
+    if ((ampm === '下午' || ampm === '晚上' || ampm === '晚') && hour < 12) hour += 12;
     const base = new Date(nowMs);
     if (dayWord === '明天') base.setDate(base.getDate() + 1);
     if (dayWord === '后天') base.setDate(base.getDate() + 2);
