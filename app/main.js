@@ -2365,6 +2365,17 @@ function petSelfUsage() {
 const HWMON_PATTERN = /(CPU|处理器|显卡|GPU|内存|硬件|温度|负载|占用|占多少|风扇).*(多少|温度|状态|占用|使用率|怎么样|高不高|热不热|转多快)|硬件状态|内存占用|CPU\s*温度|显卡温度|电脑(热不热|烫不烫|卡不卡|负载高不高)|看看(温度|电脑状态|硬件)|你.*(占|吃|用).*(多少|内存|CPU|资源)|桌宠.*(占用|内存|CPU)/i;
 const TOP_MEM_PATTERN = /(谁|什么|哪个|哪几个|哪些|啥).*(吃|占|耗|用).*(内存|RAM|运存)|内存.*(谁|什么|哪个|最高|最大|前几|排行|排行榜|占用最高|大户|被谁)|(最吃|最占|最耗)内存|查一?下.*内存.*(排行|占用|进程|应用|程序)/i;
 const TOP_CPU_PATTERN = /(谁|什么|哪个|哪几个|哪些|啥).*(吃|占|耗|用).*(CPU|处理器|算力)|(CPU|处理器).*(谁|什么|哪个|最高|最大|前几|排行|排行榜|占用最高|大户|被谁)|(最吃|最占|最耗)(CPU|处理器)|查一?下.*(CPU|处理器).*(排行|占用|进程|应用|程序)/i;
+const VERSION_QUERY_PATTERN = /^(?!.*(?:windows|win1[01]|操作系统|系统版本|显卡|驱动|bios|主板|python|node\.?js|java|chrome|edge|浏览器|微信|qq|游戏|steam|手机|ios|android|安卓|deepseek|glm|模型|dsh)).*(?:版本号|什么版本|哪个版本|哪一?个?版本|几版本|当前版本|现在.*版本|你是(?:第)?几版|你现在(?:第)?几版|大肥鱼(?:现在)?(?:第)?几版|你是(?:什么|哪个)版|查一?下?版本|看看版本|(?:是不是|是否|有没有|你是|这是|现在是).{0,4}最新版|你.*version|\bversion\b)/i;
+function getPetVersionInfo() {
+  let raw = '1.45';
+  try {
+    const p = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+    if (p && p.version) raw = String(p.version).trim();
+  } catch {}
+  const clean = raw.replace(/^(?:fu-)?v/i, '');
+  const tag = 'v' + clean;
+  return { raw, tag, display: tag + '（大肥鱼桌宠 本地 GLM 版）' };
+}
 let hwAlertLastAt = 0;
 
 async function hwmonReply() {
@@ -2663,6 +2674,17 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
         log('top-cpu inject failed: ' + ((error && error.message) || 'unknown'));
       }
     }
+
+      // 6.7 询问桌宠版本号 → 注入真实版本与分支名称，让大肥鱼自然报出
+      if (VERSION_QUERY_PATTERN.test(rawText)) {
+        try {
+          const vInfo = getPetVersionInfo();
+          injected.push('[背景参考 · 桌宠当前版本：' + vInfo.display + '（package.json version=' + vInfo.raw + '）。如果主人在问你的版本号/当前版本，请自然、准确地把版本号和版本名称直接告诉主人，不要说自己没有版本号，也不要提及此提示。]');
+          log('version-query injected: ' + vInfo.display);
+        } catch (error) {
+          log('version-query inject failed: ' + ((error && error.message) || 'unknown'));
+        }
+      }
 
   // 7. 天气与未来三天预报 → 注入给 GLM 自然回答
   if (weather.wantsWeather(rawText)) {
