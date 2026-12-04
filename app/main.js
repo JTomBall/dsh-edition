@@ -69,6 +69,9 @@ if (process.env.PET_USER_DATA) {
 // 那个场景降级，而不是让桌宠一直烧 CPU。
 // app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('ignore-gpu-blocklist');
+app.commandLine.appendSwitch('js-flags', '--max-old-space-size=192');
+app.commandLine.appendSwitch('disk-cache-size', '1048576');
+app.commandLine.appendSwitch('disable-features', 'MediaRouter,SpellcheckService');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 const LOG = path.join(app.getPath('userData'), 'pet-boot.log');
@@ -1324,7 +1327,7 @@ function sendEmotionWindowState(open) {
 function hideEmotionWindow() {
   emotionDrag = null;
   emotionManualForSession = false;
-  if (emotionWin && !emotionWin.isDestroyed()) emotionWin.hide();
+  if (emotionWin && !emotionWin.isDestroyed()) { try { emotionWin.destroy(); } catch {} emotionWin = null; }
   sendEmotionWindowState(false);
 }
 
@@ -2914,7 +2917,7 @@ function ensureLhmTask() {
 function startHwAlerts() {
   setInterval(async () => {
     try {
-      const hw = await hwmon.readSnapshot();
+      const hw = await hwmon.readLightSnapshot();
       if (!hw || hw.ok !== true) return;
       const now = Date.now();
       if (now - hwAlertLastAt < 10 * 60 * 1000) return;
@@ -3269,6 +3272,13 @@ ipcMain.handle('pet:update-install', async (event) => {
   if (!trustedMainRenderer(event)) {
     return { ok: false, error: 'invalid-sender' };
   }
+  // PRIVATE_EDITION_NO_PUBLIC_OVERWRITE: 自用版 / 给fu的 严禁被公开版一键增量补丁覆盖
+  return {
+    ...updater.state(),
+    ok: false,
+    error: 'PRIVATE_EDITION_GUARD',
+    message: '当前为定制专属版本，已拦截公开版增量覆盖（请使用专属 Prerelease 安装包升级）。',
+  };
   try {
     return await updater.install();
   } catch (error) {
@@ -3297,7 +3307,8 @@ ipcMain.handle('pet:open-release-page', async (event) => {
 });
 
 ipcMain.on('pet:quit', () => { savePos(); app.quit(); });
-app.on('before-quit', () => { try { agentTransport.dispose(); } catch {} activityMonitor.dispose(); });
+app.on('before-quit', () => {
+  try { hwmon.stop(); } catch {} try { agentTransport.dispose(); } catch {} activityMonitor.dispose(); });
 
 if (!app.requestSingleInstanceLock()) {
   log('another instance is running, bye');
@@ -4342,8 +4353,8 @@ app.whenReady().then(async () => {
   startIdleScreenWatch();
   setTimeout(startupGreeting, 2500);
   // 启动后后台预热 LHM：等状态分页被打开时传感器已就绪，避免首次 10 秒等待
-  setTimeout(() => { hwmon.readSnapshot().catch(() => {}); }, 3000);
-  setTimeout(ensureLhmTask, 1500);
+  // 按需传感：不再开机预热 LHM，平时保持 0 MB 传感开销
+  // 轻量无头传感桥无需开机常驻计划任务
   // 今日分页：先读磁盘缓存（开关即见），再后台静默刷新一次
   loadTodayCache();
   setTimeout(() => { refreshTodayCache(false); }, 4000);

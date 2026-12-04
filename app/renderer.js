@@ -6048,7 +6048,7 @@ async function boot() {
   // 尾巴外侧的柔光属于原画；台阶来自 Live2D 默认过粗的 256 轮廓裁切遮罩。
   try {
     if (PIXI.settings) {
-      if (PIXI.MIPMAP_MODES) PIXI.settings.MIPMAP_TEXTURES = PIXI.MIPMAP_MODES.ON;   // t875：关掉 mipmap，边缘不再被平均成毛
+      if (PIXI.MIPMAP_MODES) PIXI.settings.MIPMAP_TEXTURES = PIXI.MIPMAP_MODES.OFF;   // t875：关掉 mipmap，边缘不再被平均成毛
       if (PIXI.SCALE_MODES) PIXI.settings.SCALE_MODE = PIXI.SCALE_MODES.LINEAR;
     }
   } catch (e) {}
@@ -6094,7 +6094,7 @@ async function boot() {
   }
 
   try {
-    model.internalModel.renderer.setClippingMaskBufferSize(2048);
+    model.internalModel.renderer.setClippingMaskBufferSize(1024);
     console.log('[pet] mask=' +
       model.internalModel.renderer.getClippingMaskBufferSize());
   } catch (e) {

@@ -1,54 +1,150 @@
 /* ===========================================================================
- * 大肥鱼桌宠 —— 非官方个人实验分支
+ * 大肥鱼桌宠 —— 轻量化硬件传感器桥接（零 .NET 10 依赖 · 按需启动 · 空闲自动退出）
  * ---------------------------------------------------------------------------
- * 源码来源：https://github.com/ygc06/fishpet-release
- * 本分支修改者：JTomBall
- *
- * 声明：未获原作者明确授权，仅供小范围测试交流，请勿商用或二次分发。
- *       原作者如有异议，请通过仓库 issue 联系，将立即停止分发并配合处理。
- *
- * 素材：Live2D「大肥鱼」角色模型、贴图、原角色形象版权归角色原作者
- *       （神宫凉子 / 霓虹猫_NeonNeko 等），详见《素材来源与授权说明.md》。
- *       第三方组件（Electron / Live2D Cubism / PixiJS / ws 等）各自受其许可证约束。
+ * 1. 若本机已有外部 LHM 运行在 127.0.0.1:8085，直接复用（零额外进程、不抢端口）；
+ * 2. 否则按需拉起无界面 .NET 4.8 迷你传感桥 app/tools/sensor/fishpet-sensor.exe
+ *    （系统自带 .NET Framework 4.8，工作集 ~11 MB，通过 stdin/stdout 管道通信，
+ *     5 分钟无查询自动退出释放回 0 MB，桌宠退出时同步退出）；
+ * 3. 不再预热拉起 320 MB 完整图形界面版 LibreHardwareMonitor.exe。
  * =========================================================================== */
-// JTomBall和她刚出生的肥鱼仔
-
 'use strict';
-
-// LibreHardwareMonitor integration (optional accessory).
-// - The user enables "Remote Web Server → Run" once in the LHM GUI.
-// - Afterwards the pet can start LHM hidden and read real sensors from
-//   http://127.0.0.1:8085/data.json.
 
 const { spawn } = require('child_process');
 const path = require('path');
-
 const fs = require('fs');
 
 const LHM_URL = 'http://127.0.0.1:8085/data.json';
+const SENSOR_IDLE_SEC = 300;
 
-// LHM 随安装包内置在 <安装目录>\lhm\；也兼容开发机上的独立位置。
-const LHM_EXE = (function resolveLhmExe() {
+const SENSOR_EXE = (function resolveSensorExe() {
   const candidates = [
-    process.env.FISHPET_LHM_EXE,
-    path.join(__dirname, '..', 'lhm', 'LibreHardwareMonitor.exe'),
-    'C:\\Users\\11564\\Downloads\\fishpet\\lhm\\LibreHardwareMonitor.exe',
+    process.env.FISHPET_SENSOR_EXE,
+    path.join(__dirname, 'tools', 'sensor', 'fishpet-sensor.exe'),
+    path.join(__dirname, '..', 'sensor', 'fishpet-sensor.exe'),
   ].filter(Boolean);
   for (const candidate of candidates) {
     try { if (fs.existsSync(candidate)) return candidate; } catch { /* ignore */ }
   }
-  return candidates[candidates.length - 1] || '';
+  return candidates[0] || '';
 })();
 
-async function fetchJson(url, timeoutMs = 3000) {
+const LHM_EXE = SENSOR_EXE;
+
+let sensorProc = null;
+let sensorBuf = '';
+let pendingPolls = [];
+
+function flushPending(err) {
+  const list = pendingPolls;
+  pendingPolls = [];
+  for (const p of list) {
+    clearTimeout(p.timer);
+    p.reject(err);
+  }
+}
+
+function stopSensor() {
+  const proc = sensorProc;
+  sensorProc = null;
+  sensorBuf = '';
+  flushPending(new Error('sensor-stopped'));
+  if (!proc) return;
+  try {
+    if (proc.stdin && !proc.stdin.destroyed) {
+      proc.stdin.write('quit\n');
+      proc.stdin.end();
+    }
+  } catch { /* ignore */ }
+  setTimeout(() => {
+    try { if (!proc.killed) proc.kill(); } catch { /* ignore */ }
+  }, 500);
+}
+
+function ensureSensorProcess() {
+  if (sensorProc && !sensorProc.killed && sensorProc.exitCode === null) {
+    return sensorProc;
+  }
+  if (!SENSOR_EXE || !fs.existsSync(SENSOR_EXE)) {
+    return null;
+  }
+  const proc = spawn(SENSOR_EXE, ['--daemon', '--idle-sec=' + SENSOR_IDLE_SEC], {
+    cwd: path.dirname(SENSOR_EXE),
+    stdio: ['pipe', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+  sensorProc = proc;
+  sensorBuf = '';
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', (chunk) => {
+    sensorBuf += chunk;
+    let idx;
+    while ((idx = sensorBuf.indexOf('\n')) >= 0) {
+      const line = sensorBuf.slice(0, idx).trim();
+      sensorBuf = sensorBuf.slice(idx + 1);
+      if (!line) continue;
+      const next = pendingPolls.shift();
+      if (next) {
+        clearTimeout(next.timer);
+        try {
+          next.resolve(JSON.parse(line));
+        } catch (e) {
+          next.reject(new Error('sensor-json-invalid'));
+        }
+      }
+    }
+  });
+  proc.on('exit', () => {
+    if (sensorProc === proc) {
+      sensorProc = null;
+      sensorBuf = '';
+    }
+    flushPending(new Error('sensor-exited'));
+  });
+  proc.on('error', (err) => {
+    if (sensorProc === proc) {
+      sensorProc = null;
+      sensorBuf = '';
+    }
+    flushPending(err || new Error('sensor-error'));
+  });
+  return proc;
+}
+
+function pollHeadlessSensor(timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    const proc = ensureSensorProcess();
+    if (!proc) {
+      reject(new Error('sensor-exe-missing'));
+      return;
+    }
+    const entry = { resolve, reject, timer: null };
+    entry.timer = setTimeout(() => {
+      const idx = pendingPolls.indexOf(entry);
+      if (idx >= 0) pendingPolls.splice(idx, 1);
+      reject(new Error('sensor-timeout'));
+    }, timeoutMs);
+    pendingPolls.push(entry);
+    try {
+      proc.stdin.write('poll\n');
+    } catch (err) {
+      const idx = pendingPolls.indexOf(entry);
+      if (idx >= 0) pendingPolls.splice(idx, 1);
+      clearTimeout(entry.timer);
+      reject(err);
+    }
+  });
+}
+
+async function fetchJson(url, timeoutMs = 1200) {
   const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
   if (!response.ok) throw new Error('http ' + response.status);
   return response.json();
 }
 
 async function isRunning() {
+  if (sensorProc && !sensorProc.killed && sensorProc.exitCode === null) return true;
   try {
-    const data = await fetchJson(LHM_URL, 2000);
+    const data = await fetchJson(LHM_URL, 900);
     return Boolean(data);
   } catch {
     return false;
@@ -56,19 +152,7 @@ async function isRunning() {
 }
 
 function startHidden() {
-  try {
-    if (!require('fs').existsSync(LHM_EXE)) return false;
-    const child = spawn(LHM_EXE, [], {
-      cwd: path.dirname(LHM_EXE),
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    child.unref();
-    return true;
-  } catch {
-    return false;
-  }
+  return Boolean(ensureSensorProcess());
 }
 
 function walk(node, out) {
@@ -83,8 +167,8 @@ function walk(node, out) {
   if (text && value && value !== '-') out.push({ text, value, type });
 }
 
-async function readSensors() {
-  const data = await fetchJson(LHM_URL, 4000);
+async function readExternalHttpLhm() {
+  const data = await fetchJson(LHM_URL, 1500);
   const flat = [];
   walk(data, flat);
 
@@ -104,24 +188,19 @@ async function readSensors() {
     const numeric = parseFloat(value);
     if (!Number.isFinite(numeric)) continue;
     if (value.includes('°C')) {
-      // GPU 温度也含 "core"，必须先排除，否则会混进 CPU 温度里
       if (/gpu/i.test(name)) {
         if (/gpu core/i.test(name) && gpuTemp === null) gpuTemp = numeric;
-      } else if (/package|core|ccd|cpu/i.test(name)) {
+      } else if (/package|core|ccd|cpu/i.test(name) && !/distance/i.test(name)) {
         cpuTemps.push({ name, value: numeric });
       }
     } else if (value.toUpperCase().includes('RPM')) {
-      // 只要主板的 "Fan #1..N" 通道；显卡风扇另算，混进来会误导
       if (/^fan\s*#\d+$/i.test(name)) fans.push({ name, value: numeric });
     } else if (value.includes('%') && /cpu total/i.test(name)) {
       cpuLoad = numeric;
     } else if (type === 'Power' && /package/i.test(name) && !/gpu/i.test(name)) {
-      // Intel/AMD 的 CPU 功耗传感器通常叫 "CPU Package"
       cpuPower = numeric;
     } else if (type === 'Power' && /^gpu/i.test(name)) {
-      // "GPU Package" 是整卡功耗
       if (gpuPower === null) gpuPower = numeric;
-
     } else if (type === 'Load' && /gpu core/i.test(name)) {
       gpuLoad = numeric;
     } else if (/^gpu memory used$/i.test(name) && value.includes('MB')) {
@@ -134,6 +213,7 @@ async function readSensors() {
   const maxTemp = cpuTemps.length ? Math.max(...cpuTemps.map((t) => t.value)) : null;
   return {
     ok: true,
+    source: 'lhm-http',
     maxTemp,
     temps: cpuTemps.slice(0, 6),
     fans: fans.slice(0, 8),
@@ -147,22 +227,53 @@ async function readSensors() {
   };
 }
 
+async function readSensors() {
+  // 1) If user already runs external LHM HTTP server on 8085, reuse it with zero extra process
+  try {
+    const ext = await readExternalHttpLhm();
+    if (ext && ext.ok) return ext;
+  } catch { /* fallback to on-demand headless sensor */ }
+
+  // 2) On-demand .NET 4.8 headless sensor (auto-exits after 5 min idle -> 0 MB)
+  const res = await pollHeadlessSensor(6000);
+  if (res && res.ok) {
+    return {
+      ok: true,
+      source: 'fishpet-sensor',
+      maxTemp: res.maxTemp != null ? Number(res.maxTemp) : null,
+      temps: Array.isArray(res.temps) ? res.temps : [],
+      fans: Array.isArray(res.fans) ? res.fans : [],
+      cpuLoad: res.cpuLoad != null ? Number(res.cpuLoad) : null,
+      cpuPower: res.cpuPower != null ? Number(res.cpuPower) : null,
+      gpuPower: res.gpuPower != null ? Number(res.gpuPower) : null,
+      gpuTemp: res.gpuTemp != null ? Number(res.gpuTemp) : null,
+      gpuLoad: res.gpuLoad != null ? Number(res.gpuLoad) : null,
+      gpuMemUsedMB: res.gpuMemUsedMB != null ? Number(res.gpuMemUsedMB) : null,
+      gpuMemTotalMB: res.gpuMemTotalMB != null ? Number(res.gpuMemTotalMB) : null,
+    };
+  }
+  throw new Error((res && res.error) || 'sensor-read-failed');
+}
+
 function formatSensors(sensors) {
   if (!sensors || sensors.ok !== true) return '';
   const parts = [];
-  if (sensors.maxTemp != null) parts.push('CPU 温度 ' + sensors.maxTemp.toFixed(1) + '°C');
-  if (sensors.cpuLoad != null) parts.push('CPU 使用率 ' + sensors.cpuLoad + '%');
-  if (sensors.cpuPower != null) parts.push('CPU 功耗 ' + sensors.cpuPower.toFixed(0) + 'W');
-  if (sensors.gpuPower != null) parts.push('显卡功耗 ' + sensors.gpuPower.toFixed(0) + 'W');
-  if (sensors.fans.length) parts.push('风扇 ' + sensors.fans[0].value.toFixed(0) + ' RPM');
+  if (sensors.maxTemp != null) parts.push('CPU 温度 ' + Number(sensors.maxTemp).toFixed(1) + '°C');
+  if (sensors.cpuLoad != null) parts.push('CPU 使用率 ' + Math.round(Number(sensors.cpuLoad)) + '%');
+  if (sensors.cpuPower != null && Number(sensors.cpuPower) > 0) parts.push('CPU 功耗 ' + Number(sensors.cpuPower).toFixed(0) + 'W');
+  if (sensors.gpuTemp != null) parts.push('显卡温度 ' + Number(sensors.gpuTemp).toFixed(1) + '°C');
+  if (sensors.gpuPower != null && Number(sensors.gpuPower) > 0) parts.push('显卡功耗 ' + Number(sensors.gpuPower).toFixed(0) + 'W');
+  if (Array.isArray(sensors.fans) && sensors.fans.length) parts.push('风扇 ' + Number(sensors.fans[0].value).toFixed(0) + ' RPM');
   return parts.join('，');
 }
 
 module.exports = {
   LHM_URL,
   LHM_EXE,
+  SENSOR_EXE,
   isRunning,
   startHidden,
+  stopSensor,
   readSensors,
   formatSensors,
 };
