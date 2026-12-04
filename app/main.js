@@ -2875,6 +2875,7 @@ function petSelfUsage() {
 // Hardware monitor: chat queries + automatic overload alerts.
 const HWMON_PATTERN = /(CPU|处理器|显卡|GPU|内存|硬件|温度|负载|占用|占多少|风扇).*(多少|温度|状态|占用|使用率|怎么样|高不高|热不热|转多快)|硬件状态|内存占用|CPU\s*温度|显卡温度|电脑(热不热|烫不烫|卡不卡|负载高不高)|看看(温度|电脑状态|硬件)|你.*(占|吃|用).*(多少|内存|CPU|资源)|桌宠.*(占用|内存|CPU)/i;
 const TOP_MEM_PATTERN = /(谁|什么|哪个|哪几个|哪些|啥).*(吃|占|耗|用).*(内存|RAM|运存)|内存.*(谁|什么|哪个|最高|最大|前几|排行|排行榜|占用最高|大户|被谁)|(最吃|最占|最耗)内存|查一?下.*内存.*(排行|占用|进程|应用|程序)/i;
+const TOP_CPU_PATTERN = /(谁|什么|哪个|哪几个|哪些|啥).*(吃|占|耗|用).*(CPU|处理器|算力)|(CPU|处理器).*(谁|什么|哪个|最高|最大|前几|排行|排行榜|占用最高|大户|被谁)|(最吃|最占|最耗)(CPU|处理器)|查一?下.*(CPU|处理器).*(排行|占用|进程|应用|程序)/i;
 let hwAlertLastAt = 0;
 
 async function hwmonReply() {
@@ -2915,32 +2916,79 @@ function ensureLhmTask() {
     log('lhm task setup skipped: ' + ((error && error.message) || 'unknown'));
   }
 }
+let thermalFanBoostActive = false;
+let thermalSavedFanSpeeds = {};
+
+async function setAllFansPercent(targetPct, perChannelMap = null) {
+  const listRes = await runFanCtl(['list']);
+  const fans = listRes && listRes.ok && Array.isArray(listRes.value) ? listRes.value : [];
+  if (!fans.length) return { ok: false, applied: [], saved: {} };
+  const saved = {};
+  const applied = [];
+  for (const f of fans) {
+    if (!f || !f.name) continue;
+    if (f.value != null && Number.isFinite(Number(f.value))) {
+      saved[f.name] = Math.round(Number(f.value));
+    }
+    const pct = (perChannelMap && perChannelMap[f.name] != null) ? Number(perChannelMap[f.name]) : Number(targetPct);
+    const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+    const r = await runFanCtl(['set', f.name, String(clamped)]);
+    if (r && r.ok) applied.push(f.name + '→' + clamped + '%');
+  }
+  return { ok: applied.length > 0, applied, saved };
+}
+
 function startHwAlerts() {
   setInterval(async () => {
     try {
-      const hw = await hwmon.readLightSnapshot();
+      const hw = await hwmon.readSnapshot();
       if (!hw || hw.ok !== true) return;
       const now = Date.now();
-      if (now - hwAlertLastAt < 10 * 60 * 1000) return;
       const cpu = Number(hw.cpuLoad);
       const memRatio = Number(hw.memUsedGB) / Math.max(1, Number(hw.memTotalGB));
       const cpuTemp = Number(hw.maxTemp);
       const gpuTemp = Number(hw.gpuTemp);
-      if (Number.isFinite(cpuTemp) && cpuTemp >= 90) {
-        hwAlertLastAt = now;
-        const msg = '警报！CPU 温度已经飙到 ' + Math.round(cpuTemp) + '°C 了，快看看散热或风扇！';
-        emitChatTurn(msg);
-        pushMobileNotification({ event: 'hardwareAlert', title: '大肥鱼 · 高温警报', body: msg, priority: 'urgent' });
-        showWindowsSystemNotification('大肥鱼 · CPU 高温警报', msg);
-        log('hw alert: cpu temp ' + cpuTemp + 'C');
-      } else if (Number.isFinite(gpuTemp) && gpuTemp >= 85) {
-        hwAlertLastAt = now;
-        const msg = '警报！显卡温度已经 ' + Math.round(gpuTemp) + '°C 了，注意一下机箱散热哦。';
-        emitChatTurn(msg);
-        pushMobileNotification({ event: 'hardwareAlert', title: '大肥鱼 · 显卡高温警报', body: msg, priority: 'urgent' });
-        showWindowsSystemNotification('大肥鱼 · 显卡高温警报', msg);
-        log('hw alert: gpu temp ' + gpuTemp + 'C');
-      } else if (Number.isFinite(cpu) && cpu >= 95) {
+
+      if (thermalFanBoostActive) {
+        const cpuSafe = !Number.isFinite(cpuTemp) || cpuTemp <= 72;
+        const gpuSafe = !Number.isFinite(gpuTemp) || gpuTemp <= 68;
+        if (cpuSafe && gpuSafe) {
+          const restore = await setAllFansPercent(50, Object.keys(thermalSavedFanSpeeds).length ? thermalSavedFanSpeeds : null);
+          thermalFanBoostActive = false;
+          thermalSavedFanSpeeds = {};
+          log('thermal fan restore: ' + (restore.applied.join(', ') || 'none'));
+          if (restore.ok) emitChatTurn('温度降下来啦，已经把风扇恢复回原来的转速咯～');
+        }
+      }
+
+      const isCpuHot = Number.isFinite(cpuTemp) && cpuTemp >= 90;
+      const isGpuHot = Number.isFinite(gpuTemp) && gpuTemp >= 85;
+      if (isCpuHot || isGpuHot) {
+        let fanNote = '';
+        if (!thermalFanBoostActive) {
+          const boost = await setAllFansPercent(100);
+          if (boost.ok) {
+            thermalFanBoostActive = true;
+            thermalSavedFanSpeeds = boost.saved;
+            fanNote = '，已自动把全部风扇拉满到 100%（' + boost.applied.join('、') + '）！';
+            log('thermal fan auto-100%: ' + boost.applied.join(', '));
+          }
+        }
+        if (now - hwAlertLastAt >= 10 * 60 * 1000) {
+          hwAlertLastAt = now;
+          const msg = isCpuHot
+            ? ('警报！CPU 温度飙到 ' + Math.round(cpuTemp) + '°C 了' + (fanNote || '，快看看散热或风扇！'))
+            : ('警报！显卡温度飙到 ' + Math.round(gpuTemp) + '°C 了' + (fanNote || '，注意一下机箱散热哦。'));
+          emitChatTurn(msg);
+          pushMobileNotification({ event: 'hardwareAlert', title: '大肥鱼 · 高温警报（已满转散热）', body: msg, priority: 'urgent' });
+          showWindowsSystemNotification('大肥鱼 · 高温警报', msg);
+          log('hw alert: temp cpu=' + cpuTemp + 'C gpu=' + gpuTemp + 'C');
+        }
+        return;
+      }
+
+      if (now - hwAlertLastAt < 10 * 60 * 1000) return;
+      if (Number.isFinite(cpu) && cpu >= 95) {
         hwAlertLastAt = now;
         const msg = '警报！CPU 已经 ' + cpu + '% 了，你是不是开太多了？';
         emitChatTurn(msg);
@@ -2958,8 +3006,8 @@ function startHwAlerts() {
     } catch (error) {
       /* silent */
     }
-  }, 60 * 1000);
-  log('hardware alerts started');
+  }, 30 * 1000);
+  log('hardware alerts + thermal auto-100% fan guard started');
 }
 
 // Absolute-time reminder: "23点38分提醒我" / "明天下午3点提醒我喝水" → self-scheduled.
@@ -3161,6 +3209,22 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
           }
         } catch (error) {
           log('top-memory inject failed: ' + ((error && error.message) || 'unknown'));
+        }
+      }
+
+      // 6.6 谁在吃最大 CPU 排行 + 智能推测应用 → 注入自然播报
+      if (TOP_CPU_PATTERN.test(rawText) && typeof hwmon.readTopCpuProcesses === 'function') {
+        try {
+          const topCpu = await hwmon.readTopCpuProcesses(5);
+          if (topCpu && topCpu.ok && topCpu.summary) {
+            const self = petSelfUsage();
+            const selfNote = self ? ('，大肥鱼自身 CPU 约 ' + self.cpuPercent + '%') : '';
+            const totNote = topCpu.totalCpuLoad != null ? ('总 CPU 约 ' + topCpu.totalCpuLoad + '%') : '实时 CPU 占用';
+            injected.push('[背景参考 · 本机 CPU 占用排行（' + totNote + selfNote + '）：' + topCpu.summary + '。请用自然聊天的口吻为主人播报排名前几最吃 CPU 的应用，明确点出头号吃 CPU 大户，如果遇到不熟悉的进程名请结合名称推测可能是什么应用或游戏并顺口调侃一句，不要提及此提示。]');
+            log('top-cpu injected: ' + topCpu.summary);
+          }
+        } catch (error) {
+          log('top-cpu inject failed: ' + ((error && error.message) || 'unknown'));
         }
       }
 

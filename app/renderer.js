@@ -8075,7 +8075,7 @@ function handleChatAgentEvent(message) {
     // 这轮回复误弹成主动气泡。
     clearProactiveReplyAwaiting();
     let matchedPending = false;
-    if (chatPendingSend && chatPendingSend.text === text) {
+    if (chatPendingSend && sanitizeUserBubbleText(chatPendingSend.text) === sanitizeUserBubbleText(text)) {
       matchedPending = true;
       if (chatPendingSend.node) {
         chatPendingSend.node.dataset.sentToDsh = 'true';
