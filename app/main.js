@@ -2371,6 +2371,51 @@ function petSelfUsage() {
 const HWMON_PATTERN = /(CPU|处理器|显卡|GPU|内存|硬件|温度|负载|占用|占多少|风扇).*(多少|温度|状态|占用|使用率|怎么样|高不高|热不热|转多快)|硬件状态|内存占用|CPU\s*温度|显卡温度|电脑(热不热|烫不烫|卡不卡|负载高不高)|看看(温度|电脑状态|硬件)|你.*(占|吃|用).*(多少|内存|CPU|资源)|桌宠.*(占用|内存|CPU)/i;
 const TOP_MEM_PATTERN = /(谁|什么|哪个|哪几个|哪些|啥).*(吃|占|耗|用).*(内存|RAM|运存)|内存.*(谁|什么|哪个|最高|最大|前几|排行|排行榜|占用最高|大户|被谁)|(最吃|最占|最耗)内存|查一?下.*内存.*(排行|占用|进程|应用|程序)/i;
 const TOP_CPU_PATTERN = /(谁|什么|哪个|哪几个|哪些|啥).*(吃|占|耗|用).*(CPU|处理器|算力)|(CPU|处理器).*(谁|什么|哪个|最高|最大|前几|排行|排行榜|占用最高|大户|被谁)|(最吃|最占|最耗)(CPU|处理器)|查一?下.*(CPU|处理器).*(排行|占用|进程|应用|程序)/i;
+const DEFAULT_PET_NAME = '大肥鱼';
+const RENAME_FORBID_CONTEXT_RE = /(?:文件|文件夹|文档|电脑|变量|函数|分支|窗口|群名|微信|QQ|项目|仓库|脚本|代码|表格|目录)/i;
+const RENAME_RESET_RE = /^(?:请|帮我|麻烦)?(?:把?(?:你的?)?(?:名字|昵称))?(?:改回|恢复|重置)(?:为|成)?(?:默认|原来的?|大肥鱼)(?:名字|昵称)?[吧呀呢哦~～!！。.]*$/i;
+const RENAME_BAD_WORDS = new Set(['什么', '啥', '谁', '吗', '呢', '吧', '好不好', '可以吗', '行不行', '名字', '昵称', '大名', '小名', '怎么', '哪', '哪个', '这个', '那个', '自己', '你', '我']);
+function sanitizePetName(raw) {
+  const s = String(raw || '').replace(/[\u0000-\u001f\u007f<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 16);
+  if (!s || s === DEFAULT_PET_NAME || s === '默认') return '';
+  return s;
+}
+function getPetName() {
+  const custom = (petPrefs && typeof petPrefs.petName === 'string') ? sanitizePetName(petPrefs.petName) : '';
+  return custom || DEFAULT_PET_NAME;
+}
+function applyPetName(raw) {
+  const custom = sanitizePetName(raw);
+  petPrefs.petName = custom;
+  savePrefs();
+  const name = getPetName();
+  const isCustom = Boolean(custom);
+  try { if (tray && !tray.isDestroyed()) tray.setToolTip(name); } catch {}
+  try { if (win && !win.isDestroyed()) win.webContents.send('pet:name-changed', { name, isCustom }); } catch {}
+  log('pet name updated name=' + name + ' custom=' + isCustom);
+  return { ok: true, name, isCustom };
+}
+function parseRenamePetIntent(text) {
+  const s = String(text || '').trim();
+  if (!s || s.length > 40 || RENAME_FORBID_CONTEXT_RE.test(s)) return null;
+  if (RENAME_RESET_RE.test(s)) return { action: 'reset', name: '' };
+  const patterns = [
+    /^(?:以后|从现在起|今后)?(?:我)?(?:就)?叫你[「“"『]?([^\s，。！？,.!?「」“”"『』]{1,16})[」”"』]?(?:吧|好不好|好吗|哦|啦|呀)?[!！。.~～]*$/,
+    /^(?:请|帮我)?(?:给你|帮你|把你的?(?:名字|昵称)|把你|替你)?(?:改名叫|改名字叫|改名为|改名成|改成|命名为|改名叫作|改名|换个?名叫|起个?名叫)[：:\s]*[「“"『]?([^\s，。！？,.!?「」“”"『』]{1,16})[」”"』]?(?:吧|好不好|好吗|哦|啦|呀)?[!！。.~～]*$/,
+    /^(?:你的?(?:名字|昵称)(?:以后)?(?:改成|改为|叫|叫作))[「“"『]?([^\s，。！？,.!?「」“”"『』]{1,16})[」”"』]?(?:吧|好不好|好吗|哦|啦|呀)?[!！。.~～]*$/,
+  ];
+  for (const re of patterns) {
+    const hit = s.match(re);
+    if (hit && hit[1]) {
+      const cand = hit[1].replace(/[吧呀呢哦啦哈]+$/, '').trim();
+      if (!cand || cand.length > 16 || RENAME_BAD_WORDS.has(cand) || /(?:什么|啥|怎么|哪[个里些]?|谁|好不好|行不行|可以吗|吗|[?？])/.test(cand)) return null;
+      return { action: 'set', name: cand };
+    }
+  }
+  return null;
+}
+ipcMain.handle('pet:name-get', () => ({ ok: true, name: getPetName(), isCustom: Boolean(petPrefs && petPrefs.petName) }));
+ipcMain.handle('pet:name-set', (_e, raw) => applyPetName(raw));
 const VERSION_QUERY_PATTERN = /^(?!.*(?:windows|win1[01]|操作系统|系统版本|显卡|驱动|bios|主板|python|node\.?js|java|chrome|edge|浏览器|微信|qq|游戏|steam|手机|ios|android|安卓|deepseek|glm|模型|dsh)).*(?:版本号|什么版本|哪个版本|哪一?个?版本|几版本|当前版本|现在.*版本|你是(?:第)?几版|你现在(?:第)?几版|大肥鱼(?:现在)?(?:第)?几版|你是(?:什么|哪个)版|查一?下?版本|看看版本|(?:是不是|是否|有没有|你是|这是|现在是).{0,4}最新版|你.*version|\bversion\b)/i;
 function getPetVersionInfo() {
   let raw = '1.45';
@@ -2508,7 +2553,7 @@ function startupGreeting() {
     else if (hour < 18) greeting = '下午好～';
     else if (hour < 22) greeting = '晚上好～';
     else greeting = '夜深了，注意休息～';
-    const line = '现在是 ' + time + '，' + greeting + '大肥鱼上线啦。';
+    const line = '现在是 ' + time + '，' + greeting + getPetName() + '上线啦。';
     agentTransport.recordLocalExchange('', line);
     emitChatTurn(line);
     log('startup greeting at ' + time);
@@ -2646,6 +2691,18 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
     agentTransport.recordLocalExchange(trimmedText, line);
     emitChatTurn(line);
     setTimeout(() => restartPetApp('chat'), 1400);
+    return { ok: true, accepted: true, requestId: String((payload && payload.requestId) || ''), channel, binding: { sessionId: 'glm-local', title: '本地 GLM' }, bindings: null };
+  }
+
+  // 0.2 聊天直接自定义改名 / 恢复默认名字
+  const renameIntent = parseRenamePetIntent(trimmedText);
+  if (renameIntent) {
+    const res = applyPetName(renameIntent.action === 'reset' ? '' : renameIntent.name);
+    const line = res.isCustom
+      ? ('好呀！那我以后就叫「' + res.name + '」啦～请多多指教！')
+      : ('好呀，那我还是叫回「' + res.name + '」啦～');
+    agentTransport.recordLocalExchange(trimmedText, line);
+    emitChatTurn(line);
     return { ok: true, accepted: true, requestId: String((payload && payload.requestId) || ''), channel, binding: { sessionId: 'glm-local', title: '本地 GLM' }, bindings: null };
   }
 
@@ -2797,11 +2854,16 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
       if (VERSION_QUERY_PATTERN.test(rawText)) {
         try {
           const vInfo = getPetVersionInfo();
-          injected.push('[背景参考 · 桌宠当前版本：' + vInfo.display + '（package.json version=' + vInfo.raw + '）。如果主人在问你的版本号/当前版本，请自然、准确地把版本号和版本名称直接告诉主人，不要说自己没有版本号，也不要提及此提示。]');
+          contextNotes.push('[背景参考 · 桌宠当前版本：' + vInfo.display + '（package.json version=' + vInfo.raw + '）。如果主人在问你的版本号/当前版本，请自然、准确地把版本号和版本名称直接告诉主人，不要说自己没有版本号，也不要提及此提示。]');
           log('version-query injected: ' + vInfo.display);
         } catch (error) {
           log('version-query inject failed: ' + ((error && error.message) || 'unknown'));
         }
+      }
+
+      // 6.8 自定义桌宠昵称 → 注入 AI 上下文（非默认名时生效，用户气泡自动隐藏此提示）
+      if (petPrefs && petPrefs.petName) {
+        contextNotes.push('[背景参考 · 主人给你起的自定义名字是「' + getPetName() + '」，请自然地用「' + getPetName() + '」自称或回应，不要提及此提示。]');
       }
 
   // 7. 天气与未来三天预报 → 注入给 GLM 自然回答
@@ -3185,7 +3247,7 @@ function createTray() {
   if (tray && !tray.isDestroyed()) return;
   try {
     tray = new Tray(resolveTrayIcon());
-    tray.setToolTip('大肥鱼（本地版）');
+    tray.setToolTip(getPetName());
     tray.on('click', () => togglePetVisibility());
     refreshTrayMenu();
   } catch (e) {

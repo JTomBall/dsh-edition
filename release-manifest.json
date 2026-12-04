@@ -4,10 +4,10 @@
     "platform": "windows-x64",
     "desktop": {
         "name": "glm-fishpet",
-        "version": "1.47"
+        "version": "1.48"
     },
     "installer": {
-        "name": "FishPet-GLM-Setup-1.47.exe",
+        "name": "FishPet-GLM-Setup-1.48.exe",
         "scope": "current-user",
         "defaultInstallDir": "%LOCALAPPDATA%\\Programs\\FishPet-GLM",
         "desktopShortcut": true,

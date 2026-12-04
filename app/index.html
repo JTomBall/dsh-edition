@@ -4839,7 +4839,15 @@
           <b id="settingsAppearanceTitle">外观</b>
           <span>自动保存</span>
         </div>
-        <div class="settings-field">
+                <div class="settings-field">
+          <div class="settings-field-head"><b>桌宠昵称</b><span id="petNameHint">最多 16 字 · 支持聊天直接改名</span></div>
+          <div style="display:flex;gap:6px;align-items:center;margin-top:4px">
+            <input id="petNameInput" type="text" maxlength="16" placeholder="默认：大肥鱼" style="flex:1;min-width:0;padding:5px 9px;border:1px solid rgba(158,137,169,.38);border-radius:8px;background:rgba(255,255,255,.86);color:#3a2f46;font-size:12px;outline:none" />
+            <button id="petNameSaveBtn" type="button" class="fan-preset">保存</button>
+            <button id="petNameResetBtn" type="button" class="fan-preset">默认</button>
+          </div>
+        </div>
+<div class="settings-field">
           <div class="settings-field-head"><b>形态</b></div>
           <div id="controls">
             <div id="forms" role="group" aria-label="选择模型形态">

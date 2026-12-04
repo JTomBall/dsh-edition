@@ -137,4 +137,11 @@ contextBridge.exposeInMainWorld('pet', {
   archiveChatSessions: (sessions) => ipcRenderer.invoke('pet:chat-archive-save', sessions),
   openChatArchiveDir: () => ipcRenderer.invoke('pet:chat-archive-open'),
   recordChatArchiveTurn: (payload) => ipcRenderer.send('pet:chat-archive-turn', payload),
+  getPetName: () => ipcRenderer.invoke('pet:name-get'),
+  setPetName: (name) => ipcRenderer.invoke('pet:name-set', name),
+  onPetNameChanged: (cb) => {
+    const fn = (_e, payload) => { try { cb(payload); } catch {} };
+    ipcRenderer.on('pet:name-changed', fn);
+    return () => { ipcRenderer.removeListener('pet:name-changed', fn); };
+  },
 });
