@@ -171,4 +171,11 @@ contextBridge.exposeInMainWorld('pet', {
     ipcRenderer.on('pet:market-update', fn);
     return () => ipcRenderer.removeListener('pet:market-update', fn);
   },
+  getPetName: () => ipcRenderer.invoke('pet:name-get'),
+  setPetName: (name) => ipcRenderer.invoke('pet:name-set', name),
+  onPetNameChanged: (cb) => {
+    const fn = (_e, payload) => { try { cb(payload); } catch {} };
+    ipcRenderer.on('pet:name-changed', fn);
+    return () => { ipcRenderer.removeListener('pet:name-changed', fn); };
+  },
 });
