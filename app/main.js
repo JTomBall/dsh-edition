@@ -3152,7 +3152,83 @@ function emitChatTurn(text) {
   });
 }
 
-ipcMain.handle('pet:agent-send', async (_event, payload) => {
+
+// 模糊冲突反问与选项消歧状态机
+const { createIntentDisambiguator } = require('./intent_disambig');
+const intentDisambig = createIntentDisambiguator({
+  hasPublicUpdate: false,
+  extraOptionProviders: {
+    refresh: () => [
+      {
+        action: 'pw_refresh',
+        label: '立即复查全部海外商品盯梢（当前 ' + priceWatch.getSnapshot().items.length + ' 项）',
+        matchRe: /(?:商品|盯梢|价格|库存|货)/i,
+      },
+      {
+        action: 'market_refresh',
+        label: '刷新并播报自选股票 / 外汇行情',
+        matchRe: /(?:行情|股票|外汇|大盘|指数|汇率|基金)/i,
+      },
+    ],
+    status: () => [
+      {
+        action: 'pw_list',
+        label: '查看海外商品盯梢列表（当前 ' + priceWatch.getSnapshot().items.length + ' 项）',
+        matchRe: /(?:商品|盯梢|价格|库存)/i,
+      },
+      {
+        action: 'market_refresh',
+        label: '查看自选股票 / 外汇行情',
+        matchRe: /(?:行情|股票|外汇|大盘|指数|汇率|基金)/i,
+      },
+    ],
+    clear: () => {
+      const count = priceWatch.getSnapshot().items.length;
+      return [
+        {
+          action: 'pw_clear_all',
+          label: '清空全部海外商品盯梢（当前 ' + count + ' 项）',
+          matchRe: /(?:清空|全部|商品|盯梢)/i,
+        },
+        {
+          action: 'pw_list',
+          label: '查看当前在盯商品列表（再单独选删哪一项）',
+          matchRe: /(?:列表|查看|单独|哪一)/i,
+        },
+      ];
+    },
+  },
+  customDetectors: [
+    (s) => {
+      if (/^(?:帮我|请)?(?:更新|更新一下)[吧呀呢哦~～!！。.s]*$/i.test(s)) {
+        return {
+          topic: 'private_update',
+          question: '你想让我更新或查看哪一项呀？（直接回数字就行）',
+          options: [
+            {
+              action: 'pw_refresh',
+              label: '立即复查全部海外商品盯梢价格与库存',
+              matchRe: /(?:商品|盯梢|价格|库存)/i,
+            },
+            {
+              action: 'market_refresh',
+              label: '刷新并播报自选股票 / 外汇行情',
+              matchRe: /(?:行情|股票|外汇|大盘|指数|汇率|基金)/i,
+            },
+            {
+              action: 'version_query',
+              label: '查看桌宠当前版本号',
+              matchRe: /(?:版本|桌宠)/i,
+            },
+          ],
+        };
+      }
+      return null;
+    },
+  ],
+});
+
+async function handlePetAgentSend(payload, sendOpts = {}) {
   touchPetFocus();
   const channel = normalizeAgentChannel(payload && payload.channel);
   const outbound = { ...(payload || {}), channel };
@@ -3168,6 +3244,128 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
   });
 
   if (channel === 'chat') {
+  const skipDisambig = Boolean(sendOpts && sendOpts.skipDisambig);
+  const forceNormalChat = Boolean(sendOpts && sendOpts.forceNormalChat);
+  const forcedIntent = String((sendOpts && sendOpts.forcedIntent) || '');
+
+  async function executeDisambiguatedOption(opt) {
+    const act = opt && opt.action;
+    if (act === 'restart_pet') {
+      const line = '好呀，我先眨个眼重启一下，马上回来～';
+      emitChatTurn(line);
+      setTimeout(() => restartPetApp('chat'), 1400);
+      return localAck();
+    }
+    if (act === 'rename_reset') {
+      const res = applyPetName('');
+      const line = '好呀，那我还是叫回「' + res.name + '」啦～';
+      emitChatTurn(line);
+      return localAck();
+    }
+    if (act === 'rename_hint') {
+      const line = '直接跟我说「以后叫你 xxx」（例如：以后叫你小蓝），或者在「设置 → 外观 → 桌宠昵称」里改名就行啦～';
+      emitChatTurn(line);
+      return localAck();
+    }
+    if (act === 'stopwatch_end') {
+      endStopwatch();
+      return localAck();
+    }
+    if (act === 'timer_cancel') {
+      if (!cancelTimers()) emitChatTurn('现在没有正在运行的倒计时哦。');
+      return localAck();
+    }
+    if (act === 'timer_and_stopwatch_cancel') {
+      cancelTimers();
+      if (stopwatchRunning) endStopwatch();
+      else emitChatTurn('好哒，已经全部停止啦～');
+      return localAck();
+    }
+    if (act === 'pw_list') {
+      emitChatTurn('🛍 当前海外商品盯梢列表：\n' + priceWatch.formatBriefText());
+      return localAck();
+    }
+    if (act === 'pw_clear_all') {
+      const r = priceWatch.clearAll();
+      emitChatTurn(r.count > 0 ? ('好哒，已经帮你清空全部 ' + r.count + ' 个商品盯梢啦～') : '当前本来就没有在盯梢的商品哦～');
+      return localAck();
+    }
+    if (act === 'pw_remove_one') {
+      const id = opt.payload && opt.payload.id;
+      const r = priceWatch.removeItem(id || '');
+      emitChatTurn(r.ok ? ('好哒，已停止盯梢「' + (r.removed.title || r.removed.url) + '」～') : '这条商品已经不在盯梢列表里啦～');
+      return localAck();
+    }
+    if (act === 'pw_refresh') {
+      emitChatTurn('好呀，正在为你逐个复查盯梢商品的最新价格和库存，稍等几秒…');
+      (async () => {
+        await priceWatch.refreshAll({ emitAlerts: true });
+        emitChatTurn('🛍 复查完成！当前状态：\n' + priceWatch.formatBriefText());
+      })().catch(() => {});
+      return localAck();
+    }
+    if (act === 'market_refresh') {
+      return await handlePetAgentSend({ ...payload, text: '刷新并看看当前自选行情' }, { skipDisambig: true, forcedIntent: 'market_refresh' });
+    }
+    if (act === 'hw_temp') {
+      return await handlePetAgentSend({ ...payload, text: '请告诉我现在本机 CPU 和显卡的硬件温度' }, { skipDisambig: true, forcedIntent: 'hw_temp' });
+    }
+    if (act === 'hw_status') {
+      return await handlePetAgentSend({ ...payload, text: '请告诉我现在的本机硬件状态' }, { skipDisambig: true, forcedIntent: 'hw_status' });
+    }
+    if (act === 'hw_top_mem') {
+      return await handlePetAgentSend({ ...payload, text: '现在谁最吃内存' }, { skipDisambig: true, forcedIntent: 'hw_top_mem' });
+    }
+    if (act === 'hw_top_cpu') {
+      return await handlePetAgentSend({ ...payload, text: '现在谁最吃 CPU' }, { skipDisambig: true, forcedIntent: 'hw_top_cpu' });
+    }
+    if (act === 'weather_now') {
+      return await handlePetAgentSend({ ...payload, text: '查询当地现在的室外天气和气温' }, { skipDisambig: true, forcedIntent: 'weather_now' });
+    }
+    if (act === 'calendar_read') {
+      return await handlePetAgentSend({ ...payload, text: '看看今天的日程安排' }, { skipDisambig: true, forcedIntent: 'calendar_read' });
+    }
+    if (act === 'version_query') {
+      return await handlePetAgentSend({ ...payload, text: '你现在的版本号是多少' }, { skipDisambig: true, forcedIntent: 'version_query' });
+    }
+    return null;
+  }
+
+  if (!skipDisambig) {
+    const resolved = intentDisambig.resolveReply(trimmedText);
+    if (resolved.status === 'invalid_index') {
+      const line = '没有这个编号哦，直接回 1~' + resolved.max + '，或者回 0 取消/正常聊就行啦～';
+      emitChatTurn(line);
+      return localAck();
+    }
+    if (resolved.status === 'cancelled') {
+      const line = '好哒，那就先不操作啦～';
+      emitChatTurn(line);
+      return localAck();
+    }
+    if (resolved.status === 'fallback_chat') {
+      log('intent disambig -> fallback_chat: ' + resolved.originalText);
+      return await handlePetAgentSend({ ...payload, text: resolved.originalText }, { skipDisambig: true, forceNormalChat: true });
+    }
+    if (resolved.status === 'selected') {
+      log('intent disambig -> selected #' + resolved.index + ' (' + resolved.option.action + ')');
+      const handled = await executeDisambiguatedOption(resolved.option);
+      if (handled) return handled;
+    }
+    const ambig = intentDisambig.detect(trimmedText, {
+      stopwatchRunning,
+      activeTimerCount: activeTimers.size,
+      hwmonHit: HWMON_PATTERN.test(rawText),
+      weatherHit: weather.wantsWeather(rawText),
+    });
+    if (ambig && ambig.promptText) {
+      log('intent disambig -> prompt topic=' + ambig.pending.topic + ' options=' + ambig.pending.options.length);
+      emitChatTurn(ambig.promptText);
+      return localAck();
+    }
+  }
+
+    if (!forceNormalChat && !forcedIntent) {
     // 0. 聊天快捷重启桌宠
     if (RESTART_PET_PATTERN.test(trimmedText)) {
       emitChatTurn('好呀，我先眨个眼重启一下，马上回来～');
@@ -3199,7 +3397,23 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
         if (r.ok) {
           emitChatTurn('好哒，已停止盯梢「' + (r.removed.title || r.removed.url) + '」～');
         } else if (r.needChoice) {
-          emitChatTurn('当前有多个在盯商品，直接回我「取消盯梢 1」或「清空盯梢」就能删掉哦：\n' + priceWatch.formatBriefText());
+          const snapItems = priceWatch.getSnapshot().items;
+          const opts = snapItems.slice(0, 8).map((it) => ({
+            action: 'pw_remove_one',
+            label: '停止盯梢：' + priceWatch.formatItemSummary(it),
+            payload: { id: it.id },
+            matchRe: it.siteLabel ? new RegExp(String(it.siteLabel).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') : null,
+          }));
+          opts.push({ action: 'pw_clear_all', label: '全部清空盯梢（共 ' + snapItems.length + ' 项）', matchRe: /(?:全部|清空|全删)/i });
+          const choice = intentDisambig.openChoice({
+            originalText: trimmedText,
+            topic: 'pw_remove_choice',
+            question: '当前有多个在盯商品，你想停止哪一个呀？（直接回数字就行）',
+            zeroLabel: '都不删，先留着',
+            zeroMode: 'cancel',
+            options: opts,
+          });
+          emitChatTurn(choice ? choice.promptText : ('当前有多个在盯商品，直接回我「取消盯梢 1」或「清空盯梢」就能删掉哦：\n' + priceWatch.formatBriefText()));
         } else {
           emitChatTurn('没在盯梢列表里找到对应商品哦，你可以发「查看盯梢」看看列表，或发「清空盯梢」全部清掉～');
         }
@@ -3269,10 +3483,11 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
       return localAck();
     }
 
+        }
     const injected = [formatCurrentTimeTag()];
 
     // 5. 日程查询 → 注入对应日期范围给 DSH 自然回答
-    if (CALENDAR_READ_PATTERN.test(rawText)) {
+    if (!forceNormalChat && ((!forcedIntent && CALENDAR_READ_PATTERN.test(rawText)) || forcedIntent === 'calendar_read')) {
       try {
         const calLine = await readCalendarContext(rawText);
         if (calLine) {
@@ -3285,7 +3500,7 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
     }
 
     // 6. 硬件与桌宠本体占用 → 注入给 DSH
-    if (HWMON_PATTERN.test(rawText)) {
+    if (!forceNormalChat && ((!forcedIntent && HWMON_PATTERN.test(rawText)) || forcedIntent === 'hw_temp' || forcedIntent === 'hw_status')) {
       try {
         const hw = await hwmon.readSnapshot();
         const line = hwmon.formatSnapshot(hw);
@@ -3309,7 +3524,7 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
     }
 
       // 6.5 谁在吃最大内存排行 + 智能推测应用 → 注入自然播报
-      if (TOP_MEM_PATTERN.test(rawText) && typeof hwmon.readTopMemoryProcesses === 'function') {
+      if (!forceNormalChat && (((!forcedIntent && TOP_MEM_PATTERN.test(rawText)) || forcedIntent === 'hw_top_mem') && typeof hwmon.readTopMemoryProcesses === 'function')) {
         try {
           const top = await hwmon.readTopMemoryProcesses(5);
           if (top && top.ok && top.summary) {
@@ -3324,7 +3539,7 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
       }
 
       // 6.6 谁在吃最大 CPU 排行 + 智能推测应用 → 注入自然播报
-      if (TOP_CPU_PATTERN.test(rawText) && typeof hwmon.readTopCpuProcesses === 'function') {
+      if (!forceNormalChat && (((!forcedIntent && TOP_CPU_PATTERN.test(rawText)) || forcedIntent === 'hw_top_cpu') && typeof hwmon.readTopCpuProcesses === 'function')) {
         try {
           const topCpu = await hwmon.readTopCpuProcesses(5);
           if (topCpu && topCpu.ok && topCpu.summary) {
@@ -3340,7 +3555,7 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
       }
 
       // 6.7 询问桌宠版本号 → 注入真实版本与分支名称，让大肥鱼自然报出
-      if (VERSION_QUERY_PATTERN.test(rawText)) {
+      if (!forceNormalChat && ((!forcedIntent && VERSION_QUERY_PATTERN.test(rawText)) || forcedIntent === 'version_query')) {
         try {
           const vInfo = getPetVersionInfo();
           injected.push('[背景参考 · 桌宠当前版本：' + vInfo.display + '（package.json version=' + vInfo.raw + '）。如果主人在问你的版本号/当前版本，请自然、准确地把版本号和版本名称直接告诉主人，不要说自己没有版本号，也不要提及此提示。]');
@@ -3356,7 +3571,7 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
       }
 
     // 7. 天气与未来三天预报 → 注入给 DSH
-    if (weather.wantsWeather(rawText)) {
+    if (!forceNormalChat && ((!forcedIntent && weather.wantsWeather(rawText)) || forcedIntent === 'weather_now')) {
       try {
         const askedPlace = typeof weather.extractWeatherLocation === 'function'
           ? weather.extractWeatherLocation(rawText)
@@ -3385,7 +3600,7 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
     }
 
     // 7.5 自选行情/指数查询 → 注入给 DSH 口语播报
-    if (MARKET_QUERY_PATTERN.test(rawText)) {
+    if (!forceNormalChat && ((!forcedIntent && MARKET_QUERY_PATTERN.test(rawText)) || forcedIntent === 'market_refresh')) {
       try {
         await marketWatch.refreshAll({ emitAlerts: false });
         const brief = marketWatch.formatBriefText();
@@ -3399,7 +3614,7 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
     }
 
     // 8. 按需看屏幕 → 尊重设置权限，经 GLM-4V-Flash 识图后注入给 DSH 结合问题回答
-    if (SCREEN_LOOK_PATTERN.test(rawText)) {
+    if (!forceNormalChat && !forcedIntent && SCREEN_LOOK_PATTERN.test(rawText)) {
       const gate = await isDshScreenAllowed();
       if (!gate.ok) {
         emitChatTurn(gate.message);
@@ -3447,7 +3662,8 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
     }
   }
   return result;
-});
+}
+ipcMain.handle('pet:agent-send', async (_event, payload) => handlePetAgentSend(payload));
 ipcMain.handle('pet:agent-cancel', (_event, payload) => guardAgent(
   () => agentTransport.cancel(payload || {}),
   { ok: false, accepted: false }
