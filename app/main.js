@@ -2677,13 +2677,129 @@ async function handleChatUpdateCheck(autoInstallIfFound) {
   }
 }
 
-ipcMain.handle('pet:agent-send', async (_event, payload) => {
+
+// 模糊冲突反问与选项消歧状态机（公开通用能力）
+const { createIntentDisambiguator } = require('./intent_disambig');
+const intentDisambig = createIntentDisambiguator({
+  hasPublicUpdate: true,
+});
+
+async function handlePetAgentSend(payload, sendOpts = {}) {
   touchPetFocus();
   const channel = normalizeAgentChannel(payload && payload.channel);
   const outbound = { ...(payload || {}), channel };
   const rawText = String(outbound.text || '');
   const trimmedText = rawText.trim();
   const contextNotes = [];
+  const localAck = () => ({ ok: true, accepted: true, requestId: String((payload && payload.requestId) || ''), channel, binding: { sessionId: 'glm-local', title: '本地 GLM' }, bindings: null });
+
+  const skipDisambig = Boolean(sendOpts && sendOpts.skipDisambig);
+  const forceNormalChat = Boolean(sendOpts && sendOpts.forceNormalChat);
+  const forcedIntent = String((sendOpts && sendOpts.forcedIntent) || '');
+
+  async function executeDisambiguatedOption(opt) {
+    const act = opt && opt.action;
+    if (act === 'restart_pet') {
+      const line = '好呀，我先眨个眼重启一下，马上回来～';
+    agentTransport.recordLocalExchange(trimmedText, line);
+      emitChatTurn(line);
+      setTimeout(() => restartPetApp('chat'), 1400);
+      return localAck();
+    }
+    if (act === 'rename_reset') {
+      const res = applyPetName('');
+      const line = '好呀，那我还是叫回「' + res.name + '」啦～';
+    agentTransport.recordLocalExchange(trimmedText, line);
+      emitChatTurn(line);
+      return localAck();
+    }
+    if (act === 'rename_hint') {
+      const line = '直接跟我说「以后叫你 xxx」（例如：以后叫你小蓝），或者在「设置 → 外观 → 桌宠昵称」里改名就行啦～';
+    agentTransport.recordLocalExchange(trimmedText, line);
+      emitChatTurn(line);
+      return localAck();
+    }
+    if (act === 'stopwatch_end') {
+      endStopwatch();
+      return localAck();
+    }
+    if (act === 'timer_cancel') {
+      if (!cancelTimers()) emitChatTurn('现在没有正在运行的倒计时哦。');
+      return localAck();
+    }
+    if (act === 'timer_and_stopwatch_cancel') {
+      cancelTimers();
+      if (stopwatchRunning) endStopwatch();
+      else emitChatTurn('好哒，已经全部停止啦～');
+      return localAck();
+    }
+    if (act === 'update_check') {
+      emitChatTurn('好呀，我这就帮你查一下有没有新版本…');
+      handleChatUpdateCheck(false);
+      return localAck();
+    }
+    if (act === 'hw_temp') {
+      return await handlePetAgentSend({ ...payload, text: '请告诉我现在本机 CPU 和显卡的硬件温度' }, { skipDisambig: true, forcedIntent: 'hw_temp' });
+    }
+    if (act === 'hw_status') {
+      return await handlePetAgentSend({ ...payload, text: '请告诉我现在的本机硬件状态' }, { skipDisambig: true, forcedIntent: 'hw_status' });
+    }
+    if (act === 'hw_top_mem') {
+      return await handlePetAgentSend({ ...payload, text: '现在谁最吃内存' }, { skipDisambig: true, forcedIntent: 'hw_top_mem' });
+    }
+    if (act === 'hw_top_cpu') {
+      return await handlePetAgentSend({ ...payload, text: '现在谁最吃 CPU' }, { skipDisambig: true, forcedIntent: 'hw_top_cpu' });
+    }
+    if (act === 'weather_now') {
+      return await handlePetAgentSend({ ...payload, text: '查询当地现在的室外天气和气温' }, { skipDisambig: true, forcedIntent: 'weather_now' });
+    }
+    if (act === 'calendar_read') {
+      return await handlePetAgentSend({ ...payload, text: '看看今天的日程安排' }, { skipDisambig: true, forcedIntent: 'calendar_read' });
+    }
+    if (act === 'version_query') {
+      return await handlePetAgentSend({ ...payload, text: '你现在的版本号是多少' }, { skipDisambig: true, forcedIntent: 'version_query' });
+    }
+    return null;
+  }
+
+  if (!skipDisambig) {
+    const resolved = intentDisambig.resolveReply(trimmedText);
+    if (resolved.status === 'invalid_index') {
+      const line = '没有这个编号哦，直接回 1~' + resolved.max + '，或者回 0 取消/正常聊就行啦～';
+      agentTransport.recordLocalExchange(trimmedText, line);
+      emitChatTurn(line);
+      return localAck();
+    }
+    if (resolved.status === 'cancelled') {
+      const line = '好哒，那就先不操作啦～';
+      agentTransport.recordLocalExchange(trimmedText, line);
+      emitChatTurn(line);
+      return localAck();
+    }
+    if (resolved.status === 'fallback_chat') {
+      log('intent disambig -> fallback_chat: ' + resolved.originalText);
+      return await handlePetAgentSend({ ...payload, text: resolved.originalText }, { skipDisambig: true, forceNormalChat: true });
+    }
+    if (resolved.status === 'selected') {
+      log('intent disambig -> selected #' + resolved.index + ' (' + resolved.option.action + ')');
+      const handled = await executeDisambiguatedOption(resolved.option);
+      if (handled) return handled;
+    }
+    const ambig = intentDisambig.detect(trimmedText, {
+      stopwatchRunning,
+      activeTimerCount: activeTimers.size,
+      hwmonHit: HWMON_PATTERN.test(rawText),
+      weatherHit: weather.wantsWeather(rawText),
+    });
+    if (ambig && ambig.promptText) {
+      log('intent disambig -> prompt topic=' + ambig.pending.topic + ' options=' + ambig.pending.options.length);
+      agentTransport.recordLocalExchange(trimmedText, ambig.promptText);
+      emitChatTurn(ambig.promptText);
+      return localAck();
+    }
+  }
+
+  if (!forceNormalChat && !forcedIntent) {
 
   // 0. 聊天快捷重启桌宠
   if (RESTART_PET_PATTERN.test(trimmedText)) {
@@ -2782,8 +2898,9 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
     return { ok: true, accepted: true, requestId: String((payload && payload.requestId) || ''), channel, binding: { sessionId: 'glm-local', title: '本地 GLM' }, bindings: null };
   }
 
+  }
   // 5. 日程查询 → 读取对应日期范围并注入给 GLM 自然回答
-  if (CALENDAR_READ_PATTERN.test(rawText)) {
+  if (!forceNormalChat && ((!forcedIntent && CALENDAR_READ_PATTERN.test(rawText)) || forcedIntent === 'calendar_read')) {
     try {
       const calLine = await readCalendarContext(rawText);
       if (calLine) {
@@ -2796,7 +2913,7 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
   }
 
   // 6. 硬件与桌宠本体占用 → 注入给 GLM 自然回答
-  if (HWMON_PATTERN.test(rawText)) {
+  if (!forceNormalChat && ((!forcedIntent && HWMON_PATTERN.test(rawText)) || forcedIntent === 'hw_temp' || forcedIntent === 'hw_status')) {
     try {
       const hw = await hwmon.readSnapshot();
       const line = hwmon.formatSnapshot(hw);
@@ -2820,7 +2937,7 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
   }
 
     // 6.5 谁在吃最大内存排行 + 智能推测应用 → 注入自然播报
-    if (TOP_MEM_PATTERN.test(rawText) && typeof hwmon.readTopMemoryProcesses === 'function') {
+    if (!forceNormalChat && (((!forcedIntent && TOP_MEM_PATTERN.test(rawText)) || forcedIntent === 'hw_top_mem') && typeof hwmon.readTopMemoryProcesses === 'function')) {
       try {
         const top = await hwmon.readTopMemoryProcesses(5);
         if (top && top.ok && top.summary) {
@@ -2835,7 +2952,7 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
     }
 
     // 6.6 谁在吃最大 CPU 排行 + 智能推测应用 → 注入自然播报
-    if (TOP_CPU_PATTERN.test(rawText) && typeof hwmon.readTopCpuProcesses === 'function') {
+    if (!forceNormalChat && (((!forcedIntent && TOP_CPU_PATTERN.test(rawText)) || forcedIntent === 'hw_top_cpu') && typeof hwmon.readTopCpuProcesses === 'function')) {
       try {
         const topCpu = await hwmon.readTopCpuProcesses(5);
         if (topCpu && topCpu.ok && topCpu.summary) {
@@ -2851,7 +2968,7 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
     }
 
       // 6.7 询问桌宠版本号 → 注入真实版本与分支名称，让大肥鱼自然报出
-      if (VERSION_QUERY_PATTERN.test(rawText)) {
+      if (!forceNormalChat && ((!forcedIntent && VERSION_QUERY_PATTERN.test(rawText)) || forcedIntent === 'version_query')) {
         try {
           const vInfo = getPetVersionInfo();
           contextNotes.push('[背景参考 · 桌宠当前版本：' + vInfo.display + '（package.json version=' + vInfo.raw + '）。如果主人在问你的版本号/当前版本，请自然、准确地把版本号和版本名称直接告诉主人，不要说自己没有版本号，也不要提及此提示。]');
@@ -2867,7 +2984,7 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
       }
 
   // 7. 天气与未来三天预报 → 注入给 GLM 自然回答
-  if (weather.wantsWeather(rawText)) {
+  if (!forceNormalChat && ((!forcedIntent && weather.wantsWeather(rawText)) || forcedIntent === 'weather_now')) {
     try {
       const askedPlace = typeof weather.extractWeatherLocation === 'function'
         ? weather.extractWeatherLocation(rawText)
@@ -2896,7 +3013,7 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
   }
 
   // 8. 按需看屏幕 → 经 GLM-4V-Flash 客观识图后注入给 GLM 主模型，结合用户问题自然回复并触发情绪判读
-  if (SCREEN_LOOK_PATTERN.test(rawText)) {
+  if (!forceNormalChat && !forcedIntent && SCREEN_LOOK_PATTERN.test(rawText)) {
     const gate = agentTransport.checkScreenCaptureGate();
     if (!gate.ok) {
       emitChatTurn(gate.message || '（屏幕查看权限已关闭或暂不可用）');
@@ -2941,7 +3058,8 @@ ipcMain.handle('pet:agent-send', async (_event, payload) => {
     { ok: false, accepted: false }
   );
   return result;
-});
+}
+ipcMain.handle('pet:agent-send', async (_event, payload) => handlePetAgentSend(payload));
 ipcMain.handle('pet:agent-cancel', (_event, payload) => guardAgent(
   () => agentTransport.cancel(payload || {}),
   { ok: false, accepted: false }
