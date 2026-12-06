@@ -11,9 +11,9 @@ const fs = require('fs');
 const path = require('path');
 
 const URGENT_HINT_RE = /(务必|强提醒|重要|紧急|吃药|服药|出门|赶车|航班|火车|飞机|面试|答辩|开会|会议|周会|例会|截止|deadline)/i;
-const DAILY_REMIND_RE = /^(?:帮我|请|麻烦)?每天\s*(上午|下午|晚上|早上|早|晚|凌晨)?\s*(\d{1,2})\s*(?:[:：]\s*(\d{1,2})|点\s*(半|一刻|\d{1,2})?\s*分?)?\s*(?:提醒我|提醒一下|叫我|喊我|别忘了|记得)?(.*)$/i;
-const REL_REMIND_RE = /^(?:帮我|请|麻烦)?(?:过|再过|等)?\s*(半个?小时|一刻钟|\d+(?:\.\d+)?\s*(?:个?小时|钟头|分钟|分|秒钟|秒))\s*(?:后|之后|以后)?\s*(?:提醒我|提醒一下|叫我|喊我|别忘了|记得)(.*)$/i;
-const ABS_REMIND_RE = /(今天|明天|后天|今晚|明早|明晚)?\s*(上午|下午|晚上|早上|早|晚|凌晨)?\s*(\d{1,2})\s*(?:[:：]\s*(\d{1,2})|点\s*(半|一刻|\d{1,2})?\s*分?)\s*(?:提醒我|提醒一下|叫我|喊我|别忘了|记得)(.*)/i;
+const DAILY_REMIND_RE = /^(?:(?:帮我|请|麻烦)\s*)*(?:每天|每日)\s*(上午|下午|晚上|早上|早|晚|凌晨)?\s*(\d{1,2})\s*(?:[:：]\s*(\d{1,2})|点\s*(半|一刻|\d{1,2})?\s*分?)?\s*(?:提醒我(?:\s*一下)?|提醒一下(?:我)?|叫我|喊我|别忘了|记得)?(.*)$/i;
+const REL_REMIND_RE = /^(?:帮我|请|麻烦)?(?:过|再过|等)?\s*(半个?小时|一刻钟|\d+(?:\.\d+)?\s*(?:个?小时|钟头|分钟|分|秒钟|秒))\s*(?:后|之后|以后)?\s*(?:提醒我(?:\s*一下)?|提醒一下(?:我)?|叫我|喊我|别忘了|记得)(.*)$/i;
+const ABS_REMIND_RE = /(今天|明天|后天|今晚|明早|明晚)?\s*(上午|下午|晚上|早上|早|晚|凌晨)?\s*(\d{1,2})\s*(?:[:：]\s*(\d{1,2})|点\s*(半|一刻|\d{1,2})?\s*分?)\s*(?:提醒我(?:\s*一下)?|提醒一下(?:我)?|叫我|喊我|别忘了|记得)(.*)/i;
 const CMD_REMIND_RE = /^\/remind(?:@\w+)?\s+(.+)$/i;
 
 function normalizeChineseReminderClock(raw) {
@@ -63,8 +63,59 @@ function cleanLabel(raw, fallback = '大肥鱼的提醒') {
   return s || fallback;
 }
 
-function parseReminderText(rawText, nowMs = Date.now()) {
-  const text = normalizeChineseReminderClock(String(rawText || '').trim());
+function stripReminderAddress(text, petName) {
+  const s = String(text || '').trim();
+  for (const name of [petName, '大肥鱼', '鱼鱼']) {
+    if (!name || !s.startsWith(name)) continue;
+    const tail = s.slice(name.length);
+    if (/^[，,、：:\s]/.test(tail) || /^(?:每天|每日|明天|今天|后天)/.test(tail)) {
+      return tail.replace(/^[，,、：:\s]+/, '');
+    }
+  }
+  return s;
+}
+
+function formatReminderWhen(item) {
+  return item.repeat === 'daily' ? '每天 ' + formatHm(item.at) : formatDateTime(item.at);
+}
+
+// Read the same scheduled records as the Today card. Queries never create or reschedule items.
+function reminderQueryReply(text, center, petName) {
+  const s = stripReminderAddress(text, petName).replace(/[？?。！!]+$/, '').trim();
+  const recall = s.match(/^(?:(?:你)?(?:还)?记(?:得|不记得)(?:我(?:之前)?(?:让|叫|请)你)?|我(?:之前)?(?:是不是|有没有)(?:让|叫|请)你)(每天|每日)?(.*?)提醒我(?:一下)?(.+?)(?:吗|么|吧)?$/);
+  const clockQuestion = s.match(/^(每天|每日)?(?:是)?几点提醒我(?:一下)?(.+?)(?:呢|呀)?$/);
+  const query = s.match(/^(?:(?:请问|麻烦|帮我)\s*)?(?:查看|看看|查一下|列出|有哪些|还有哪些|有没有|还有没有|我有|我设了哪些)?(?:我的|我设置的)?(每天|每日)?的?([^，,。？！!?]{0,32}?)提醒(?:列表|事项)?(?:还在吗|还在不在|是几点|几点|有哪些|是什么时候|是什么|有吗|呢|吗)?$/);
+  let daily;
+  let topic;
+  let clock;
+  if (recall) {
+    daily = recall[1];
+    topic = recall[3];
+    if (recall[2]) {
+      const parsed = parseReminderText(recall[2] + '提醒我这件事');
+      if (!parsed) return '你可以问我「有哪些提醒」，我帮你核对卡片上的时间和事项。';
+      clock = formatHm(parsed.at);
+    }
+  } else if (clockQuestion) {
+    daily = clockQuestion[1];
+    topic = clockQuestion[2];
+  } else if (query) {
+    daily = query[1];
+    topic = query[2].replace(/的$/, '').trim();
+    if (topic && (!/(?:呢|吗|在不在|几点|什么时候)$/.test(s) && !/^(?:请问|查看|看看|查一下|列出|有没有|还有没有)/.test(s))) return null;
+    if (/(?:取消|删除|关闭|修改|改成|改为|设置|添加|创建|新建|别再|不要|怎么|为什么|如何)/.test(topic)) return null;
+  } else {
+    return null;
+  }
+  if (/^(?:什么|啥)$/.test(topic)) topic = '';
+  const rows = center.listUpcoming().filter(r => (!daily || r.repeat === 'daily')
+    && (!clock || formatHm(r.at) === clock) && (!topic || r.label.includes(topic)));
+  if (!rows.length) return '提醒卡片里目前没有' + (daily ? '每天重复的' : '') + (clock ? clock + ' 的' : '') + (topic ? '「' + topic + '」' : '待触发的') + '提醒。';
+  return '提醒卡片里有：\n' + rows.map(r => formatReminderWhen(r) + ' 提醒你「' + r.label + '」').join('\n') + '。';
+}
+
+function parseReminderText(rawText, nowMs = Date.now(), petName = '') {
+  const text = normalizeChineseReminderClock(stripReminderAddress(rawText, petName));
   if (!text) return null;
   const urgent = URGENT_HINT_RE.test(text);
 
@@ -484,6 +535,8 @@ function createReminderCenter(options) {
 }
 
 module.exports = {
+  formatReminderWhen,
+  reminderQueryReply,
   createReminderCenter,
   parseReminderText,
   formatHm,
