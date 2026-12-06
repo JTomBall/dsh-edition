@@ -601,11 +601,15 @@ function emitAgentNotify(notify, channel = 'work') {
     id: notify.id == null ? '' : String(notify.id),
   });
   if (name === 'work' && /^(completed|done|failed|error|approval)$/i.test(String(notify.notifyKind || ''))) {
-    const body = String(notify.detail || '').trim() || ('看板任务状态：' + notify.notifyKind);
+    // 2026-12-06：工作完成只推一句结果，不再把整段工作内容发出去（正文仍在看板里）
+    const kind = String(notify.notifyKind || '').toLowerCase();
+    const shortBody = (kind === 'failed' || kind === 'error')
+      ? '工作出错了'
+      : (kind === 'approval' ? '有一项工作需要你确认' : '工作完成了');
     pushMobileNotification({
       event: 'workDone',
       title: '大肥鱼 · 看板任务通知',
-      body,
+      body: shortBody,
       priority: 'normal',
     });
   }
@@ -1224,7 +1228,22 @@ function createWindow() {
     win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(
       '<body style="margin:0;background:#fff;font:14px/1.6 sans-serif;color:#333;padding:18px">' + msg + '</body>'));
   });
-  win.webContents.on('render-process-gone', (_e, d) => log('render-gone ' + JSON.stringify(d)));
+  let renderCrashCount = 0;
+  win.webContents.on('render-process-gone', (_e, d) => {
+    log('render-gone ' + JSON.stringify(d));
+    // 2026-12-07：渲染进程崩溃后自动重载，避免桌宠变成空白窗口「消失」
+    if (!d || d.reason === 'clean-exit') return;
+    renderCrashCount += 1;
+    if (renderCrashCount > 3) { log('render-gone recover skipped: too many crashes'); return; }
+    setTimeout(() => {
+      try {
+        if (!win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
+          log('render-gone recover #' + renderCrashCount + ': reload');
+          win.reload();
+        }
+      } catch (e) { log('render-gone recover failed: ' + ((e && e.message) || e)); }
+    }, 2000);
+  });
   win.webContents.on('console-message', (_e, level, message, line, sourceId) => {
     log('PAGE[' + level + '] ' + message + ' @' + (sourceId || '') + ':' + line);
   });
@@ -2314,56 +2333,6 @@ ipcMain.on('pet:dragEnd', () => { drag = null; savePos(); });
 ipcMain.handle('pet:app-info', () => appInfoSnapshot());
 ipcMain.handle('pet:update-status', () => updater.state());
 
-// ---------- 聊天连接方式：DSH 桥接 / API 直连（OpenAI 兼容，2026-12-06） ----------
-// 配置写在 %APPDATA%\FishPet\agent-bridge.json：
-//   无 glm 字段 → DSH 桥接（默认）
-//   有 glm 字段 → API 直连（endpoint/apiKey/model）
-ipcMain.handle('pet:chat-mode-get', () => {
-  let config = {};
-  try { config = readJsonFile(AGENT_CONFIG_FILE) || {}; } catch {}
-  const glm = config.glm && typeof config.glm === 'object' ? config.glm : null;
-  return {
-    mode: glm ? 'api' : 'dsh',
-    endpoint: glm ? String(glm.endpoint || '') : '',
-    model: glm ? String(glm.model || '') : '',
-    hasKey: Boolean(glm && glm.apiKey),
-  };
-});
-
-ipcMain.handle('pet:chat-mode-set', async (_event, payload) => {
-  const p = payload && typeof payload === 'object' ? payload : {};
-  const mode = p.mode === 'api' ? 'api' : 'dsh';
-  let config = {};
-  try { config = readJsonFile(AGENT_CONFIG_FILE) || {}; } catch {}
-  if (mode === 'api') {
-    const endpoint = String(p.endpoint || '').trim();
-    const apiKey = String(p.apiKey || '').trim();
-    const model = String(p.model || '').trim() || 'deepseek-chat';
-    if (!endpoint) return { ok: false, error: 'missing-endpoint' };
-    if (!/^https:\/\//i.test(endpoint)) return { ok: false, error: 'endpoint-https' };
-    if (!apiKey) return { ok: false, error: 'missing-key' };
-    config.glm = { endpoint, apiKey, model };
-  } else {
-    delete config.glm;
-  }
-  try {
-    fs.mkdirSync(path.dirname(AGENT_CONFIG_FILE), { recursive: true });
-    fs.writeFileSync(AGENT_CONFIG_FILE, JSON.stringify(config, null, 2) + '\n', 'utf8');
-    log('chat mode set to ' + mode + (mode === 'api' ? ' endpoint=' + config.glm.endpoint : ''));
-  } catch (error) {
-    return { ok: false, error: (error && error.message) || 'write-failed' };
-  }
-  // transport 是模块加载时创建的，切换后需要重启桌宠才会生效
-  setTimeout(() => {
-    try { restartPetApp('chat-mode'); } catch (error) {
-      log('restart after chat-mode failed: ' + ((error && error.message) || 'unknown'));
-      app.relaunch();
-      app.quit();
-    }
-  }, 600);
-  return { ok: true, restarting: true };
-});
-
 // ---------- 风扇控制（ASUS 自用版） ----------
 // 通过 app/tools/lhm-fanctl.exe 直接操作主板上的 NCT6798D 控制通道，
 // 不依赖 Armoury Crate 的界面，也不受它 WebView 起不来的影响。
@@ -3039,14 +3008,14 @@ ipcMain.handle('pet:name-get', () => ({ ok: true, name: getPetName(), isCustom: 
 ipcMain.handle('pet:name-set', (_e, raw) => applyPetName(raw));
 const VERSION_QUERY_PATTERN = /^(?!.*(?:windows|win1[01]|操作系统|系统版本|显卡|驱动|bios|主板|python|node\.?js|java|chrome|edge|浏览器|微信|qq|游戏|steam|手机|ios|android|安卓|deepseek|glm|模型|dsh)).*(?:版本号|什么版本|哪个版本|哪一?个?版本|几版本|当前版本|现在.*版本|你是(?:第)?几版|你现在(?:第)?几版|大肥鱼(?:现在)?(?:第)?几版|你是(?:什么|哪个)版|查一?下?版本|看看版本|(?:是不是|是否|有没有|你是|这是|现在是).{0,4}最新版|你.*version|\bversion\b)/i;
 function getPetVersionInfo() {
-  let raw = '2.0';
+  let raw = '1.50-asus';
   try {
     const p = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
     if (p && p.version) raw = String(p.version).trim();
   } catch {}
-  const num = raw.replace(/^(?:asus-|fu-)?v?/i, '').replace(/-(?:asus|fu)$/i, '');
-  const tag = num;
-  return { raw, tag, display: tag + '（大肥鱼桌宠）' };
+  const num = raw.replace(/^(?:asus-)?v?/i, '').replace(/-asus$/i, '');
+  const tag = 'asus-v' + num;
+  return { raw, tag, display: tag + '（大肥鱼桌宠 DSH 自用版）' };
 }
 let hwAlertLastAt = 0;
 
@@ -3317,6 +3286,64 @@ function handleReminderManage(text) {
     ? ('改好啦～「' + updated.label + '」现在会在 ' + formatReminderWhen(updated) + ' 提醒你。')
     : ('内容改成「' + updated.label + '」啦，时间还是 ' + formatReminderWhen(updated) + '。'));
   log('reminder updated id=' + updated.id + ' at=' + formatReminderWhen(updated) + ' label=' + updated.label);
+  return true;
+}
+
+// ---------- 系统电源指令：关机 / 重启 / 注销 / 锁屏（2026-12-07） ----------
+// 聊天里需二次确认（30 秒内回「确认」）；Telegram 用明确斜杠命令直接执行。
+const POWER_ACTIONS = {
+  shutdown: { label: '关机', cmd: ['/s', '/t', '8'], tip: '8 秒后关机' },
+  reboot: { label: '重启', cmd: ['/r', '/t', '8'], tip: '8 秒后重启' },
+  logoff: { label: '注销', cmd: ['/l'], tip: '马上注销' },
+  lock: { label: '锁屏', cmd: null, tip: '马上锁屏' },
+};
+let pendingPowerAction = null;
+let pendingPowerAt = 0;
+
+function matchPowerAction(text) {
+  const s = String(text || '').trim().replace(/[！!。？?～~\s]+$/, '');
+  if (/^(?:执行)?关机(?:指令)?$/.test(s)) return 'shutdown';
+  if (/^(?:执行)?重启(?:电脑|指令)?$/.test(s)) return 'reboot';
+  if (/^(?:执行)?注销(?:指令)?$/.test(s)) return 'logoff';
+  if (/^(?:执行)?锁屏(?:指令)?$/.test(s)) return 'lock';
+  return '';
+}
+
+function executePowerAction(action) {
+  const def = POWER_ACTIONS[action];
+  if (!def) return false;
+  pendingPowerAction = null;
+  try {
+    if (action === 'lock') {
+      execFile('rundll32.exe', ['user32.dll,LockWorkStation'], { windowsHide: true });
+    } else {
+      execFile('shutdown.exe', def.cmd, { windowsHide: true });
+    }
+    log('system power action: ' + action);
+    emitChatTurn('好～正在' + def.label + '（' + def.tip + '）。');
+    return true;
+  } catch (error) {
+    log('system power action failed: ' + ((error && error.message) || 'unknown'));
+    emitChatTurn('执行' + def.label + '失败了：' + ((error && error.message) || '权限不足') + '。');
+    return false;
+  }
+}
+
+function handlePowerIntent(text) {
+  const raw = String(text || '').trim();
+  if (!raw || raw.length > 20) return false;
+  if (pendingPowerAction && (Date.now() - pendingPowerAt) < 30000) {
+    if (/^(确认|确定|执行|好的?|可以|yes|ok)$/i.test(raw)) {
+      return executePowerAction(pendingPowerAction);
+    }
+    pendingPowerAction = null;
+  }
+  const action = matchPowerAction(raw);
+  if (!action) return false;
+  const def = POWER_ACTIONS[action];
+  pendingPowerAction = action;
+  pendingPowerAt = Date.now();
+  emitChatTurn('确定要' + def.label + '吗？30 秒内回复「确认」我就执行～');
   return true;
 }
 
@@ -3676,6 +3703,10 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
         })().catch((e) => emitChatTurn('读取商品页面时出错了：' + ((e && e.message) || '网络异常')));
         return localAck();
       }
+    }
+    // -1. 系统电源指令（关机/重启/注销/锁屏，二次确认）
+    if (handlePowerIntent(trimmedText)) {
+      return localAck();
     }
     // 0. 提醒管理（取消 / 修改）优先于查询与新建
     if (handleReminderManage(trimmedText)) {
@@ -4522,6 +4553,19 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       await notifier.sendTelegramMessage('拉取行情失败了：' + ((error && error.message) || '网络异常'), { chatId });
     }
     return;
+  }
+
+  // 0. 系统电源命令：/shutdown /reboot /logoff /lock（明确斜杠命令，直接执行）
+  {
+    const powerMatch = trimmed.match(/^\/(shutdown|poweroff|reboot|restart|logoff|lock)(@\w+)?$/i);
+    if (powerMatch) {
+      const actionMap = { shutdown: 'shutdown', poweroff: 'shutdown', reboot: 'reboot', restart: 'reboot', logoff: 'logoff', lock: 'lock' };
+      const action = actionMap[powerMatch[1].toLowerCase()];
+      const def = POWER_ACTIONS[action];
+      await notifier.sendTelegramMessage('收到，' + def.tip + '～', { chatId });
+      setTimeout(() => { try { executePowerAction(action); } catch (e) {} }, 800);
+      return;
+    }
   }
 
   // 1. /status 或 硬件/温度查询
