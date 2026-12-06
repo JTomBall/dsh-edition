@@ -671,6 +671,7 @@ class MobileNotifier {
         { command: 'reboot', description: '重启（8 秒后）' },
         { command: 'logoff', description: '注销' },
         { command: 'lock', description: '锁屏' },
+        { command: 'target', description: '切换消息目标：/target work 工作区 · /target chat 聊天通道' },
       ];
       try {
         const res = await fetch(this.tgApiUrl('setMyCommands'), {
