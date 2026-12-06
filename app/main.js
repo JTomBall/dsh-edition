@@ -41,7 +41,7 @@ const { createActivityMonitor } = require('./activity_monitor');
 const { createVoiceTts } = require('./voice_tts');
 const { createMobileNotifier } = require('./mobile_notify');
 const { createPriceWatch, parsePriceWatchChatIntent } = require('./price_watch');
-const { createReminderCenter, parseReminderText, formatHm, formatDateTime } = require('./reminder_center');
+const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, reminderQueryReply } = require('./reminder_center');
 const { createBackupVault } = require('./backup_vault');
 const { createMegaBackupClient } = require('./mega_backup');
 const { createMarketWatchService } = require('./market_watch');
@@ -2478,7 +2478,7 @@ async function readCalendarContext(text) {
   const reminders = [];
   if (typeof reminderCenter !== 'undefined' && reminderCenter) {
     for (const r of reminderCenter.listUpcoming()) {
-      reminders.push((r.repeat === 'daily' ? '每天 ' : '') + r.dateTimeText + (r.label ? ' ' + r.label : ''));
+      reminders.push(formatReminderWhen(r) + (r.label ? ' ' + r.label : ''));
     }
   }
   for (const r of activeReminders.values()) {
@@ -3073,14 +3073,14 @@ const REMINDER_LABEL = '大肥鱼的提醒';
 const activeReminders = new Map();
 
 function startAbsoluteReminder(text) {
-  const parsed = parseReminderText(text);
+  const parsed = parseReminderText(text, Date.now(), getPetName());
   if (!parsed) return false;
   const item = reminderCenter.add({ ...parsed, source: 'chat' });
   if (item) syncReminderToAppleCalendar(item).catch(() => {});
   if (!item) return false;
-  const whenText = (item.repeat === 'daily' ? '每天 ' : '') + formatDateTime(item.at);
+  const whenText = formatReminderWhen(item);
   const tag = item.urgent ? '（重要强提醒）' : '';
-  emitChatTurn('好～「' + item.label + '」' + whenText + ' 会同步提醒你' + tag + '。');
+  emitChatTurn('好～' + whenText + ' 提醒你「' + item.label + '」' + tag + '。');
   log('reminder set id=' + item.id + ' at=' + whenText + ' repeat=' + item.repeat + ' urgent=' + item.urgent + ' label=' + item.label);
   return true;
 }
@@ -3443,6 +3443,11 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
       }
     }
     // 1. 统一提醒入口（绝对时间 / X分钟后 / 每天循环 / /remind）优先于日历写入
+    const reminderReply = reminderQueryReply(trimmedText, reminderCenter, getPetName());
+    if (reminderReply) {
+      emitChatTurn(reminderReply);
+      return localAck();
+    }
     if (startAbsoluteReminder(trimmedText)) {
       return localAck();
     }
@@ -4263,12 +4268,12 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
   }
 
   // 0.5 /remind 或自然语言设定提醒（双向同步到桌面「今日」页 + 重启持久化）
-  const parsedRem = parseReminderText(trimmed);
+  const parsedRem = parseReminderText(trimmed, Date.now(), getPetName());
   if (parsedRem) {
     const item = reminderCenter.add({ ...parsedRem, source: 'telegram' });
     if (item) syncReminderToAppleCalendar(item).catch(() => {});
     if (item) {
-      const whenText = (item.repeat === 'daily' ? '每天 ' : '') + formatDateTime(item.at);
+      const whenText = formatReminderWhen(item);
       const urgText = item.urgent ? '（已标为重要强提醒：Bark 连续响铃 + 未确认 5 分钟追催）' : '';
       await notifier.sendTelegramMessage(
         `记好啦～会在 ${whenText} 提醒你：「${item.label}」${urgText}\n已同步到家里电脑的大肥鱼「今日」列表。`,
