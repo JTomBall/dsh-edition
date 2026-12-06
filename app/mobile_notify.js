@@ -658,6 +658,36 @@ class MobileNotifier {
     return { ok: anyOk, results };
   }
 
+    // 2026-12-07：注册 Telegram 命令菜单（手机端输入 / 能看到命令列表）
+    async setCommands() {
+      if (!this.telegramConfigured()) return { ok: false, skipped: 'not-configured' };
+      const commands = [
+        { command: 'status', description: '电脑状态 / 温度' },
+        { command: 'fan', description: '查看或调节风扇（/fan 65）' },
+        { command: 'screen', description: '远程截屏' },
+        { command: 'say', description: '让桌宠说话（/say 内容）' },
+        { command: 'reminders', description: '查看待触发提醒' },
+        { command: 'shutdown', description: '关机（8 秒后）' },
+        { command: 'reboot', description: '重启（8 秒后）' },
+        { command: 'logoff', description: '注销' },
+        { command: 'lock', description: '锁屏' },
+      ];
+      try {
+        const res = await fetch(this.tgApiUrl('setMyCommands'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({ commands }),
+          signal: AbortSignal.timeout(12000),
+        });
+        const json = await res.json().catch(() => ({}));
+        this.log('telegram setMyCommands ok=' + Boolean(json && json.ok));
+        return { ok: Boolean(json && json.ok), result: json };
+      } catch (error) {
+        this.log('telegram setMyCommands failed: ' + ((error && error.message) || 'unknown'));
+        return { ok: false, error: (error && error.message) || 'request-failed' };
+      }
+    }
+
   async sendTest() {
     const now = new Date();
     const hh = String(now.getHours()).padStart(2, '0');
