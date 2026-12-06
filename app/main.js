@@ -4287,6 +4287,8 @@ function destroyTray() {
 
 // ---------- 自用版专属：iOS 推送通知与 Telegram 远程互动（Bark + Telegram Bot） ----------
 let pendingTelegramChat = null;
+// 2026-12-07：Telegram 消息目标（/target 切换）——chat = 聊天通道，work = 选定工作区（看板会话）
+let telegramChatTarget = 'chat';
 
 async function synthesizeBreezeOnlyAudio(text) {
   try {
@@ -4312,6 +4314,8 @@ function stripDsmlArtifacts(value) {
 
 function captureTelegramChatFrame(frame) {
   if (!pendingTelegramChat || !frame || frame.kind !== 'event') return;
+  // 2026-12-07：只捕获发起方频道的事件（chat 或 work）
+  if (pendingTelegramChat.channel && frame.channel && frame.channel !== pendingTelegramChat.channel) return;
   const type = String(frame.type || '');
   const data = frame.data && typeof frame.data === 'object' ? frame.data : {};
   if (type === 'assistant/message' && typeof data.text === 'string' && data.text.trim()) {
@@ -4557,7 +4561,26 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     return;
   }
 
-  // 0. 系统电源命令：/shutdown /reboot /logoff /lock（明确斜杠命令，直接执行）
+  // 0. /target 切换 Telegram 消息目标：work = 选定工作区（看板会话），chat = 聊天通道
+  {
+    const tm = trimmed.match(/^\/target(@\w+)?(\s+.*)?$/i);
+    if (tm) {
+      const arg = String(tm[2] || '').trim().toLowerCase();
+      if (!arg) {
+        await notifier.sendTelegramMessage('当前目标：' + (telegramChatTarget === 'work' ? '📋 选定工作区（看板会话）' : '💬 聊天通道') + '\\n切换用 /target work 或 /target chat', { chatId });
+        return;
+      }
+      if (arg === 'work' || arg === 'chat') {
+        telegramChatTarget = arg;
+        await notifier.sendTelegramMessage('已切换：' + (arg === 'work' ? '📋 发到选定工作区（看板会话）' : '💬 发到聊天通道'), { chatId });
+        return;
+      }
+      await notifier.sendTelegramMessage('用法：/target（查看）或 /target work / /target chat（切换）', { chatId });
+      return;
+    }
+  }
+
+  // 1. 系统电源命令：/shutdown /reboot /logoff /lock（明确斜杠命令，直接执行）
   {
     const powerMatch = trimmed.match(/^\/(shutdown|poweroff|reboot|restart|logoff|lock)(@\w+)?$/i);
     if (powerMatch) {
@@ -4689,7 +4712,8 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       if (partial) p.deliver(partial).catch(() => {});
       else notifier.sendTelegramMessage('等待回复超时了，待会儿再试一下吧～', { chatId }).catch(() => {});
     }, 35000);
-    pendingTelegramChat = { chatId, messages: [], delta: '', timer, deliver };
+    const targetChannel = telegramChatTarget === 'work' ? 'work' : 'chat';
+    pendingTelegramChat = { chatId, channel: targetChannel, messages: [], delta: '', timer, deliver };
 
     const timeTag = formatCurrentTimeTag();
     const res = await agentTransport.send({
