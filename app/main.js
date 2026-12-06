@@ -4368,6 +4368,8 @@ async function formatRemoteHwStatus() {
 
 async function handleTelegramRemoteCommand({ chatId, text, caption, photo, document, notifier }) {
   const trimmed = String(text || '').trim();
+  // 2026-12-07：Telegram 消息同步显示到桌宠面板（手机与面板互通）
+  if (trimmed && !photo && !document) { try { emitChatTurn('📱 ' + trimmed.slice(0, 200)); } catch (e) {} }
   const capText = String(caption || '').trim();
 
   // A. 收到图片或文件 → 自动走本机安全备份回路（绝不传给外部 AI/视觉模型）
@@ -5214,6 +5216,8 @@ app.whenReady().then(async () => {
   reminderCenter.start();
   priceWatch.start();
   mobileNotifier.syncPolling();
+    // 2026-12-07：注册 Telegram 命令菜单（手机端 / 可见）
+    mobileNotifier.setCommands().catch(() => {});
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
