@@ -26,8 +26,8 @@ const { spawn, execFileSync } = require('node:child_process');
 const RELEASE_API_URL =
   'https://api.github.com/repos/JTomBall/dsh-edition/releases';
 const CHANNEL = 'fu';
-const MIRROR_PREFIX = 'https://gh-proxy.com/';
-const MIRROR_PREFIXES = ['https://gh-proxy.com/', 'https://gh-proxy.org/'];
+const MIRROR_PREFIX = 'https://edgeone.gh-proxy.com/';
+const MIRROR_PREFIXES = ['https://edgeone.gh-proxy.com/', 'https://gh-proxy.org/', 'https://gh-proxy.com/'];
 const RELEASE_CACHE_MS = 10 * 60 * 1000;
 const METADATA_TIMEOUT_MS = 20 * 1000;
 const DOWNLOAD_TIMEOUT_MS = 20 * 60 * 1000;
@@ -183,7 +183,7 @@ async function checkForUpdate(options = {}) {
   if (options.force || !releases || Date.now()-cachedRelease.fetchedAt >= RELEASE_CACHE_MS) {
     releases = [];
     for (let page = 1; ; page++) {
-      const response = await fetchText(fetchImpl, [RELEASE_API_URL + '?per_page=100&page=' + page], {
+      const response = await fetchText(fetchImpl, responseUrls(RELEASE_API_URL + '?per_page=100&page=' + page), {
         headers: {Accept:'application/vnd.github+json','User-Agent':'FishPet-Desktop-Updater'}
       });
       if (!response.ok) return response;
