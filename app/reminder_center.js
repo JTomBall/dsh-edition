@@ -268,7 +268,8 @@ class ReminderCenter {
     this.calendarLeadMinutes = Math.max(1, Math.min(60, Number(options.calendarLeadMinutes) || 10));
 
     this.items = new Map();        // id -> reminder record
-    this.pendingAck = new Map();   // id -> { item, firedAt, followupAt, followedUp }
+    this.pendingAck = new Map();
+    this.recentFired = [];   // id -> { item, firedAt, followupAt, followedUp }
     this.calendarNotified = new Set(); // "YYYY-MM-DD|uid|start"
     this.calendarDayKey = '';
     this.tickTimer = null;
@@ -406,21 +407,42 @@ class ReminderCenter {
 
   // 2026-12-06：标记「用户已确认」。只有已到点（pendingAck 里）的提醒才允许确认，
   // 未到点的返回 { ok:false, reason:'not-due' }，由调用方提示「还没到时间」。
+  markRecentAcked(id) {
+    const now = Date.now();
+    for (const rf of this.recentFired) {
+      if (!id || rf.id === id) {
+        rf.acked = true;
+        rf.ackedAt = now;
+      }
+    }
+  }
+
   confirm(id) {
     const key = String(id || '');
+    const now = Date.now();
+    const pending = this.pendingAck.get(key);
     const rec = this.items.get(key);
-    if (!rec) {
-      const pending = this.pendingAck.get(key);
-      if (pending) {
-        this.pendingAck.delete(key);
-        return { ok: true, id: key, label: pending.item ? pending.item.label : '大肥鱼的提醒', wasPending: true };
+    if (pending) {
+      this.pendingAck.delete(key);
+      this.markRecentAcked(key);
+      if (rec) {
+        rec.confirmed = true;
+        rec.confirmedAt = now;
+        this.save();
       }
+      const label = (pending.item && pending.item.label) || (rec && rec.label) || '大肥鱼的提醒';
+      return { ok: true, id: key, label, wasPending: true };
+    }
+    if (!rec) {
       return { ok: false, reason: 'not-found', id: key };
     }
-    if (Date.now() < rec.at) return { ok: false, reason: 'not-due', id: key, at: rec.at };
+    if (now < rec.at && !(rec.firedAt && now - rec.firedAt <= 15 * 60 * 1000)) {
+      return { ok: false, reason: 'not-due', id: key, at: rec.at };
+    }
     rec.confirmed = true;
-    rec.confirmedAt = Date.now();
+    rec.confirmedAt = now;
     this.pendingAck.delete(key);
+    this.markRecentAcked(key);
     this.save();
     return { ok: true, id: key, label: rec.label, at: rec.at };
   }
@@ -445,11 +467,63 @@ class ReminderCenter {
     const key = String(id || '');
     if (key) {
       const had = this.pendingAck.delete(key);
+      this.markRecentAcked(key);
+      const rec = this.items.get(key);
+      if (rec && (had || (rec.firedAt && Date.now() - rec.firedAt <= 15 * 60 * 1000))) {
+        rec.confirmed = true;
+        rec.confirmedAt = Date.now();
+        this.save();
+      }
       return had;
     }
-    const hadAny = this.pendingAck.size > 0;
+    const ids = Array.from(this.pendingAck.keys());
+    const hadAny = ids.length > 0;
     this.pendingAck.clear();
+    this.markRecentAcked('');
+    let changed = false;
+    for (const k of ids) {
+      const rec = this.items.get(k);
+      if (rec) {
+        rec.confirmed = true;
+        rec.confirmedAt = Date.now();
+        changed = true;
+      }
+    }
+    if (changed) this.save();
     return hadAny;
+  }
+
+  listPendingAck(windowMs = 15 * 60 * 1000) {
+    const now = Date.now();
+    const out = [];
+    for (const [id, entry] of Array.from(this.pendingAck.entries())) {
+      if (!entry || (now - (entry.firedAt || 0)) > windowMs) {
+        this.pendingAck.delete(id);
+        continue;
+      }
+      out.push({
+        id,
+        label: (entry.item && entry.item.label) || '大肥鱼的提醒',
+        repeat: (entry.item && entry.item.repeat) || 'none',
+        urgent: Boolean(entry.item && entry.item.urgent),
+        firedAt: entry.firedAt || now,
+        timeText: formatHm(entry.firedAt || now),
+        followedUp: Boolean(entry.followedUp),
+      });
+    }
+    return out.sort((a, b) => b.firedAt - a.firedAt);
+  }
+
+  listRecentFired(windowMs = 20 * 60 * 1000) {
+    const now = Date.now();
+    this.recentFired = this.recentFired.filter((rf) => rf && (now - (rf.firedAt || 0)) <= windowMs);
+    return this.recentFired
+      .slice()
+      .sort((a, b) => b.firedAt - a.firedAt)
+      .map((rf) => ({
+        ...rf,
+        minutesAgo: Math.max(0, Math.round((now - rf.firedAt) / 60000)),
+      }));
   }
 
   listUpcoming() {
@@ -536,24 +610,38 @@ class ReminderCenter {
       }
 
       const firedCopy = { ...item, firedAt: now, missed };
-      if (item.urgent && !missed) {
+      if (!missed) {
         this.pendingAck.set(id, {
           item: firedCopy,
           firedAt: now,
-          followupAt: now + 5 * 60 * 1000,
+          followupAt: item.urgent ? (now + 5 * 60 * 1000) : 0,
           followedUp: false,
         });
       }
+      this.recentFired = this.recentFired.filter((rf) => rf && rf.id !== id).slice(-9);
+      this.recentFired.push({
+        id,
+        label: item.label || '大肥鱼的提醒',
+        repeat: item.repeat || 'none',
+        urgent: item.urgent === true,
+        timeText: formatHm(now),
+        firedAt: now,
+        acked: false,
+        ackedAt: 0,
+      });
       Promise.resolve(this.onFire(firedCopy)).catch((err) => {
         this.log('reminder onFire error: ' + ((err && err.message) || 'unknown'));
       });
     }
 
-    // 重要提醒未确认：5 分钟后补催一次，随后自动清除避免无限轰炸
+    // 重要提醒未确认：5 分钟后补催一次，补催后标记 followedUp=true 不再重复追催（保留待确认窗口供聊天回复衔接上下文）
     for (const [id, entry] of Array.from(this.pendingAck.entries())) {
-      if (!entry.followedUp && now >= entry.followupAt) {
-        entry.followedUp = true;
+      if (now - (entry.firedAt || 0) > 15 * 60 * 1000) {
         this.pendingAck.delete(id);
+        continue;
+      }
+      if (!entry.followedUp && entry.followupAt > 0 && now >= entry.followupAt) {
+        entry.followedUp = true;
         Promise.resolve(this.onFollowup(entry.item)).catch((err) => {
           this.log('reminder onFollowup error: ' + ((err && err.message) || 'unknown'));
         });
@@ -612,6 +700,61 @@ class ReminderCenter {
   }
 }
 
+
+const REMINDER_ACK_BLOCK_RE = /[？?]|(?:几点|有哪些|还在吗|还在不在|帮我|查一下|看看|天气|温度|行情|怎么|为什么|啥时候|提醒我|取消|删掉|删除|改成|改为|还没|没吃|没喝|没做|没弄|没关|忘[了记吃喝做关]|快(?:吃|喝|用)完|要(?:吃|喝|用)完|记得买)/;
+const REMINDER_DONE_RE = /(?:吃过[了啦叻咯呀呢哦]?|吃了|吃啦|吃叻|吃咯|吃完[了啦叻]?|刚吃[完过]?|已(?:经)?吃|喝过[了啦叻咯呀]?|喝了|喝完[了啦叻]?|刚喝|做完[了啦叻咯]?|做过[了啦]?|弄好[了啦叻]?|搞定[了啦叻]?|办完[了啦叻]?|处理好[了啦叻]?|处理完[了啦叻]?|完成[了啦叻]?|关[了掉啦]|已经关|出门[了啦]|出发[了啦]|已确认|确认[了啦]|点确认|马上去|这就去|马上吃|这就吃|这就办|记住了|记得[了啦]|不会忘|没忘)/;
+const REMINDER_POLITE_ACK_RE = /(?:^|[s，,、！!~～])(?:谢谢你?|谢啦|感谢|多谢|辛苦[了啦]|收到|知道了|知道啦|知道咯|好的|好滴|好哒|好呀|好嘞|好咯|行吧?|嗯嗯?|明白|了解|ok|okay)(?:$|[s，,、。！!~～])/i;
+
+function matchReminderAckReply(rawText, pendingItems, petName = '') {
+  const list = Array.isArray(pendingItems) ? pendingItems : [];
+  if (!list.length) return null;
+  const cleaned = stripReminderAddress(String(rawText || ''), petName)
+    .replace(/[。！!~～s]+$/g, '')
+    .trim();
+  if (!cleaned || cleaned.length > 60) return null;
+  if (REMINDER_ACK_BLOCK_RE.test(cleaned)) return null;
+
+  const hasDone = REMINDER_DONE_RE.test(cleaned);
+  const hasPolite = REMINDER_POLITE_ACK_RE.test(cleaned);
+  if (!hasDone && !hasPolite) return null;
+
+  // Prefer matching specific pending reminder(s) if user mentioned keywords from their label
+  const specific = list.filter((it) => {
+    const lbl = String((it && it.label) || '').trim();
+    if (!lbl) return false;
+    if (cleaned.includes(lbl)) return true;
+    // Extract 1-2 char meaningful nouns from short labels like "吃药" -> "药", "吃维生素" -> "维生素"
+    const stem = lbl.replace(/^(?:吃|喝|去|做|关|开|买|看|写|发|打)/, '').trim();
+    return stem.length >= 1 && cleaned.includes(stem);
+  });
+
+  if (specific.length) {
+    return { matched: true, items: specific, strong: hasDone };
+  }
+  // Short conversational reply right after reminder fired (e.g., "谢谢 吃过叻", "好的", "刚弄完")
+  if (cleaned.length <= 28) {
+    return { matched: true, items: list, strong: hasDone };
+  }
+  return null;
+}
+
+function buildRecentReminderContext(center, ackedItems = [], windowMs = 15 * 60 * 1000) {
+  const acked = Array.isArray(ackedItems) ? ackedItems : [];
+  if (acked.length) {
+    const desc = acked.map((it) => `「${it.label}」（${it.timeText || formatHm(it.firedAt || Date.now())}）`).join('、');
+    return `[提醒系统同步 · 你在几分钟前刚刚主动提醒过主人：${desc}。主人刚才的回复已由系统自动确认该提醒并取消后续二次追催。请以“刚才确实是你提醒了主人”的连贯自然口吻简短回应一句即可，绝对不要说“我之前没问过你”或“你怎么突然说这个”。]`;
+  }
+  if (!center || typeof center.listRecentFired !== 'function') return '';
+  const recent = center.listRecentFired(windowMs);
+  if (!recent.length) return '';
+  const lines = recent.slice(0, 3).map((rf) => {
+    const ago = rf.minutesAgo <= 0 ? '刚刚' : (rf.minutesAgo + ' 分钟前');
+    const st = rf.acked ? '已确认' : '尚未确认';
+    return `「${rf.label}」（${rf.timeText}，${ago}触发，${st}）`;
+  });
+  return `[背景参考 · 你最近主动触发过以下提醒：${lines.join('；')}。如果主人正在接话回应这些提醒，请自然衔接上下文，不要装作没提醒过。]`;
+}
+
 function createReminderCenter(options) {
   return new ReminderCenter(options);
 }
@@ -619,6 +762,8 @@ function createReminderCenter(options) {
 module.exports = {
   formatReminderWhen,
   reminderQueryReply,
+  matchReminderAckReply,
+  buildRecentReminderContext,
   createReminderCenter,
   parseReminderText,
   formatHm,
