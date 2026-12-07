@@ -37,10 +37,13 @@ const DEFAULT_CONFIG = Object.freeze({
   flashPct: 0.8,
   flashMinutes: 10,
   trendMinutes: 12,
-  trendPct: 0.5,
+  trendPct: 0.30,
+  slowTrendMinutes: 36,
+  slowTrendPct: 0.45,
   fxDailyPct: 0.45,
   fxFlashPct: 0.22,
   fxTrendPct: 0.15,
+  fxSlowTrendPct: 0.20,
   cooldownMinutes: 25,
   symbols: DEFAULT_SYMBOLS,
 });
@@ -404,6 +407,7 @@ function thresholdsForSymbol(symbol, cfg) {
       dailyPct: clampNum(cfg.fxDailyPct, 0.05, 5, DEFAULT_CONFIG.fxDailyPct, 2),
       flashPct: clampNum(cfg.fxFlashPct, 0.03, 3, DEFAULT_CONFIG.fxFlashPct, 2),
       trendPct: clampNum(cfg.fxTrendPct, 0.03, 3, DEFAULT_CONFIG.fxTrendPct, 2),
+      slowTrendPct: clampNum(cfg.fxSlowTrendPct, 0.05, 5, DEFAULT_CONFIG.fxSlowTrendPct, 2),
       hysteresis: 0.06,
     };
   }
@@ -412,6 +416,7 @@ function thresholdsForSymbol(symbol, cfg) {
     dailyPct: cfg.dailyPct,
     flashPct: cfg.flashPct,
     trendPct: cfg.trendPct,
+    slowTrendPct: clampNum(cfg.slowTrendPct, 0.2, 10, DEFAULT_CONFIG.slowTrendPct, 2),
     hysteresis: 0.2,
   };
 }
@@ -457,9 +462,12 @@ function normalizeConfig(raw = {}) {
     flashMinutes: Math.round(clampNum(src.flashMinutes, 4, 30, DEFAULT_CONFIG.flashMinutes, 0)),
     trendMinutes: Math.round(clampNum(src.trendMinutes, 6, 30, DEFAULT_CONFIG.trendMinutes, 0)),
     trendPct: clampNum(src.trendPct, 0.15, 10, DEFAULT_CONFIG.trendPct, 2),
+    slowTrendMinutes: Math.round(clampNum(src.slowTrendMinutes, 20, 90, DEFAULT_CONFIG.slowTrendMinutes, 0)),
+    slowTrendPct: clampNum(src.slowTrendPct, 0.2, 10, DEFAULT_CONFIG.slowTrendPct, 2),
     fxDailyPct: clampNum(src.fxDailyPct, 0.05, 5, DEFAULT_CONFIG.fxDailyPct, 2),
     fxFlashPct: clampNum(src.fxFlashPct, 0.03, 3, DEFAULT_CONFIG.fxFlashPct, 2),
     fxTrendPct: clampNum(src.fxTrendPct, 0.03, 3, DEFAULT_CONFIG.fxTrendPct, 2),
+    fxSlowTrendPct: clampNum(src.fxSlowTrendPct, 0.05, 5, DEFAULT_CONFIG.fxSlowTrendPct, 2),
     cooldownMinutes: Math.round(clampNum(src.cooldownMinutes, 5, 180, DEFAULT_CONFIG.cooldownMinutes, 0)),
     symbols,
   };
@@ -738,20 +746,48 @@ async function fetchQuote(symbol) {
  * Returns { flashMove, trendMove } analytics + triggered alerts list.
  */
 function analyzeBars(bars, cfg, symbol = '') {
-  const th = symbol ? thresholdsForSymbol(symbol, cfg) : { flashPct: cfg.flashPct, trendPct: cfg.trendPct };
+  const th = symbol
+    ? thresholdsForSymbol(symbol, cfg)
+    : {
+        flashPct: cfg.flashPct,
+        trendPct: cfg.trendPct,
+        slowTrendPct: clampNum(cfg.slowTrendPct, 0.2, 10, DEFAULT_CONFIG.slowTrendPct, 2),
+      };
   const list = Array.isArray(bars) ? bars : [];
   if (list.length < 2) {
-    return { flashPct: 0, flashDirection: null, trendPct: 0, trendDirection: null, trendBars: 0, trendSpanMin: 0 };
+    return {
+      flashPct: 0, flashDirection: null,
+      trendPct: 0, trendDirection: null, trendBars: 0, trendSpanMin: 0,
+      slowTrendPct: 0, slowTrendDirection: null, slowTrendBars: 0, slowTrendSpanMin: 0,
+    };
   }
-  const latest = list[list.length - 1];
+  // Keep only continuous current session bars (stop at lunch/overnight gap > 15 min)
+  let sessionStartIdx = 0;
+  for (let i = list.length - 1; i >= 1; i--) {
+    if (list[i].t - list[i - 1].t > 15 * 60 * 1000) {
+      sessionStartIdx = i;
+      break;
+    }
+  }
+  const sessionList = list.slice(sessionStartIdx);
+  if (sessionList.length < 2) {
+    return {
+      flashPct: 0, flashDirection: null,
+      trendPct: 0, trendDirection: null, trendBars: 0, trendSpanMin: 0,
+      slowTrendPct: 0, slowTrendDirection: null, slowTrendBars: 0, slowTrendSpanMin: 0,
+    };
+  }
+
+  const latest = sessionList[sessionList.length - 1];
   const flashWinMs = (cfg.flashMinutes || 10) * 60 * 1000;
   const trendWinMs = (cfg.trendMinutes || 12) * 60 * 1000;
+  const slowTrendWinMs = (cfg.slowTrendMinutes || 36) * 60 * 1000;
 
   // 1. Short-term flash move within flashMinutes
-  let refFlash = list[0];
-  for (let i = list.length - 2; i >= 0; i--) {
-    refFlash = list[i];
-    if (latest.t - list[i].t >= flashWinMs) break;
+  let refFlash = sessionList[0];
+  for (let i = sessionList.length - 2; i >= 0; i--) {
+    refFlash = sessionList[i];
+    if (latest.t - sessionList[i].t >= flashWinMs) break;
   }
   const flashSpanMin = Math.max(1, Math.round((latest.t - refFlash.t) / 60000));
   const flashPct = refFlash.c > 0 ? ((latest.c - refFlash.c) / refFlash.c) * 100 : 0;
@@ -759,8 +795,8 @@ function analyzeBars(bars, cfg, symbol = '') {
     ? (flashPct > 0 ? 'up' : 'down')
     : null;
 
-  // 2. Sustained directional move over trendMinutes (default 10~15 min, sensitive)
-  const trendSlice = list.filter((b) => latest.t - b.t <= trendWinMs + 60000);
+  // 2. Fast sustained directional move over trendMinutes (default 12 min, sensitive ±0.30%)
+  const trendSlice = sessionList.filter((b) => latest.t - b.t <= trendWinMs + 60000);
   let trendDirection = null;
   let trendPct = 0;
   let trendSpanMin = 0;
@@ -791,6 +827,44 @@ function analyzeBars(bars, cfg, symbol = '') {
     }
   }
 
+  // 3. Medium-window slow drift over slowTrendMinutes (default 36 min, catches slow grind up/down ±0.45%)
+  const slowSlice = sessionList.filter((b) => latest.t - b.t <= slowTrendWinMs + 120000);
+  let slowTrendDirection = null;
+  let slowTrendPct = 0;
+  let slowTrendSpanMin = 0;
+  if (slowSlice.length >= 8) {
+    const first = slowSlice[0];
+    slowTrendSpanMin = Math.max(1, Math.round((latest.t - first.t) / 60000));
+    slowTrendPct = first.c > 0 ? ((latest.c - first.c) / first.c) * 100 : 0;
+    const totalMove = Math.abs(latest.c - first.c);
+    const minSlowSpan = Math.max(18, Math.floor((cfg.slowTrendMinutes || 36) * 0.6));
+    if (slowTrendSpanMin >= minSlowSpan && Math.abs(slowTrendPct) >= th.slowTrendPct && totalMove > 0) {
+      const dir = slowTrendPct > 0 ? 1 : -1;
+      let sameSteps = 0;
+      let nonZeroSteps = 0;
+      let maxCounterStep = 0;
+      let peakPrice = first.c;
+      let maxPullback = 0;
+      for (let i = 1; i < slowSlice.length; i++) {
+        const cur = slowSlice[i].c;
+        const diff = cur - slowSlice[i - 1].c;
+        if (diff !== 0) {
+          nonZeroSteps++;
+          if (diff * dir > 0) sameSteps++;
+          else maxCounterStep = Math.max(maxCounterStep, Math.abs(diff));
+        }
+        if ((cur - peakPrice) * dir > 0) peakPrice = cur;
+        else maxPullback = Math.max(maxPullback, Math.abs(cur - peakPrice));
+      }
+      const ratio = nonZeroSteps > 0 ? (sameSteps / nonZeroSteps) : 0;
+      const tailMove = (latest.c - slowSlice[slowSlice.length - 4].c) * dir;
+      const nearExtreme = Math.abs(latest.c - peakPrice) <= totalMove * 0.25;
+      if (nonZeroSteps >= 6 && ratio >= 0.56 && maxCounterStep <= totalMove * 0.35 && maxPullback <= totalMove * 0.48 && tailMove > 0 && nearExtreme) {
+        slowTrendDirection = dir > 0 ? 'up' : 'down';
+      }
+    }
+  }
+
   return {
     flashPct,
     flashSpanMin,
@@ -799,6 +873,10 @@ function analyzeBars(bars, cfg, symbol = '') {
     trendSpanMin,
     trendDirection,
     trendBars: trendSlice.length,
+    slowTrendPct,
+    slowTrendSpanMin,
+    slowTrendDirection,
+    slowTrendBars: slowSlice.length,
   };
 }
 
@@ -1055,7 +1133,7 @@ class MarketWatchService {
       return alerts;
     }
 
-    // 3. Sustained continuous trend (default 12 min / 10~15 min sensitive window)
+    // 3. Sustained continuous trend (fast window: default 12 min ±0.30%)
     if (analysis.trendDirection && !isSameLevelBounce(analysis.trendDirection) && (nowMs - st.lastTrendAt >= cooldownMs)) {
       st.lastTrendAt = nowMs;
       st.lastAnyAlertAt = nowMs;
@@ -1080,6 +1158,35 @@ class MarketWatchService {
         chatLine: `${item.name} 已经连续约 ${analysis.trendSpanMin} 分钟${verb}（区间 ${formatSignedPct(analysis.trendPct)}），现在 ${formatPrice(quote.price)}。`,
         pushTitle: `${arrow} ${item.name} 持续${isUp ? '上涨' : '下跌'} ${analysis.trendSpanMin} 分钟`,
         pushBody: `近 ${analysis.trendSpanMin} 分钟单边 ${formatSignedPct(analysis.trendPct)} · 最新 ${formatPrice(quote.price)}（日内 ${formatSignedPct(pct)}）`,
+      });
+      return alerts;
+    }
+
+    // 4. Medium-window slow drift (default 36 min ±0.45%, catches slow grind up/down)
+    if (analysis.slowTrendDirection && !isSameLevelBounce(analysis.slowTrendDirection) && (nowMs - (st.lastSlowTrendAt || 0) >= cooldownMs) && (nowMs - st.lastTrendAt >= cooldownMs)) {
+      st.lastSlowTrendAt = nowMs;
+      st.lastAnyAlertAt = nowMs;
+      st.lastAlertPrice = quote.price;
+      st.lastAlertDir = analysis.slowTrendDirection;
+      st.alertBaselineAt = Math.max(st.alertBaselineAt || 0, latestBarMs || nowMs);
+      const isUp = analysis.slowTrendDirection === 'up';
+      const verb = isUp ? '缓慢攀升' : '缓慢阴跌';
+      const arrow = isUp ? '📈' : '📉';
+      alerts.push({
+        kind: 'slow_trend',
+        symbol: item.symbol,
+        name: item.name,
+        marketId: session.marketId,
+        marketName: session.marketName,
+        direction: analysis.slowTrendDirection,
+        severe: false,
+        price: quote.price,
+        changePct: pct,
+        trendPct: analysis.slowTrendPct,
+        trendSpanMin: analysis.slowTrendSpanMin,
+        chatLine: `${item.name} 近 ${analysis.slowTrendSpanMin} 分钟一直在${verb}（区间 ${formatSignedPct(analysis.slowTrendPct)}），现在 ${formatPrice(quote.price)}（日内 ${formatSignedPct(pct)}）。`,
+        pushTitle: `${arrow} ${item.name} ${verb} ${analysis.slowTrendSpanMin} 分钟`,
+        pushBody: `近 ${analysis.slowTrendSpanMin} 分钟累计 ${formatSignedPct(analysis.slowTrendPct)} · 最新 ${formatPrice(quote.price)}（日内 ${formatSignedPct(pct)}）`,
       });
     }
 
