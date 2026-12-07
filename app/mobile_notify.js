@@ -37,6 +37,7 @@ const DEFAULT_NOTIFY_CONFIG = Object.freeze({
     dailyBrief: true,
     idlePeek: true,
     workDone: true,
+    uacAlert: true,
   },
 });
 
@@ -121,6 +122,7 @@ function normalizeConfig(rawValue) {
       dailyBrief: rawEvents.dailyBrief !== false,
       idlePeek: rawEvents.idlePeek !== false,
       workDone: rawEvents.workDone !== false,
+      uacAlert: rawEvents.uacAlert !== false,
     },
   };
 }
