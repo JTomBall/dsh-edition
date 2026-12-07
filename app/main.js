@@ -48,7 +48,12 @@ const { createMarketWatchService } = require('./market_watch');
 const { createUpdater } = require('./updater');
 const { ensureDshSetup, publicDshStatus } = require('./dsh_setup');
 const weather = require('./weather');
+const aiService = require('./ai_service');
 const vision = require('./vision');
+try {
+  aiService.configure({ userDataDir: app.getPath('userData') });
+  global.fishPetAi = aiService;
+} catch {}
 const calendar = require('./calendar');
 const { createChatArchiveManager } = require('./chat_archive');
 const { createDshTrayController } = require('./dsh_tray');
@@ -2731,9 +2736,19 @@ function parseAppointment(text) {
 }
 
 const SCREEN_LOOK_PATTERN = /看看(我的|一下)?屏幕|看(一下|看)屏幕|帮我看(一下|看)?(屏幕|这个|画面|报错|代码|页面)|看看(这个|那个|我现在)|你看我|我在干嘛|看看我在干嘛|能看看我的屏幕|桌面.*看看|屏幕上/i;
-const SCREEN_LOOK_DESCRIBE_PROMPT = '请用自然、简洁的中文概括这张电脑画面的大致主题（2~3句）。'
-  + '重点提炼明显的报错、正在看的内容或页面主题即可；'
-  + '对于任何聊天记录、账号邮箱、密码密钥、个人隐私或具体敏感细节请模糊化略过，不要逐条罗列界面元素。';
+const SCREEN_LOOK_DESCRIBE_PROMPT = '你是桌面伴侣的眼睛。请客观、具体地用 2~3 句话说明这张电脑屏幕截图里主人此刻正在做什么（例如在看什么视频/番剧/直播、玩什么游戏、写什么代码/文档、浏览什么页面、看什么行情或遇到什么报错）。'
+  + '必须说出画面里最显眼的真实具体内容，禁止只说“主人在忙/在使用电脑”这类空话；'
+  + '仅对密码、密钥、手机号、银行卡或私聊具体原文做打码略过。';
+
+let lastScreenPeekMemory = null;
+function buildRecentScreenPeekContext(windowMs = 15 * 60 * 1000) {
+  if (!lastScreenPeekMemory || !lastScreenPeekMemory.at) return '';
+  const ageMs = Date.now() - lastScreenPeekMemory.at;
+  if (ageMs > windowMs || ageMs < 0) return '';
+  const mins = Math.max(0, Math.round(ageMs / 60000));
+  const ago = mins <= 0 ? '刚刚' : (mins + ' 分钟前');
+  return `[背景参考 · 你在${ago}悄悄瞄了一眼主人屏幕，当时看到画面内容是：${lastScreenPeekMemory.desc}；你随口对主人说了一句：「${lastScreenPeekMemory.comment}」。如果主人正在接话回应这件事，请自然衔接你刚看到的画面内容继续聊，不要装作没看过。]`;
+}
 
 // Idle screen comment: after 30 minutes without keyboard/mouse input, peek at
 // the screen once and say something. One-hour cooldown between triggers.
@@ -2776,14 +2791,48 @@ async function idleScreenComment() {
       maxHeight: 800,
       quality: 80,
     });
-    const comment = await vision.describeImage(
+    const act = activityMonitor.agentActivity();
+    const appHint = act && (act.app || act.label || act.processName)
+      ? ('（当前前台应用参考：' + String(act.app || act.label || act.processName).slice(0, 48) + '）')
+      : '';
+
+    // Stage 1（眼睛 · 统一 GLM-4V-Flash）：先客观提取屏幕上真实具体的活动内容，杜绝空泛套话
+    const visionDesc = await vision.describeImage(
       frame.data,
-      '主人已经好一会儿没理你了，你悄悄瞄了一眼电脑画面。用一两句话轻声顺口聊一句你的模糊印象：'
-      + '语气自然柔软，带点好奇或小委屈，像平时陪在旁边随口搭话；'
-      + '不要提具体过了多少分钟，不要逐条念界面元素，也不要提账号、密码或聊天内容等任何私密细节。',
+      SCREEN_LOOK_DESCRIBE_PROMPT + (appHint ? ('\n' + appHint) : ''),
+      { maxTokens: 240, timeoutMs: 30000 },
     );
-    log('idle screen comment: ' + String(comment || '').slice(0, 80));
-    const peekText = comment || '（半小时没理我了……你在忙什么呀？）';
+    log('idle screen vision desc: ' + String(visionDesc || '').slice(0, 120));
+
+    // Stage 2（大脑 · 角色自然搭话）：基于真实画面内容生成贴合大肥鱼人设的 1~2 句悄悄话
+    let peekText = '';
+    if (visionDesc) {
+      try {
+        const petName = typeof getPetName === 'function' ? getPetName() : '大肥鱼';
+        const personaRes = await aiService.complete({
+          forceGlm: true,
+          maxTokens: 120,
+          temperature: 0.85,
+          systemPrompt: '你是住在主人电脑桌面的可爱伴侣「' + petName + '」，说话自然柔软、简短生活化，略带一点好奇或撒娇，绝不用客服腔或播报腔。',
+          prompt: '主人好一会儿没理你了，你悄悄瞄了一眼电脑屏幕，看到画面内容是：' + visionDesc + '\n'
+            + '请直接对着主人轻声随口聊 1~2 句话：必须自然提到画面里正在做的具体事情（比如某游戏/视频/代码/网页/行情等），像平时陪在旁边随口搭话；'
+            + '禁止只说“你在忙吗/我等你”这类不涉及画面内容的空话，不要提“截图/抓图/过了多少分钟”，不要暴露密码或隐私原文。',
+        });
+        if (personaRes && personaRes.ok && personaRes.text) {
+          peekText = String(personaRes.text).trim();
+        }
+      } catch (e) {
+        log('idle screen persona fallback: ' + ((e && e.message) || 'unknown'));
+      }
+      if (!peekText) peekText = visionDesc;
+    }
+    if (!peekText) peekText = '（偷偷瞄了一眼屏幕……你在忙什么呀？）';
+
+    // Stage 3（记忆衔接）：保存最近一次偷看记录 15 分钟，主人回话时自动注入 AI 对话上下文
+    if (visionDesc) {
+      lastScreenPeekMemory = { at: Date.now(), desc: visionDesc, comment: peekText };
+    }
+    log('idle screen comment: ' + String(peekText || '').slice(0, 100));
     emitChatTurn(peekText);
     pushMobileNotification({
       event: 'idlePeek',
@@ -3915,6 +3964,8 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
     try {
       const remCtx = buildRecentReminderContext(reminderCenter, payload._autoAckedReminders || []);
       if (remCtx) injected.push(remCtx);
+      const peekCtx = buildRecentScreenPeekContext();
+      if (peekCtx) injected.push(peekCtx);
     } catch {}
 
     // 5. 日程查询 → 注入对应日期范围给 DSH 自然回答
@@ -4059,7 +4110,9 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
           maxHeight: 800,
           quality: 80,
         });
-        const visionPrompt = SCREEN_LOOK_DESCRIBE_PROMPT + '\n主人刚才问的是：「' + trimmedText.slice(0, 120) + '」';
+        const lookAct = activityMonitor.agentActivity();
+        const lookApp = lookAct && (lookAct.app || lookAct.label || lookAct.processName) ? ('\n（当前前台应用参考：' + String(lookAct.app || lookAct.label || lookAct.processName).slice(0, 48) + '）') : '';
+        const visionPrompt = SCREEN_LOOK_DESCRIBE_PROMPT + lookApp + '\n主人刚才问的是：「' + trimmedText.slice(0, 120) + '」';
         const desc = await vision.describeImage(frame.data, visionPrompt);
         log('screen look vision desc: ' + String(desc || '').slice(0, 100));
         if (desc) {
@@ -5415,7 +5468,7 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
         }
       } catch {}
     }
-    const tgRemCtx = targetChannel === 'chat' ? buildRecentReminderContext(reminderCenter, tgAcked) : '';
+    const tgRemCtx = targetChannel === 'chat' ? [buildRecentReminderContext(reminderCenter, tgAcked), buildRecentScreenPeekContext()].filter(Boolean).join('\n') : '';
     const timeTag = formatCurrentTimeTag();
     const res = await agentTransport.send({
       channel: targetChannel,
