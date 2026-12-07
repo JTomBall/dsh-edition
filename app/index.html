@@ -1340,6 +1340,22 @@
   .today-card.wide{grid-column:1 / -1}
   .today-card.wide b{font-size:21px;letter-spacing:.02em}
   .today-card.wide em{font-size:11px}
+  /* 2026-12-06：提醒卡片列表（最多 3 条 + 确认/取消/改） */
+  .rem-list{display:flex;flex-direction:column;gap:4px;margin-top:5px;width:100%}
+  .rem-item{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--ink-2);line-height:1.3}
+  .rem-item .rem-when{font-variant-numeric:tabular-nums;color:var(--abyss);font-weight:600;min-width:46px}
+  .rem-item .rem-label{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .rem-item.done{opacity:.5;text-decoration:line-through}
+  .rem-item .rem-actions{display:flex;gap:3px;flex:none}
+  .rem-item button{height:20px;padding:0 6px;border-radius:6px;border:1px solid rgba(0,0,0,.12);background:rgba(255,255,255,.92);color:var(--ink-2);font-size:10px;cursor:pointer}
+  .rem-item button:hover:not([disabled]){background:#fff;color:var(--abyss)}
+  .rem-item button[disabled]{opacity:.38;cursor:default}
+  .rem-edit{display:flex;gap:4px;margin:2px 0 3px;width:100%}
+  .rem-edit input{flex:1;height:22px;border-radius:7px;border:1px solid rgba(0,0,0,.14);background:#fff;font-size:11px;padding:0 7px;color:var(--ink)}
+  .rem-edit button{height:22px;padding:0 9px;border-radius:7px;border:1px solid rgba(0,0,0,.12);background:rgba(255,255,255,.92);font-size:11px;cursor:pointer}
+  .rem-more{font-size:10.5px;color:var(--ink-2);margin-top:1px}
+  .rem-note{font-size:10.5px;color:#b4573a;margin-top:2px}
+  .rem-goto{font-size:10.5px;color:#3b7fbd;cursor:pointer;text-decoration:underline}
   .sw-buttons{display:flex;gap:6px;margin-top:5px}
   .sw-buttons button{
     flex:1;height:27px;padding:0;border-radius:9px;cursor:pointer;
@@ -4951,10 +4967,11 @@
         <b id="tdCalendarSetup">未连接</b>
         <em id="tdCalendarSetupSub">点击添加</em>
       </div>
-      <div class="today-card wide">
+      <div class="today-card wide" id="tdReminderCard">
         <span>日程 / 提醒</span>
         <b id="tdReminder">—</b>
         <em id="tdReminderSub"></em>
+        <div id="tdReminderList" class="rem-list" hidden></div>
       </div>
       <div class="today-card wide" id="tdMarketCard" data-mkt-scheme="cn-jp">
         <div class="mkt-head">

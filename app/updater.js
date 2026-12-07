@@ -24,7 +24,8 @@ const { pipeline } = require('stream/promises');
 const { spawn, execFileSync } = require('node:child_process');
 
 const RELEASE_API_URL =
-  'https://api.github.com/repos/JTomBall/dsh-edition/releases/latest';
+  'https://api.github.com/repos/JTomBall/dsh-edition/releases';
+const CHANNEL = 'asus';
 const MIRROR_PREFIX = 'https://gh-proxy.com/';
 const MIRROR_PREFIXES = ['https://gh-proxy.com/', 'https://gh-proxy.org/'];
 const RELEASE_CACHE_MS = 10 * 60 * 1000;
@@ -168,101 +169,55 @@ async function fetchText(fetchImpl, urls, options = {}, timeoutMs = METADATA_TIM
   return { ok: false, error: lastError };
 }
 
+const tagPattern = CHANNEL === 'asus' ? /^asus-v\d+(?:\.\d+){1,3}$/ : /^fu-v\d+(?:\.\d+){1,3}$/;
+const patchPattern = CHANNEL === 'asus'
+  ? /^fishpet-app-(\d+(?:\.\d+){1,3})-asus\.zip$/i
+  : /^fishpet-app-fu-(\d+(?:\.\d+){1,3})\.zip$/i;
 let cachedRelease = null;
-
-async function readRelease(fetchImpl, force = false) {
-  if (
-    !force
-    && cachedRelease
-    && Date.now() - cachedRelease.fetchedAt < RELEASE_CACHE_MS
-  ) {
-    return cachedRelease.value;
-  }
-  const result = await fetchText(fetchImpl, apiUrls(), {
-    headers: {
-      Accept: 'application/vnd.github+json',
-      'User-Agent': 'FishPet-Desktop-Updater',
-    },
-  });
-  if (!result.ok) {
-    return { ok: false, error: result.error };
-  }
-  let release;
-  try {
-    release = JSON.parse(result.text);
-  } catch {
-    return { ok: false, error: 'bad-update-json' };
-  }
-  const value = { ok: true, release, source: result.url };
-  cachedRelease = { fetchedAt: Date.now(), value };
-  return value;
-}
 
 async function checkForUpdate(options = {}) {
   const currentVersion = normalizeVersion(options.currentVersion);
-  if (!currentVersion) return { ok: false, error: 'current-version-missing' };
+  if (!currentVersion) return {ok:false,error:'current-version-missing'};
   const fetchImpl = options.fetchImpl || globalThis.fetch;
-  if (typeof fetchImpl !== 'function') return { ok: false, error: 'fetch-unavailable' };
-
-  const feed = await readRelease(fetchImpl, options.force === true);
-  if (!feed.ok) {
-    return {
-      ok: false,
-      currentVersion,
-      error: feed.error || 'update-feed-unavailable',
-    };
+  let releases = cachedRelease?.releases;
+  if (options.force || !releases || Date.now()-cachedRelease.fetchedAt >= RELEASE_CACHE_MS) {
+    releases = [];
+    for (let page = 1; ; page++) {
+      const response = await fetchText(fetchImpl, [RELEASE_API_URL + '?per_page=100&page=' + page], {
+        headers: {Accept:'application/vnd.github+json','User-Agent':'FishPet-Desktop-Updater'}
+      });
+      if (!response.ok) return response;
+      let rows;
+      try { rows = JSON.parse(response.text); } catch { return {ok:false,error:'bad-update-json'}; }
+      if (!Array.isArray(rows)) return {ok:false,error:'bad-update-feed'};
+      releases.push(...rows.filter(r => r && !r.draft && tagPattern.test(r.tag_name)));
+      if (rows.length < 100) break;
+    }
+    cachedRelease = {releases, fetchedAt:Date.now()};
   }
-
-  const release = feed.release || {};
-  const latestVersion = normalizeVersion(release.tag_name || release.name);
-  const installerAsset = selectInstallerAsset(release.assets);
-  const checksumAsset = selectChecksumAsset(release.assets, installerAsset);
-  const patchAsset = selectPatchAsset(release.assets);
-  const patchChecksumAsset = selectPatchChecksumAsset(release.assets, patchAsset);
-  const patchDigest = String(patchAsset?.digest || '');
-  const patchSha256 = /^sha256:/i.test(patchDigest)
-    ? parseSha256(patchDigest.replace(/^sha256:/i, ''))
-    : '';
-  const available = Boolean(
-    latestVersion
-    && compareVersions(latestVersion, currentVersion) > 0
-  );
-  const digest = String(installerAsset?.digest || '');
-  const expectedSha256 = /^sha256:/i.test(digest)
-    ? parseSha256(digest.replace(/^sha256:/i, ''))
-    : '';
-
-  return {
-    ok: true,
-    currentVersion,
-    latestVersion,
-    available: available && Boolean(installerAsset?.browser_download_url),
-    newerReleaseFound: available,
-    releaseName: String(release.name || ''),
-    releaseUrl: String(release.html_url || ''),
-    publishedAt: String(release.published_at || ''),
-    notes: String(release.body || ''),
-    installer: installerAsset
-      ? {
-        name: String(installerAsset.name || ''),
-        size: Number(installerAsset.size) || 0,
-        downloadUrl: String(installerAsset.browser_download_url || ''),
-        checksumUrl: String(checksumAsset?.browser_download_url || ''),
-        expectedSha256,
-      }
-      : null,
-    patch: patchAsset
-      ? {
-        name: String(patchAsset.name || ''),
-        size: Number(patchAsset.size) || 0,
-        downloadUrl: String(patchAsset.browser_download_url || ''),
-        checksumUrl: String(patchChecksumAsset?.browser_download_url || ''),
-        expectedSha256: patchSha256,
-      }
-      : null,
-    error: available && !installerAsset ? 'release-has-no-installer' : '',
-  };
+  let next;
+  for (const release of releases) {
+    for (const asset of release.assets || []) {
+      const match = patchPattern.exec(asset.name);
+      if (!match || (CHANNEL === 'fu' && match[1] !== release.tag_name.slice(4))) continue;
+      const version = match[1];
+      if (compareVersions(version,currentVersion)<=0 || (next && compareVersions(version,next.latestVersion)>=0)) continue;
+      const base = 'https://github.com/JTomBall/dsh-edition/releases/download/' + release.tag_name + '/';
+      if (asset.browser_download_url !== base + asset.name) continue;
+      const digest = /^sha256:([a-f0-9]{64})$/i.exec(asset.digest || '');
+      const sidecar = (release.assets || []).find(a => a.name === asset.name+'.sha256' && a.browser_download_url === base+a.name);
+      next = {
+        ok:true,currentVersion,latestVersion:version,available:true,releaseName:release.name || release.tag_name,
+        releaseUrl:'https://github.com/JTomBall/dsh-edition/releases/tag/' + release.tag_name,
+        patch:{name:asset.name,downloadUrl:asset.browser_download_url,expectedSha256:digest?.[1] || '',checksumUrl:sidecar?.browser_download_url || ''},
+        installer:null
+      };
+    }
+  }
+  if (next && !next.patch.expectedSha256 && !next.patch.checksumUrl) return {ok:false,error:'checksum-missing'};
+  return next || {ok:true,currentVersion,latestVersion:currentVersion,available:false};
 }
+
 
 async function sha256File(file) {
   const hash = crypto.createHash('sha256');
@@ -334,7 +289,11 @@ async function downloadPatch(options = {}) {
   const partial = target + '.part';
   try { fs.rmSync(partial, { force: true }); } catch {}
 
-  const expected = String(options.expectedSha256 || patch.expectedSha256 || '').toLowerCase();
+  let expected = String(options.expectedSha256 || patch.expectedSha256 || '').toLowerCase();
+  if (!expected && patch.checksumUrl) {
+    const checksum = await fetchText(fetchImpl, [patch.checksumUrl]);
+    if (checksum.ok) expected = parseSha256(checksum.text);
+  }
   if (!/^[a-f0-9]{64}$/.test(expected)) {
     return { ok: false, error: 'checksum-missing' };
   }
@@ -477,7 +436,7 @@ function createUpdater(options = {}) {
   const relaunch = typeof options.relaunch === 'function' ? options.relaunch : () => {};
   const workRoot = path.join(
     process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
-    'FishPet-Updates',
+    'FishPet-Updates', CHANNEL,
   );
   let lastUpdate = null;
   let lastCheckAt = 0;
@@ -537,6 +496,7 @@ function createUpdater(options = {}) {
       force: Boolean(manual),
     });
     if (!result.ok) {
+      lastUpdate = null;
       throw Object.assign(new Error(result.error || 'update check failed'), {
         code: String(result.error || 'UPDATE_CHECK_FAILED').toUpperCase(),
       });
@@ -572,23 +532,15 @@ function createUpdater(options = {}) {
   }
 
   // 解压补丁到 app/ 目录（覆盖同名文件）
-  async function applyPatchFile(patchPath) {
-    const appDir = path.join(installDir, 'app');
-    const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const escape = (value) => String(value).replace(/\x27/g, "\x27\x27");
-    const script = "Expand-Archive -LiteralPath \x27" + escape(patchPath) +
-      "\x27 -DestinationPath \x27" + escape(appDir) + "\x27 -Force";
-    return new Promise((resolve) => {
-      try {
-        const child = spawn(powershell, [
-          '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-          '-Command', script,
-        ], { windowsHide: true });
-        child.on('exit', (code) => resolve(code === 0));
-        child.on('error', () => resolve(false));
-      } catch {
-        resolve(false);
-      }
+  async function applyPatchFile(patchPath, version) {
+    const powershell = path.join(process.env.SystemRoot || 'C:/Windows','System32','WindowsPowerShell','v1.0','powershell.exe');
+    const args = ['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
+      path.join(__dirname,'apply-edition-update.ps1'),'-Zip',patchPath,'-AppDir',path.join(installDir,'app'),
+      '-ExpectedVersion',version,'-Channel',CHANNEL];
+    await new Promise((resolve,reject) => {
+      const child = spawn(powershell,args,{windowsHide:true,stdio:'ignore'});
+      child.once('error',reject);
+      child.once('exit',code => code === 0 ? resolve() : reject(new Error('patch-apply-failed')));
     });
   }
   async function install() {
@@ -602,91 +554,16 @@ function createUpdater(options = {}) {
         });
       }
       send('downloading', { percent: 0, downloading: true });
-      // 优先尝试增量补丁：只下载 app/ 目录，体积约 1 MB，无需运行安装器
-      if (lastUpdate.patch && lastUpdate.patch.downloadUrl) {
-        log('trying patch ' + lastUpdate.patch.name);
-        const patched = await downloadPatch({
-          update: lastUpdate,
-          updatesDir: workRoot,
-          onProgress: (progress) => {
-            send('downloading', {
-              percent: progress.percent,
-              received: progress.received,
-              total: progress.total,
-              downloading: true,
-              patch: true,
-            });
-          },
-        });
-        if (patched.ok) {
-          send('preparing', { percent: 100, downloading: false, patch: true });
-          const applied = await applyPatchFile(patched.path);
-          if (applied) {
-            log('patch applied, relaunching');
-            send('ready', { patch: true });
-            // 增量补丁只覆盖 app/，没有安装器帮忙重启；这里拉起一个等待进程，
-            // 等本进程退出后把新版启动起来（同样不能 detached）。
-            try {
-              const restartHelper = path.join(workRoot, 'restart-helper.ps1');
-              fs.mkdirSync(workRoot, { recursive: true });
-              fs.copyFileSync(path.join(__dirname, 'restart-helper.ps1'), restartHelper);
-              launchViaScheduledTask(
-                'FishPet-Restart-Helper',
-                restartHelper,
-                '-ParentPid ' + String(process.pid) + ' -InstallDir "' + installDir + '"',
-              );
-              log('restart helper launched via task scheduler');
-            } catch (error) {
-              log('restart helper failed ' + ((error && error.message) || error));
-            }
-            setTimeout(() => { try { relaunch(); } catch {} }, 900);
-            return state({ phase: 'ready', patch: true });
-          }
-          log('patch extract failed, falling back to full installer');
-        } else {
-          log('patch download failed (' + patched.error + '), falling back');
-        }
-      }
-
-      const downloaded = await downloadInstaller({
-        update: lastUpdate,
-        updatesDir: workRoot,
-        onProgress: (progress) => {
-          send('downloading', {
-            percent: progress.percent,
-            received: progress.received,
-            total: progress.total,
-            downloading: true,
-          });
-        },
+      const patch = await downloadPatch({
+        update:lastUpdate, updatesDir:workRoot,
+        onProgress:progress => send('downloading',{...progress,downloading:true,patch:true})
       });
-      if (!downloaded.ok) {
-        throw Object.assign(new Error(downloaded.error || 'download failed'), {
-          code: String(downloaded.error || 'UPDATE_DOWNLOAD_FAILED').toUpperCase(),
-        });
-      }
-
-      send('preparing', { percent: 100, downloading: false });
-      const helper = path.join(workRoot, 'apply-update.ps1');
-      const sourceHelper = path.join(__dirname, 'update-helper.ps1');
-      fs.mkdirSync(workRoot, { recursive: true });
-      fs.copyFileSync(sourceHelper, helper);
-      launchViaScheduledTask(
-        'FishPet-Update-Helper',
-        helper,
-        '-ParentPid ' + String(process.pid)
-          + ' -InstallDir "' + installDir + '"'
-          + ' -SetupFile "' + downloaded.file + '"'
-          + ' -WorkRoot "' + workRoot + '"',
-      );
-      send('restarting', { started: true, downloading: false, percent: 100 });
-      log('setup update helper launched file=' + downloaded.file);
-      setTimeout(() => {
-        try { relaunch(); } catch (error) {
-          log('update relaunch request failed ' + (error?.message || error));
-        }
-      }, 600);
-      return state({ phase: 'restarting', started: true, percent: 100 });
+      if (!patch.ok) throw new Error(patch.error);
+      send('preparing',{percent:100,downloading:false,patch:true});
+      await applyPatchFile(patch.path,lastUpdate.latestVersion);
+      send('ready',{patch:true});
+      setTimeout(relaunch,900);
+      return state({phase:'ready',patch:true,started:true});
     } catch (error) {
       log('update install failed ' + (error?.message || error));
       send('error', {
@@ -729,7 +606,7 @@ function createUpdater(options = {}) {
     scheduleAutomaticCheck,
     dispose,
     releasePage: () => lastUpdate?.releaseUrl
-      || 'https://github.com/JTomBall/dsh-edition/releases/latest',
+      || 'https://github.com/JTomBall/dsh-edition/releases?q=' + CHANNEL + '-v',
   };
 }
 

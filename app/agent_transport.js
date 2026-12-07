@@ -1273,6 +1273,18 @@ class AgentTransport {
           });
           return;
         }
+        case 'session-done': {
+          if (!payload || typeof payload !== 'object') return;
+          emit({
+            kind: 'session-done',
+            sessionId: String(payload.sessionId || ''),
+            title: typeof payload.title === 'string' ? payload.title : '',
+            ok: payload.ok !== false,
+            resultKind: typeof payload.kind === 'string' ? payload.kind : 'completed',
+            at: Number(payload.at) || Date.now(),
+          });
+          return;
+        }
         case 'delta-end': {
           emit({ kind: 'delta-end', reason: String((payload && payload.reason) || '') });
           return;

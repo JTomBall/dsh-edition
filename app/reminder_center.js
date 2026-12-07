@@ -293,6 +293,10 @@ class ReminderCenter {
             source: String(it.source || 'chat'),
             icloudEventUrl: String(it.icloudEventUrl || ''),
             createdAt: Number(it.createdAt) || Date.now(),
+            // 2026-12-06 新增：确认状态与最后修改时间。旧记录缺字段按默认值兼容。
+            confirmed: it.confirmed === true,
+            confirmedAt: Number(it.confirmedAt) || 0,
+            updatedAt: Number(it.updatedAt) || 0,
           });
         }
       }
@@ -336,6 +340,9 @@ class ReminderCenter {
       source: String(source || 'chat'),
       icloudEventUrl: '',
       createdAt: Date.now(),
+      confirmed: false,
+      confirmedAt: 0,
+      updatedAt: 0,
     };
     this.items.set(id, record);
     this.save();
@@ -360,6 +367,62 @@ class ReminderCenter {
     this.pendingAck.delete(key);
     if (existed) this.save();
     return existed;
+  }
+
+  // 2026-12-06：修改时间/内容/重复规则。只改传入的字段，未传的保持原值。
+  update(id, patch = {}) {
+    const key = String(id || '');
+    const rec = this.items.get(key);
+    if (!rec) return null;
+    let changed = false;
+    if (patch.at != null) {
+      const ts = Number(patch.at);
+      if (Number.isFinite(ts) && ts > 0 && ts !== rec.at) {
+        rec.at = ts;
+        changed = true;
+      }
+    }
+    if (patch.label != null) {
+      const label = cleanLabel(patch.label);
+      if (label && label !== rec.label) {
+        rec.label = label;
+        changed = true;
+      }
+    }
+    if (patch.repeat != null) {
+      const repeat = patch.repeat === 'daily' ? 'daily' : 'none';
+      if (repeat !== rec.repeat) {
+        rec.repeat = repeat;
+        changed = true;
+      }
+    }
+    if (!changed) return { ...rec, unchanged: true };
+    rec.updatedAt = Date.now();
+    rec.confirmed = false;
+    rec.confirmedAt = 0;
+    this.save();
+    return { ...rec, unchanged: false };
+  }
+
+  // 2026-12-06：标记「用户已确认」。只有已到点（pendingAck 里）的提醒才允许确认，
+  // 未到点的返回 { ok:false, reason:'not-due' }，由调用方提示「还没到时间」。
+  confirm(id) {
+    const key = String(id || '');
+    const rec = this.items.get(key);
+    if (!rec) {
+      const pending = this.pendingAck.get(key);
+      if (pending) {
+        this.pendingAck.delete(key);
+        return { ok: true, id: key, label: pending.item ? pending.item.label : '大肥鱼的提醒', wasPending: true };
+      }
+      return { ok: false, reason: 'not-found', id: key };
+    }
+    if (Date.now() < rec.at) return { ok: false, reason: 'not-due', id: key, at: rec.at };
+    rec.confirmed = true;
+    rec.confirmedAt = Date.now();
+    this.pendingAck.delete(key);
+    this.save();
+    return { ok: true, id: key, label: rec.label, at: rec.at };
   }
 
   snooze(id, minutes = 10) {
@@ -392,7 +455,8 @@ class ReminderCenter {
   listUpcoming() {
     const now = Date.now();
     return Array.from(this.items.values())
-      .filter((it) => it.at > now - 60000)
+      // 未到点的照常列出；已到点但还在 10 分钟待确认窗口内的也列出（卡片据此显示「确认」）
+      .filter((it) => it.at > now - 60000 || (it.firedAt && now - it.firedAt <= 10 * 60 * 1000))
       .sort((a, b) => a.at - b.at)
       .map((it) => ({
         id: it.id,
@@ -403,6 +467,10 @@ class ReminderCenter {
         repeat: it.repeat,
         urgent: it.urgent,
         source: it.source,
+        confirmed: it.confirmed === true,
+        confirmedAt: Number(it.confirmedAt) || 0,
+        updatedAt: Number(it.updatedAt) || 0,
+        due: it.at <= Date.now(),
       }));
   }
 
@@ -432,9 +500,18 @@ class ReminderCenter {
   checkDue(isStartup = false) {
     const now = Date.now();
     let changed = false;
+    // 单次提醒到点后保留 10 分钟「待确认」窗口：卡片上能看到它并点「确认」，
+    // 超时后自动清除，不会一直堆在列表里。
+    const CONFIRM_WINDOW_MS = 10 * 60 * 1000;
 
     for (const [id, item] of Array.from(this.items.entries())) {
+      if (item.repeat !== 'daily' && item.firedAt && now - item.firedAt > CONFIRM_WINDOW_MS) {
+        this.items.delete(id);
+        changed = true;
+        continue;
+      }
       if (item.at > now) continue;
+      if (item.firedAt) continue;   // 单次提醒已触发过，窗口内不再重复触发
       const lateMs = now - item.at;
       const missed = isStartup && lateMs > 2 * 60 * 1000;
 
@@ -446,12 +523,17 @@ class ReminderCenter {
         item.at = nextDate.getTime();
         changed = true;
       } else {
-        this.items.delete(id);
+        // 2026-12-06：不再到点即删，改成打 firedAt 保留待确认窗口（今日卡片可确认）
+        item.firedAt = now;
         changed = true;
       }
 
       // 超过 12 小时前的陈旧单次过期条目直接清理，不补发打扰
-      if (missed && lateMs > 12 * 3600 * 1000) continue;
+      if (missed && lateMs > 12 * 3600 * 1000) {
+        this.items.delete(id);
+        changed = true;
+        continue;
+      }
 
       const firedCopy = { ...item, firedAt: now, missed };
       if (item.urgent && !missed) {

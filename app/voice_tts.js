@@ -31,7 +31,7 @@ const EDGE_SPEECH_VERSION = '2-143.0.3650.96';
 const EDGE_OUTPUT_FORMAT = 'audio-24khz-48kbitrate-mono-mp3';
 
 const DEFAULT_CONFIG = Object.freeze({
-  provider: 'edge',
+  provider: 'breeze',
   voice: 'zh-CN-XiaoyiNeural',
   voiceJa: 'ja-JP-NanamiNeural',
   rate: '+8%',
