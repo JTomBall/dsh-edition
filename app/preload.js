@@ -195,4 +195,21 @@ contextBridge.exposeInMainWorld('pet', {
     ipcRenderer.on('pet:price-watch-update', fn);
     return () => { ipcRenderer.removeListener('pet:price-watch-update', fn); };
   },
+  openGameCalendarWindow: () => ipcRenderer.invoke('pet:game-cal-open'),
+  closeGameCalendarWindow: () => ipcRenderer.send('pet:game-cal-close'),
+  getGameCalendar: () => ipcRenderer.invoke('pet:game-cal-get'),
+  refreshGameCalendar: () => ipcRenderer.invoke('pet:game-cal-refresh'),
+  updateGameCalendarConfig: (patch) => ipcRenderer.invoke('pet:game-cal-config', patch),
+  speakGameCalendarSummary: () => ipcRenderer.invoke('pet:game-cal-speak'),
+  addGameCalendarReminder: (payload) => ipcRenderer.invoke('pet:game-cal-remind-add', payload),
+  onGameCalendarUpdate: (cb) => {
+    const fn = (_e, snap) => { try { cb(snap); } catch {} };
+    ipcRenderer.on('pet:game-cal-update', fn);
+    return () => { ipcRenderer.removeListener('pet:game-cal-update', fn); };
+  },
+  onGameCalendarAlert: (cb) => {
+    const fn = (_e, payload) => { try { cb(payload); } catch {} };
+    ipcRenderer.on('pet:game-cal-alert', fn);
+    return () => { ipcRenderer.removeListener('pet:game-cal-alert', fn); };
+  },
 });
