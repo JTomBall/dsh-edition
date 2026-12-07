@@ -53,6 +53,27 @@ const calendar = require('./calendar');
 const { createChatArchiveManager } = require('./chat_archive');
 const { createDshTrayController } = require('./dsh_tray');
 const hwmon = require('./hwmon');
+const { createHwConfigStore } = require('./hw_config');
+function ensureRunAsAdminCompat() {
+  if (process.platform !== 'win32') return;
+  if (process.env.FISHPET_NO_RUNASADMIN === '1' || process.env.FISHPET_DRYRUN === '1') return;
+  const exe = String(process.execPath || '');
+  if (!/electron\.exe$/i.test(exe)) return;
+  try {
+    const { execFile } = require('child_process');
+    execFile('reg.exe', [
+      'add',
+      'HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers',
+      '/v', exe,
+      '/t', 'REG_SZ',
+      '/d', '~ RUNASADMIN',
+      '/f',
+    ], { windowsHide: true, timeout: 4000 }, () => {});
+  } catch {}
+}
+ensureRunAsAdminCompat();
+let createUacWatcher = null;
+try { ({ createUacWatcher } = require('./uac_watcher')); } catch { createUacWatcher = null; }
 
 if (process.env.PET_USER_DATA) {
   app.setPath('userData', path.resolve(process.env.PET_USER_DATA));
@@ -1917,6 +1938,26 @@ ipcMain.handle('pet:hwmon', async () => {
   }
 });
 
+const hwConfigStore = createHwConfigStore({
+  filePath: path.join(app.getPath('userData'), 'hw-alert-config.json'),
+  defaults: { cpuTempAlertC: 99 },
+});
+
+ipcMain.handle('pet:hw-config-get', () => ({ ok: true, config: hwConfigStore.get() }));
+ipcMain.handle('pet:hw-config-set', async (_event, patch) => {
+  const next = hwConfigStore.update(patch);
+  if (!next.autoFanBoostEnabled && typeof thermalFanBoostActive !== 'undefined' && thermalFanBoostActive) {
+    try {
+      const restore = await setAllFansPercent(50, Object.keys(thermalSavedFanSpeeds).length ? thermalSavedFanSpeeds : null);
+      thermalFanBoostActive = false;
+      thermalSavedFanSpeeds = {};
+      log('thermal fan restore (disabled by user): ' + (restore.applied.join(', ') || 'none'));
+    } catch {}
+  }
+  return { ok: true, config: next };
+});
+ipcMain.handle('pet:hw-config-reset', () => ({ ok: true, config: hwConfigStore.reset() }));
+
 // 「今日」分页：天气 / 日程 / 计时 / 提醒。天气与日历带 10 分钟缓存，
 // 首次调用立即返回（可能还是空），后台刷新后由界面轮询取到。
 const TODAY_TTL_MS = 10 * 60 * 1000;          // 天气 / 日程有效期
@@ -3126,63 +3167,67 @@ function startHwAlerts() {
     try {
       const hw = await hwmon.readSnapshot();
       if (!hw || hw.ok !== true) return;
+      const cfg = hwConfigStore.get();
       const now = Date.now();
       const cpu = Number(hw.cpuLoad);
       const memRatio = Number(hw.memUsedGB) / Math.max(1, Number(hw.memTotalGB));
+      const memPct = Number.isFinite(memRatio) ? memRatio * 100 : NaN;
       const cpuTemp = Number(hw.maxTemp);
       const gpuTemp = Number(hw.gpuTemp);
 
       if (thermalFanBoostActive) {
-        const cpuSafe = !Number.isFinite(cpuTemp) || cpuTemp <= 86;
-        const gpuSafe = !Number.isFinite(gpuTemp) || gpuTemp <= 68;
-        if (cpuSafe && gpuSafe) {
+        const cpuSafe = !Number.isFinite(cpuTemp) || cpuTemp <= cfg.autoFanCpuRestoreC;
+        const gpuSafe = !Number.isFinite(gpuTemp) || gpuTemp <= cfg.autoFanGpuRestoreC;
+        if (!cfg.autoFanBoostEnabled || (cpuSafe && gpuSafe)) {
           const restore = await setAllFansPercent(50, Object.keys(thermalSavedFanSpeeds).length ? thermalSavedFanSpeeds : null);
           thermalFanBoostActive = false;
           thermalSavedFanSpeeds = {};
-          // 恢复也静默：只写日志，不弹通知、不发聊天，避免打扰。
           log('thermal fan restore (silent): ' + (restore.applied.join(', ') || 'none'));
         }
       }
 
-      // 90°C 以上自动拉满风扇，但静默处理：只写日志，不弹窗、不发聊天、不推送。
-      // 真正的高温警报只在 CPU ≥ 99°C 或 GPU ≥ 85°C 时发出。
-      const isCpuWarm = Number.isFinite(cpuTemp) && cpuTemp >= 90;
-      const isCpuHot = Number.isFinite(cpuTemp) && cpuTemp >= 99;
-      const isGpuHot = Number.isFinite(gpuTemp) && gpuTemp >= 85;
-      if (isCpuWarm || isGpuHot) {
+      const isCpuBoost = cfg.autoFanBoostEnabled && Number.isFinite(cpuTemp) && cpuTemp >= cfg.autoFanCpuTriggerC;
+      const isGpuBoost = cfg.autoFanBoostEnabled && Number.isFinite(gpuTemp) && gpuTemp >= cfg.autoFanGpuTriggerC;
+      if (isCpuBoost || isGpuBoost) {
         if (!thermalFanBoostActive) {
-          const boost = await setAllFansPercent(100);
+          const boost = await setAllFansPercent(cfg.autoFanTargetPct);
           if (boost.ok) {
             thermalFanBoostActive = true;
             thermalSavedFanSpeeds = boost.saved;
-            log('thermal fan auto-100% (silent): cpu=' + cpuTemp + 'C gpu=' + gpuTemp + 'C ' + boost.applied.join(', '));
+            log('thermal fan auto-' + cfg.autoFanTargetPct + '% (silent): cpu=' + cpuTemp + 'C gpu=' + gpuTemp + 'C ' + boost.applied.join(', '));
           }
         }
-        if (!(isCpuHot || isGpuHot)) return;
-        if (now - hwAlertLastAt >= 10 * 60 * 1000) {
-          hwAlertLastAt = now;
-          const msg = isCpuHot
-            ? ('警报！CPU 温度飙到 ' + Math.round(cpuTemp) + '°C 了，快看看散热或风扇！')
-            : ('警报！显卡温度飙到 ' + Math.round(gpuTemp) + '°C 了，注意一下机箱散热哦。');
-          emitChatTurn(msg);
-          pushMobileNotification({ event: 'hardwareAlert', title: '大肥鱼 · 高温警报（已满转散热）', body: msg, priority: 'urgent' });
-          showWindowsSystemNotification('大肥鱼 · 高温警报', msg);
-          log('hw alert: temp cpu=' + cpuTemp + 'C gpu=' + gpuTemp + 'C');
-        }
-        return;
       }
 
+      if (!cfg.alertsEnabled) return;
       if (now - hwAlertLastAt < 10 * 60 * 1000) return;
-      if (Number.isFinite(cpu) && cpu >= 95) {
+
+      const isCpuHot = Number.isFinite(cpuTemp) && cpuTemp >= cfg.cpuTempAlertC;
+      const isGpuHot = Number.isFinite(gpuTemp) && gpuTemp >= cfg.gpuTempAlertC;
+      if (isCpuHot || isGpuHot) {
         hwAlertLastAt = now;
-        const msg = '警报！CPU 已经 ' + cpu + '% 了，你是不是开太多了？';
+        const msg = isCpuHot
+          ? ('警报！CPU 温度飙到 ' + Math.round(cpuTemp) + '°C 了（阈值 ' + cfg.cpuTempAlertC + '°C），快看看散热或风扇！')
+          : ('警报！显卡温度飙到 ' + Math.round(gpuTemp) + '°C 了（阈值 ' + cfg.gpuTempAlertC + '°C），注意一下机箱散热哦。');
+        emitChatTurn(msg);
+        pushMobileNotification({
+          event: 'hardwareAlert',
+          title: thermalFanBoostActive ? '大肥鱼 · 高温警报（已自动提速散热）' : '大肥鱼 · 高温警报',
+          body: msg,
+          priority: 'urgent',
+        });
+        showWindowsSystemNotification('大肥鱼 · 高温警报', msg);
+        log('hw alert: temp cpu=' + cpuTemp + 'C gpu=' + gpuTemp + 'C');
+      } else if (Number.isFinite(cpu) && cpu >= cfg.cpuLoadAlertPct) {
+        hwAlertLastAt = now;
+        const msg = '警报！CPU 已经 ' + cpu + '% 了（阈值 ' + cfg.cpuLoadAlertPct + '%），你是不是开太多了？';
         emitChatTurn(msg);
         pushMobileNotification({ event: 'hardwareAlert', title: '大肥鱼 · CPU 过载警报', body: msg, priority: 'urgent' });
         showWindowsSystemNotification('大肥鱼 · CPU 过载警报', msg);
         log('hw alert: cpu ' + cpu + '%');
-      } else if (Number.isFinite(memRatio) && memRatio >= 0.92) {
+      } else if (Number.isFinite(memPct) && memPct >= cfg.memAlertPct) {
         hwAlertLastAt = now;
-        const msg = '警报！内存快满了，' + hw.memUsedGB + '/' + hw.memTotalGB + ' GB 了。';
+        const msg = '警报！内存快满了，' + hw.memUsedGB + '/' + hw.memTotalGB + ' GB（阈值 ' + cfg.memAlertPct + '%）。';
         emitChatTurn(msg);
         pushMobileNotification({ event: 'hardwareAlert', title: '大肥鱼 · 内存爆满警报', body: msg, priority: 'urgent' });
         showWindowsSystemNotification('大肥鱼 · 内存爆满警报', msg);
@@ -3192,7 +3237,7 @@ function startHwAlerts() {
       /* silent */
     }
   }, 30 * 1000);
-  log('hardware alerts + thermal auto-100% fan guard started');
+  log('hardware alerts + configurable thermal fan guard started');
 }
 
 // Absolute-time reminder: "23点38分提醒我" / "明天下午3点提醒我喝水" → self-scheduled.
@@ -4296,7 +4341,8 @@ function restartPetApp(reason = 'manual') {
     const safeReason = String(reason || 'manual').replace(/[^a-zA-Z0-9_-]/g, '') || 'manual';
     const psCmd = 'powershell.exe -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'
       + dstScript + '" -ParentPid ' + String(process.pid)
-      + ' -InstallDir "' + installDir + '" -Reason ' + safeReason;
+      + ' -InstallDir "' + installDir + '" -Reason ' + safeReason
+      + (typeof NOTIFY_CONFIG_FILE === 'string' && NOTIFY_CONFIG_FILE ? ' -NotifyConfig "' + NOTIFY_CONFIG_FILE + '"' : '');
     const isGlm = /FishPet-GLM$/i.test(path.basename(installDir));
     const taskName = isGlm ? 'FishPet-GLM-Manual-Restart' : 'FishPet-Manual-Restart';
     const vbsPath = path.join(workRoot, taskName + '-run.vbs');
@@ -5451,6 +5497,47 @@ const reminderCenter = createReminderCenter({
 
 async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier }) {
   const parts = String(data || '').split(':');
+  if (parts[0] === 'uac') {
+    const uAct = parts[1];
+    const uId = parts.slice(2).join(':');
+    if (uAct === 'mute') {
+      if (uacWatcher) uacWatcher.muteCurrent(uId);
+      await notifier.answerCallbackQuery(callbackQueryId, '已静音本次 UAC 提醒 🔕');
+      if (messageId) {
+        await notifier.editTelegramMessageText(chatId, messageId, (text || 'UAC 授权提醒') + '\n\n🔕 已静音本次后续提醒');
+      }
+      return;
+    }
+    if (uAct === 'status') {
+      const st = uacWatcher ? await uacWatcher.getLiveStatus() : { waiting: false };
+      const msg = st.waiting
+        ? ('🛡️ UAC 授权仍在等待确认（' + (st.source || '系统审批') + '，已等待约 ' + st.waitedSec + ' 秒）')
+        : '✅ 当前没有正在等待的 UAC 授权窗口啦！';
+      await notifier.answerCallbackQuery(callbackQueryId, st.waiting ? '仍在等待确认中…' : 'UAC 已关闭 ✅');
+      await notifier.sendTelegramMessage(msg, { chatId });
+      return;
+    }
+    if (uAct === 'screen') {
+      await notifier.answerCallbackQuery(callbackQueryId, '正在截屏查看桌面…');
+      try {
+        const frame = await captureDisplayForAgent({ maxWidth: 1280, maxHeight: 800, quality: 78 });
+        await notifier.sendTelegramPhoto(
+          frame.data,
+          '当前电脑桌面（' + formatCurrentTimeTag() + '；注：Windows 安全桌面下的 UAC 弹窗本身可能不出现在截图中）',
+          { chatId }
+        );
+      } catch (err) {
+        await notifier.sendTelegramMessage('截屏暂不可用（可能处于 UAC 安全桌面或锁屏状态）：' + ((err && err.message) || 'unknown'), { chatId });
+      }
+      return;
+    }
+    await notifier.answerCallbackQuery(callbackQueryId);
+    return;
+  }
+  if (parts[0] === 'uacr') {
+    await notifier.answerCallbackQuery(callbackQueryId, '桌宠已完成重启并恢复运行 ✅');
+    return;
+  }
   if (parts[0] === 'tgvoice') {
     const nextOn = parts[1] === 'on';
     notifier.config.telegram.sendVoice = nextOn;
@@ -5593,6 +5680,14 @@ const mobileNotifier = createMobileNotifier({
   onTelegramCommand: handleTelegramRemoteCommand,
   onTelegramCallback: handleTelegramCallback,
 });
+
+const uacWatcher = typeof createUacWatcher === 'function'
+  ? createUacWatcher({
+      getNotifier: () => mobileNotifier,
+      log: (line) => log(line),
+    })
+  : null;
+if (uacWatcher) uacWatcher.start();
 
 function pushMobileNotification(payload) {
   try {
@@ -5896,6 +5991,6 @@ app.whenReady().then(async () => {
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
-app.on('before-quit', () => { reminderCenter.stop(); priceWatch.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+app.on('before-quit', () => { if (uacWatcher) { try { uacWatcher.stop(); } catch {} } reminderCenter.stop(); priceWatch.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
 app.on('will-quit', () => { reminderCenter.stop(); priceWatch.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
 app.on('window-all-closed', () => { mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); app.quit(); });

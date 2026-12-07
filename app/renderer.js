@@ -8402,7 +8402,7 @@ async function refreshStatusPanel() {
       Number.isFinite(temp) ? (temp >= 90 ? 'is-hot' : temp >= 80 ? 'is-warn' : '') : '');
     // 数据源不同，温度含义也不同：LHM 是 CPU 核心温度，原生是主板热区
     const tempLabelEl = document.querySelector('#stTempCard span');
-    if (tempLabelEl) tempLabelEl.textContent = v.source === 'lhm' ? 'CPU 温度' : '主板热区';
+    if (tempLabelEl) tempLabelEl.textContent = (v.source === 'lhm' || v.source === 'fishpet-sensor' || v.source === 'lhm-http') ? 'CPU 温度' : '主板热区';
 
     // CPU 功耗：无值就整卡隐藏（不显示 "—/"占位"）
     const powerCard = document.getElementById('stPowerCard');
@@ -8478,6 +8478,8 @@ async function refreshStatusPanel() {
 
 function startStatusRefresh() {
   refreshStatusPanel();
+  if (typeof loadFans === 'function') loadFans();
+  if (typeof loadHwAlertConfig === 'function') loadHwAlertConfig();
   if (!statusTimer) statusTimer = setInterval(refreshStatusPanel, STATUS_REFRESH_MS);
 }
 
@@ -10816,103 +10818,227 @@ if (workStopEl) {
 }
 renderBoardState();
 
-// ---------- 风扇控制（ASUS 自用版） ----------
-// 通过主进程的 lhm-fanctl 直接写主板风扇通道，不经过 Armoury Crate。
-const FAN_NAMES = ['Fan #1', 'Fan #2', 'Fan #3'];
-const fanSliderEls = [el('fanSlider1'), el('fanSlider2'), el('fanSlider3')];
-const fanRpmTextEls = [el('fanRpmText1'), el('fanRpmText2'), el('fanRpmText3')];
+// ---------- 主板风扇调速 + 高温自动提速 + 硬件警报阈值（全三版通用） ----------
+const fanControlBlockEl = el('fanControlBlock');
+const fanSlidersWrapEl = el('fanSlidersWrap');
 const fanSettingsHintEl = el('fanSettingsHint');
+let detectedFanNames = [];
 let fanBusy = false;
 
-function renderFanRpm(index, rpm) {
-  const node = fanRpmTextEls[index];
-  if (!node) return;
-  const value = Number(rpm);
-  node.textContent = Number.isFinite(value) && value > 0 ? Math.round(value) + ' RPM' : '-- RPM';
+function ensureFanSliderRows(fans) {
+  if (!fanSlidersWrapEl) return;
+  const names = fans.map((f) => String(f && f.name || '').trim()).filter(Boolean).slice(0, 8);
+  const sig = names.join('|');
+  if (sig === detectedFanNames.join('|') && fanSlidersWrapEl.children.length === names.length) {
+    return;
+  }
+  detectedFanNames = names;
+  fanSlidersWrapEl.innerHTML = '';
+  names.forEach((fanName, idx) => {
+    const row = document.createElement('div');
+    row.className = 'fan-row';
+    const label = document.createElement('div');
+    label.className = 'fan-label';
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = fanName;
+    const valB = document.createElement('b');
+    valB.dataset.fanMeta = fanName;
+    valB.textContent = '--% · -- RPM';
+    label.appendChild(nameSpan);
+    label.appendChild(valB);
+
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.className = 'fan-slider';
+    slider.min = '0';
+    slider.max = '100';
+    slider.step = '1';
+    slider.value = '50';
+    slider.dataset.fanName = fanName;
+    slider.id = 'fanSlider' + (idx + 1);
+
+    slider.addEventListener('input', () => {
+      const rpmPart = valB.dataset.lastRpm ? (' · ' + valB.dataset.lastRpm + ' RPM') : '';
+      valB.textContent = slider.value + '%' + rpmPart;
+    });
+    slider.addEventListener('change', async () => {
+      if (fanBusy) return;
+      fanBusy = true;
+      try { await setFanByName(fanName, Number(slider.value)); } finally { fanBusy = false; }
+    });
+    slider.addEventListener('wheel', (event) => {
+      event.preventDefault();
+      const step = event.deltaY < 0 ? 5 : -5;
+      const cur = Number(slider.value) || 0;
+      const next = Math.max(0, Math.min(100, cur + step));
+      if (next === cur) return;
+      slider.value = String(next);
+      slider.dispatchEvent(new Event('input'));
+      slider.dispatchEvent(new Event('change'));
+    }, { passive: false });
+
+    row.appendChild(label);
+    row.appendChild(slider);
+    fanSlidersWrapEl.appendChild(row);
+  });
+}
+
+function updateFanRowDisplay(fanName, pctVal, rpmVal) {
+  if (!fanSlidersWrapEl) return;
+  const slider = fanSlidersWrapEl.querySelector('input[data-fan-name="' + CSS.escape(fanName) + '"]');
+  const meta = fanSlidersWrapEl.querySelector('b[data-fan-meta="' + CSS.escape(fanName) + '"]');
+  const pNum = Number(pctVal);
+  const rNum = Number(rpmVal);
+  if (slider && document.activeElement !== slider && Number.isFinite(pNum)) {
+    slider.value = String(Math.max(0, Math.min(100, Math.round(pNum))));
+  }
+  if (meta) {
+    const pText = Number.isFinite(pNum) ? (Math.round(pNum) + '%') : (slider ? slider.value + '%' : '--%');
+    const rText = Number.isFinite(rNum) && rNum > 0 ? String(Math.round(rNum)) : '';
+    if (rText) meta.dataset.lastRpm = rText;
+    meta.textContent = pText + (rText ? (' · ' + rText + ' RPM') : '');
+  }
 }
 
 async function loadFans() {
   if (!window.pet || typeof window.pet.fanList !== 'function') return;
   try {
     const result = await window.pet.fanList();
-    if (!result || result.ok === false) {
-      if (fanSettingsHintEl) fanSettingsHintEl.textContent = '读不到风扇';
+    const fans = result && result.ok && Array.isArray(result.fans) ? result.fans : [];
+    if (!fans.length) {
+      if (fanControlBlockEl) fanControlBlockEl.hidden = true;
       return;
     }
-    const fans = Array.isArray(result.fans) ? result.fans : [];
-    for (let i = 0; i < FAN_NAMES.length; i++) {
-      const fan = fans.find((item) => item && item.name === FAN_NAMES[i]);
-      if (!fan) continue;
-      const slider = fanSliderEls[i];
-      const numeric = Number(fan.value);
-      if (slider && document.activeElement !== slider && Number.isFinite(numeric)) {
-        slider.value = String(Math.max(0, Math.min(100, Math.round(numeric))));
-      }
-      renderFanRpm(i, Number(fan.rpm));
+    if (fanControlBlockEl) fanControlBlockEl.hidden = false;
+    ensureFanSliderRows(fans);
+    for (const fan of fans) {
+      if (!fan || !fan.name) continue;
+      updateFanRowDisplay(fan.name, fan.value, fan.rpm);
     }
-    if (fanSettingsHintEl) fanSettingsHintEl.textContent = '本机主板通道';
-  } catch (e) {
-    if (fanSettingsHintEl) fanSettingsHintEl.textContent = '读不到风扇';
+    if (fanSettingsHintEl) fanSettingsHintEl.textContent = '检测到 ' + fans.length + ' 路主板通道';
+  } catch {
+    if (fanControlBlockEl) fanControlBlockEl.hidden = true;
   }
 }
 
-async function setFan(index, value) {
+async function setFanByName(fanName, value) {
   if (!window.pet || typeof window.pet.fanSet !== 'function') return null;
   const numeric = Math.max(0, Math.min(100, Math.round(Number(value) || 0)));
   try {
-    const result = await window.pet.fanSet({ name: FAN_NAMES[index], value: numeric });
+    const result = await window.pet.fanSet({ name: fanName, value: numeric });
     if (result && result.ok) {
-      renderFanRpm(index, Number(result.rpm));
-      const slider = fanSliderEls[index];
-      if (slider && Number.isFinite(Number(result.value))) {
-        slider.value = String(Math.max(0, Math.min(100, Math.round(Number(result.value)))));
-      }
+      updateFanRowDisplay(fanName, result.value != null ? result.value : numeric, result.rpm);
     }
     return result;
-  } catch (e) {
+  } catch {
     return null;
   }
 }
 
-fanSliderEls.forEach((slider, index) => {
-  if (!slider) return;
-  slider.addEventListener('change', async () => {
-    if (fanBusy) return;
-    fanBusy = true;
-    try { await setFan(index, Number(slider.value)); } finally { fanBusy = false; }
-  });
-});
-
-document.querySelectorAll('.fan-preset').forEach((button) => {
+document.querySelectorAll('#fanControlBlock .fan-preset').forEach((button) => {
   button.addEventListener('click', async () => {
     const value = Number(button.dataset.fanValue);
-    if (!Number.isFinite(value) || fanBusy) return;
+    if (!Number.isFinite(value) || fanBusy || !detectedFanNames.length) return;
     fanBusy = true;
     try {
-      for (let i = 0; i < FAN_NAMES.length; i++) {
-        const slider = fanSliderEls[i];
-        if (slider) slider.value = String(value);
-        await setFan(i, value);
+      for (const fanName of detectedFanNames) {
+        updateFanRowDisplay(fanName, value, null);
+        await setFanByName(fanName, value);
       }
-    } finally {
-      fanBusy = false;
-    }
+    } finally { fanBusy = false; }
   });
 });
 
-// 滚轮微调：在滑块上滚一下 ±5%，同时避免带动整个状态页滚动
-fanSliderEls.forEach((slider) => {
-  if (!slider) return;
-  slider.addEventListener('wheel', (event) => {
-    event.preventDefault();
-    const step = event.deltaY < 0 ? 5 : -5;
-    const current = Number(slider.value) || 0;
-    const next = Math.max(0, Math.min(100, current + step));
-    if (next === current) return;
-    slider.value = String(next);
-    slider.dispatchEvent(new Event('change'));
-  }, { passive: false });
-});
+// ---------- 高温自动提速风扇 + 硬件警报阈值配置 ----------
+function renderHwAlertConfig(cfg) {
+  if (!cfg || typeof cfg !== 'object') return;
+  const setVal = (id, v) => { const n = el(id); if (n && document.activeElement !== n) n.value = String(v); };
+  const setChk = (id, v) => { const n = el(id); if (n) n.checked = Boolean(v); };
+  const setTxt = (id, t) => { const n = el(id); if (n) n.textContent = t; };
+
+  setChk('hwAutoFanToggle', cfg.autoFanBoostEnabled);
+  setVal('hwAutoFanTarget', cfg.autoFanTargetPct);
+  setTxt('hwAutoFanTargetVal', cfg.autoFanTargetPct + '%');
+  setVal('hwAutoFanCpuTrig', cfg.autoFanCpuTriggerC);
+  setTxt('hwAutoFanCpuTrigVal', cfg.autoFanCpuTriggerC + '°C');
+  setVal('hwAutoFanCpuRest', cfg.autoFanCpuRestoreC);
+  setTxt('hwAutoFanCpuRestVal', cfg.autoFanCpuRestoreC + '°C');
+  setVal('hwAutoFanGpuTrig', cfg.autoFanGpuTriggerC);
+  setTxt('hwAutoFanGpuTrigVal', cfg.autoFanGpuTriggerC + '°C');
+  setVal('hwAutoFanGpuRest', cfg.autoFanGpuRestoreC);
+  setTxt('hwAutoFanGpuRestVal', cfg.autoFanGpuRestoreC + '°C');
+  setTxt('hwAutoFanBadge', cfg.autoFanBoostEnabled
+    ? ('已开启 · CPU≥' + cfg.autoFanCpuTriggerC + '°C→' + cfg.autoFanTargetPct + '%')
+    : '已关闭');
+
+  setChk('hwAlertToggle', cfg.alertsEnabled);
+  setVal('hwAlertCpuTemp', cfg.cpuTempAlertC);
+  setTxt('hwAlertCpuTempVal', cfg.cpuTempAlertC + '°C');
+  setVal('hwAlertGpuTemp', cfg.gpuTempAlertC);
+  setTxt('hwAlertGpuTempVal', cfg.gpuTempAlertC + '°C');
+  setVal('hwAlertCpuLoad', cfg.cpuLoadAlertPct);
+  setTxt('hwAlertCpuLoadVal', cfg.cpuLoadAlertPct + '%');
+  setVal('hwAlertMem', cfg.memAlertPct);
+  setTxt('hwAlertMemVal', cfg.memAlertPct + '%');
+  setTxt('hwAlertBadge', cfg.alertsEnabled
+    ? ('已开启 · CPU≥' + cfg.cpuTempAlertC + '°C / 内存≥' + cfg.memAlertPct + '%')
+    : '已关闭');
+}
+
+async function loadHwAlertConfig() {
+  if (!window.pet || typeof window.pet.hwConfigGet !== 'function') return;
+  try {
+    const res = await window.pet.hwConfigGet();
+    if (res && res.ok && res.config) renderHwAlertConfig(res.config);
+  } catch {}
+}
+
+async function saveHwAlertPatch(patch) {
+  if (!window.pet || typeof window.pet.hwConfigSet !== 'function') return;
+  try {
+    const res = await window.pet.hwConfigSet(patch);
+    if (res && res.ok && res.config) renderHwAlertConfig(res.config);
+  } catch {}
+}
+
+(function bindHwAlertControls() {
+  const autoToggle = el('hwAutoFanToggle');
+  if (autoToggle) autoToggle.addEventListener('change', () => saveHwAlertPatch({ autoFanBoostEnabled: autoToggle.checked }));
+  const alertToggle = el('hwAlertToggle');
+  if (alertToggle) alertToggle.addEventListener('change', () => saveHwAlertPatch({ alertsEnabled: alertToggle.checked }));
+
+  const sliderMap = [
+    ['hwAutoFanTarget', 'hwAutoFanTargetVal', 'autoFanTargetPct', '%'],
+    ['hwAutoFanCpuTrig', 'hwAutoFanCpuTrigVal', 'autoFanCpuTriggerC', '°C'],
+    ['hwAutoFanCpuRest', 'hwAutoFanCpuRestVal', 'autoFanCpuRestoreC', '°C'],
+    ['hwAutoFanGpuTrig', 'hwAutoFanGpuTrigVal', 'autoFanGpuTriggerC', '°C'],
+    ['hwAutoFanGpuRest', 'hwAutoFanGpuRestVal', 'autoFanGpuRestoreC', '°C'],
+    ['hwAlertCpuTemp', 'hwAlertCpuTempVal', 'cpuTempAlertC', '°C'],
+    ['hwAlertGpuTemp', 'hwAlertGpuTempVal', 'gpuTempAlertC', '°C'],
+    ['hwAlertCpuLoad', 'hwAlertCpuLoadVal', 'cpuLoadAlertPct', '%'],
+    ['hwAlertMem', 'hwAlertMemVal', 'memAlertPct', '%'],
+  ];
+  for (const [id, valId, key, unit] of sliderMap) {
+    const input = el(id);
+    if (!input) continue;
+    input.addEventListener('input', () => {
+      const lbl = el(valId);
+      if (lbl) lbl.textContent = input.value + unit;
+    });
+    input.addEventListener('change', () => {
+      saveHwAlertPatch({ [key]: Number(input.value) });
+    });
+  }
+
+  const resetBtn = el('hwCfgResetBtn');
+  if (resetBtn) {
+    resetBtn.addEventListener('click', async () => {
+      if (!window.pet || typeof window.pet.hwConfigReset !== 'function') return;
+      const res = await window.pet.hwConfigReset();
+      if (res && res.ok && res.config) renderHwAlertConfig(res.config);
+    });
+  }
+})();
 
 // ---------- 桌宠表现：帧率 / 渲染质量 / 鼠标跟随 ----------
 const RENDER_QUALITY_LABELS = { low: '低', medium: '中', high: '高' };

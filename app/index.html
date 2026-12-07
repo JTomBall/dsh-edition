@@ -4715,6 +4715,17 @@
   }
   #panel[data-view] .view-tab span{white-space:nowrap}
   #panel[data-view] .view-tab svg{flex:0 0 auto;width:14px;height:14px}
+  .hw-sec-head{display:flex;align-items:center;justify-content:space-between;font-size:12px;color:#2f5d78;margin-bottom:4px}
+  .hw-sec-head span{font-size:11px;color:#60737d;font-weight:400}
+  .hw-cfg-block{margin-top:10px;border:1px solid rgba(40,82,98,.15);border-radius:10px;background:rgba(255,255,255,.55);padding:6px 9px}
+  .hw-cfg-summary{display:flex;align-items:center;justify-content:space-between;cursor:pointer;font-size:11.5px;font-weight:600;color:#23465a;list-style:none;user-select:none}
+  .hw-cfg-summary::-webkit-details-marker{display:none}
+  .hw-cfg-summary em{font-style:normal;font-size:10.5px;font-weight:500;color:#4f6d7a}
+  .hw-cfg-body{margin-top:8px;padding-top:7px;border-top:1px dashed rgba(40,82,98,.14)}
+  .hw-cfg-toggle{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:#334e5e;cursor:pointer;margin-bottom:4px}
+  .hw-cfg-toggle input{accent-color:#1c8ea2;width:15px;height:15px;cursor:pointer}
+  .hw-cfg-foot{margin-top:9px;display:flex;justify-content:flex-end}
+  .hw-cfg-foot .fan-preset{padding:4px 10px;font-size:11px}
 </style>
 </head>
 <body>
@@ -4936,6 +4947,85 @@
       <div class="status-card" id="stFan5Card" hidden><span>Fan #5</span><b id="stFan5">—</b></div>
       <div class="status-card" id="stFan6Card" hidden><span>Fan #6</span><b id="stFan6">—</b></div>
     </div>
+
+    <div id="fanControlBlock" class="fan-block" hidden>
+      <div class="hw-sec-head">
+        <b>🌀 主板风扇调速</b>
+        <span id="fanSettingsHint">本机主板通道</span>
+      </div>
+      <div id="fanSlidersWrap"></div>
+      <div class="fan-preset-row">
+        <button type="button" class="fan-preset" data-fan-value="35">静音 35%</button>
+        <button type="button" class="fan-preset" data-fan-value="55">均衡 55%</button>
+        <button type="button" class="fan-preset" data-fan-value="80">散热 80%</button>
+        <button type="button" class="fan-preset" data-fan-value="100">满转 100%</button>
+      </div>
+    </div>
+
+    <details id="autoFanBlock" class="hw-cfg-block">
+      <summary class="hw-cfg-summary">
+        <span>⚡ 高温自动提速风扇</span>
+        <em id="hwAutoFanBadge">已开启 · CPU≥90°C</em>
+      </summary>
+      <div class="hw-cfg-body">
+        <label class="hw-cfg-toggle">
+          <span>高温时自动拉高全部主板风扇（降温自动恢复）</span>
+          <input type="checkbox" id="hwAutoFanToggle" checked>
+        </label>
+        <div class="fan-row">
+          <div class="fan-label"><span>自动提速目标转速</span><b id="hwAutoFanTargetVal">100%</b></div>
+          <input type="range" class="fan-slider" id="hwAutoFanTarget" min="50" max="100" step="5" value="100">
+        </div>
+        <div class="fan-row">
+          <div class="fan-label"><span>CPU 触发温度</span><b id="hwAutoFanCpuTrigVal">90°C</b></div>
+          <input type="range" class="fan-slider" id="hwAutoFanCpuTrig" min="65" max="100" step="1" value="90">
+        </div>
+        <div class="fan-row">
+          <div class="fan-label"><span>CPU 降温恢复温度</span><b id="hwAutoFanCpuRestVal">86°C</b></div>
+          <input type="range" class="fan-slider" id="hwAutoFanCpuRest" min="55" max="95" step="1" value="86">
+        </div>
+        <div class="fan-row">
+          <div class="fan-label"><span>显卡触发温度</span><b id="hwAutoFanGpuTrigVal">85°C</b></div>
+          <input type="range" class="fan-slider" id="hwAutoFanGpuTrig" min="60" max="95" step="1" value="85">
+        </div>
+        <div class="fan-row">
+          <div class="fan-label"><span>显卡降温恢复温度</span><b id="hwAutoFanGpuRestVal">68°C</b></div>
+          <input type="range" class="fan-slider" id="hwAutoFanGpuRest" min="50" max="90" step="1" value="68">
+        </div>
+      </div>
+    </details>
+
+    <details id="hwAlertBlock" class="hw-cfg-block">
+      <summary class="hw-cfg-summary">
+        <span>🚨 硬件警报阈值</span>
+        <em id="hwAlertBadge">已开启</em>
+      </summary>
+      <div class="hw-cfg-body">
+        <label class="hw-cfg-toggle">
+          <span>开启高温与资源过载语音 / 通知警报</span>
+          <input type="checkbox" id="hwAlertToggle" checked>
+        </label>
+        <div class="fan-row">
+          <div class="fan-label"><span>CPU 高温警报阈值</span><b id="hwAlertCpuTempVal">99°C</b></div>
+          <input type="range" class="fan-slider" id="hwAlertCpuTemp" min="70" max="105" step="1" value="99">
+        </div>
+        <div class="fan-row">
+          <div class="fan-label"><span>显卡高温警报阈值</span><b id="hwAlertGpuTempVal">85°C</b></div>
+          <input type="range" class="fan-slider" id="hwAlertGpuTemp" min="65" max="100" step="1" value="85">
+        </div>
+        <div class="fan-row">
+          <div class="fan-label"><span>CPU 占用警报阈值</span><b id="hwAlertCpuLoadVal">95%</b></div>
+          <input type="range" class="fan-slider" id="hwAlertCpuLoad" min="70" max="100" step="1" value="95">
+        </div>
+        <div class="fan-row">
+          <div class="fan-label"><span>内存占用警报阈值</span><b id="hwAlertMemVal">92%</b></div>
+          <input type="range" class="fan-slider" id="hwAlertMem" min="70" max="99" step="1" value="92">
+        </div>
+        <div class="hw-cfg-foot">
+          <button type="button" id="hwCfgResetBtn" class="fan-preset">恢复全部默认阈值</button>
+        </div>
+      </div>
+    </details>
   </section>
 
   <section id="todayView" class="panel-view today-view" role="tabpanel"

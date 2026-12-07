@@ -532,7 +532,7 @@ async function fetchYahooChart(symbol) {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
           Accept: 'application/json',
         },
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        signal: AbortSignal.timeout(YAHOO_GFW_TIMEOUT_MS),
       });
       if (!res.ok) {
         const err = new Error('HTTP ' + res.status);
@@ -611,43 +611,183 @@ async function fetchYahooChart(symbol) {
   throw lastErr || new Error('yahoo-fetch-failed');
 }
 
-async function fetchStooqFallback(symbol) {
-  const s = mapSymbolToStooq(symbol);
-  const url = `https://stooq.com/q/l/?s=${encodeURIComponent(s)}&f=sd2t2ohlcv&h&e=csv`;
+// ── GFW 友好国内直连兜底引擎：Yahoo（带熔断） → 腾讯财经 → 新浪财经 → 东方财富 → ER-API ──
+const YAHOO_GFW_TIMEOUT_MS = 5500;
+const YAHOO_GFW_COOLDOWN_MS = 10 * 60 * 1000;
+let yahooBlockedUntil = 0;
+
+function mapSymbolToTencent(symbol) {
+  const s = String(symbol || '').trim().toUpperCase();
+  const idxMap = {
+    '^DJI': 'us.DJI',
+    '^GSPC': 'us.INX',
+    '^IXIC': 'us.IXIC',
+    '^HSI': 'hkHSI',
+    '000001.SS': 'sh000001',
+    '399001.SZ': 'sz399001',
+    '399006.SZ': 'sz399006',
+  };
+  if (idxMap[s]) return { code: idxMap[s], market: idxMap[s].slice(0, 2) };
+  if (/^\d{6}\.SS$/.test(s)) return { code: 'sh' + s.slice(0, 6), market: 'sh' };
+  if (/^\d{6}\.SZ$/.test(s)) return { code: 'sz' + s.slice(0, 6), market: 'sz' };
+  if (/^\d{1,5}\.HK$/.test(s)) {
+    const num = s.slice(0, -3).padStart(5, '0');
+    return { code: 'hk' + num, market: 'hk' };
+  }
+  if (/^[A-Z]{1,5}(?:-[A-Z])?$/.test(s)) {
+    return { code: 'us' + s.replace('-', '.'), market: 'us' };
+  }
+  return null;
+}
+
+async function fetchTencentFallback(symbol) {
+  const mapped = mapSymbolToTencent(symbol);
+  if (!mapped) throw new Error('tencent-unmapped');
+  const url = 'https://qt.gtimg.cn/q=' + encodeURIComponent(mapped.code);
   const res = await fetch(url, {
     headers: { 'User-Agent': 'Mozilla/5.0' },
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    signal: AbortSignal.timeout(6000),
   });
-  if (!res.ok) throw new Error('stooq HTTP ' + res.status);
+  if (!res.ok) throw new Error('tencent HTTP ' + res.status);
   const text = await res.text();
-  const lines = text.trim().split(/\r?\n/);
-  if (lines.length < 2) throw new Error('stooq-empty');
-  const cols = lines[1].split(',');
-  const open = Number(cols[3]);
-  const close = Number(cols[6]);
-  if (!Number.isFinite(close) || close <= 0) throw new Error('stooq-no-data');
-  const base = (Number.isFinite(open) && open > 0) ? open : close;
-  const change = close - base;
+  const m = text.match(/="([^"]*)"/);
+  if (!m || !m[1]) throw new Error('tencent-empty');
+  const cols = m[1].split('~');
+  const price = Number(cols[3]);
+  const prevClose = Number(cols[4]);
+  if (!Number.isFinite(price) || price <= 0) throw new Error('tencent-no-price');
+  const base = (Number.isFinite(prevClose) && prevClose > 0) ? prevClose : price;
+  const change = price - base;
   const changePct = base > 0 ? (change / base) * 100 : 0;
   const nowMs = Date.now();
   const session = getMarketSessionInfo(symbol, nowMs);
   return {
     ok: true,
-    source: 'stooq',
-    symbol,
-    price: close,
+    source: 'tencent',
+    symbol: String(symbol || '').trim().toUpperCase(),
+    price,
     prevClose: base,
     change,
     changePct,
-    currency: '',
-    exchange: 'stooq',
+    currency: mapped.market === 'us' ? 'USD' : mapped.market === 'hk' ? 'HKD' : 'CNY',
+    exchange: 'tencent',
     isTrading: session.isOpen,
     holidayClosed: false,
     marketId: session.marketId,
     marketPhase: session.phase,
     updatedAt: nowMs,
     lastBarAt: nowMs,
-    bars: [{ t: nowMs, c: close }],
+    bars: [{ t: nowMs, c: price }],
+  };
+}
+
+function mapSymbolToSina(symbol) {
+  const s = String(symbol || '').trim().toUpperCase();
+  if (s === '^N225') return { code: 'znb_NKY', kind: 'znb' };
+  if (s === '^TOPX') return { code: 'znb_TPX', kind: 'znb' };
+  if (s === '^DJI') return { code: 'gb_dji', kind: 'gb' };
+  if (s === '^GSPC') return { code: 'gb_inx', kind: 'gb' };
+  if (s === '^IXIC') return { code: 'gb_ixic', kind: 'gb' };
+  if (/^[A-Z]{6}=X$/.test(s)) return { code: 'fx_s' + s.slice(0, 6).toLowerCase(), kind: 'fx' };
+  if (/^[A-Z]{1,5}$/.test(s)) return { code: 'gb_' + s.toLowerCase(), kind: 'gb' };
+  return null;
+}
+
+async function fetchSinaFallback(symbol) {
+  const mapped = mapSymbolToSina(symbol);
+  if (!mapped) throw new Error('sina-unmapped');
+  const url = 'https://hq.sinajs.cn/list=' + encodeURIComponent(mapped.code);
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://finance.sina.com.cn/' },
+    signal: AbortSignal.timeout(6000),
+  });
+  if (!res.ok) throw new Error('sina HTTP ' + res.status);
+  const text = await res.text();
+  const m = text.match(/="([^"]*)"/);
+  if (!m || !m[1]) throw new Error('sina-empty');
+  const cols = m[1].split(',');
+  let price = NaN;
+  let prevClose = NaN;
+  if (mapped.kind === 'znb') {
+    // znb_NKY: [0]name, [1]price, [2]change, [3]changePct, ..., [9]prevClose
+    price = Number(cols[1]);
+    const chg = Number(cols[2]);
+    const p9 = Number(cols[9]);
+    prevClose = (Number.isFinite(p9) && p9 > 0) ? p9 : (Number.isFinite(chg) ? price - chg : price);
+  } else if (mapped.kind === 'gb') {
+    // gb_nvda / gb_dji: [0]name, [1]price, [2]changePct, [3]time, [4]change, ..., [26]prevClose
+    price = Number(cols[1]);
+    const chg = Number(cols[4]);
+    const p26 = Number(cols[26]);
+    prevClose = (Number.isFinite(p26) && p26 > 0) ? p26 : (Number.isFinite(chg) ? price - chg : price);
+  } else if (mapped.kind === 'fx') {
+    // fx_s*: [0]time, [1]bid/price, [2]ask, [3]prevClose, ..., [8]price
+    const p8 = Number(cols[8]);
+    const p1 = Number(cols[1]);
+    price = (Number.isFinite(p8) && p8 > 0) ? p8 : p1;
+    const p3 = Number(cols[3]);
+    prevClose = (Number.isFinite(p3) && p3 > 0) ? p3 : price;
+  }
+  if (!Number.isFinite(price) || price <= 0) throw new Error('sina-no-price');
+  const base = (Number.isFinite(prevClose) && prevClose > 0) ? prevClose : price;
+  const change = price - base;
+  const changePct = base > 0 ? (change / base) * 100 : 0;
+  const nowMs = Date.now();
+  const symUpper = String(symbol || '').trim().toUpperCase();
+  const session = getMarketSessionInfo(symUpper, nowMs);
+  return {
+    ok: true,
+    source: 'sina',
+    symbol: symUpper,
+    price,
+    prevClose: base,
+    change,
+    changePct,
+    currency: mapped.kind === 'fx' ? symUpper.slice(3, 6) : '',
+    exchange: 'sina',
+    isTrading: session.isOpen,
+    holidayClosed: false,
+    marketId: session.marketId,
+    marketPhase: session.phase,
+    updatedAt: nowMs,
+    lastBarAt: nowMs,
+    bars: [{ t: nowMs, c: price }],
+  };
+}
+
+async function fetchErApiFxFallback(symbol) {
+  const s = String(symbol || '').trim().toUpperCase();
+  if (!/^[A-Z]{6}=X$/.test(s)) throw new Error('erapi-not-fx');
+  const baseCur = s.slice(0, 3);
+  const quoteCur = s.slice(3, 6);
+  const url = 'https://open.er-api.com/v6/latest/' + encodeURIComponent(baseCur);
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: AbortSignal.timeout(6000),
+  });
+  if (!res.ok) throw new Error('erapi HTTP ' + res.status);
+  const j = await res.json();
+  const rate = j && j.rates ? Number(j.rates[quoteCur]) : NaN;
+  if (!Number.isFinite(rate) || rate <= 0) throw new Error('erapi-no-rate');
+  const nowMs = Date.now();
+  const session = getMarketSessionInfo(s, nowMs);
+  return {
+    ok: true,
+    source: 'er-api',
+    symbol: s,
+    price: rate,
+    prevClose: rate,
+    change: 0,
+    changePct: 0,
+    currency: quoteCur,
+    exchange: 'er-api',
+    isTrading: session.isOpen,
+    holidayClosed: false,
+    marketId: session.marketId,
+    marketPhase: session.phase,
+    updatedAt: nowMs,
+    lastBarAt: nowMs,
+    bars: [{ t: nowMs, c: rate }],
   };
 }
 
@@ -660,7 +800,7 @@ function mapSymbolToEastMoney(symbol) {
     '^IXIC': { secid: '100.NDX', scaleDiv: 1 },
     '^HSI': { secid: '100.HSI', scaleDiv: 1 },
     'USDJPY=X': { secid: '119.USDJPY', scaleDiv: 1 },
-    'JPYCNY=X': { secid: '120.JPYCNYC', scaleDiv: 100 }, // 100日元人民币中间价 ÷ 100
+    'JPYCNY=X': { secid: '120.JPYCNYC', scaleDiv: 100 },
     '000001.SS': { secid: '1.000001', scaleDiv: 1 },
     '399001.SZ': { secid: '0.399001', scaleDiv: 1 },
   };
@@ -673,7 +813,7 @@ async function fetchEastMoneyFallback(symbol) {
   const url = `https://push2.eastmoney.com/api/qt/stock/get?secid=${encodeURIComponent(mapped.secid)}&fields=f43,f57,f58,f59,f60`;
   const res = await fetch(url, {
     headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://quote.eastmoney.com/' },
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    signal: AbortSignal.timeout(5000),
   });
   if (!res.ok) throw new Error('eastmoney HTTP ' + res.status);
   const j = await res.json();
@@ -689,7 +829,7 @@ async function fetchEastMoneyFallback(symbol) {
   let bars = [];
   try {
     const tUrl = `https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=${encodeURIComponent(mapped.secid)}&fields1=f1,f2,f3,f4,f5,f6,f7,f8&fields2=f51,f53&ndays=1`;
-    const tr = await fetch(tUrl, { headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://quote.eastmoney.com/' }, signal: AbortSignal.timeout(6000) });
+    const tr = await fetch(tUrl, { headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://quote.eastmoney.com/' }, signal: AbortSignal.timeout(4500) });
     if (tr.ok) {
       const tj = await tr.json();
       const trends = tj && tj.data && Array.isArray(tj.data.trends) ? tj.data.trends : [];
@@ -725,20 +865,29 @@ async function fetchEastMoneyFallback(symbol) {
 }
 
 async function fetchQuote(symbol) {
-  try {
-    return await fetchYahooChart(symbol);
-  } catch (yahooErr) {
-    if (yahooErr && yahooErr.notFound) throw yahooErr;
+  const simulateGfw = process.env.FISHPET_SIMULATE_GFW === '1';
+  const now = Date.now();
+  let yahooErr = null;
+
+  if (!simulateGfw && now >= yahooBlockedUntil) {
     try {
-      return await fetchEastMoneyFallback(symbol);
-    } catch {
-      try {
-        return await fetchStooqFallback(symbol);
-      } catch {
-        throw yahooErr;
-      }
+      return await fetchYahooChart(symbol);
+    } catch (err) {
+      yahooErr = err;
+      if (err && err.notFound) throw err;
+      // Network/timeout block (e.g. GFW): trip circuit breaker for 10 min so subsequent symbols hit CN direct in <250ms
+      yahooBlockedUntil = Date.now() + YAHOO_GFW_COOLDOWN_MS;
     }
+  } else {
+    yahooErr = new Error(simulateGfw ? 'simulated-gfw' : 'yahoo-gfw-cooldown');
   }
+
+  // Mainland-China GFW-safe fallback chain: Tencent -> Sina -> EastMoney -> ER-API
+  try { return await fetchTencentFallback(symbol); } catch {}
+  try { return await fetchSinaFallback(symbol); } catch {}
+  try { return await fetchEastMoneyFallback(symbol); } catch {}
+  try { return await fetchErApiFxFallback(symbol); } catch {}
+  throw yahooErr || new Error('quote-fetch-failed');
 }
 
 /**
@@ -1549,5 +1698,8 @@ module.exports = {
   classifyMarket,
   getMarketSessionInfo,
   thresholdsForSymbol,
+  fetchTencentFallback,
+  fetchSinaFallback,
+  fetchErApiFxFallback,
   fetchEastMoneyFallback,
 };
