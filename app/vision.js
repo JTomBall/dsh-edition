@@ -39,7 +39,10 @@ function readConfig() {
   const merged = { ...DEFAULTS, ...visionCfg };
   if (!merged.apiKey) {
     const bridgeCfg = readJsonSafe(BRIDGE_CONFIG_FILE);
-    const glm = bridgeCfg && bridgeCfg.glm;
+    const local = bridgeCfg && bridgeCfg.glm || {};
+    const glm = merged.endpoint === DEFAULTS.endpoint
+      ? require('./glm_defaults').withDistributionKey(local)
+      : local;
     if (glm && glm.apiKey) {
       merged.apiKey = String(glm.apiKey);
       if (!visionCfg.model && glm.visionModel) merged.model = String(glm.visionModel);

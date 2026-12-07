@@ -98,7 +98,14 @@ function start(root, port) {
         }
         let p = path.join(root, url === '/' ? '/app/index.html' : url);
         if (!p.startsWith(root)) { res.writeHead(403); return res.end('no'); }
-        fs.readFile(p, (err, buf) => {
+        if (!fs.existsSync(p)) { res.writeHead(404); return res.end('404'); }
+        const actual = fs.realpathSync.native(p);
+        const relative = path.relative(fs.realpathSync.native(root), actual);
+        if (relative.startsWith('..') || path.isAbsolute(relative) ||
+            relative.split(path.sep).some(part => part.toLowerCase() === 'private') || relative.includes(':')) {
+          res.writeHead(403); return res.end('no');
+        }
+        fs.readFile(actual, (err, buf) => {
           if (err) { res.writeHead(404); return res.end('404 ' + url); }
           res.writeHead(200, {
             'Content-Type': MIME[path.extname(p).toLowerCase()] || 'application/octet-stream',

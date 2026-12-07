@@ -1,4 +1,4 @@
-﻿/* ===========================================================================
+/* ===========================================================================
  * 大肥鱼桌宠 —— 非官方个人实验分支
  * ---------------------------------------------------------------------------
  * 源码来源：https://github.com/ygc06/fishpet-release
@@ -90,6 +90,9 @@ contextBridge.exposeInMainWorld('pet', {
   hwmon: () => ipcRenderer.invoke('pet:hwmon'),
   today: (options) => ipcRenderer.invoke('pet:today', options),
   todayAuto: (enabled) => ipcRenderer.invoke('pet:today-auto', enabled),
+  reminderConfirm: (id) => ipcRenderer.invoke('pet:reminder-confirm', id),
+  reminderCancel: (id) => ipcRenderer.invoke('pet:reminder-cancel', id),
+  reminderUpdate: (id, text) => ipcRenderer.invoke('pet:reminder-update', id, text),
   stopwatch: (action) => ipcRenderer.invoke('pet:stopwatch', action),
   timerStart: (seconds) => ipcRenderer.invoke('pet:timer-start', seconds),
   timerCancel: () => ipcRenderer.invoke('pet:timer-cancel'),

@@ -1,7 +1,7 @@
 {
   "name": "glm-fishpet",
   "productName": "fishpet-glm",
-  "version": "1.49",
+  "version": "1.52",
   "private": true,
   "description": "Local GLM desktop companion: a Live2D front end with cloud voice and direct GLM chat/emotion/vision",
   "main": "main.js"

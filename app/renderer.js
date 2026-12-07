@@ -1,4 +1,4 @@
-﻿/* ===========================================================================
+/* ===========================================================================
  * 大肥鱼桌宠 —— 非官方个人实验分支
  * ---------------------------------------------------------------------------
  * 源码来源：https://github.com/ygc06/fishpet-release
@@ -6505,7 +6505,7 @@ function applyChatPanelDragPosition(screenX, screenY) {
   manualChatPanelPosition = next;
   panelEl.style.left = next.left + 'px';
   panelEl.style.top = next.top + 'px';
-  syncEmotionWindowPosition();
+  positionEmotionDashboard();
   // 拖着聊天/设置面板顶到屏幕边缘继续拉时，带动窗口一起跳到相邻显示器
   if (window.pet && typeof window.pet.moveStageTo === 'function' && !chatPanelDrag.edgeJumped) {
     let jumpDir = null;
@@ -6745,7 +6745,7 @@ function applyStageBoundsChange(payload) {
   }
   if (panelEl.classList.contains('on') && chatLayoutInfo) {
     positionChatPanel(chatLayoutInfo);
-    syncEmotionWindowPosition();
+    positionEmotionDashboard();
     if (payload.jumpedDir) {
       requestAnimationFrame(() => {
         layout();
@@ -6753,7 +6753,7 @@ function applyStageBoundsChange(payload) {
           const b2 = model ? model.getBounds() : null;
           if (b2) chatLayoutInfo = { ...chatLayoutInfo, bounds: currentBounds, modelScreen: stableModelScreen({ bounds: currentBounds }, b2) };
           positionChatPanel(chatLayoutInfo);
-          syncEmotionWindowPosition();
+          positionEmotionDashboard();
         }
       });
     }
@@ -8400,6 +8400,7 @@ function renderTodayCards() {
       if (rSub) rSub.textContent = '';
     }
   }
+  renderReminderList(snap, now);
 
 }
 
@@ -10551,3 +10552,154 @@ function applyPetNameUi(rawName) {
   if (resetBtn) resetBtn.addEventListener('click', () => submitName(''));
   if (inp) inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submitName(inp.value); } });
 })();
+
+// ---------- 提醒卡片列表 + 确认/取消/改（2026-12-06） ----------
+function escapeReminderText(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, (c) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+  ));
+}
+
+// 最多渲染 3 条；第 4 条起合并成「还有 N 条…」。
+function renderReminderList(snap, now) {
+  const box = document.getElementById('tdReminderList');
+  if (!box) return;
+  // 卡片每 2 秒会随「今日」刷新重渲染：如果用户正展开某个输入框在打字，
+  // 这次跳过重建，否则输入框会被替换、已输入的内容会丢。
+  if (box.querySelector('.rem-edit:not([hidden])')) return;
+  const all = Array.isArray(snap && snap.reminders) ? snap.reminders : [];
+  const shown = all.slice(0, 3);
+  if (!shown.length) {
+    box.hidden = true;
+    box.textContent = '';
+    return;
+  }
+  box.hidden = false;
+  const parts = [];
+  for (const r of shown) {
+    const due = r.due === true || (Number.isFinite(Number(r.inMs)) && Number(r.inMs) <= 0);
+    const done = r.confirmed === true;
+    const confirmTitle = done ? '已确认' : (due ? '确认这条提醒' : '还没到时间，到点才能确认');
+    parts.push(
+      '<div class="rem-item' + (done ? ' done' : '') + '" data-id="' + escapeReminderText(r.id) + '">' +
+        '<span class="rem-when">' + escapeReminderText(r.timeText || '') + '</span>' +
+        '<span class="rem-label" title="' + escapeReminderText(r.label || '') + '">' + escapeReminderText(r.label || '') + '</span>' +
+        '<span class="rem-actions">' +
+          '<button type="button" data-act="confirm"' + ((!due || done) ? ' disabled' : '') + ' title="' + confirmTitle + '">确认</button>' +
+          '<button type="button" data-act="cancel" title="取消这条提醒">取消</button>' +
+          '<button type="button" data-act="edit" title="修改时间或内容">改</button>' +
+        '</span>' +
+      '</div>' +
+      '<div class="rem-edit" hidden>' +
+        '<input type="text" placeholder="晚半小时 / 明天早上 / 改成买牛奶…" aria-label="修改提醒">' +
+        '<button type="button" data-act="send">发送</button>' +
+      '</div>'
+    );
+  }
+  if (all.length > 3) parts.push('<div class="rem-more">还有 ' + (all.length - 3) + ' 条…</div>');
+  box.innerHTML = parts.join('');
+}
+
+// 卡片内交互：全部走事件委托，列表重渲染后不用重新绑。
+let reminderCardBound = false;
+function bindReminderCardActions() {  if (reminderCardBound) return;
+  const box = document.getElementById('tdReminderList');
+  if (!box) return;
+  reminderCardBound = true;
+  box.addEventListener('click', async (event) => {
+    const btn = event.target.closest('button[data-act]');
+    if (!btn || btn.disabled) return;
+    // 「发送」按钮在 .rem-edit 里（和 .rem-item 是兄弟），closest('.rem-item') 拿不到，
+    // 所以先从 .rem-edit 反查它前面的 .rem-item。
+    const ownEditRow = btn.closest('.rem-edit');
+    const item = btn.closest('.rem-item') || (ownEditRow ? ownEditRow.previousElementSibling : null);
+    if (!item || !item.classList || !item.classList.contains('rem-item')) return;
+    const id = item.getAttribute('data-id') || '';
+    if (!id) return;
+    const act = btn.getAttribute('data-act');
+    const editRow = ownEditRow || (item.nextElementSibling && item.nextElementSibling.classList
+      && item.nextElementSibling.classList.contains('rem-edit')
+      ? item.nextElementSibling
+      : null);
+
+    if (act === 'edit') {
+      if (!editRow) return;
+      for (const other of box.querySelectorAll('.rem-edit')) {
+        if (other !== editRow) other.hidden = true;
+      }
+      editRow.hidden = !editRow.hidden;
+      if (!editRow.hidden) {
+        const old = editRow.querySelector('.rem-note');
+        if (old) old.remove();
+        const input = editRow.querySelector('input');
+        if (input) { input.value = ''; input.focus(); }
+      }
+      return;
+    }
+
+    if (act === 'send') {
+      const input = editRow ? editRow.querySelector('input') : null;
+      const raw = input ? String(input.value || '').trim() : '';
+      if (!raw) { if (input) input.focus(); return; }
+      if (!window.pet || typeof window.pet.reminderUpdate !== 'function') return;
+      btn.disabled = true;
+      try {
+        const res = await window.pet.reminderUpdate(id, raw);
+        if (res && res.ok && res.updated) {
+          if (input) input.value = '';
+          if (editRow) editRow.hidden = true;
+          showSpeechBubble('改好啦～「' + (res.updated.label || '提醒') + '」现在会在 ' + (res.updated.dateTimeText || res.updated.timeText || '新时间') + ' 提醒你。');
+          refreshTodayPanel(true);
+          return;
+        }
+        // 失败/歧义：保留原文，引导去聊天窗口详谈（卡片不承担多轮对话）
+        if (input) input.value = raw;
+        if (editRow) {
+          const old = editRow.querySelector('.rem-note');
+          if (old) old.remove();
+          const note = document.createElement('div');
+          note.className = 'rem-note';
+          note.appendChild(document.createTextNode('这句话我没太明白，去聊天窗口跟我说吧～ '));
+          const go = document.createElement('span');
+          go.className = 'rem-goto';
+          go.textContent = '去聊天';
+          go.addEventListener('click', () => {
+            setAppView('chat', { focus: true, loadSessions: false });
+          });
+          note.appendChild(go);
+          editRow.appendChild(note);
+        }
+      } finally {
+        btn.disabled = false;
+      }
+      return;
+    }
+
+    if (act === 'confirm') {
+      const res = await window.pet.reminderConfirm(id);
+      if (res && res.ok) {
+        showSpeechBubble('好，这条我记下啦～');
+        refreshTodayPanel(true);
+      } else if (res && res.reason === 'not-due') {
+        showSpeechBubble('这条还没到时间，到点才能确认哦～');
+      }
+      return;
+    }
+
+    if (act === 'cancel') {
+      const res = await window.pet.reminderCancel(id);
+      if (res && res.ok) {
+        showSpeechBubble('取消掉啦～' + (res.label ? '「' + res.label + '」' : '') + '不会再提醒你了。');
+        refreshTodayPanel(true);
+      }
+      return;
+    }
+  });
+}
+
+// DOM 就绪后再绑（renderer 在 <body> 末尾执行，正常情况 readyState 已是 interactive）。
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', bindReminderCardActions, { once: true });
+} else {
+  bindReminderCardActions();
+}

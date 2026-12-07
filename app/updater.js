@@ -241,7 +241,7 @@ async function checkForUpdate(options = {}) {
     ok: true,
     currentVersion,
     latestVersion,
-    available: available && Boolean(installerAsset?.browser_download_url),
+    available: available && Boolean(patchAsset?.browser_download_url || installerAsset?.browser_download_url),
     newerReleaseFound: available,
     releaseName: String(release.name || ''),
     releaseUrl: String(release.html_url || ''),
@@ -265,7 +265,7 @@ async function checkForUpdate(options = {}) {
         expectedSha256: patchSha256,
       }
       : null,
-    error: available && !installerAsset ? 'release-has-no-installer' : '',
+    error: available && !patchAsset && !installerAsset ? 'release-has-no-installer' : '',
   };
 }
 

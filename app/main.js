@@ -1,4 +1,4 @@
-﻿/* ===========================================================================
+/* ===========================================================================
  * 大肥鱼桌宠 —— 非官方个人实验分支
  * ---------------------------------------------------------------------------
  * 源码来源：https://github.com/ygc06/fishpet-release
@@ -46,6 +46,7 @@ const calendar = require('./calendar');
 const { createChatArchiveManager } = require('./chat_archive');
 const { createWhatsNewController } = require('./whats_new');
 const hwmon = require('./hwmon');
+const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, reminderQueryReply } = require('./reminder_center');
 
 if (process.env.PET_USER_DATA) {
   app.setPath('userData', path.resolve(process.env.PET_USER_DATA));
@@ -367,6 +368,26 @@ calendar.configure({
   feeds: calendarAccountVault.feeds,
   outlookEnabled: calendarAccountVault.outlookEnabled === true,
 });
+const REMINDERS_FILE = path.join(app.getPath('userData'), 'pet-reminders.json');
+const reminderCenter = createReminderCenter({
+  storageFile: REMINDERS_FILE,
+  log: (line) => log(line),
+  onFire: async (item) => {
+    const hm = formatHm(item.at);
+    const msg = item.missed
+      ? '刚才错过了 ' + hm + ' 的提醒：「' + item.label + '」，记得处理一下哦～'
+      : '「' + item.label + '」时间到啦，现在 ' + hm + ' 了。';
+    emitChatTurn(msg);
+    showWindowsSystemNotification('大肥鱼 · 定时提醒', msg);
+    log('reminder fired id=' + item.id + ' label=' + item.label);
+  },
+  onFollowup: async (item) => {
+    const msg = '再轻轻催你一次～「' + item.label + '」还没点确认哦，别忘啦！';
+    emitChatTurn(msg);
+    showWindowsSystemNotification('大肥鱼 · 二次追催', msg);
+  },
+});
+
 const voiceTts = createVoiceTts({
   configFile: VOICE_CONFIG_FILE,
   log: (line) => log('voice ' + line),
@@ -391,7 +412,7 @@ function loadAgentTransport() {
   } catch (e) {}
   try {
     return new AgentTransport({
-      glm: config.glm || {},
+      glm: require('./glm_defaults').withDistributionKey(config.glm || {}),
       dataDir: app.getPath('userData'),
       getActivity: () => (typeof activityMonitor !== 'undefined' ? activityMonitor.agentActivity() : null),
       log: (line) => log('agent ' + line),
@@ -1016,7 +1037,22 @@ function createWindow() {
     win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(
       '<body style="margin:0;background:#fff;font:14px/1.6 sans-serif;color:#333;padding:18px">' + msg + '</body>'));
   });
-  win.webContents.on('render-process-gone', (_e, d) => log('render-gone ' + JSON.stringify(d)));
+  let renderCrashCount = 0;
+  win.webContents.on('render-process-gone', (_e, d) => {
+    log('render-gone ' + JSON.stringify(d));
+    // 2026-12-07：渲染进程崩溃后自动重载，避免桌宠变成空白窗口「消失」
+    if (!d || d.reason === 'clean-exit') return;
+    renderCrashCount += 1;
+    if (renderCrashCount > 3) { log('render-gone recover skipped: too many crashes'); return; }
+    setTimeout(() => {
+      try {
+        if (!win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
+          log('render-gone recover #' + renderCrashCount + ': reload');
+          win.reload();
+        }
+      } catch (e) { log('render-gone recover failed: ' + ((e && e.message) || e)); }
+    }, 2000);
+  });
   win.webContents.on('console-message', (_e, level, message, line, sourceId) => {
     log('PAGE[' + level + '] ' + message + ' @' + (sourceId || '') + ':' + line);
   });
@@ -1573,7 +1609,18 @@ function buildTodaySnapshot() {
     timers.push({ id, label: entry.label, remainMs: entry.endsAt - now });
   }
   const reminders = [];
+  const seenReminderIds = new Set();
+  for (const r of reminderCenter.listUpcoming()) {
+    seenReminderIds.add(r.id);
+    reminders.push({
+      id: r.id, at: r.at,
+      timeText: r.repeat === 'daily' ? ('每天 ' + r.timeText) : r.timeText,
+      label: r.label, inMs: Math.max(0, r.at - now),
+      due: r.at <= now, repeat: r.repeat,
+    });
+  }
   for (const [id, entry] of activeReminders) {
+    if (seenReminderIds.has(id)) continue;
     reminders.push({ id, at: entry.at, timeText: entry.timeText, inMs: Math.max(0, entry.at - now) });
   }
   reminders.sort((a, b) => a.at - b.at);
@@ -1631,6 +1678,47 @@ ipcMain.handle('pet:today-auto', (_event, enabled) => {
   }
   return { autoRefresh: petPrefs.todayAutoRefresh !== false };
 });
+
+// ---------- 提醒卡片操作（2026-12-06） ----------
+ipcMain.handle('pet:reminder-confirm', (_event, id) => {
+  if (!reminderCenter) return { ok: false, reason: 'no-center' };
+  const result = reminderCenter.confirm(String(id || ''));
+  if (result && result.ok) log('reminder confirmed from card id=' + result.id);
+  return result || { ok: false, reason: 'unknown' };
+});
+ipcMain.handle('pet:reminder-cancel', (_event, id) => {
+  if (!reminderCenter) return { ok: false, reason: 'no-center' };
+  const key = String(id || '' );
+  const item = reminderCenter.get(key);
+  const ok = reminderCenter.remove(key);
+  if (ok) log('reminder cancelled from card id=' + key);
+  return { ok, label: item ? item.label : '' };
+});
+ipcMain.handle('pet:reminder-update', (_event, id, text) => {
+  if (!reminderCenter) return { ok: false, reason: 'no-center' };
+  const key = String(id || '' );
+  const item = reminderCenter.get(key);
+  if (!item) return { ok: false, reason: 'not-found' };
+  const raw = String(text || '').trim();
+  if (!raw) return { ok: false, reason: 'empty' };
+  const shift = parseRelativeReminderShift(raw);
+  if (shift != null) {
+    const updated = reminderCenter.update(key, { at: Math.max(Date.now(), item.at) + shift });
+    return updated ? { ok: true, updated } : { ok: false, reason: 'update-failed' };
+  }
+  const parsed = parseReminderText(raw + ' 提醒我', Date.now(), getPetName());
+  if (parsed) {
+    const updated = reminderCenter.update(key, { at: parsed.at });
+    return updated ? { ok: true, updated } : { ok: false, reason: 'update-failed' };
+  }
+  const label = raw.replace(/^(?:内容|名字)?(?:改成|改为|换成|叫做|叫)[：:\s]*/i, '').trim();
+  if (label && label !== raw) {
+    const updated = reminderCenter.update(key, { label });
+    return updated ? { ok: true, updated } : { ok: false, reason: 'update-failed' };
+  }
+  return { ok: false, reason: 'unparsed' };
+});
+
 
 // UI 直接设定倒计时（秒级），以及取消
 function formatTimerLabel(totalSeconds) {
@@ -2494,49 +2582,142 @@ function startHwAlerts() {
   log('hardware alerts started');
 }
 
+// ---------- 提醒管理：取消 / 修改 / 确认（2026-12-06） ----------
+// 解析「晚半小时 / 推迟10分钟 / 提前一小时」这类相对说法，返回毫秒偏移（可为负）。
+function parseRelativeReminderShift(text) {
+  const t = String(text || '');
+  const num = (s) => (s === '半' ? 0.5 : ({ 一: 1, 两: 2, 三: 3, 四: 4, 五: 5 }[s] || Number(s)));
+  let m = t.match(/(?:晚|推迟|延后|延迟)\s*(半|一|两|三|四|五|\d+)\s*(分钟|分|小时|个?钟头)/);
+  if (m) {
+    const n = num(m[1]);
+    if (Number.isFinite(n)) return (m[2].includes('小时') || m[2].includes('钟头')) ? n * 3600000 : n * 60000;
+  }
+  m = t.match(/(?:提前)\s*(半|一|两|三|四|五|\d+)\s*(分钟|分|小时|个?钟头)/);
+  if (m) {
+    const n = num(m[1]);
+    if (Number.isFinite(n)) return -((m[2].includes('小时') || m[2].includes('钟头')) ? n * 3600000 : n * 60000);
+  }
+  if (/(?:晚点|再晚|稍后|等会|等一会儿|过会儿)/.test(t)) return 30 * 60000;
+  return null;
+}
+
+// 按「内容关键词 / 时间 / 空（=全部）」匹配待触发的提醒。
+function matchUpcomingReminders(hint) {
+  const rows = reminderCenter.listUpcoming();
+  const q = String(hint || '')
+    .replace(/(?:的)?提醒(?:我)?(?:一下)?$/g, '')
+    .replace(/[。！!~～\s]+$/g, '')
+    .trim();
+  if (!q) return rows;
+  const byLabel = rows.filter((r) => r.label && (r.label.includes(q) || q.includes(r.label)));
+  if (byLabel.length) return byLabel;
+  const parsed = parseReminderText(q + '提醒我', Date.now(), getPetName());
+  if (parsed) {
+    const byTime = rows.filter((r) => Math.abs(r.at - parsed.at) <= 2 * 60 * 1000);
+    if (byTime.length) return byTime;
+  }
+  return [];
+}
+
+function formatReminderCandidateList(rows) {
+  return rows
+    .map((r, i) => (i + 1) + '. ' + formatReminderWhen(r) + ' ' + r.label)
+    .join('\n');
+}
+
+// 返回 true 表示这句已经被当作「提醒管理」处理掉了。
+function handleReminderManage(text) {
+  const raw = String(text || '').trim();
+  if (!raw || raw.length > 60) return false;
+  if (!/提醒|闹钟/.test(raw) && !/^(?:晚|推迟|延后|提前|改|取消|删掉)/.test(raw)) return false;
+
+  // 1) 取消：取消提醒 / 取消吃药提醒 / 删掉明天8点那个
+  let m = raw.match(/^(?:帮我)?(?:取消|删掉|删除|去掉|关闭)(?:掉)?(?:这个|那条|那条)?(?:的)?(?:提醒|闹钟)?[：:\s，,]*(.*)$/);
+  if (m || /^别(?:再)?(?:提醒|叫我|喊我)/.test(raw)) {
+    const hint = (m ? m[1] : raw.replace(/^别(?:再)?(?:提醒|叫我|喊我)/, '')).trim();
+    const hits = matchUpcomingReminders(hint);
+    if (!hits.length) {
+      emitChatTurn(hint
+        ? ('没找到「' + hint + '」相关的提醒，你可以问我「有哪些提醒」看看现在都有什么～')
+        : '现在没有待触发的提醒，不用取消啦～');
+      return true;
+    }
+    if (hits.length > 1) {
+      emitChatTurn('现在有 ' + hits.length + ' 条可能相关的提醒：\n' + formatReminderCandidateList(hits) +
+        '\n你要取消哪一条？说「取消 + 时间或内容」就行。');
+      return true;
+    }
+    reminderCenter.remove(hits[0].id);
+    emitChatTurn('取消掉啦～' + formatReminderWhen(hits[0]) + '「' + hits[0].label + '」不会再提醒你了。');
+    log('reminder cancelled id=' + hits[0].id);
+    return true;
+  }
+
+  // 2) 修改：把吃药提醒改到9点 / 改成买牛奶 / 晚半小时 / 推迟10分钟
+  const isChange = /(?:改到|改成|改为|调整到|换到|推迟到|延后到|提前到|推迟|延后|提前|晚|早点)/.test(raw);
+  if (!isChange) return false;
+  const hintMatch = raw.match(/^(?:帮我)?(?:把)?(.*?)(?:提醒|闹钟)?(?:改到|改成|改为|调整到|换到|推迟到|延后到|提前到|推迟|延后|提前|晚|早点)\s*(.*)$/);
+  if (!hintMatch) return false;
+  const hint = hintMatch[1].trim();
+  const changeText = hintMatch[2].trim();
+  const hits = matchUpcomingReminders(hint);
+  if (!hits.length) {
+    emitChatTurn(hint
+      ? ('没找到「' + hint + '」相关的提醒，先告诉我有哪些、或者先把提醒设好再来改吧～')
+      : '现在没有待触发的提醒可以改哦。');
+    return true;
+  }
+  if (hits.length > 1) {
+    emitChatTurn('现在有 ' + hits.length + ' 条可能相关的提醒：\n' + formatReminderCandidateList(hits) +
+      '\n你要改哪一条？说「把 20:00 那个改到 21:00」这样就行。');
+    return true;
+  }
+  const target = hits[0];
+  let nextAt = null;
+  let nextLabel = null;
+  const shift = parseRelativeReminderShift(raw);
+  if (shift != null) {
+    const base = Math.max(Date.now(), target.at);
+    nextAt = base + shift;
+  } else {
+    const parsed = parseReminderText((changeText || hint) + ' 提醒我', Date.now(), getPetName());
+    if (parsed) nextAt = parsed.at;
+  }
+  if (nextAt == null && changeText) nextLabel = changeText;
+  if (nextAt == null && !nextLabel) {
+    emitChatTurn('你想把它改到什么时候？可以说「9点」「明天早上」或者「晚半小时」～');
+    return true;
+  }
+  const updated = reminderCenter.update(target.id, nextAt != null ? { at: nextAt } : { label: nextLabel });
+  if (!updated) {
+    emitChatTurn('修改没成功，可能这条提醒刚刚到期了，先问我「有哪些提醒」看看现状吧。');
+    return true;
+  }
+  emitChatTurn(nextAt != null
+    ? ('改好啦～「' + updated.label + '」现在会在 ' + formatReminderWhen(updated) + ' 提醒你。')
+    : ('内容改成「' + updated.label + '」啦，时间还是 ' + formatReminderWhen(updated) + '。'));
+  log('reminder updated id=' + updated.id + ' at=' + formatReminderWhen(updated) + ' label=' + updated.label);
+  return true;
+}
+
 // Absolute-time reminder: "23点38分提醒我" / "明天下午3点提醒我喝水" → self-scheduled.
 const ABS_REMIND_PATTERN = /(今天|明天|后天|今晚|明早|明晚)?\s*(上午|下午|晚上|早上|凌晨)?\s*(\d{1,2})\s*(?:[:：]\s*(\d{1,2})|点\s*(半|一刻|\d{1,2})?\s*分?)\s*(?:提醒我|提醒一下|叫我|喊我|别忘了|记得)(.*)/i;
 const REMINDER_LABEL = '大肥鱼的提醒';
 const activeReminders = new Map();
 
 function startAbsoluteReminder(text) {
-  const m = String(text || '').match(ABS_REMIND_PATTERN);
-  if (!m) return false;
-  const rawDay = m[1] || '今天';
-  const dayWord = (rawDay === '明早' || rawDay === '明晚') ? '明天' : (rawDay === '今晚' ? '今天' : rawDay);
-  const inferredAmpm = (rawDay === '今晚' || rawDay === '明晚') ? '晚上' : (rawDay === '明早' ? '早上' : '');
-  const ampm = m[2] || inferredAmpm;
-  let hour = Number(m[3]);
-  const rawMin = m[4] || m[5] || '';
-  const minute = rawMin === '半' ? 30 : (rawMin === '一刻' ? 15 : Number(rawMin || 0));
-  if (!Number.isFinite(hour) || hour > 23 || minute > 59) return false;
-  if ((ampm === '下午' || ampm === '晚上') && hour < 12) hour += 12;
-  const subject = String(m[6] || '').replace(/^[：:\s，,。！!]+/, '').trim();
-  const label = subject || REMINDER_LABEL;
-  const base = new Date();
-  if (dayWord === '明天') base.setDate(base.getDate() + 1);
-  if (dayWord === '后天') base.setDate(base.getDate() + 2);
-  base.setHours(hour, minute, 0, 0);
-  let delay = base.getTime() - Date.now();
-  if (delay <= 0) {
-    base.setDate(base.getDate() + 1);
-    delay = base.getTime() - Date.now();
-  }
-  const timeText = String(hour).padStart(2, '0') + ':' + String(minute).padStart(2, '0');
-  const reminderId = 'reminder-' + base.getTime();
-  const handle = setTimeout(() => {
-    activeReminders.delete(reminderId);
-    const msg = '「' + label + '」时间到啦，' + timeText + ' 了。';
-    emitChatTurn(msg);
-    showWindowsSystemNotification('大肥鱼 · 定时提醒', msg);
-    log('absolute reminder fired ' + timeText + ' ' + label);
-  }, delay);
-  activeReminders.set(reminderId, { handle, at: base.getTime(), timeText, label });
-  syncReminderToAppleCalendar({ label, at: base.getTime() }).catch(() => {});
-  const reply = '好～「' + label + '」' + timeText + ' 会提醒你。';
-  agentTransport.recordLocalExchange(text, reply);
+  // 2026-12-06：改用持久化提醒中心（重启不丢 + 今日卡片可确认/取消/修改）
+  const parsed = parseReminderText(text, Date.now(), getPetName());
+  if (!parsed) return false;
+  const item = reminderCenter.add({ ...parsed, source: 'chat' });
+  if (!item) return false;
+  syncReminderToAppleCalendar(item).catch(() => {});
+  const whenText = formatReminderWhen(item);
+  const tag = item.urgent ? '（重要强提醒）' : '';
+  const reply = '好～' + whenText + ' 提醒你「' + item.label + '」' + tag + '。';
+  try { agentTransport.recordLocalExchange(text, reply); } catch (e) {}
   emitChatTurn(reply);
-  log('absolute reminder set ' + timeText + ' (' + label + ') in ' + Math.round(delay / 1000) + 's');
+  log('reminder set id=' + item.id + ' at=' + whenText + ' label=' + item.label);
   return true;
 }
 
@@ -2581,6 +2762,64 @@ function installGoodbye() {
     }, 4000);
   });
 }
+// ---------- 系统电源指令：关机 / 重启 / 注销 / 锁屏（2026-12-07） ----------
+// 聊天里需二次确认（30 秒内回「确认」）；Telegram 用明确斜杠命令直接执行。
+const POWER_ACTIONS = {
+  shutdown: { label: '关机', cmd: ['/s', '/t', '8'], tip: '8 秒后关机' },
+  reboot: { label: '重启', cmd: ['/r', '/t', '8'], tip: '8 秒后重启' },
+  logoff: { label: '注销', cmd: ['/l'], tip: '马上注销' },
+  lock: { label: '锁屏', cmd: null, tip: '马上锁屏' },
+};
+let pendingPowerAction = null;
+let pendingPowerAt = 0;
+
+function matchPowerAction(text) {
+  const s = String(text || '').trim().replace(/[！!。？?～~\s]+$/, '');
+  if (/^(?:执行)?关机(?:指令)?$/.test(s)) return 'shutdown';
+  if (/^(?:执行)?重启(?:电脑|指令)?$/.test(s)) return 'reboot';
+  if (/^(?:执行)?注销(?:指令)?$/.test(s)) return 'logoff';
+  if (/^(?:执行)?锁屏(?:指令)?$/.test(s)) return 'lock';
+  return '';
+}
+
+function executePowerAction(action) {
+  const def = POWER_ACTIONS[action];
+  if (!def) return false;
+  pendingPowerAction = null;
+  try {
+    if (action === 'lock') {
+      execFile('rundll32.exe', ['user32.dll,LockWorkStation'], { windowsHide: true });
+    } else {
+      execFile('shutdown.exe', def.cmd, { windowsHide: true });
+    }
+    log('system power action: ' + action);
+    emitChatTurn('好～正在' + def.label + '（' + def.tip + '）。');
+    return true;
+  } catch (error) {
+    log('system power action failed: ' + ((error && error.message) || 'unknown'));
+    emitChatTurn('执行' + def.label + '失败了：' + ((error && error.message) || '权限不足') + '。');
+    return false;
+  }
+}
+
+function handlePowerIntent(text) {
+  const raw = String(text || '').trim();
+  if (!raw || raw.length > 20) return false;
+  if (pendingPowerAction && (Date.now() - pendingPowerAt) < 30000) {
+    if (/^(确认|确定|执行|好的?|可以|yes|ok)$/i.test(raw)) {
+      return executePowerAction(pendingPowerAction);
+    }
+    pendingPowerAction = null;
+  }
+  const action = matchPowerAction(raw);
+  if (!action) return false;
+  const def = POWER_ACTIONS[action];
+  pendingPowerAction = action;
+  pendingPowerAt = Date.now();
+  emitChatTurn('确定要' + def.label + '吗？30 秒内回复「确认」我就执行～');
+  return true;
+}
+
 function emitChatTurn(text) {
   const stamp = Date.now();
   const turn = stamp % 100000;
@@ -2854,6 +3093,19 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
     return glmLocalAck();
   }
 
+  // 系统电源指令（关机/重启/注销/锁屏，二次确认）
+  if (handlePowerIntent(trimmedText)) {
+    return { ok: true, accepted: true, requestId: String((payload && payload.requestId) || ''), channel, binding: { sessionId: 'glm-local', title: '本地 GLM' }, bindings: null };
+  }
+  // 0. 提醒管理（取消 / 修改 / 查询）优先于新建
+  if (handleReminderManage(trimmedText)) {
+    return { ok: true, accepted: true, requestId: String((payload && payload.requestId) || ''), channel, binding: { sessionId: 'glm-local', title: '本地 GLM' }, bindings: null };
+  }
+  const reminderReply = reminderQueryReply(trimmedText, reminderCenter, getPetName());
+  if (reminderReply) {
+    emitChatTurn(reminderReply);
+    return { ok: true, accepted: true, requestId: String((payload && payload.requestId) || ''), channel, binding: { sessionId: 'glm-local', title: '本地 GLM' }, bindings: null };
+  }
   // 1. 绝对时间提醒优先于日历写入（避免「19点30分提醒我」被日历正则抢走）
   if (ABS_REMIND_PATTERN.test(rawText)) {
     if (startAbsoluteReminder(rawText)) {
@@ -3486,6 +3738,7 @@ app.whenReady().then(async () => {
   }
   log('creating window');
   createWindow();
+  try { reminderCenter.start(); } catch (e) { log('reminderCenter start failed: ' + ((e && e.message) || e)); }
   createTray();
   log('window created');
   await primeAgent();
