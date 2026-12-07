@@ -305,7 +305,7 @@ class MobileNotifier {
   barkTapUrl() {
     if (!this.config.bark.openTelegramOnTap || !this.config.telegram.enabled) return '';
     if (this.config.telegram.botUsername) {
-      return 'https://t.me/' + encodeURIComponent(this.config.telegram.botUsername);
+      return 'tg://resolve?domain=' + encodeURIComponent(this.config.telegram.botUsername);
     }
     return 'tg://';
   }
@@ -397,36 +397,51 @@ class MobileNotifier {
     if (!this.telegramConfigured() || !chatId) {
       return { ok: false, skipped: 'telegram-not-ready' };
     }
-    const payload = {
-      chat_id: chatId,
-      text: str(text).slice(0, 4000),
-      disable_notification: options.silent === true,
-    };
-    if (options.replyMarkup && typeof options.replyMarkup === 'object') {
-      payload.reply_markup = options.replyMarkup;
+    const fullText = str(text);
+    if (!fullText) return { ok: false, skipped: 'empty-text' };
+    // 超长文本自动分片（每片 <= 3900 字，仅最后一片附带按钮），避免 Telegram 4096 上限截断主工作区最终结果
+    const chunks = [];
+    if (fullText.length <= 3950) {
+      chunks.push(fullText);
+    } else {
+      for (let i = 0; i < fullText.length; i += 3900) {
+        chunks.push(fullText.slice(i, i + 3900));
+      }
     }
-    try {
-      const res = await fetch(this.tgApiUrl('sendMessage'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(12000),
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || !json.ok) {
-        const msg = 'Telegram HTTP ' + res.status + (json.description ? ' ' + json.description : '');
+    let lastRes = { ok: false };
+    for (let idx = 0; idx < chunks.length; idx++) {
+      const payload = {
+        chat_id: chatId,
+        text: chunks[idx],
+        disable_notification: options.silent === true,
+      };
+      if (idx === chunks.length - 1 && options.replyMarkup && typeof options.replyMarkup === 'object') {
+        payload.reply_markup = options.replyMarkup;
+      }
+      try {
+        const res = await fetch(this.tgApiUrl('sendMessage'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(12000),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok || !json.ok) {
+          const msg = 'Telegram HTTP ' + res.status + (json.description ? ' ' + json.description : '');
+          this.lastError = msg;
+          this.log('notify telegram sendMessage failed: ' + msg);
+          return { ok: false, error: msg };
+        }
+        this.lastPushAt = Date.now();
+        lastRes = { ok: true, messageId: json.result && json.result.message_id };
+      } catch (error) {
+        const msg = 'Telegram ' + ((error && error.message) || 'network-error');
         this.lastError = msg;
         this.log('notify telegram sendMessage failed: ' + msg);
         return { ok: false, error: msg };
       }
-      this.lastPushAt = Date.now();
-      return { ok: true, messageId: json.result && json.result.message_id };
-    } catch (error) {
-      const msg = 'Telegram ' + ((error && error.message) || 'network-error');
-      this.lastError = msg;
-      this.log('notify telegram sendMessage failed: ' + msg);
-      return { ok: false, error: msg };
     }
+    return lastRes;
   }
 
   async answerCallbackQuery(callbackQueryId, text = '') {
@@ -607,7 +622,9 @@ class MobileNotifier {
     }
     // 硬件紧急告警随时推送；提醒在「提醒始终推手机」开启时也绕过离席限制
     const bypassAway = priority === 'urgent'
-      || eventKey === 'priceWatch' || (eventKey === 'reminder' && this.config.reminderAlwaysPush !== false);
+      || eventKey === 'workDone'
+      || eventKey === 'marketAlert' || eventKey === 'priceWatch'
+      || (eventKey === 'reminder' && this.config.reminderAlwaysPush !== false);
     if (!bypassAway && this.config.onlyWhenAway) {
       const idleSec = Number(this.getIdleSeconds()) || 0;
       if (idleSec < this.config.awaySeconds) return false;
@@ -655,6 +672,41 @@ class MobileNotifier {
     if (anyOk) this.lastError = '';
     return { ok: anyOk, results };
   }
+
+    // 2026-12-07：注册 Telegram 命令菜单（手机端输入 / 能看到命令列表）
+    async setCommands() {
+      if (!this.telegramConfigured()) return { ok: false, skipped: 'not-configured' };
+      const commands = [
+        { command: 'status', description: '电脑状态 / 温度' },
+        { command: 'fan', description: '查看或调节风扇（/fan 65）' },
+        { command: 'screen', description: '远程截屏' },
+        { command: 'say', description: '让桌宠说话（/say 内容）' },
+        { command: 'reminders', description: '查看待触发提醒' },
+        { command: 'shutdown', description: '关机（8 秒后）' },
+        { command: 'reboot', description: '重启电脑（8 秒后）' },
+        { command: 'restart', description: '重启大肥鱼桌宠' },
+        { command: 'logoff', description: '注销' },
+        { command: 'lock', description: '锁屏' },
+        { command: 'work', description: '切到主工作区（严格单侧，空闲10分钟解除并补推）' },
+        { command: 'chat', description: '切回陪聊（严格单侧，5分钟无输入静默解除并补推）' },
+        { command: 'voice', description: '开关 /chat 外部语音朗读（/voice on|off）' },
+        { command: 'target', description: '查看当前收发模式与单侧锁定状态' },
+      ];
+      try {
+        const res = await fetch(this.tgApiUrl('setMyCommands'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({ commands }),
+          signal: AbortSignal.timeout(12000),
+        });
+        const json = await res.json().catch(() => ({}));
+        this.log('telegram setMyCommands ok=' + Boolean(json && json.ok));
+        return { ok: Boolean(json && json.ok), result: json };
+      } catch (error) {
+        this.log('telegram setMyCommands failed: ' + ((error && error.message) || 'unknown'));
+        return { ok: false, error: (error && error.message) || 'request-failed' };
+      }
+    }
 
   async sendTest() {
     const now = new Date();
@@ -799,6 +851,8 @@ class MobileNotifier {
     const photos = Array.isArray(msg.photo) && msg.photo.length ? msg.photo : null;
     const document = msg.document && msg.document.file_id ? msg.document : null;
     if (!text && !photos && !document) return;
+    // 2026-12-07：诊断日志——记录收到的 Telegram 消息
+    this.log('telegram recv chatId=' + chatId + ' text=' + (text || caption || '').slice(0, 60));
 
     // 自动首次绑定（绑定后锁定只接受你本人的 chatId，拒绝陌生人）
     if (!this.config.telegram.chatId) {

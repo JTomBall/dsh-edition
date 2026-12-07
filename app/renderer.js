@@ -518,7 +518,7 @@ function renderUpdateStatus() {
     } else if (phase === 'current') {
       updateSummaryEl.textContent = '已是最新版本 · 启动后检查而后每小时复查';
     } else if (phase === 'checking') {
-      updateSummaryEl.textContent = '正在读取正式发布页…';
+      updateSummaryEl.textContent = '正在检查本版专属补丁…';
     } else if (phase === 'downloading') {
       updateSummaryEl.textContent = '下载完成后会校验并自动重启';
     } else if (phase === 'preparing' || phase === 'extracting' || phase === 'verifying') {
@@ -545,7 +545,7 @@ function renderUpdateStatus() {
       updateActionEl.title = updateStateLabel(status);
     } else {
       updateActionEl.textContent = '检查更新';
-      updateActionEl.title = '检查项目 GitHub 正式发布页';
+      updateActionEl.title = '检查本版专属更新渠道';
     }
   }
   if (settingsButtonEl) {
@@ -6515,7 +6515,7 @@ function applyChatPanelDragPosition(screenX, screenY) {
   manualChatPanelPosition = next;
   panelEl.style.left = next.left + 'px';
   panelEl.style.top = next.top + 'px';
-  syncEmotionWindowPosition();
+  positionEmotionDashboard();
   // 拖着聊天/设置面板顶到屏幕边缘继续拉时，带动窗口一起跳到相邻显示器
   if (window.pet && typeof window.pet.moveStageTo === 'function' && !chatPanelDrag.edgeJumped) {
     let jumpDir = null;
@@ -6755,7 +6755,7 @@ function applyStageBoundsChange(payload) {
   }
   if (panelEl.classList.contains('on') && chatLayoutInfo) {
     positionChatPanel(chatLayoutInfo);
-    syncEmotionWindowPosition();
+    positionEmotionDashboard();
     if (payload.jumpedDir) {
       requestAnimationFrame(() => {
         layout();
@@ -6763,7 +6763,7 @@ function applyStageBoundsChange(payload) {
           const b2 = model ? model.getBounds() : null;
           if (b2) chatLayoutInfo = { ...chatLayoutInfo, bounds: currentBounds, modelScreen: stableModelScreen({ bounds: currentBounds }, b2) };
           positionChatPanel(chatLayoutInfo);
-          syncEmotionWindowPosition();
+          positionEmotionDashboard();
         }
       });
     }
