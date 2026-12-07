@@ -1,0 +1,946 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>二游更新日历 · 大肥鱼</title>
+<style>
+  :root{
+    --bg:#eef6fc;
+    --card:rgba(255,255,255,.86);
+    --card-solid:#ffffff;
+    --line:rgba(130,170,196,.26);
+    --ink:#1e3446;
+    --muted:#5e798e;
+    --accent:#2b7de9;
+    --accent-soft:rgba(43,125,233,.11);
+    --danger:#e11d48;
+    --warn:#d97706;
+    --ok:#059669;
+  }
+  *{box-sizing:border-box}
+  html,body{
+    width:100%;height:100%;margin:0;padding:0;
+    background:transparent;overflow:hidden;
+    font:12.5px/1.48 "Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;
+    color:var(--ink);
+    -webkit-user-select:none;user-select:none;
+  }
+  .shell{
+    width:100%;height:100%;
+    display:flex;flex-direction:column;
+    background:linear-gradient(160deg,#f3f9ff 0%,#e5f1fb 55%,#ece9fb 100%);
+    border:1px solid rgba(255,255,255,.95);
+    border-radius:18px;
+    box-shadow:0 18px 42px rgba(17,45,68,.2),inset 0 1px 0 rgba(255,255,255,.96);
+    overflow:hidden;
+  }
+
+  /* ── 标题栏（可拖拽） ── */
+  .head{
+    display:flex;align-items:center;justify-content:space-between;gap:8px;
+    padding:11px 13px 9px;
+    background:rgba(255,255,255,.62);
+    border-bottom:1px solid var(--line);
+    -webkit-app-region:drag;
+  }
+  .head-left{display:flex;align-items:center;gap:8px;min-width:0}
+  .head-logo{
+    width:26px;height:26px;border-radius:9px;
+    background:linear-gradient(135deg,#38bdf8,#6366f1);
+    color:#fff;display:flex;align-items:center;justify-content:center;
+    font-size:14px;flex:0 0 auto;box-shadow:0 3px 8px rgba(59,130,246,.28);
+  }
+  .head-title{font-weight:700;font-size:13.5px;color:#162c3f;white-space:nowrap}
+  .head-sub{
+    font-size:10.5px;color:var(--muted);
+    background:rgba(255,255,255,.78);border:1px solid var(--line);
+    padding:1px 7px;border-radius:999px;white-space:nowrap;
+  }
+  .head-acts{display:flex;align-items:center;gap:5px;-webkit-app-region:no-drag}
+  .icon-btn{
+    border:1px solid var(--line);background:rgba(255,255,255,.82);
+    color:#35566e;border-radius:9px;height:27px;padding:0 8px;
+    display:inline-flex;align-items:center;gap:4px;
+    font:600 11px/1 "Microsoft YaHei UI",sans-serif;cursor:pointer;
+    transition:all .15s ease;
+  }
+  .icon-btn:hover{background:#fff;border-color:rgba(43,125,233,.45);color:var(--accent)}
+  .icon-btn.is-on{background:rgba(43,125,233,.14);border-color:rgba(43,125,233,.45);color:#1d4ed8}
+  .icon-btn.close-btn{width:27px;padding:0;justify-content:center;font-size:13px}
+  .icon-btn.close-btn:hover{background:#ffe9ec;border-color:rgba(225,29,72,.35);color:var(--danger)}
+  .spin{animation:spin .85s linear infinite}
+  @keyframes spin{from{transform:rotate(0)}to{transform:rotate(360deg)}}
+
+  /* ── 语音提醒控制条 ── */
+  .voice-strip{
+    display:flex;align-items:center;justify-content:space-between;gap:8px;
+    padding:7px 13px;
+    background:rgba(255,255,255,.46);
+    border-bottom:1px solid var(--line);
+  }
+  .switch-wrap{
+    display:inline-flex;align-items:center;gap:7px;cursor:pointer;
+    font-size:11.5px;font-weight:600;color:#27445a;
+  }
+  .switch-wrap input{display:none}
+  .switch-track{
+    width:32px;height:18px;border-radius:999px;background:#cbd5e1;
+    position:relative;transition:background .18s ease;flex:0 0 auto;
+  }
+  .switch-track::after{
+    content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;
+    border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.22);
+    transition:transform .18s ease;
+  }
+  .switch-wrap input:checked + .switch-track{background:linear-gradient(135deg,#38bdf8,#2563eb)}
+  .switch-wrap input:checked + .switch-track::after{transform:translateX(14px)}
+  .voice-acts{display:flex;align-items:center;gap:6px}
+  .mini-pill{
+    border:1px solid var(--line);background:rgba(255,255,255,.86);
+    color:#35566e;border-radius:999px;padding:3px 9px;font-size:11px;font-weight:600;
+    cursor:pointer;transition:all .15s ease;
+  }
+  .mini-pill:hover{border-color:rgba(43,125,233,.45);color:var(--accent);background:#fff}
+
+  /* ── 游戏 & 区服配置抽屉（默认折叠） ── */
+  .drawer{
+    border-bottom:1px solid var(--line);
+    background:rgba(255,255,255,.7);
+    overflow:hidden;
+  }
+  .drawer[hidden]{display:none}
+  .drawer-body{padding:8px 12px 9px;max-height:300px;overflow-y:auto}
+  .cfg-section-title{
+    font-size:10.5px;font-weight:700;color:var(--muted);
+    margin:6px 0 4px;display:flex;align-items:center;justify-content:space-between;
+  }
+  .cfg-section-title:first-child{margin-top:0}
+  .game-chips{display:flex;flex-wrap:wrap;gap:5px}
+  .game-cards{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:5px}
+  .g-card{
+    display:flex;align-items:center;justify-content:center;gap:4px;
+    padding:4px 5px;border-radius:9px;
+    border:1px solid var(--line);background:rgba(255,255,255,.86);
+    font-size:11px;transition:all .14s ease;min-width:0;
+  }
+  .g-card.is-wide{
+    grid-column:1 / -1;justify-content:space-between;
+    padding:4px 8px;
+  }
+  .g-card.is-on{
+    border-color:var(--g-color,var(--accent));
+    background:#fff;
+    box-shadow:0 1px 4px rgba(15,23,42,.06);
+  }
+  .g-card.is-off{opacity:.48}
+  .g-card.is-upcoming{opacity:.58;border-style:dashed}
+  .g-main-btn{
+    display:inline-flex;align-items:center;gap:4px;min-width:0;
+    cursor:pointer;font-weight:600;color:#1e3446;
+  }
+  .g-dot{width:6px;height:6px;border-radius:50%;background:var(--g-color,#64748b);flex:0 0 auto}
+  .g-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .g-reg-pills{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;flex:0 0 auto}
+  .g-reg-pill{
+    border:1px solid rgba(100,116,139,.3);background:#f8fafc;color:#475569;
+    border-radius:999px;padding:1px 7px;font-size:10.5px;font-weight:600;
+    cursor:pointer;transition:all .12s ease;line-height:1.35;
+  }
+  .g-reg-pill:hover{border-color:var(--g-color,var(--accent));color:var(--g-color,var(--accent))}
+  .g-reg-pill.is-picked{
+    background:var(--g-color,var(--accent));border-color:transparent;color:#fff;
+  }
+  .cfg-quick-acts{display:inline-flex;align-items:center;gap:6px}
+  .cfg-link-btn{
+    border:none;background:transparent;color:var(--accent);font-size:10.5px;font-weight:600;
+    cursor:pointer;padding:0 2px;
+  }
+  .cfg-link-btn:hover{text-decoration:underline}
+  .periodic-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:5px}
+  .p-pill{
+    display:flex;align-items:center;justify-content:center;gap:3px;
+    padding:3px 4px;border-radius:8px;font-size:10.5px;font-weight:600;
+    border:1px solid var(--line);background:rgba(255,255,255,.78);color:#475569;
+    cursor:pointer;transition:all .12s ease;min-width:0;
+  }
+  .p-pill.is-on{
+    border-color:var(--g-color,var(--accent));background:#fff;color:#1e3446;
+    box-shadow:0 1px 4px rgba(15,23,42,.06);
+  }
+  .p-pill.is-off{opacity:.45}
+  .p-pill span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+  /* ── 小日历抽屉触发条（默认收起） ── */
+  .cal-bar{
+    display:flex;align-items:center;justify-content:space-between;gap:8px;
+    padding:7px 13px;
+    background:rgba(255,255,255,.55);
+    border-bottom:1px solid var(--line);
+    cursor:pointer;
+    transition:background .15s ease;
+  }
+  .cal-bar:hover{background:rgba(255,255,255,.82)}
+  .cal-bar-left{display:flex;align-items:center;gap:6px;font-weight:700;font-size:12px;color:#214360}
+  .cal-range-tag{font-weight:500;font-size:10.5px;color:var(--muted)}
+  .cal-chevron{font-size:11px;color:var(--muted);transition:transform .2s ease}
+  .cal-bar.is-open .cal-chevron{transform:rotate(180deg)}
+
+  /* ── 小日历抽屉本体 ── */
+  .cal-drawer{
+    background:rgba(255,255,255,.82);
+    border-bottom:1px solid var(--line);
+    padding:8px 13px 10px;
+  }
+  .cal-drawer[hidden]{display:none}
+  .cal-nav{
+    display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;
+  }
+  .cal-month-label{font-weight:700;font-size:12.5px;color:#17324b}
+  .cal-nav-btns{display:flex;align-items:center;gap:4px}
+  .cal-nav-btn{
+    border:1px solid var(--line);background:#fff;color:#33546e;
+    border-radius:7px;padding:2px 8px;font-size:11px;font-weight:600;cursor:pointer;
+  }
+  .cal-nav-btn:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+  .cal-nav-btn:disabled{opacity:.36;cursor:not-allowed}
+  .cal-weekdays,.cal-grid{
+    display:grid;grid-template-columns:repeat(7,1fr);gap:3px;text-align:center;
+  }
+  .cal-weekdays span{font-size:10px;color:var(--muted);padding-bottom:3px;font-weight:600}
+  .cal-cell{
+    min-height:33px;border-radius:8px;padding:3px 2px 2px;
+    border:1px solid transparent;background:rgba(241,247,252,.65);
+    display:flex;flex-direction:column;align-items:center;justify-content:flex-start;
+    cursor:pointer;transition:all .12s ease;position:relative;
+  }
+  .cal-cell:hover:not(.is-empty){background:#fff;border-color:rgba(43,125,233,.35)}
+  .cal-cell.is-empty{background:transparent;cursor:default}
+  .cal-cell.is-today{border-color:#38bdf8;background:rgba(56,189,248,.12)}
+  .cal-cell.is-today .cal-day-num{color:#0369a1;font-weight:800}
+  .cal-cell.is-selected{
+    background:linear-gradient(135deg,#3b82f6,#6366f1);border-color:transparent;
+  }
+  .cal-cell.is-selected .cal-day-num{color:#fff;font-weight:800}
+  .cal-cell.is-selected .cal-dot{box-shadow:0 0 0 1px rgba(255,255,255,.85)}
+  .cal-day-num{font-size:11px;line-height:1.2;color:#274258}
+  .cal-dots{
+    display:flex;align-items:center;justify-content:center;flex-wrap:wrap;
+    gap:2px;margin-top:2px;max-width:100%;
+  }
+  .cal-dot{width:5px;height:5px;border-radius:50%}
+
+  /* ── 列表筛选工具栏 ── */
+  .list-toolbar{
+    display:flex;align-items:center;justify-content:space-between;gap:6px;
+    padding:7px 13px 5px;flex-wrap:wrap;
+  }
+  .seg-group{display:inline-flex;background:rgba(255,255,255,.72);border:1px solid var(--line);border-radius:9px;padding:2px;gap:2px}
+  .seg-btn{
+    border:none;background:transparent;color:var(--muted);
+    border-radius:7px;padding:3px 8px;font-size:11px;font-weight:600;cursor:pointer;
+  }
+  .seg-btn.is-active{background:linear-gradient(135deg,#38bdf8,#3b82f6);color:#fff}
+  .chk-inline{display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--muted);cursor:pointer}
+  .chk-inline input{margin:0;accent-color:var(--accent)}
+
+  .selected-day-banner{
+    margin:0 13px 5px;padding:5px 10px;border-radius:10px;
+    background:rgba(59,130,246,.12);border:1px solid rgba(59,130,246,.28);
+    display:flex;align-items:center;justify-content:space-between;font-size:11.5px;color:#1d4ed8;font-weight:600;
+  }
+  .selected-day-banner[hidden]{display:none}
+  .selected-day-banner button{
+    border:none;background:#fff;color:#1d4ed8;border-radius:6px;
+    padding:2px 7px;font-size:10.5px;font-weight:600;cursor:pointer;
+  }
+
+  /* ── 主提醒列表 ── */
+  .list-scroll{
+    flex:1;min-height:0;overflow-y:auto;padding:2px 13px 12px;
+  }
+  .list-scroll::-webkit-scrollbar,.drawer-body::-webkit-scrollbar{width:5px}
+  .list-scroll::-webkit-scrollbar-thumb,.drawer-body::-webkit-scrollbar-thumb{
+    background:rgba(100,136,164,.3);border-radius:999px;
+  }
+  .group-head{
+    font-size:11px;font-weight:700;color:var(--muted);
+    margin:8px 2px 5px;display:flex;align-items:center;justify-content:space-between;
+  }
+  .ev-card{
+    display:flex;align-items:center;gap:9px;
+    background:var(--card);border:1px solid rgba(255,255,255,.92);
+    border-left:4px solid var(--g-color,#3b82f6);
+    border-radius:11px;padding:7px 9px;margin-bottom:6px;
+    box-shadow:0 2px 6px rgba(17,45,68,.05);
+    transition:transform .12s ease,box-shadow .12s ease;
+  }
+  .ev-card:hover{transform:translateY(-1px);box-shadow:0 4px 12px rgba(17,45,68,.09);background:#fff}
+  .ev-main{flex:1;min-width:0}
+  .ev-top{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-bottom:2px}
+  .ev-game{
+    font-size:10.5px;font-weight:700;color:#fff;
+    background:var(--g-color,#3b82f6);padding:1px 6px;border-radius:6px;line-height:1.35;
+  }
+  .ev-reg{
+    font-size:9.5px;font-weight:600;color:#33546e;
+    background:rgba(100,116,139,.13);padding:1px 5px;border-radius:5px;
+  }
+  .ev-cat{
+    font-size:9.5px;font-weight:700;padding:1px 5px;border-radius:5px;
+  }
+  .cat-version{background:rgba(239,68,68,.12);color:#dc2626}
+  .cat-banner{background:rgba(217,119,6,.13);color:#b45309}
+  .cat-preview{background:rgba(139,92,246,.14);color:#6d28d9}
+  .cat-endgame{background:rgba(14,165,233,.13);color:#0369a1}
+  .cat-maint{background:rgba(100,116,139,.14);color:#475569}
+  .cat-event{background:rgba(16,185,129,.13);color:#047857}
+  .ev-est{
+    font-size:9.5px;color:#64748b;border:1px dashed rgba(100,116,139,.45);
+    padding:0 4px;border-radius:5px;
+  }
+  .ev-title{
+    font-size:12.5px;font-weight:600;color:#172d42;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  }
+  .ev-date-sub{font-size:10.5px;color:var(--muted);margin-top:1px}
+  .ev-right{display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex:0 0 auto}
+  .ev-dday{
+    font-size:11px;font-weight:700;padding:2px 7px;border-radius:999px;white-space:nowrap;
+  }
+  .dd-today{background:linear-gradient(135deg,#f43f5e,#fb7185);color:#fff}
+  .dd-soon{background:rgba(245,158,11,.16);color:#b45309}
+  .dd-future{background:rgba(59,130,246,.11);color:#1d4ed8}
+  .dd-past{background:rgba(148,163,184,.18);color:#64748b}
+  .ev-rem-btn{
+    border:1px solid var(--line);background:#fff;color:#476780;
+    border-radius:7px;padding:1px 6px;font-size:10px;cursor:pointer;
+  }
+  .ev-rem-btn:hover{border-color:var(--accent);color:var(--accent)}
+  .ev-rem-btn.is-done{border-color:#10b981;color:#059669;background:#ecfdf5}
+
+  .empty-state{
+    text-align:center;padding:34px 16px;color:var(--muted);font-size:12px;
+  }
+  .foot{
+    padding:6px 13px;font-size:10.5px;color:var(--muted);
+    background:rgba(255,255,255,.55);border-top:1px solid var(--line);
+    display:flex;align-items:center;justify-content:space-between;
+  }
+  .toast{
+    position:fixed;bottom:34px;left:50%;transform:translateX(-50%);
+    background:rgba(22,44,63,.9);color:#fff;padding:6px 13px;border-radius:999px;
+    font-size:11.5px;pointer-events:none;opacity:0;transition:opacity .2s ease;z-index:50;
+  }
+  .toast.show{opacity:1}
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="head">
+    <div class="head-left">
+      <div class="head-logo">🎮</div>
+      <span class="head-title">二游更新日历</span>
+      <span id="statBadge" class="head-sub">加载中…</span>
+    </div>
+    <div class="head-acts">
+      <button id="cfgToggleBtn" class="icon-btn" type="button" title="选择游戏与区服">⚙ 游戏/区服</button>
+      <button id="refreshBtn" class="icon-btn" type="button" title="立即刷新各官网公告"><span id="refreshIco">⟳</span></button>
+      <button id="closeBtn" class="icon-btn close-btn" type="button" title="关闭窗口">✕</button>
+    </div>
+  </header>
+
+  <div class="voice-strip">
+    <label class="switch-wrap" title="开启后，有当日/次日更新或手动点击播报时，大肥鱼会语音念出提醒">
+      <input id="voiceToggle" type="checkbox" checked>
+      <span class="switch-track"></span>
+      <span>🔊 语音播报提醒</span>
+    </label>
+    <div class="voice-acts">
+      <button id="speakNowBtn" class="mini-pill" type="button" title="按已选游戏与区服，逐个播报最近的一条日程">▶ 播报近期动态</button>
+    </div>
+  </div>
+
+  <!-- 游戏 & 区服筛选抽屉（默认收起） -->
+  <section id="cfgDrawer" class="drawer" hidden>
+    <div class="drawer-body" id="cfgBody"></div>
+  </section>
+
+  <!-- 小日历抽屉触发条（平时收起不占地方） -->
+  <div id="calToggleBar" class="cal-bar" role="button" tabindex="0" aria-expanded="false">
+    <div class="cal-bar-left">
+      <span>📅 日历</span>
+      <span id="calRangeText" class="cal-range-tag"></span>
+    </div>
+    <span class="cal-chevron">▼</span>
+  </div>
+
+  <!-- 小日历抽屉本体 -->
+  <section id="calDrawer" class="cal-drawer" hidden>
+    <div class="cal-nav">
+      <span id="calMonthLabel" class="cal-month-label">2026年12月</span>
+      <div class="cal-nav-btns">
+        <button id="calPrevBtn" class="cal-nav-btn" type="button">‹ 上月</button>
+        <button id="calTodayBtn" class="cal-nav-btn" type="button">今天</button>
+        <button id="calNextBtn" class="cal-nav-btn" type="button">下月 ›</button>
+      </div>
+    </div>
+    <div class="cal-weekdays">
+      <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span>
+    </div>
+    <div id="calGrid" class="cal-grid"></div>
+  </section>
+
+  <!-- 主视图：提醒用列表工具栏 -->
+  <div class="list-toolbar">
+    <div class="seg-group" id="modeSeg">
+      <button class="seg-btn is-active" data-mode="upcoming" type="button">近期倒计时</button>
+      <button class="seg-btn" data-mode="major" type="button">版本/卡池</button>
+      <button class="seg-btn" data-mode="past" type="button">近3月历史</button>
+    </div>
+  </div>
+
+  <div id="selectedDayBanner" class="selected-day-banner" hidden>
+    <span id="selectedDayText">已选日期</span>
+    <button id="clearDayBtn" type="button">返回近期提醒</button>
+  </div>
+
+  <main id="listScroll" class="list-scroll">
+    <div class="empty-state">正在同步各游戏官方公告…</div>
+  </main>
+
+  <footer class="foot">
+    <span id="updatedAtText">尚未刷新</span>
+  </footer>
+</div>
+<div id="toast" class="toast"></div>
+
+<script>
+(() => {
+  const CAT_LABEL = {
+    version: '版本',
+    banner: '卡池',
+    preview: '前瞻',
+    endgame: '副本',
+    maint: '维护',
+    event: '活动',
+  };
+  const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+  let snap = null;
+  let viewMode = 'upcoming'; // 'upcoming' | 'major' | 'past'
+  let selectedDate = null;   // 'YYYY-MM-DD' or null
+  let calOpen = false;
+  let cfgOpen = false;
+  let calYear = new Date().getFullYear();
+  let calMonth = new Date().getMonth(); // 0..11
+
+  const $ = (id) => document.getElementById(id);
+  const statBadge = $('statBadge');
+  const cfgToggleBtn = $('cfgToggleBtn');
+  const cfgDrawer = $('cfgDrawer');
+  const cfgBody = $('cfgBody');
+  const refreshBtn = $('refreshBtn');
+  const refreshIco = $('refreshIco');
+  const closeBtn = $('closeBtn');
+  const voiceToggle = $('voiceToggle');
+  const speakNowBtn = $('speakNowBtn');
+  const calToggleBar = $('calToggleBar');
+  const calRangeText = $('calRangeText');
+  const calDrawer = $('calDrawer');
+  const calMonthLabel = $('calMonthLabel');
+  const calPrevBtn = $('calPrevBtn');
+  const calTodayBtn = $('calTodayBtn');
+  const calNextBtn = $('calNextBtn');
+  const calGrid = $('calGrid');
+  const selectedDayBanner = $('selectedDayBanner');
+  const selectedDayText = $('selectedDayText');
+  const clearDayBtn = $('clearDayBtn');
+  const listScroll = $('listScroll');
+  const updatedAtText = $('updatedAtText');
+  const toastEl = $('toast');
+
+  let toastTimer = null;
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+  }
+
+  function parseYmd(s) {
+    const [y, m, d] = String(s).split('-').map(Number);
+    return new Date(y, m - 1, d);
+  }
+  function diffDays(aStr, bStr) {
+    return Math.round((parseYmd(aStr).getTime() - parseYmd(bStr).getTime()) / 86400000);
+  }
+  function fmtMdWeek(s) {
+    const dt = parseYmd(s);
+    const m = String(dt.getMonth() + 1).padStart(2, '0');
+    const d = String(dt.getDate()).padStart(2, '0');
+    return `${dt.getFullYear()}-${m}-${d} ${WEEKDAYS[dt.getDay()]}`;
+  }
+  function monthKey(y, m) {
+    return `${y}-${String(m + 1).padStart(2, '0')}`;
+  }
+  function esc(str) {
+    return String(str || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function gameMap() {
+    const map = new Map();
+    for (const g of (snap && snap.catalog) || []) map.set(g.id, g);
+    return map;
+  }
+
+  function regionLabel(game, regId) {
+    if (!game || game.regionMode === 'sync') return '';
+    const found = (game.regions || []).find((r) => r.id === regId);
+    return found ? found.label : regId;
+  }
+
+  function renderConfigDrawer() {
+    if (!snap) return;
+    const cfg = snap.config;
+    const activeGames = snap.catalog.filter((g) => g.status !== 'upcoming');
+    const upcomingGames = snap.catalog.filter((g) => g.status === 'upcoming');
+
+    let html = `<div class="cfg-section-title"><span>多区服可同时多选</span><span>${activeGames.filter((g) => cfg.enabledGames[g.id]).length}/${activeGames.length} 已选</span></div>`;
+    html += `<div class="game-cards">`;
+    for (const g of activeGames) {
+      const isOn = !!cfg.enabledGames[g.id];
+      const isMulti = g.regionMode === 'selectable' && (g.regions || []).length > 1;
+      const curRegs = Array.isArray(cfg.regions[g.id]) ? cfg.regions[g.id] : [cfg.regions[g.id] || g.defaultRegion];
+      const regHint = g.regionMode === 'cn_only' ? '国服' : (g.regionMode === 'sync' ? '全服同步' : '多区服');
+      const cls = `g-card ${isMulti ? 'is-wide' : ''} ${isOn ? 'is-on' : 'is-off'}`;
+      html += `<div class="${cls}" style="--g-color:${g.color}" data-game-card="${g.id}" title="${esc(g.name)}（${regHint}）">`;
+      html += `<div class="g-main-btn" data-game-toggle="${g.id}"><span class="g-dot"></span><span class="g-name">${esc(g.shortName)}</span></div>`;
+      if (isMulti) {
+        html += `<div class="g-reg-pills">`;
+        for (const r of g.regions) {
+          const picked = isOn && curRegs.includes(r.id);
+          const lbl = r.label.replace('/国际服', '');
+          html += `<button type="button" class="g-reg-pill ${picked ? 'is-picked' : ''}" data-reg-game="${g.id}" data-reg-id="${esc(r.id)}" title="${esc(g.name)} · ${esc(r.label)}（可多选）">${picked ? '✓ ' : ''}${esc(lbl)}</button>`;
+        }
+        html += `</div>`;
+      }
+      html += `</div>`;
+    }
+    html += `</div>`;
+
+    const periodicCandidates = activeGames.filter((g) => g.hasPeriodic && cfg.enabledGames[g.id]);
+    if (periodicCandidates.length) {
+      const pOnCount = periodicCandidates.filter((g) => cfg.periodicGames && cfg.periodicGames[g.id]).length;
+      html += `<div class="cfg-section-title"><span>⚔ 周期副本提醒（独立开关 · ${pOnCount}/${periodicCandidates.length}）</span>`;
+      html += `<span class="cfg-quick-acts"><button type="button" class="cfg-link-btn" data-periodic-all="1">全开</button><button type="button" class="cfg-link-btn" data-periodic-all="0">全关</button></span></div>`;
+      html += `<div class="periodic-grid">`;
+      for (const g of periodicCandidates) {
+        const pOn = !!(cfg.periodicGames && cfg.periodicGames[g.id]);
+        html += `<button type="button" class="p-pill ${pOn ? 'is-on' : 'is-off'}" style="--g-color:${g.color}" data-periodic-game="${g.id}" title="${esc(g.name)}：${esc(g.periodicLabel || '周期副本')}">`;
+        html += `<span class="g-dot"></span><span>${esc(g.shortName)}</span></button>`;
+      }
+      html += `</div>`;
+    }
+
+    if (upcomingGames.length) {
+      html += `<div class="cfg-section-title"><span>即将上线</span></div><div class="game-cards">`;
+      for (const g of upcomingGames) {
+        html += `<div class="g-card is-upcoming" style="--g-color:${g.color}" data-game-toggle="${g.id}" title="${esc(g.name)} · 即将上线">`;
+        html += `<div class="g-main-btn"><span class="g-dot"></span><span class="g-name">${esc(g.shortName)}</span></div>`;
+        html += `</div>`;
+      }
+      html += `</div>`;
+    }
+    cfgBody.innerHTML = html;
+
+    // 整张单区服卡片或游戏名开关
+    cfgBody.querySelectorAll('[data-game-toggle]').forEach((el) => {
+      el.addEventListener('click', async (e) => {
+        if (e.target.closest('[data-reg-id]')) return;
+        const id = el.dataset.gameToggle;
+        const g = gameMap().get(id);
+        if (!g || g.status === 'upcoming') {
+          showToast(`${g ? g.name : id}：即将上线，公测后自动接入`);
+          return;
+        }
+        const nextVal = !snap.config.enabledGames[id];
+        snap = await window.pet.updateGameCalendarConfig({ enabledGames: { [id]: nextVal } });
+        renderAll();
+      });
+    });
+
+    // 单区服游戏点卡片空白处也能直接切换
+    cfgBody.querySelectorAll('[data-game-card]').forEach((card) => {
+      if (card.querySelector('[data-reg-id]')) return;
+      card.style.cursor = 'pointer';
+      card.addEventListener('click', async (e) => {
+        if (e.target.closest('[data-game-toggle]')) return;
+        const id = card.dataset.gameCard;
+        const nextVal = !snap.config.enabledGames[id];
+        snap = await window.pet.updateGameCalendarConfig({ enabledGames: { [id]: nextVal } });
+        renderAll();
+      });
+    });
+
+    // 多区服胶囊多选开关
+    cfgBody.querySelectorAll('[data-reg-id]').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const id = btn.dataset.regGame;
+        const regId = btn.dataset.regId;
+        const g = gameMap().get(id);
+        if (!g) return;
+        const wasOn = !!snap.config.enabledGames[id];
+        const curRegs = Array.isArray(snap.config.regions[id])
+          ? snap.config.regions[id].slice()
+          : [snap.config.regions[id] || g.defaultRegion];
+
+        if (!wasOn) {
+          // 游戏原本关闭，点某个区服直接开启并仅选该区服
+          snap = await window.pet.updateGameCalendarConfig({
+            enabledGames: { [id]: true },
+            regions: { [id]: [regId] },
+          });
+        } else if (curRegs.includes(regId)) {
+          const rest = curRegs.filter((r) => r !== regId);
+          if (!rest.length) {
+            // 取消了最后一个区服 → 关闭该游戏
+            snap = await window.pet.updateGameCalendarConfig({ enabledGames: { [id]: false } });
+          } else {
+            snap = await window.pet.updateGameCalendarConfig({ regions: { [id]: rest } });
+          }
+        } else {
+          curRegs.push(regId);
+          snap = await window.pet.updateGameCalendarConfig({
+            enabledGames: { [id]: true },
+            regions: { [id]: curRegs },
+          });
+        }
+        renderAll();
+      });
+    });
+
+    // 每个游戏独立的周期副本开关
+    cfgBody.querySelectorAll('[data-periodic-game]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.periodicGame;
+        const cur = !!(snap.config.periodicGames && snap.config.periodicGames[id]);
+        snap = await window.pet.updateGameCalendarConfig({ periodicGames: { [id]: !cur } });
+        renderAll();
+      });
+    });
+    cfgBody.querySelectorAll('[data-periodic-all]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const val = btn.dataset.periodicAll === '1';
+        const patch = {};
+        for (const g of snap.catalog) {
+          if (g.hasPeriodic && snap.config.enabledGames[g.id]) patch[g.id] = val;
+        }
+        snap = await window.pet.updateGameCalendarConfig({ periodicGames: patch });
+        renderAll();
+      });
+    });
+  }
+
+  function renderMiniCalendar() {
+    if (!snap) return;
+    const win = snap.window;
+    calRangeText.textContent = `${win.minMonth} ~ ${win.maxMonth}`;
+    if (!calOpen) return;
+
+    const mk = monthKey(calYear, calMonth);
+    calMonthLabel.textContent = `${calYear}年${calMonth + 1}月`;
+    calPrevBtn.disabled = mk <= win.minMonth;
+    calNextBtn.disabled = mk >= win.maxMonth;
+
+    // 统计当月每天各游戏的色点
+    const gMap = gameMap();
+    const byDay = new Map();
+    for (const ev of snap.events || []) {
+      if (!ev.date.startsWith(mk + '-')) continue;
+      if (!byDay.has(ev.date)) byDay.set(ev.date, []);
+      byDay.get(ev.date).push(ev);
+    }
+
+    const firstDay = new Date(calYear, calMonth, 1);
+    const startOffset = (firstDay.getDay() + 6) % 7; // 周一=0
+    const daysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
+
+    let html = '';
+    for (let i = 0; i < startOffset; i++) {
+      html += `<div class="cal-cell is-empty"></div>`;
+    }
+    for (let d = 1; d <= daysInMonth; d++) {
+      const ymd = `${mk}-${String(d).padStart(2, '0')}`;
+      const list = byDay.get(ymd) || [];
+      const uniqColors = [];
+      for (const ev of list) {
+        const c = (gMap.get(ev.gameId) && gMap.get(ev.gameId).color) || '#3b82f6';
+        if (!uniqColors.includes(c)) uniqColors.push(c);
+        if (uniqColors.length >= 4) break;
+      }
+      const cls = ['cal-cell'];
+      if (ymd === win.today) cls.push('is-today');
+      if (ymd === selectedDate) cls.push('is-selected');
+      const tip = list.length ? `${ymd}：${list.length} 项日程` : ymd;
+      html += `<div class="${cls.join(' ')}" data-cal-day="${ymd}" title="${esc(tip)}">`;
+      html += `<span class="cal-day-num">${d}</span>`;
+      if (uniqColors.length) {
+        html += `<div class="cal-dots">${uniqColors.map((c) => `<span class="cal-dot" style="background:${c}"></span>`).join('')}</div>`;
+      }
+      html += `</div>`;
+    }
+    calGrid.innerHTML = html;
+
+    calGrid.querySelectorAll('[data-cal-day]').forEach((cell) => {
+      cell.addEventListener('click', () => {
+        const ymd = cell.dataset.calDay;
+        selectedDate = selectedDate === ymd ? null : ymd;
+        renderMiniCalendar();
+        renderList();
+      });
+    });
+  }
+
+  function renderEventCard(ev, gMap, todayStr) {
+    const g = gMap.get(ev.gameId) || { shortName: ev.gameId, color: '#3b82f6', regionMode: 'sync' };
+    const regTxt = regionLabel(g, ev.region);
+    const dd = diffDays(ev.date, todayStr);
+    let ddText = '';
+    let ddCls = 'dd-future';
+    if (dd === 0) { ddText = '就是今天'; ddCls = 'dd-today'; }
+    else if (dd === 1) { ddText = '明天'; ddCls = 'dd-soon'; }
+    else if (dd > 1 && dd <= 7) { ddText = `${dd}天后`; ddCls = 'dd-soon'; }
+    else if (dd > 7) { ddText = `${dd}天后`; ddCls = 'dd-future'; }
+    else { ddText = `${Math.abs(dd)}天前`; ddCls = 'dd-past'; }
+
+    const catCls = `cat-${ev.category || 'event'}`;
+    const catTxt = CAT_LABEL[ev.category] || '活动';
+    const remBtn = dd >= 0
+      ? `<button class="ev-rem-btn" type="button" data-add-rem="${esc(ev.id)}" title="加入大肥鱼定时提醒">⏰ 设提醒</button>`
+      : '';
+
+    return `
+      <div class="ev-card" style="--g-color:${g.color}">
+        <div class="ev-main">
+          <div class="ev-top">
+            <span class="ev-game">${esc(g.shortName)}</span>
+            ${regTxt ? `<span class="ev-reg">${esc(regTxt)}</span>` : ''}
+            <span class="ev-cat ${catCls}">${esc(catTxt)}</span>
+            ${ev.estimated ? `<span class="ev-est">预估</span>` : ''}
+          </div>
+          <div class="ev-title" title="${esc(ev.title)}">${esc(ev.title)}</div>
+          <div class="ev-date-sub">${fmtMdWeek(ev.date)}${ev.endDate ? ` ~ ${ev.endDate.slice(5)}` : ''}</div>
+        </div>
+        <div class="ev-right">
+          <span class="ev-dday ${ddCls}">${ddText}</span>
+          ${remBtn}
+        </div>
+      </div>`;
+  }
+
+  function renderList() {
+    if (!snap) return;
+    const todayStr = snap.window.today;
+    const gMap = gameMap();
+    let list = (snap.events || []).slice();
+
+    if (selectedDate) {
+      list = list.filter((e) => e.date === selectedDate);
+      selectedDayBanner.hidden = false;
+      selectedDayText.textContent = `📅 ${fmtMdWeek(selectedDate)}（共 ${list.length} 项）`;
+    } else {
+      selectedDayBanner.hidden = true;
+      if (viewMode === 'upcoming') {
+        list = list.filter((e) => e.date >= todayStr);
+      } else if (viewMode === 'major') {
+        list = list.filter((e) => e.date >= todayStr && e.category !== 'endgame');
+      } else if (viewMode === 'past') {
+        list = list.filter((e) => e.date < todayStr).reverse();
+      }
+    }
+
+    if (!list.length) {
+      listScroll.innerHTML = `<div class="empty-state">${selectedDate ? '这一天暂时没有已选游戏的更新或活动安排。' : '当前筛选下暂无日程，可在上方「⚙ 游戏/区服」勾选更多游戏。'}</div>`;
+      return;
+    }
+
+    let html = '';
+    if (selectedDate || viewMode === 'past') {
+      html = list.map((ev) => renderEventCard(ev, gMap, todayStr)).join('');
+    } else {
+      const buckets = [
+        { label: '🔥 今天 / 明天', items: [] },
+        { label: '📌 7天内', items: [] },
+        { label: '🗓️ 3月内', items: [] },
+      ];
+      for (const ev of list) {
+        const dd = diffDays(ev.date, todayStr);
+        if (dd <= 1) buckets[0].items.push(ev);
+        else if (dd <= 7) buckets[1].items.push(ev);
+        else buckets[2].items.push(ev);
+      }
+      for (const b of buckets) {
+        if (!b.items.length) continue;
+        html += `<div class="group-head"><span>${b.label}</span><span>${b.items.length} 项</span></div>`;
+        html += b.items.map((ev) => renderEventCard(ev, gMap, todayStr)).join('');
+      }
+    }
+    listScroll.innerHTML = html;
+
+    // 绑定「设提醒」按钮
+    const evById = new Map(list.map((e) => [e.id, e]));
+    listScroll.querySelectorAll('[data-add-rem]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const ev = evById.get(btn.dataset.addRem);
+        if (!ev) return;
+        const g = gMap.get(ev.gameId);
+        const res = await window.pet.addGameCalendarReminder({
+          gameName: g ? g.shortName : ev.gameId,
+          title: ev.title,
+          date: ev.date,
+        });
+        if (res && res.ok) {
+          btn.textContent = '✓ 已设提醒';
+          btn.classList.add('is-done');
+          btn.disabled = true;
+          showToast(`已加入大肥鱼提醒：${ev.date} ${res.timeText || '09:00'}`);
+        } else {
+          showToast((res && res.reason) || '设置提醒失败');
+        }
+      });
+    });
+  }
+
+  function renderAll() {
+    if (!snap) return;
+    const enabledCount = snap.catalog.filter((g) => g.status !== 'upcoming' && snap.config.enabledGames[g.id]).length;
+    const upcomingCount = (snap.events || []).filter((e) => e.date >= snap.window.today).length;
+    statBadge.textContent = `${enabledCount}款 · 未来${upcomingCount}项`;
+    voiceToggle.checked = snap.config.voiceEnabled === true;
+    refreshIco.classList.toggle('spin', !!snap.refreshing);
+    if (snap.updatedAt) {
+      const dt = new Date(snap.updatedAt);
+      updatedAtText.textContent = `上次同步 ${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+    } else {
+      updatedAtText.textContent = '正在首次同步…';
+    }
+    renderConfigDrawer();
+    renderMiniCalendar();
+    renderList();
+  }
+
+  // ── 交互事件绑定 ──
+  cfgToggleBtn.addEventListener('click', () => {
+    cfgOpen = !cfgOpen;
+    cfgDrawer.hidden = !cfgOpen;
+    cfgToggleBtn.classList.toggle('is-on', cfgOpen);
+  });
+
+  calToggleBar.addEventListener('click', () => {
+    calOpen = !calOpen;
+    calDrawer.hidden = !calOpen;
+    calToggleBar.classList.toggle('is-open', calOpen);
+    calToggleBar.setAttribute('aria-expanded', String(calOpen));
+    renderMiniCalendar();
+  });
+
+  calPrevBtn.addEventListener('click', () => {
+    calMonth -= 1;
+    if (calMonth < 0) { calMonth = 11; calYear -= 1; }
+    renderMiniCalendar();
+  });
+  calNextBtn.addEventListener('click', () => {
+    calMonth += 1;
+    if (calMonth > 11) { calMonth = 0; calYear += 1; }
+    renderMiniCalendar();
+  });
+  calTodayBtn.addEventListener('click', () => {
+    const now = new Date();
+    calYear = now.getFullYear();
+    calMonth = now.getMonth();
+    selectedDate = null;
+    renderMiniCalendar();
+    renderList();
+  });
+
+  clearDayBtn.addEventListener('click', () => {
+    selectedDate = null;
+    renderMiniCalendar();
+    renderList();
+  });
+
+  $('modeSeg').querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      viewMode = btn.dataset.mode;
+      selectedDate = null;
+      $('modeSeg').querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('is-active', b === btn));
+      renderMiniCalendar();
+      renderList();
+    });
+  });
+
+  voiceToggle.addEventListener('change', async () => {
+    const on = voiceToggle.checked;
+    snap = await window.pet.updateGameCalendarConfig({ voiceEnabled: on });
+    showToast(on ? '已开启二游日程语音播报' : '已静音（仅保留列表与文字提醒）');
+    renderAll();
+  });
+
+  speakNowBtn.addEventListener('click', async () => {
+    speakNowBtn.disabled = true;
+    const oldTxt = speakNowBtn.textContent;
+    speakNowBtn.textContent = '⏳ 生成中…';
+    try {
+      const res = await window.pet.speakGameCalendarSummary();
+      if (res && res.ok) {
+        showToast(res.spoken ? '大肥鱼正在通过外部声源播报…' : '语音开关已关闭，已用气泡文字提醒');
+      }
+    } finally {
+      speakNowBtn.disabled = false;
+      speakNowBtn.textContent = oldTxt;
+    }
+  });
+
+  refreshBtn.addEventListener('click', async () => {
+    refreshIco.classList.add('spin');
+    showToast('正在刷新各游戏官网公告…');
+    try {
+      snap = await window.pet.refreshGameCalendar();
+      renderAll();
+      showToast(`同步完成：共 ${snap.events.length} 条日程`);
+    } catch {
+      showToast('刷新失败，请稍后重试');
+    } finally {
+      refreshIco.classList.remove('spin');
+    }
+  });
+
+  closeBtn.addEventListener('click', () => {
+    window.pet.closeGameCalendarWindow();
+  });
+
+  // 初始化加载
+  async function init() {
+    if (window.pet && typeof window.pet.onGameCalendarUpdate === 'function') {
+      window.pet.onGameCalendarUpdate((nextSnap) => {
+        snap = nextSnap;
+        renderAll();
+      });
+    }
+    snap = await window.pet.getGameCalendar();
+    renderAll();
+    if (!snap.updatedAt || !snap.events.length) {
+      refreshIco.classList.add('spin');
+      snap = await window.pet.refreshGameCalendar();
+      renderAll();
+    }
+  }
+  init().catch((e) => {
+    listScroll.innerHTML = `<div class="empty-state">加载失败：${esc(e && e.message)}</div>`;
+  });
+})();
+</script>
+</body>
+</html>

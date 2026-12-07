@@ -10138,8 +10138,11 @@ function normalizePhase(phase) { return phase; }
 function footHitZone() { return null; }
 function applyPointerInteraction(clientX, clientY) {
   // 鼠标落在模型 / dock / 面板上时取消穿透，让点击能进来；
-  // 落在空白处则恢复穿透，避免挡住桌面。
+  // 落在空白处则恢复穿透，且把 #stage 光标清回 default，彻底避免透明画布把 grab 抓手漏到底下窗口。
   const hit = interactiveAt(clientX, clientY);
+  if (stageEl && !dragging) {
+    stageEl.style.cursor = (hit === 'model' && dragEnabled) ? 'grab' : 'default';
+  }
   setIgnore(hit === '');
 }
 function setIgnore(ignore) {
@@ -12063,4 +12066,56 @@ function applyPetNameUi(rawName) {
       if (hintEl) hintEl.textContent = '全部刷新完成';
     } finally { refreshAllBtn.disabled = false; }
   });
+})();
+
+/* ── 二游更新日历与语音提醒 ── */
+(() => {
+  if (!window.pet || typeof window.pet.getGameCalendar !== 'function') return;
+  const card = document.getElementById('tdGameCalCard');
+  const openBtn = document.getElementById('tdGameCalOpenBtn');
+  const nextEl = document.getElementById('tdGameCalNext');
+  const subEl = document.getElementById('tdGameCalSub');
+
+  function renderGameCalPreview(snap) {
+    if (!snap || !nextEl) return;
+    const today = (snap.window && snap.window.today) || '';
+    const gMap = new Map(((snap.catalog) || []).map((g) => [g.id, g]));
+    const upcoming = (snap.events || []).filter((e) => e.date >= today);
+    if (!upcoming.length) {
+      nextEl.textContent = snap.updatedAt ? '近期暂无已选游戏日程' : '同步二游日程中…';
+      if (subEl) subEl.textContent = '点击查看倒计时与日历';
+      return;
+    }
+    const first = upcoming[0];
+    const g1 = gMap.get(first.gameId);
+    const diff = Math.round((new Date(first.date + 'T00:00:00') - new Date(today + 'T00:00:00')) / 86400000);
+    const ddTxt = diff === 0 ? '今天' : (diff === 1 ? '明天' : `${diff}天后`);
+    nextEl.textContent = `${ddTxt} · ${(g1 && g1.shortName) || first.gameId} ${first.title}`;
+    if (subEl) {
+      const vTxt = snap.config && snap.config.voiceEnabled ? '🔊语音开' : '🔇静音';
+      subEl.textContent = `未来3个月共 ${upcoming.length} 项 · ${vTxt} · 点击打开`;
+    }
+  }
+
+  const openWin = (e) => {
+    if (e) e.stopPropagation();
+    window.pet.openGameCalendarWindow().catch(() => {});
+  };
+  if (card) card.addEventListener('click', openWin);
+  if (openBtn) openBtn.addEventListener('click', openWin);
+
+  window.pet.getGameCalendar().then(renderGameCalPreview).catch(() => {});
+  if (typeof window.pet.onGameCalendarUpdate === 'function') {
+    window.pet.onGameCalendarUpdate(renderGameCalPreview);
+  }
+  if (typeof window.pet.onGameCalendarAlert === 'function') {
+    window.pet.onGameCalendarAlert((payload) => {
+      if (!payload || !payload.text) return;
+      if (payload.speak) {
+        speakChatReply(payload.text);
+      } else {
+        showSpeechBubble(payload.text);
+      }
+    });
+  }
 })();
