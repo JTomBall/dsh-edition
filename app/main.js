@@ -601,16 +601,26 @@ function emitAgentNotify(notify, channel = 'work') {
     id: notify.id == null ? '' : String(notify.id),
   });
   if (name === 'work' && /^(completed|done|failed|error|approval)$/i.test(String(notify.notifyKind || ''))) {
-    // 2026-12-06：工作完成只推一句结果，不再把整段工作内容发出去（正文仍在看板里）
     const kind = String(notify.notifyKind || '').toLowerCase();
-    const shortBody = (kind === 'failed' || kind === 'error')
-      ? '工作出错了'
-      : (kind === 'approval' ? '有一项工作需要你确认' : '工作完成了');
+    if (kind !== 'approval') {
+      return;
+    }
+    const workTitle = getWorkBindingTitle();
+    if (!canTelegramReceiveChannel('work')) {
+      enqueueHeldMessage({
+        channel: 'work',
+        kind: 'work_approval',
+        at: Date.now(),
+        title: workTitle,
+        body: `【${workTitle}】有一项操作需要你确认`,
+      });
+      return;
+    }
     pushMobileNotification({
       event: 'workDone',
-      title: '大肥鱼 · 看板任务通知',
-      body: shortBody,
-      priority: 'normal',
+      title: '大肥鱼 · 主工作区通知',
+      body: `【${workTitle}】有一项操作需要你确认`,
+      priority: 'urgent',
     });
   }
 }
@@ -857,6 +867,7 @@ function handleAgentMessage(message) {
   if (!isStateFrame) {
     sendAgentEvent(tagged);
     if (channel === 'chat') captureTelegramChatFrame(tagged);
+    if (channel === 'work') captureWorkTurnFrame(tagged);
   }
 
   // 脉冲是一次性动作：只有产生 pulse effect 的那一帧带 pulse，其余帧一律 null。
@@ -2333,6 +2344,56 @@ ipcMain.on('pet:dragEnd', () => { drag = null; savePos(); });
 ipcMain.handle('pet:app-info', () => appInfoSnapshot());
 ipcMain.handle('pet:update-status', () => updater.state());
 
+// ---------- 聊天连接方式：DSH 桥接 / API 直连（OpenAI 兼容，2026-12-06） ----------
+// 配置写在 %APPDATA%\FishPet\agent-bridge.json：
+//   无 glm 字段 → DSH 桥接（默认）
+//   有 glm 字段 → API 直连（endpoint/apiKey/model）
+ipcMain.handle('pet:chat-mode-get', () => {
+  let config = {};
+  try { config = readJsonFile(AGENT_CONFIG_FILE) || {}; } catch {}
+  const glm = config.glm && typeof config.glm === 'object' ? config.glm : null;
+  return {
+    mode: glm ? 'api' : 'dsh',
+    endpoint: glm ? String(glm.endpoint || '') : '',
+    model: glm ? String(glm.model || '') : '',
+    hasKey: Boolean(glm && glm.apiKey),
+  };
+});
+
+ipcMain.handle('pet:chat-mode-set', async (_event, payload) => {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const mode = p.mode === 'api' ? 'api' : 'dsh';
+  let config = {};
+  try { config = readJsonFile(AGENT_CONFIG_FILE) || {}; } catch {}
+  if (mode === 'api') {
+    const endpoint = String(p.endpoint || '').trim();
+    const apiKey = String(p.apiKey || '').trim();
+    const model = String(p.model || '').trim() || 'deepseek-chat';
+    if (!endpoint) return { ok: false, error: 'missing-endpoint' };
+    if (!/^https:\/\//i.test(endpoint)) return { ok: false, error: 'endpoint-https' };
+    if (!apiKey) return { ok: false, error: 'missing-key' };
+    config.glm = { endpoint, apiKey, model };
+  } else {
+    delete config.glm;
+  }
+  try {
+    fs.mkdirSync(path.dirname(AGENT_CONFIG_FILE), { recursive: true });
+    fs.writeFileSync(AGENT_CONFIG_FILE, JSON.stringify(config, null, 2) + '\n', 'utf8');
+    log('chat mode set to ' + mode + (mode === 'api' ? ' endpoint=' + config.glm.endpoint : ''));
+  } catch (error) {
+    return { ok: false, error: (error && error.message) || 'write-failed' };
+  }
+  // transport 是模块加载时创建的，切换后需要重启桌宠才会生效
+  setTimeout(() => {
+    try { restartPetApp('chat-mode'); } catch (error) {
+      log('restart after chat-mode failed: ' + ((error && error.message) || 'unknown'));
+      app.relaunch();
+      app.quit();
+    }
+  }, 600);
+  return { ok: true, restarting: true };
+});
+
 // ---------- 风扇控制（ASUS 自用版） ----------
 // 通过 app/tools/lhm-fanctl.exe 直接操作主板上的 NCT6798D 控制通道，
 // 不依赖 Armoury Crate 的界面，也不受它 WebView 起不来的影响。
@@ -3008,14 +3069,14 @@ ipcMain.handle('pet:name-get', () => ({ ok: true, name: getPetName(), isCustom: 
 ipcMain.handle('pet:name-set', (_e, raw) => applyPetName(raw));
 const VERSION_QUERY_PATTERN = /^(?!.*(?:windows|win1[01]|操作系统|系统版本|显卡|驱动|bios|主板|python|node\.?js|java|chrome|edge|浏览器|微信|qq|游戏|steam|手机|ios|android|安卓|deepseek|glm|模型|dsh)).*(?:版本号|什么版本|哪个版本|哪一?个?版本|几版本|当前版本|现在.*版本|你是(?:第)?几版|你现在(?:第)?几版|大肥鱼(?:现在)?(?:第)?几版|你是(?:什么|哪个)版|查一?下?版本|看看版本|(?:是不是|是否|有没有|你是|这是|现在是).{0,4}最新版|你.*version|\bversion\b)/i;
 function getPetVersionInfo() {
-  let raw = '1.50-asus';
+  let raw = '2.1';
   try {
     const p = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
     if (p && p.version) raw = String(p.version).trim();
   } catch {}
-  const num = raw.replace(/^(?:asus-)?v?/i, '').replace(/-asus$/i, '');
-  const tag = 'asus-v' + num;
-  return { raw, tag, display: tag + '（大肥鱼桌宠 DSH 自用版）' };
+  const num = raw.replace(/^(?:asus-|fu-)?v?/i, '').replace(/-(?:asus|fu)$/i, '');
+  const tag = num;
+  return { raw, tag, display: tag + '（大肥鱼桌宠）' };
 }
 let hwAlertLastAt = 0;
 
@@ -3643,6 +3704,45 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
       emitChatTurn(line);
       return localAck();
     }
+    // 0.35 聊天面板直接触发 Telegram / 手机推送测试或发送指定消息（本地直接走 mobileNotifier，绝不让 AI 幻觉吐 DSML 工具标签）
+    {
+      const tgTestRe = /^(?:请|帮我|麻烦)?(?:向我|给我|往我|发到|推到|推送到|给|向|往)?(?:我)?(?:的)?(?:telegram|tg|telebot|电报|手机)(?:里|上)?(?:发|发送|推|推送)(?:一?个|一?条)?(?:测试|test)(?:消息|通知|一下)?[吧呀呢哦~～!！。.\s]*$/i;
+      const tgTestRe2 = /^(?:请|帮我|麻烦)?(?:测试|测一下|发个?测试)(?:一下)?(?:telegram|tg|telebot|电报|手机)(?:推送|通知|消息|通道)?[吧呀呢哦~～!！。.\s]*$/i;
+      const tgCustomMatch = trimmedText.match(/^(?:请|帮我|麻烦)?(?:向我|给我|往我|发到|推到|推送到|给|向|往)?(?:我)?(?:的)?(?:telegram|tg|telebot|电报)(?:里|上)?(?:发|发送|推|推送)(?:一?条|一?句|消息|通知)?[：:\s]+(.+)$/i);
+      if (tgTestRe.test(trimmedText) || tgTestRe2.test(trimmedText)) {
+        (async () => {
+          if (!mobileNotifier || !mobileNotifier.telegramReady()) {
+            emitChatTurn('当前 Telegram 推送还没配置好或未开启哦，去「设置 → 手机推送」检查一下 Bot Token 和 Chat ID 吧～');
+            return;
+          }
+          const now = new Date();
+          const hm = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+          const res = await mobileNotifier.sendTelegramMessage(`📱 测试消息来啦！桌面聊天面板 ↔ Telegram 通道畅通 ✅（${hm}）`);
+          if (res && res.ok) {
+            emitChatTurn('好哒，已经给你的 Telegram 发了一条测试消息啦～手机看一眼收到没！');
+          } else {
+            emitChatTurn('往 Telegram 发测试消息失败了：' + ((res && (res.error || res.skipped)) || '网络异常'));
+          }
+        })().catch((e) => emitChatTurn('发 Telegram 测试消息出错了：' + ((e && e.message) || 'unknown')));
+        return localAck();
+      }
+      if (tgCustomMatch && tgCustomMatch[1] && tgCustomMatch[1].trim()) {
+        const msgBody = tgCustomMatch[1].trim();
+        (async () => {
+          if (!mobileNotifier || !mobileNotifier.telegramReady()) {
+            emitChatTurn('当前 Telegram 推送还没配置好哦，去「设置 → 手机推送」检查一下吧～');
+            return;
+          }
+          const res = await mobileNotifier.sendTelegramMessage(`💬 来自桌面大肥鱼：\n${msgBody}`);
+          if (res && res.ok) {
+            emitChatTurn('好哒，已经帮你把「' + msgBody.slice(0, 40) + '」发到 Telegram 啦～');
+          } else {
+            emitChatTurn('发给 Telegram 失败了：' + ((res && (res.error || res.skipped)) || '网络异常'));
+          }
+        })().catch((e) => emitChatTurn('发给 Telegram 出错了：' + ((e && e.message) || 'unknown')));
+        return localAck();
+      }
+    }
     const pwIntent = parsePriceWatchChatIntent(trimmedText);
     if (pwIntent) {
       if (pwIntent.action === 'list') {
@@ -3704,7 +3804,7 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
         return localAck();
       }
     }
-    // -1. 系统电源指令（关机/重启/注销/锁屏，二次确认）
+    // 系统电源指令（关机/重启/注销/锁屏，二次确认）
     if (handlePowerIntent(trimmedText)) {
       return localAck();
     }
@@ -4287,8 +4387,349 @@ function destroyTray() {
 
 // ---------- 自用版专属：iOS 推送通知与 Telegram 远程互动（Bark + Telegram Bot） ----------
 let pendingTelegramChat = null;
-// 2026-12-07：Telegram 消息目标（/target 切换）——chat = 聊天通道，work = 选定工作区（看板会话）
-let telegramChatTarget = 'chat';
+// 2026-12-07：Telegram 消息目标（/work、/chat、/target 切换，持久化到 petPrefs）
+function getTelegramChatTarget() {
+  return (petPrefs && petPrefs.telegramChatTarget === 'work') ? 'work' : 'chat';
+}
+function setTelegramChatTarget(mode) {
+  const next = mode === 'work' ? 'work' : 'chat';
+  if (petPrefs) {
+    petPrefs.telegramChatTarget = next;
+    savePrefs();
+  }
+  return next;
+}
+
+// 2026-12-07：严格单侧接收控制 + 拦截暂存与解除补推（标注多久前）
+// - /work：严格仅收 work，空闲 10 分钟自动切回 both，发提示并补推暂存的 chat 侧消息
+// - /chat：严格仅收 chat，空闲 5 分钟无 Telegram 输入自动切回 both，静默无提示并补推暂存的 work 侧消息
+const WORK_STRICT_IDLE_MS = 10 * 60 * 1000;
+const CHAT_STRICT_IDLE_MS = 5 * 60 * 1000;
+let telegramReceiveScope = getTelegramChatTarget(); // 'work' | 'chat' | 'both'
+let strictUnlockTimer = null;
+let strictUnlockAt = 0;
+let lastStrictChatId = '';
+const heldBlockedMessages = []; // { channel: 'work'|'chat', kind, at, ... }
+
+function formatRelativeAge(ts, now = Date.now()) {
+  const diffSec = Math.max(1, Math.round((now - Number(ts || now)) / 1000));
+  if (diffSec < 60) return `${diffSec} 秒前`;
+  if (diffSec < 3600) return `${Math.max(1, Math.round(diffSec / 60))} 分钟前`;
+  const hrs = Math.floor(diffSec / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
+  return mins > 0 ? `${hrs} 小时 ${mins} 分钟前` : `${hrs} 小时前`;
+}
+
+function enqueueHeldMessage(entry) {
+  if (!entry || !entry.channel) return;
+  const item = { at: Date.now(), ...entry };
+  heldBlockedMessages.push(item);
+  while (heldBlockedMessages.length > 20) heldBlockedMessages.shift();
+  log(`telegram strict held [${item.channel}] kind=${item.kind || 'msg'} queue=${heldBlockedMessages.length}`);
+}
+
+async function flushHeldMessages(filterChannel = 'all', chatIdOverride = '') {
+  if (!heldBlockedMessages.length) return;
+  const toSend = [];
+  for (let i = heldBlockedMessages.length - 1; i >= 0; i--) {
+    if (filterChannel === 'all' || heldBlockedMessages[i].channel === filterChannel) {
+      toSend.unshift(heldBlockedMessages.splice(i, 1)[0]);
+    }
+  }
+  if (!toSend.length) return;
+  const targetChatId = chatIdOverride || lastStrictChatId || '';
+  for (const item of toSend) {
+    const ageLabel = formatRelativeAge(item.at);
+    try {
+      if (item.kind === 'work_result') {
+        await deliverWorkTurnResult({
+          ok: item.ok,
+          reasonKind: item.reasonKind,
+          finalText: item.finalText,
+          turn: item.turn,
+          chatIdOverride: targetChatId,
+          ageLabel,
+          bypassDedup: true,
+        });
+      } else if (item.kind === 'work_approval') {
+        if (mobileNotifier && mobileNotifier.telegramReady()) {
+          await mobileNotifier.sendTelegramMessage(
+            `⚠️ 【${item.title || getWorkBindingTitle()}】需要确认（🕒 ${ageLabel}）\n${item.body}`,
+            targetChatId ? { chatId: targetChatId } : {}
+          );
+        }
+        if (mobileNotifier && mobileNotifier.barkConfigured()) {
+          await mobileNotifier.sendBark({
+            title: `⚠️ 【${item.title || getWorkBindingTitle()}】待确认（${ageLabel}）`,
+            body: `${item.body}（点此进 Telegram 查看）`,
+            priority: 'urgent',
+            url: mobileNotifier.barkTapUrl(),
+          });
+        }
+      } else if (item.kind === 'chat_reply') {
+        if (mobileNotifier && mobileNotifier.telegramReady()) {
+          await mobileNotifier.sendTelegramMessage(
+            `💬 ${getPetName()}（🕒 ${ageLabel}）：\n${item.text}`,
+            targetChatId ? { chatId: targetChatId } : {}
+          );
+        }
+      } else if (item.kind === 'chat_notice') {
+        if (mobileNotifier && mobileNotifier.telegramReady()) {
+          const prefix = item.title ? `${item.title}（🕒 ${ageLabel}）` : `💬 ${getPetName()}（🕒 ${ageLabel}）`;
+          await mobileNotifier.sendTelegramMessage(
+            `${prefix}\n${item.body || ''}`.trim(),
+            targetChatId ? { chatId: targetChatId } : {}
+          );
+        }
+      }
+    } catch (e) {
+      log('flush held message failed: ' + ((e && e.message) || 'unknown'));
+    }
+  }
+}
+
+function clearStrictUnlockTimer() {
+  if (strictUnlockTimer) {
+    clearTimeout(strictUnlockTimer);
+    strictUnlockTimer = null;
+  }
+  strictUnlockAt = 0;
+}
+
+function armWorkStrictLock(chatId = '') {
+  clearStrictUnlockTimer();
+  telegramReceiveScope = 'work';
+  if (chatId) lastStrictChatId = String(chatId);
+  strictUnlockAt = Date.now() + WORK_STRICT_IDLE_MS;
+  strictUnlockTimer = setTimeout(() => {
+    strictUnlockTimer = null;
+    strictUnlockAt = 0;
+    if (telegramReceiveScope !== 'work') return;
+    telegramReceiveScope = 'both';
+    const wTitle = getWorkBindingTitle();
+    const heldCount = heldBlockedMessages.length;
+    log('telegram /work strict lock auto-released after 10m idle -> both (held=' + heldCount + ')');
+    (async () => {
+      if (mobileNotifier && mobileNotifier.telegramReady()) {
+        const heldNote = heldCount > 0 ? `\n（下面为你补推锁定期间暂存的 ${heldCount} 条消息）` : '';
+        await mobileNotifier.sendTelegramMessage(
+          `🔓 /work 模式已空闲 10 分钟，自动解除「仅接收主工作区」的单侧限制～\n`
+          + `现在主工作区【${wTitle}】和大肥鱼陪聊两边的新消息都会接收（发送目标仍为 /work）。${heldNote}`,
+          lastStrictChatId ? { chatId: lastStrictChatId } : {}
+        );
+      }
+      await flushHeldMessages('all', lastStrictChatId);
+    })().catch(() => {});
+  }, WORK_STRICT_IDLE_MS);
+  if (strictUnlockTimer && typeof strictUnlockTimer.unref === 'function') {
+    strictUnlockTimer.unref();
+  }
+}
+
+function armChatStrictLock(chatId = '') {
+  clearStrictUnlockTimer();
+  telegramReceiveScope = 'chat';
+  if (chatId) lastStrictChatId = String(chatId);
+  strictUnlockAt = Date.now() + CHAT_STRICT_IDLE_MS;
+  strictUnlockTimer = setTimeout(() => {
+    strictUnlockTimer = null;
+    strictUnlockAt = 0;
+    if (telegramReceiveScope !== 'chat') return;
+    // /chat 闲置 5 分钟无 Telegram 输入：静默切回双侧接收（无提示），并补推被拦截的内容（标注多久前）
+    telegramReceiveScope = 'both';
+    log('telegram /chat strict lock silently released after 5m no-input -> both (held=' + heldBlockedMessages.length + ')');
+    flushHeldMessages('all', lastStrictChatId).catch(() => {});
+  }, CHAT_STRICT_IDLE_MS);
+  if (strictUnlockTimer && typeof strictUnlockTimer.unref === 'function') {
+    strictUnlockTimer.unref();
+  }
+}
+
+function touchWorkStrictActivity(chatId = '') {
+  if (telegramReceiveScope === 'work') {
+    armWorkStrictLock(chatId || lastStrictChatId);
+  }
+}
+
+function touchChatStrictInput(chatId = '') {
+  if (telegramReceiveScope === 'chat') {
+    armChatStrictLock(chatId || lastStrictChatId);
+  }
+}
+
+function enterChatStrictMode(chatId = '') {
+  armChatStrictLock(chatId);
+}
+
+function canTelegramReceiveChannel(channel) {
+  if (telegramReceiveScope === 'both') return true;
+  return telegramReceiveScope === channel;
+}
+
+function formatReceiveScopeStatus() {
+  if (telegramReceiveScope === 'both') {
+    return '🔓 双侧接收（已解除单侧限制）';
+  }
+  const remainSec = Math.max(0, Math.ceil((strictUnlockAt - Date.now()) / 1000));
+  const mm = Math.floor(remainSec / 60);
+  const ss = remainSec % 60;
+  const remText = remainSec > 0 ? `，剩余 ${mm} 分 ${ss} 秒后自动解除` : '';
+  const heldText = heldBlockedMessages.length ? `，暂存待补推 ${heldBlockedMessages.length} 条` : '';
+  if (telegramReceiveScope === 'work') {
+    return `🔒 严格仅接收主工作区（/work${remText}${heldText}）`;
+  }
+  return `🔒 严格仅接收大肥鱼陪聊（/chat，无输入${remText}静默解除${heldText}）`;
+}
+
+function buildVoiceToggleMarkup(enabled) {
+  return {
+    inline_keyboard: [[
+      {
+        text: enabled ? '🔇 关闭 /chat 语音朗读' : '🔊 开启 /chat 语音朗读',
+        callback_data: 'tgvoice:' + (enabled ? 'off' : 'on'),
+      },
+    ]],
+  };
+}
+
+// 2026-12-07：主工作区（work 绑定会话）实时最终结果捕获 → 允许接收 work 时自动推 Telegram 完整最终结果 + Bark 简短引导直跳 Telegram
+let workSessionMeta = { sessionId: '', title: '' };
+let workTurnBuffer = { turn: null, messages: [], delta: '', startedAt: 0 };
+let lastWorkDelivered = { key: '', at: 0 };
+let chatTurnPassiveBuffer = { turn: null, messages: [], delta: '' };
+let lastChatPassiveDelivered = { key: '', at: 0 };
+
+function getWorkBindingTitle() {
+  const fromState = agentStates && agentStates.work && agentStates.work.binding && agentStates.work.binding.title;
+  return String(fromState || workSessionMeta.title || '主工作区').trim() || '主工作区';
+}
+
+function summarizeWorkResult(text, maxLen = 58) {
+  const flat = String(text || '')
+    .replace(/```[\s\S]*?```/g, '[代码片段]')
+    .replace(/[#*_>`~]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!flat) return '';
+  return flat.length > maxLen ? (flat.slice(0, maxLen) + '…') : flat;
+}
+
+async function deliverWorkTurnResult({ ok, reasonKind, finalText, turn, chatIdOverride = '', ageLabel = '', bypassDedup = false }) {
+  const sid = String((agentStates && agentStates.work && agentStates.work.binding && agentStates.work.binding.sessionId) || workSessionMeta.sessionId || '');
+  const dedupKey = `${sid}:${turn || 0}:${ok ? 'ok' : 'err'}`;
+  const now = Date.now();
+  if (!bypassDedup && lastWorkDelivered.key === dedupKey && now - lastWorkDelivered.at < 4000) return;
+  lastWorkDelivered = { key: dedupKey, at: now };
+
+  const title = getWorkBindingTitle();
+  const cleanText = stripDsmlArtifacts(finalText || '');
+  const ageTag = ageLabel ? `（🕒 ${ageLabel}）` : '';
+  const statusHead = ok
+    ? `✅ 【${title}】运行完成${ageTag}`
+    : `❌ 【${title}】运行出错${reasonKind && reasonKind !== 'error' ? '（' + reasonKind + '）' : ''}${ageTag}`;
+  const tgBody = cleanText
+    ? `${statusHead}\n\n${cleanText}`
+    : (ok ? `${statusHead}（本轮无文本输出）` : `${statusHead}\n\n未返回详细错误信息，请查看电脑端 DSH。`);
+
+  const summary = summarizeWorkResult(cleanText, 56);
+  const barkBody = summary
+    ? `${summary}（点此进 Telegram 看完整结果）`
+    : (ok ? '任务已跑完，点此进 Telegram 查看完整结果～' : '任务执行出错，点此进 Telegram 查看详情！');
+
+  try {
+    if (mobileNotifier && mobileNotifier.telegramReady()) {
+      await mobileNotifier.sendTelegramMessage(tgBody, chatIdOverride ? { chatId: chatIdOverride } : {});
+    }
+  } catch (e) {
+    log('work result telegram send failed: ' + ((e && e.message) || 'unknown'));
+  }
+
+  try {
+    if (mobileNotifier && mobileNotifier.barkConfigured()) {
+      await mobileNotifier.sendBark({
+        title: statusHead,
+        body: barkBody,
+        priority: ok ? 'normal' : 'urgent',
+        url: mobileNotifier.barkTapUrl(),
+      });
+    }
+  } catch (e) {
+    log('work result bark send failed: ' + ((e && e.message) || 'unknown'));
+  }
+
+  log(`work turn delivered title=${title} turn=${turn || 0} ok=${ok} chars=${cleanText.length}`);
+}
+
+function captureWorkTurnFrame(frame) {
+  if (!frame || typeof frame !== 'object') return;
+  if (frame.kind === 'snapshot' && frame.binding) {
+    if (frame.binding.sessionId) workSessionMeta.sessionId = String(frame.binding.sessionId);
+    if (frame.binding.title) workSessionMeta.title = String(frame.binding.title);
+    return;
+  }
+  if (frame.kind !== 'event') return;
+  const type = String(frame.type || '');
+  const data = frame.data && typeof frame.data === 'object' ? frame.data : {};
+
+  if (type === 'turn/start') {
+    workTurnBuffer = { turn: Number(data.turn) || null, messages: [], delta: '', startedAt: Date.now() };
+    return;
+  }
+  if (type === 'assistant/message' && typeof data.text === 'string' && data.text.trim()) {
+    const clean = stripDsmlArtifacts(data.text);
+    if (clean) workTurnBuffer.messages.push(clean);
+    return;
+  }
+  if (type === 'assistant/delta' && typeof data.delta === 'string') {
+    workTurnBuffer.delta += data.delta;
+    return;
+  }
+  if (type === 'turn/end' || type === 'turn/error') {
+    const reasonKind = String(
+      (data.reason && typeof data.reason === 'object' ? data.reason.kind : data.reason)
+      || (type === 'turn/error' ? 'error' : 'completed')
+    ).toLowerCase();
+    const isError = type === 'turn/error' || /^(error|failed|aborted|blocked)$/i.test(reasonKind);
+    const msgs = workTurnBuffer.messages;
+    // 只取最后一轮 step 的最终结果文本（若无则回退 delta 或错误说明），避免把多步工具调用的中间过程全刷出去
+    let finalText = msgs.length ? msgs[msgs.length - 1] : stripDsmlArtifacts(workTurnBuffer.delta);
+    if (!finalText && isError) {
+      finalText = String(data.error || data.message || (data.reason && data.reason.message) || '').trim();
+    }
+    const turnNum = Number(data.turn) || workTurnBuffer.turn || 0;
+    workTurnBuffer = { turn: null, messages: [], delta: '', startedAt: 0 };
+
+    const hadPendingWork = Boolean(pendingTelegramChat && pendingTelegramChat.channel === 'work');
+    let chatIdOverride = '';
+    if (hadPendingWork) {
+      chatIdOverride = pendingTelegramChat.chatId || '';
+      clearTimeout(pendingTelegramChat.timer);
+      pendingTelegramChat = null;
+    }
+
+    if (canTelegramReceiveChannel('work') || hadPendingWork) {
+      touchWorkStrictActivity(chatIdOverride);
+      deliverWorkTurnResult({
+        ok: !isError,
+        reasonKind,
+        finalText,
+        turn: turnNum,
+        chatIdOverride,
+      }).catch(() => {});
+    } else {
+      // 当前处于 /chat 严格单侧锁定：暂存本次主工作区最终结果，待 5 分钟无输入静默解除（或切回 /work）后补推并标注多久前
+      enqueueHeldMessage({
+        channel: 'work',
+        kind: 'work_result',
+        at: Date.now(),
+        ok: !isError,
+        reasonKind,
+        finalText,
+        turn: turnNum,
+      });
+    }
+  }
+}
 
 async function synthesizeBreezeOnlyAudio(text) {
   try {
@@ -4313,26 +4754,72 @@ function stripDsmlArtifacts(value) {
 }
 
 function captureTelegramChatFrame(frame) {
-  if (!pendingTelegramChat || !frame || frame.kind !== 'event') return;
-  // 2026-12-07：只捕获发起方频道的事件（chat 或 work）
-  if (pendingTelegramChat.channel && frame.channel && frame.channel !== pendingTelegramChat.channel) return;
+  if (!frame || frame.kind !== 'event') return;
   const type = String(frame.type || '');
   const data = frame.data && typeof frame.data === 'object' ? frame.data : {};
-  if (type === 'assistant/message' && typeof data.text === 'string' && data.text.trim()) {
-    const clean = stripDsmlArtifacts(data.text);
-    if (clean) pendingTelegramChat.messages.push(clean);
-  } else if (type === 'assistant/delta' && typeof data.delta === 'string') {
-    pendingTelegramChat.delta += data.delta;
-  } else if (type === 'turn/end' || type === 'turn/error') {
-    const pending = pendingTelegramChat;
-    pendingTelegramChat = null;
-    clearTimeout(pending.timer);
-    const replyText = stripDsmlArtifacts(pending.messages.length ? pending.messages.join('\n\n') : pending.delta);
-    if (replyText) {
-      pending.deliver(replyText).catch(() => {});
-    } else if (type === 'turn/error') {
-      pending.deliver('家里电脑这边刚刚回复出错了，过会儿再试试吧～').catch(() => {});
+
+  const hasPendingChat = Boolean(pendingTelegramChat && (!pendingTelegramChat.channel || pendingTelegramChat.channel === 'chat'));
+  if (hasPendingChat) {
+    if (type === 'assistant/message' && typeof data.text === 'string' && data.text.trim()) {
+      const clean = stripDsmlArtifacts(data.text);
+      if (clean) pendingTelegramChat.messages.push(clean);
+    } else if (type === 'assistant/delta' && typeof data.delta === 'string') {
+      pendingTelegramChat.delta += data.delta;
+    } else if (type === 'turn/end' || type === 'turn/error') {
+      const pending = pendingTelegramChat;
+      pendingTelegramChat = null;
+      clearTimeout(pending.timer);
+      chatTurnPassiveBuffer = { turn: null, messages: [], delta: '' };
+      const replyText = stripDsmlArtifacts(pending.messages.length ? pending.messages.join('\n\n') : pending.delta);
+      if (replyText) {
+        pending.deliver(replyText).catch(() => {});
+      } else if (type === 'turn/error') {
+        pending.deliver('家里电脑这边刚刚回复出错了，过会儿再试试吧～').catch(() => {});
+      }
     }
+    return;
+  }
+
+  // 非 Telegram 发起的 chat 侧回合（如电脑桌面聊天面板/主动陪伴）：
+  // - 允许接收 chat（/chat 或 both 模式）：直接同步推送到 Telegram（含可选外部语音朗读）
+  // - 锁定 /work 期间：先暂存进 heldBlockedMessages，待解除或切回 /chat 后补推并标注「多久前」
+  if (type === 'turn/start') {
+    chatTurnPassiveBuffer = { turn: Number(data.turn) || null, messages: [], delta: '' };
+  } else if (type === 'assistant/message' && typeof data.text === 'string' && data.text.trim()) {
+    const clean = stripDsmlArtifacts(data.text);
+    if (clean) chatTurnPassiveBuffer.messages.push(clean);
+  } else if (type === 'assistant/delta' && typeof data.delta === 'string') {
+    chatTurnPassiveBuffer.delta += data.delta;
+  } else if (type === 'turn/end') {
+    const turnNum = Number(data.turn) || chatTurnPassiveBuffer.turn || 0;
+    const replyText = stripDsmlArtifacts(chatTurnPassiveBuffer.messages.length ? chatTurnPassiveBuffer.messages.join('\n\n') : chatTurnPassiveBuffer.delta);
+    chatTurnPassiveBuffer = { turn: null, messages: [], delta: '' };
+    if (!replyText) return;
+    const key = `chat:${turnNum}:${replyText.slice(0, 32)}`;
+    const now = Date.now();
+    if (lastChatPassiveDelivered.key === key && now - lastChatPassiveDelivered.at < 4000) return;
+    lastChatPassiveDelivered = { key, at: now };
+
+    if (!canTelegramReceiveChannel('chat')) {
+      enqueueHeldMessage({
+        channel: 'chat',
+        kind: 'chat_reply',
+        at: now,
+        text: replyText,
+      });
+      return;
+    }
+
+    if (!mobileNotifier || !mobileNotifier.telegramReady()) return;
+    (async () => {
+      await mobileNotifier.sendTelegramMessage(`💬 ${getPetName()}：\n${replyText}`);
+      if (mobileNotifier.config.telegram.sendVoice) {
+        const voiceRes = await synthesizeBreezeOnlyAudio(replyText);
+        if (voiceRes && voiceRes.audio) {
+          await mobileNotifier.sendTelegramAudio(voiceRes.audio, getPetName() + '回复', { mime: voiceRes.mime });
+        }
+      }
+    })().catch(() => {});
   }
 }
 
@@ -4371,9 +4858,10 @@ async function formatRemoteHwStatus() {
 }
 
 async function handleTelegramRemoteCommand({ chatId, text, caption, photo, document, notifier }) {
-  const trimmed = String(text || '').trim();
-  // 2026-12-07：Telegram 消息同步显示到桌宠面板（手机与面板互通）
-  if (trimmed && !photo && !document) { try { emitChatTurn('📱 ' + trimmed.slice(0, 200)); } catch (e) {} }
+  let trimmed = String(text || '').trim();
+  if (chatId) lastStrictChatId = String(chatId);
+  if (telegramReceiveScope === 'chat') touchChatStrictInput(chatId);
+  else if (telegramReceiveScope === 'work') touchWorkStrictActivity(chatId);
   const capText = String(caption || '').trim();
 
   // A. 收到图片或文件 → 自动走本机安全备份回路（绝不传给外部 AI/视觉模型）
@@ -4502,7 +4990,7 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
   }
 
   // 0. /reminders 查看/管理待触发提醒
-  if (/^\/reminders(@\w+)?$/i.test(trimmed) || /^(?:看看|查一下|查看)?(?:我的|还有(?:哪些|啥)|我设了哪些)?(?:待办)?提醒(?:列表|事项)?[吗呢呀？?。]*$/i.test(trimmed)) {
+  if (/^\/reminders(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() !== 'work' && /^(?:看看|查一下|查看)?(?:我的|还有(?:哪些|啥)|我设了哪些)?(?:待办)?提醒(?:列表|事项)?[吗呢呀？?。]*$/i.test(trimmed))) {
     const list = reminderCenter.listUpcoming();
     if (!list.length) {
       await notifier.sendTelegramMessage('目前没有待触发的提醒哦～\n直接发「20分钟后提醒我喝水」或「明天下午3点提醒我开会」就能新建。', { chatId });
@@ -4525,7 +5013,9 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
   }
 
   // 0.5 /remind 或自然语言设定提醒（双向同步到桌面「今日」页 + 重启持久化）
-  const parsedRem = parseReminderText(trimmed, Date.now(), getPetName());
+  const parsedRem = (getTelegramChatTarget() !== 'work' || /^\/remind\b/i.test(trimmed))
+    ? parseReminderText(trimmed, Date.now(), getPetName())
+    : null;
   if (parsedRem) {
     const item = reminderCenter.add({ ...parsedRem, source: 'telegram' });
     if (item) syncReminderToAppleCalendar(item).catch(() => {});
@@ -4545,8 +5035,10 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
   // 0.8 /market 或口语行情查询（与桌面端 MARKET_QUERY_PATTERN 完全对齐）
   if (
     /^\/market(@\w+)?$/i.test(trimmed)
-    || MARKET_QUERY_PATTERN.test(trimmed)
-    || /^(?:看看|查一下)?(?:自选)?(?:行情|股市|大盘|日经|TOPIX|指数|汇率)[吗呢呀？?。]*$/i.test(trimmed)
+    || (getTelegramChatTarget() !== 'work' && (
+      MARKET_QUERY_PATTERN.test(trimmed)
+      || /^(?:看看|查一下)?(?:自选)?(?:行情|股市|大盘|日经|TOPIX|指数|汇率)[吗呢呀？?。]*$/i.test(trimmed)
+    ))
   ) {
     try {
       await marketWatch.refreshAll({ emitAlerts: false });
@@ -4561,30 +5053,137 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     return;
   }
 
-  // 0. /target 切换 Telegram 消息目标：work = 选定工作区（看板会话），chat = 聊天通道
+  // 2026-12-07：诊断——记录进入 /work /chat /voice /target 处理
+  try { log('telegram cmd see: ' + trimmed.slice(0, 40)); } catch (e) {}
+  // 0. /voice 开关 /chat 外部 API 语音朗读（默认开启）
   {
+    const voiceCmd = trimmed.match(/^\/voice(@\w+)?(?:\s+(.*))?$/i);
+    if (voiceCmd) {
+      const arg = String(voiceCmd[2] || '').trim().toLowerCase();
+      if (!arg) {
+        const on = notifier.config.telegram.sendVoice !== false;
+        await notifier.sendTelegramMessage(
+          (on ? '🔊 当前 /chat 语音朗读：已开启（默认，调用 BreezeBlue 外部 API）' : '🔇 当前 /chat 语音朗读：已关闭（仅发送文字）')
+          + '\n也可以直接发 /voice on 或 /voice off 切换～',
+          { chatId, replyMarkup: buildVoiceToggleMarkup(on) }
+        );
+        return;
+      }
+      if (/^(on|1|true|open|enable|开|开启|打开)$/i.test(arg)) {
+        notifier.config.telegram.sendVoice = true;
+        notifier.saveConfig();
+        await notifier.sendTelegramMessage('🔊 已开启 /chat 语音朗读（BreezeBlue 外部 API），之后陪聊回复会自动附带语音条～', {
+          chatId,
+          replyMarkup: buildVoiceToggleMarkup(true),
+        });
+        return;
+      }
+      if (/^(off|0|false|close|disable|关|关闭|静音)$/i.test(arg)) {
+        notifier.config.telegram.sendVoice = false;
+        notifier.saveConfig();
+        await notifier.sendTelegramMessage('🔇 已关闭 /chat 语音朗读，之后陪聊只发文字消息（随时发 /voice 重新打开）～', {
+          chatId,
+          replyMarkup: buildVoiceToggleMarkup(false),
+        });
+        return;
+      }
+      await notifier.sendTelegramMessage('用法：/voice（查看与按钮切换）、/voice on（开启）、/voice off（关闭）', { chatId });
+      return;
+    }
+  }
+  // 0. /work、/chat 与 /target 双向模式切换（严格单侧接收；仅 /work 满 10 分钟空闲自动解除）
+  {
+    const workCmd = trimmed.match(/^\/work(@\w+)?(?:\s+([\s\S]+))?$/i);
+    if (workCmd) {
+      setTelegramChatTarget('work');
+      armWorkStrictLock(chatId);
+      try {
+        const st = await agentTransport.status();
+        if (st && st.bindings && st.bindings.work) {
+          if (st.bindings.work.sessionId) workSessionMeta.sessionId = String(st.bindings.work.sessionId);
+          if (st.bindings.work.title) workSessionMeta.title = String(st.bindings.work.title);
+          if (!agentStreams.work) startAgentStream('work');
+        }
+      } catch {}
+      const inlineTask = String(workCmd[2] || '').trim();
+      if (!inlineTask) {
+        const wTitle = getWorkBindingTitle();
+        await notifier.sendTelegramMessage(
+          `📋 已进入 /work 模式，当前主工作区：【${wTitle}】\n`
+          + `• 🔒 已锁定严格仅接收主工作区消息（陪聊侧暂存不打扰）；空闲满 10 分钟后自动解除限制并补推暂存消息（标注多久前）\n`
+          + `• 每次【${wTitle}】运行结束（成功 / 出错），最终结果发到这里，Bark 发简短摘要引导点进 Telegram\n`
+          + `• 现在直接发文字即可下达指令（发 /chat 切回陪聊）`,
+          { chatId }
+        );
+        await flushHeldMessages('work', chatId);
+        return;
+      }
+      // 带参数：先补推可能暂存的 work 消息，再把指令正文交给下方主工作区转发逻辑
+      flushHeldMessages('work', chatId).catch(() => {});
+      trimmed = inlineTask;
+    }
+    if (/^\/chat(@\w+)?$/i.test(trimmed)) {
+      setTelegramChatTarget('chat');
+      enterChatStrictMode(chatId);
+      const voiceOn = notifier.config.telegram.sendVoice !== false;
+      await notifier.sendTelegramMessage(
+        `💬 已切回大肥鱼陪聊模式\n`
+        + `• 🔒 严格仅接收陪聊侧消息（主工作区消息先暂存）；闲置 5 分钟无输入将静默切回双侧接收并补推暂存消息（标注多久前）\n`
+        + `• ${voiceOn ? '🔊 外部 API 语音朗读：已开启（默认）' : '🔇 外部 API 语音朗读：已关闭'}（随时发 /voice 切换）`,
+        { chatId, replyMarkup: buildVoiceToggleMarkup(voiceOn) }
+      );
+      await flushHeldMessages('chat', chatId);
+      return;
+    }
     const tm = trimmed.match(/^\/target(@\w+)?(\s+.*)?$/i);
     if (tm) {
       const arg = String(tm[2] || '').trim().toLowerCase();
+      const wTitle = getWorkBindingTitle();
+      const voiceOn = notifier.config.telegram.sendVoice !== false;
       if (!arg) {
-        await notifier.sendTelegramMessage('当前目标：' + (telegramChatTarget === 'work' ? '📋 选定工作区（看板会话）' : '💬 聊天通道') + '\\n切换用 /target work 或 /target chat', { chatId });
+        const cur = getTelegramChatTarget();
+        await notifier.sendTelegramMessage(
+          '当前发送目标：' + (cur === 'work' ? `📋 主工作区【${wTitle}】` : '💬 大肥鱼陪聊通道')
+          + '\n当前接收范围：' + formatReceiveScopeStatus()
+          + '\n/chat 语音朗读：' + (voiceOn ? '🔊 已开启' : '🔇 已关闭')
+          + '\n\n切换：/work（主工作区）· /chat（陪聊）· /voice（开关朗读）',
+          { chatId, replyMarkup: buildVoiceToggleMarkup(voiceOn) }
+        );
         return;
       }
-      if (arg === 'work' || arg === 'chat') {
-        telegramChatTarget = arg;
-        await notifier.sendTelegramMessage('已切换：' + (arg === 'work' ? '📋 发到选定工作区（看板会话）' : '💬 发到聊天通道'), { chatId });
+      if (arg === 'work') {
+        setTelegramChatTarget('work');
+        armWorkStrictLock(chatId);
+        if (!agentStreams.work) {
+          try { startAgentStream('work'); } catch {}
+        }
+        await notifier.sendTelegramMessage(
+          `已切换：📋 主工作区【${wTitle}】\n🔒 严格仅接收主工作区消息，空闲 10 分钟后自动解除限制并补推暂存内容。`,
+          { chatId }
+        );
+        await flushHeldMessages('work', chatId);
         return;
       }
-      await notifier.sendTelegramMessage('用法：/target（查看）或 /target work / /target chat（切换）', { chatId });
+      if (arg === 'chat') {
+        setTelegramChatTarget('chat');
+        enterChatStrictMode(chatId);
+        await notifier.sendTelegramMessage(
+          `已切换：💬 大肥鱼陪聊通道\n🔒 严格仅接收陪聊侧消息（5 分钟无输入静默切回双侧并补推暂存内容），语音朗读：${voiceOn ? '🔊 已开启' : '🔇 已关闭'}。`,
+          { chatId, replyMarkup: buildVoiceToggleMarkup(voiceOn) }
+        );
+        await flushHeldMessages('chat', chatId);
+        return;
+      }
+      await notifier.sendTelegramMessage('用法：/target（查看）、/work（切主工作区）、/chat（切陪聊）、/voice（开关朗读）', { chatId });
       return;
     }
   }
 
-  // 1. 系统电源命令：/shutdown /reboot /logoff /lock（明确斜杠命令，直接执行）
+  // 1. 系统电源命令：/shutdown /reboot /logoff /lock（明确斜杠命令，直接执行；/restart 留给下方重启桌宠）
   {
-    const powerMatch = trimmed.match(/^\/(shutdown|poweroff|reboot|restart|logoff|lock)(@\w+)?$/i);
+    const powerMatch = trimmed.match(/^\/(shutdown|poweroff|reboot|logoff|lock)(@\w+)?$/i);
     if (powerMatch) {
-      const actionMap = { shutdown: 'shutdown', poweroff: 'shutdown', reboot: 'reboot', restart: 'reboot', logoff: 'logoff', lock: 'lock' };
+      const actionMap = { shutdown: 'shutdown', poweroff: 'shutdown', reboot: 'reboot', logoff: 'logoff', lock: 'lock' };
       const action = actionMap[powerMatch[1].toLowerCase()];
       const def = POWER_ACTIONS[action];
       await notifier.sendTelegramMessage('收到，' + def.tip + '～', { chatId });
@@ -4594,7 +5193,7 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
   }
 
   // 1. /status 或 硬件/温度查询
-  if (/^\/status(@\w+)?$/i.test(trimmed) || /^(?:看看|查一下)?(?:家里)?(?:电脑|硬件)?(?:状态|温度|热不热|怎么样|硬件状态)[吗呢呀？?。]*$/i.test(trimmed)) {
+  if (/^\/status(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() !== 'work' && /^(?:看看|查一下)?(?:家里)?(?:电脑|硬件)?(?:状态|温度|热不热|怎么样|硬件状态)[吗呢呀？?。]*$/i.test(trimmed))) {
     const reply = await formatRemoteHwStatus();
     await notifier.sendTelegramMessage(reply, { chatId });
     return;
@@ -4645,7 +5244,7 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
   }
 
   // 3. /screen 远程截屏（受锁屏和隐私软件保护）
-  if (/^\/screen(@\w+)?$/i.test(trimmed) || /^(?:请|麻烦|帮我)?(?:看看|发张|截个?)?(?:家里电脑)?(?:屏幕|截屏|截图)(?:看看|给我)?[吧呀呢哦？?。]*$/i.test(trimmed)) {
+  if (/^\/screen(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() !== 'work' && /^(?:请|麻烦|帮我)?(?:看看|发张|截个?)?(?:家里电脑)?(?:屏幕|截屏|截图)(?:看看|给我)?[吧呀呢哦？?。]*$/i.test(trimmed))) {
     try {
       const gate = await isDshScreenAllowed();
       if (!gate.ok) {
@@ -4675,7 +5274,7 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
   }
 
   // 4.5 /restart 远程重启家里电脑上的大肥鱼
-  if (/^\/restart(@\w+)?$/i.test(trimmed) || RESTART_PET_PATTERN.test(trimmed)) {
+  if (/^\/restart(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() !== 'work' && RESTART_PET_PATTERN.test(trimmed))) {
     await notifier.sendTelegramMessage('收到，家里电脑上的大肥鱼这就重启，几秒后回来～', { chatId });
     setTimeout(() => restartPetApp('telegram'), 700);
     return;
@@ -4688,8 +5287,17 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       await notifier.sendTelegramMessage('家里电脑的 DSH 暂时没连上，不过 /status、/fan、/screen 都可以正常用哦～', { chatId });
       return;
     }
-    if (!agentStreams.chat && st.bindings && st.bindings.chat) {
-      startAgentStream('chat');
+    const targetChannel = getTelegramChatTarget();
+    if (targetChannel === 'work') {
+      // 用户在 /work 下达新指令时刷新 10 分钟空闲倒计时
+      touchWorkStrictActivity(chatId);
+    }
+    if (st.bindings && st.bindings.work) {
+      if (st.bindings.work.sessionId) workSessionMeta.sessionId = String(st.bindings.work.sessionId);
+      if (st.bindings.work.title) workSessionMeta.title = String(st.bindings.work.title);
+    }
+    if (!agentStreams[targetChannel] && st.bindings && st.bindings[targetChannel]) {
+      startAgentStream(targetChannel);
     }
     if (pendingTelegramChat) {
       clearTimeout(pendingTelegramChat.timer);
@@ -4697,33 +5305,52 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     }
     const deliver = async (replyText) => {
       await notifier.sendTelegramMessage(replyText, { chatId });
-      if (notifier.config.telegram.sendVoice) {
+      if (targetChannel === 'chat' && notifier.config.telegram.sendVoice) {
         const voiceRes = await synthesizeBreezeOnlyAudio(replyText);
         if (voiceRes && voiceRes.audio) {
           await notifier.sendTelegramAudio(voiceRes.audio, '大肥鱼回复', { chatId, mime: voiceRes.mime });
         }
       }
     };
+    const timeoutMs = targetChannel === 'work' ? 600000 : 45000;
     const timer = setTimeout(() => {
       if (!pendingTelegramChat) return;
       const p = pendingTelegramChat;
       pendingTelegramChat = null;
       const partial = p.messages.length ? p.messages.join('\n\n') : p.delta.trim();
       if (partial) p.deliver(partial).catch(() => {});
-      else notifier.sendTelegramMessage('等待回复超时了，待会儿再试一下吧～', { chatId }).catch(() => {});
-    }, 35000);
-    const targetChannel = telegramChatTarget === 'work' ? 'work' : 'chat';
+      else notifier.sendTelegramMessage(
+        p.channel === 'work'
+          ? `主工作区【${getWorkBindingTitle()}】仍在长时间运行中，最终结果完成后依然会自动推送给你哦～`
+          : '等待回复超时了，待会儿再试一下吧～',
+        { chatId }
+      ).catch(() => {});
+    }, timeoutMs);
     pendingTelegramChat = { chatId, channel: targetChannel, messages: [], delta: '', timer, deliver };
 
     const timeTag = formatCurrentTimeTag();
     const res = await agentTransport.send({
-      channel: 'chat',
-      text: `${timeTag}\n[主人正通过 iPhone Telegram 远程发来消息]\n${trimmed}`,
+      channel: targetChannel,
+      text: targetChannel === 'work'
+        ? trimmed
+        : `${timeTag}\n[主人正通过 iPhone Telegram 远程发来消息]\n${trimmed}`,
     });
     if (!res || res.ok === false) {
       clearTimeout(timer);
       pendingTelegramChat = null;
-      await notifier.sendTelegramMessage('发送给家里大肥鱼失败了，请确认桌宠聊天会话在线。', { chatId });
+      await notifier.sendTelegramMessage(
+        targetChannel === 'work'
+          ? `发送指令给主工作区【${getWorkBindingTitle()}】失败了（${(res && res.error) || '请确认 DSH 会话在线'}）。`
+          : '发送给家里大肥鱼失败了，请确认桌宠聊天会话在线。',
+        { chatId }
+      );
+      return;
+    }
+    if (targetChannel === 'work') {
+      await notifier.sendTelegramMessage(
+        `📨 已转交主工作区【${getWorkBindingTitle()}】执行，完成后会把最终结果发给你～`,
+        { chatId, silent: true }
+      );
     }
   } catch (error) {
     await notifier.sendTelegramMessage('远程对话出错：' + ((error && error.message) || 'unknown'), { chatId });
@@ -4841,6 +5468,22 @@ const reminderCenter = createReminderCenter({
 
 async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier }) {
   const parts = String(data || '').split(':');
+  if (parts[0] === 'tgvoice') {
+    const nextOn = parts[1] === 'on';
+    notifier.config.telegram.sendVoice = nextOn;
+    notifier.saveConfig();
+    await notifier.answerCallbackQuery(callbackQueryId, nextOn ? '已开启 /chat 语音朗读 🔊' : '已关闭 /chat 语音朗读 🔇');
+    if (messageId) {
+      const baseText = String(text || '').replace(/\n\n(?:🔊|🔇) 已(?:开启|关闭) \/chat 语音朗读.*$/s, '');
+      await notifier.editTelegramMessageText(
+        chatId,
+        messageId,
+        baseText + '\n\n' + (nextOn ? '🔊 已开启 /chat 语音朗读（BreezeBlue 外部 API）' : '🔇 已关闭 /chat 语音朗读（仅文字）'),
+        buildVoiceToggleMarkup(nextOn)
+      );
+    }
+    return;
+  }
   if (parts[0] === 'pw') {
     const pwAction = parts[1];
     const pwId = parts.slice(2).join(':');
@@ -4970,6 +5613,27 @@ const mobileNotifier = createMobileNotifier({
 
 function pushMobileNotification(payload) {
   try {
+    const ev = String((payload && payload.event) || '');
+    if (ev === 'workDone' && !canTelegramReceiveChannel('work')) {
+      enqueueHeldMessage({
+        channel: 'work',
+        kind: 'work_approval',
+        at: Date.now(),
+        title: getWorkBindingTitle(),
+        body: String((payload && payload.body) || ''),
+      });
+      return;
+    }
+    if ((ev === 'idlePeek' || ev === 'dailyBrief') && !canTelegramReceiveChannel('chat')) {
+      enqueueHeldMessage({
+        channel: 'chat',
+        kind: 'chat_notice',
+        at: Date.now(),
+        title: String((payload && payload.title) || ''),
+        body: String((payload && payload.body) || ''),
+      });
+      return;
+    }
     mobileNotifier.notify(payload).catch((error) => {
       log('notify dispatch failed: ' + ((error && error.message) || 'unknown'));
     });
@@ -5240,8 +5904,9 @@ app.whenReady().then(async () => {
   reminderCenter.start();
   priceWatch.start();
   mobileNotifier.syncPolling();
-    // 2026-12-07：注册 Telegram 命令菜单（手机端 / 可见）
-    mobileNotifier.setCommands().catch(() => {});
+  if (getTelegramChatTarget() === 'work') armWorkStrictLock();
+  else armChatStrictLock();
+  mobileNotifier.setCommands().catch(() => {});
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
