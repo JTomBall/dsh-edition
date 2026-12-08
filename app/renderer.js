@@ -6058,8 +6058,9 @@ async function boot() {
   app = new PIXI.Application({
     backgroundAlpha: 0,
     preserveDrawingBuffer: true, // 像素级命中检测需要读回 WebGL 缓冲
-    antialias: true,
-    resolution: Math.min(2, window.devicePixelRatio || 1),   // t874：按屏幕密度再翻一倍画，缩回窗口时边缘更实
+    antialias: false, // 全屏透明画布关闭 4×MSAA 避免 gpu-process 吃掉 400+ MB 显存镜像；Live2D 贴图已走 LINEAR 过滤
+    powerPreference: 'low-power',
+    resolution: Math.min(1.5, window.devicePixelRatio || 1),
     autoDensity: true,
     resizeTo: window,
     view: undefined,
@@ -11069,9 +11070,10 @@ function applyRenderQuality(quality) {
     if (app && app.renderer) {
       // 质量档位是「相对于屏幕像素密度的倍率」，不能直接和 DPR 取 min：
       // 1080p 的 DPR 就是 1，取 min 之后低/中/高三档会全部塌成 1，等于没调。
-      const multiplier = value === 'low' ? 0.75 : value === 'high' ? 1.5 : 1;
+      const multiplier = value === 'low' ? 0.75 : value === 'high' ? 1.35 : 1;
       const dpr = window.devicePixelRatio || 1;
-      const res = Math.min(2, Math.max(0.75, dpr * multiplier));
+      const maxRes = value === 'high' ? 1.75 : 1.35;
+      const res = Math.min(maxRes, Math.max(0.75, dpr * multiplier));
       if (app.renderer.resolution !== res) {
         app.renderer.resolution = res;
         // 必须用 Pixi 自己的逻辑尺寸重排缓冲。

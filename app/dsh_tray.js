@@ -59,18 +59,28 @@ function createDshTrayController(options = {}) {
 
   function start() {
     if (proc || stopping) return;
-    if (!fs.existsSync(scriptPath)) return;
+    const nativeExe = path.join(appDir, 'dsh-window-ctl.exe');
+    const useNative = fs.existsSync(nativeExe);
+    if (!useNative && !fs.existsSync(scriptPath)) return;
     try {
-      proc = spawn(POWERSHELL, [
-        '-NoProfile',
-        '-ExecutionPolicy', 'Bypass',
-        '-File', scriptPath,
-        '-AutoHide', state.autoHide ? '1' : '0',
-        '-PollMs', '450',
-      ], {
-        windowsHide: true,
-        stdio: ['pipe', 'pipe', 'ignore'],
-      });
+      proc = useNative
+        ? spawn(nativeExe, [
+            '-AutoHide', state.autoHide ? '1' : '0',
+            '-PollMs', '450',
+          ], {
+            windowsHide: true,
+            stdio: ['pipe', 'pipe', 'ignore'],
+          })
+        : spawn(POWERSHELL, [
+            '-NoProfile',
+            '-ExecutionPolicy', 'Bypass',
+            '-File', scriptPath,
+            '-AutoHide', state.autoHide ? '1' : '0',
+            '-PollMs', '450',
+          ], {
+            windowsHide: true,
+            stdio: ['pipe', 'pipe', 'ignore'],
+          });
       let buf = '';
       proc.stdout.on('data', (chunk) => {
         buf += chunk.toString('utf8');
