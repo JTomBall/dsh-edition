@@ -228,8 +228,8 @@ function parseReminderText(rawText, nowMs = Date.now(), petName = '') {
     }
   }
 
-  // 4. 绝对时间提醒: "明天下午3点15分提醒我开会" / "23:30提醒我睡觉"
-  const absM = text.match(ABS_REMIND_RE);
+  // 4. 绝对时间提醒: "明天下午3点15分提醒我开会" / "23:30提醒我睡觉"（含星期字样时交给 5 处理）
+  const absM = !/(?:周|星期|礼拜)[一二三四五六日天]/.test(text) ? text.match(ABS_REMIND_RE) : null;
   if (absM) {
     const rawDay = absM[1] || '今天';
     const dayWord = (rawDay === '明早' || rawDay === '明晚') ? '明天' : (rawDay === '今晚' ? '今天' : rawDay);
@@ -252,6 +252,67 @@ function parseReminderText(rawText, nowMs = Date.now(), petName = '') {
       repeat: 'none',
       urgent,
     };
+  }
+
+  // 5. 星期 / 模糊时段提醒: "周一晚上提醒我ebay的东西还没买" / "下周三下午3点提醒我开会" / "明天早上提醒我拿快递" / "今晚提醒我关灯"
+  const weekdayMap = { '日': 0, '天': 0, '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6 };
+  const periodDefaultHour = {
+    '凌晨': 1, '早上': 9, '早': 9, '早晨': 9, '上午': 10, '中午': 12,
+    '下午': 15, '傍晚': 18, '晚上': 20, '晚': 20, '夜里': 21, '睡前': 22,
+  };
+  const fuzzyRe = /^(?:帮我|麻烦|记得|别忘了)?\s*(?:(这|本|下)?(?:周|星期|礼拜)([一二三四五六日天])|(今天|明天|后天|今晚|明早|明晚))?\s*(凌晨|早上|早晨|早|上午|中午|下午|傍晚|晚上|晚|夜里|睡前)?\s*(?:(\d{1,2})\s*(?:点|时|:|：)\s*(\d{1,2}|半|一刻|三刻)?分?)?\s*(?:提醒我?|叫我|喊我|通知我)\s*(.+)$/;
+  const fm = text.match(fuzzyRe);
+  if (fm && (fm[2] || fm[3] || fm[4])) {
+    const weekPrefix = fm[1] || '';
+    const wkChar = fm[2] || '';
+    const rawDay = fm[3] || '';
+    let period = fm[4] || '';
+    if (!period && (rawDay === '今晚' || rawDay === '明晚')) period = '晚上';
+    if (!period && rawDay === '明早') period = '早上';
+    const hasExplicitClock = Boolean(fm[5]);
+    if (hasExplicitClock || period || wkChar) {
+      let hour = hasExplicitClock ? Number(fm[5]) : (periodDefaultHour[period] ?? 9);
+      let minute = 0;
+      if (hasExplicitClock && fm[6]) {
+        if (fm[6] === '半') minute = 30;
+        else if (fm[6] === '一刻') minute = 15;
+        else if (fm[6] === '三刻') minute = 45;
+        else minute = Number(fm[6]) || 0;
+      }
+      if (hasExplicitClock && (period === '下午' || period === '傍晚' || period === '晚上' || period === '晚' || period === '夜里') && hour < 12) {
+        hour += 12;
+      }
+      if (Number.isFinite(hour) && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+        const base = new Date(nowMs);
+        base.setHours(hour, minute, 0, 0);
+        if (wkChar) {
+          const targetDow = weekdayMap[wkChar];
+          const curDow = base.getDay();
+          let diff = (targetDow - curDow + 7) % 7;
+          if (weekPrefix === '下') {
+            // 下周X：跳到下一自然周（周一为周首）
+            const daysToNextMon = ((8 - curDow) % 7) || 7;
+            const offsetFromMon = targetDow === 0 ? 6 : (targetDow - 1);
+            diff = daysToNextMon + offsetFromMon;
+          } else if (diff === 0 && base.getTime() <= nowMs) {
+            diff = 7;
+          }
+          base.setDate(base.getDate() + diff);
+        } else if (rawDay === '明天' || rawDay === '明早' || rawDay === '明晚') {
+          base.setDate(base.getDate() + 1);
+        } else if (rawDay === '后天') {
+          base.setDate(base.getDate() + 2);
+        } else if (base.getTime() <= nowMs) {
+          base.setDate(base.getDate() + 1);
+        }
+        return {
+          at: base.getTime(),
+          label: cleanLabel(fm[7]),
+          repeat: 'none',
+          urgent,
+        };
+      }
+    }
   }
 
   return null;

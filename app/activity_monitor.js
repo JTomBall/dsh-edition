@@ -138,26 +138,33 @@ function createActivityMonitor(options = {}) {
       if (platform !== 'win32') emit(tracker.fail('unsupported-platform'));
       return emit();
     }
-    if (!fs.existsSync(probePath)) {
+    const nativeExe = path.join(path.dirname(probePath), 'activity-probe.exe');
+    const useNative = !options.probePath && fs.existsSync(nativeExe);
+    if (!useNative && !fs.existsSync(probePath)) {
       emit(tracker.fail('probe-missing'));
       return;
     }
 
     try {
-      child = spawnImpl(powershellPath(), [
-        '-NoLogo',
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        probePath,
-        '-IntervalMs',
-        String(intervalMs),
-      ], {
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      child = useNative
+        ? spawnImpl(nativeExe, ['-IntervalMs', String(intervalMs)], {
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          })
+        : spawnImpl(powershellPath(), [
+            '-NoLogo',
+            '-NoProfile',
+            '-NonInteractive',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-File',
+            probePath,
+            '-IntervalMs',
+            String(intervalMs),
+          ], {
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
     } catch {
       child = null;
       emit(tracker.fail('probe-spawn-failed'));

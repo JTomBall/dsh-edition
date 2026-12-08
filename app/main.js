@@ -38,6 +38,7 @@ const localServer = require('./server');
 const { AgentTransport, readBridgeDiscovery } = require('./agent_transport');
 const { createAgentState, reduceAgentState } = require('./agent_state');
 const { createActivityMonitor } = require('./activity_monitor');
+const { shouldWebSearch, quickWebSearch, formatWebSearchContext } = require('./web_search');
 const { createVoiceTts } = require('./voice_tts');
 const { createMobileNotifier } = require('./mobile_notify');
 const { createPriceWatch, parsePriceWatchChatIntent } = require('./price_watch');
@@ -2975,17 +2976,22 @@ function endStopwatch() {
 }
 
 
-// 桌宠自己（Electron 各进程）的资源占用，用于「你自己的占用是多少」这类问题。
+// 桌宠自己（Electron 各进程）的真实独占内存占用（优先 privateBytes，避免 5 个进程重复累加共享 DLL 虚报成 2G+）。
 function petSelfUsage() {
   try {
     const metrics = app.getAppMetrics();
     if (!Array.isArray(metrics) || metrics.length === 0) return null;
     let memKB = 0;
+    let wsKB = 0;
     let cpu = 0;
     for (const item of metrics) {
       if (!item) continue;
-      if (item.memory && Number.isFinite(item.memory.workingSetSize)) {
-        memKB += item.memory.workingSetSize;
+      if (item.memory) {
+        const priv = item.memory.privateBytes;
+        const ws = item.memory.workingSetSize;
+        if (Number.isFinite(priv) && priv > 0) memKB += priv;
+        else if (Number.isFinite(ws) && ws > 0) memKB += ws;
+        if (Number.isFinite(ws) && ws > 0) wsKB += ws;
       }
       if (item.cpu && Number.isFinite(item.cpu.percentCPUUsage)) {
         cpu += item.cpu.percentCPUUsage;
@@ -2994,6 +3000,7 @@ function petSelfUsage() {
     if (!memKB && !cpu) return null;
     return {
       memMB: Math.round(memKB / 1024),
+      workingSetMB: Math.round(wsKB / 1024),
       cpuPercent: Math.round(cpu * 10) / 10,
     };
   } catch {
@@ -3850,6 +3857,34 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
         }
       } catch (error) {
         log('weather fetch failed: ' + ((error && error.message) || 'unknown'));
+      }
+    }
+
+    // 7.6 二游更新 / 维护实时查询 → 注入官方实时日历事实，避免模型凭记忆误报维护日期与时区
+    const GAME_CAL_QUERY_RE = /(?:蔚蓝档案|ブルーアーカイブ|ブルアカ|blue\s*archive|原神|崩铁|星铁|星穹铁道|绝区零|鸣潮|崩坏3|崩3|明日方舟|终末地|少前2|重返未来|1999|nikke|妮姬|星布谷地|异环|蓝色星原|旅谣|二游|游戏日历).*(?:维护|更新|停服|开服|卡池|版本|活动|前瞻|总力战|大决战|合同火力|深渊|日历|メンテ|アプデ|ガチャ)|(?:维护|更新|停服|开服|卡池|前瞻|总力战|大决战|メンテ).*(?:蔚蓝档案|ブルーアーカイブ|ブルアカ|blue\s*archive|原神|崩铁|星铁|绝区零|鸣潮|崩坏3|方舟|终末地|少前2|1999|nikke|二游|日服|亚服|国服)/i;
+    if (!forceNormalChat && !forcedIntent && GAME_CAL_QUERY_RE.test(rawText)) {
+      try {
+        const gBrief = await gameCalendar.formatBriefForChat(rawText);
+        if (gBrief) {
+          injected.push('[背景参考 · 二游官方实时更新日历（严格以此处的真实日期与标注时区为准，切勿凭印象猜测或混淆北京时间与日本时间）：\n' + gBrief + '\n用平时大肥鱼聊天的口吻自然回答主人即可，不要提及此系统提示。]');
+          log('game calendar context injected');
+        }
+      } catch (error) {
+        log('game calendar context inject failed: ' + ((error && error.message) || 'unknown'));
+      }
+    }
+
+    // 7.7 轻量只读联网速查（仅在未命中天气/硬件/二游日历时触发，回复自然带「网上说……但我不保真」）
+    if (!forceNormalChat && !forcedIntent && injected.length === 0 && (!petPrefs || petPrefs.webSearchEnabled !== false) && shouldWebSearch(rawText)) {
+      try {
+        const sr = await quickWebSearch(rawText, { maxResults: 4 });
+        const wsCtx = formatWebSearchContext(sr);
+        if (wsCtx) {
+          injected.push(wsCtx);
+          log('web search injected engine=' + sr.engine + ' q=' + sr.query);
+        }
+      } catch (error) {
+        log('web search failed: ' + ((error && error.message) || 'unknown'));
       }
     }
 

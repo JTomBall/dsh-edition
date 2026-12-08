@@ -15,6 +15,53 @@ const DAY_MS = 86400000;
 const FETCH_TIMEOUT_MS = 9000;
 const CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 小时自动刷新间隔
 
+// ── 用户本机时区自动检测 & 源服务器时区 → 本机时区统一换算 ──
+function getUserTimeZoneInfo() {
+  const offsetMin = -new Date().getTimezoneOffset(); // 日本 +540 (UTC+9), 中国 +480 (UTC+8)
+  const tzName = (() => {
+    try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch { return ''; }
+  })();
+  const sign = offsetMin >= 0 ? '+' : '-';
+  const abs = Math.abs(offsetMin);
+  const hh = Math.floor(abs / 60);
+  const mm = abs % 60;
+  const utcTag = mm ? `UTC${sign}${hh}:${String(mm).padStart(2, '0')}` : `UTC${sign}${hh}`;
+  const shortTz = offsetMin === 540 ? 'JST' : (offsetMin === 480 ? 'UTC+8' : utcTag);
+  let label = utcTag;
+  if (/Tokyo|Osaka|Sapporo/i.test(tzName) || offsetMin === 540) label = '日本时间 JST (UTC+9)';
+  else if (/Shanghai|Chongqing|Beijing|Hong_Kong|Taipei|Singapore/i.test(tzName) || offsetMin === 480) label = '北京时间 (UTC+8)';
+  else if (tzName) label = `${tzName} (${utcTag})`;
+  return { offsetMin, tzName, utcTag, shortTz, label };
+}
+
+function formatLocalHHMM(dt) {
+  return `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+}
+
+// 将源服务器时区（sourceOffsetHours，如 +8 国服/繁中、+9 日韩服）的日期时间转换为用户本机 Date
+function parseZonedDateTime(y, mo, d, hh = 0, mi = 0, sourceOffsetHours = 8) {
+  const utcMs = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(hh) - Number(sourceOffsetHours), Number(mi), 0);
+  return new Date(utcMs);
+}
+
+// 将源服务器时间段（如 2026-12-09 11:00–17:00 UTC+9）转换为用户本机的起止 Date 与本地时段文本
+function convertServerWindow(y, mo, d, startHHMM, endHHMM, sourceOffsetHours = 8) {
+  const [sh, sm] = String(startHHMM || '00:00').split(':').map(Number);
+  const startDt = parseZonedDateTime(y, mo, d, sh || 0, sm || 0, sourceOffsetHours);
+  let endDt = null;
+  if (endHHMM) {
+    const [eh, em] = String(endHHMM).split(':').map(Number);
+    const cross = (eh * 60 + (em || 0)) < ((sh || 0) * 60 + (sm || 0));
+    endDt = parseZonedDateTime(Number(y), Number(mo), Number(d) + (cross ? 1 : 0), eh || 0, em || 0, sourceOffsetHours);
+  }
+  const { shortTz } = getUserTimeZoneInfo();
+  const sameLocalDay = endDt && formatDate(startDt) === formatDate(endDt);
+  const localRange = endDt
+    ? `${formatLocalHHMM(startDt)}–${sameLocalDay ? '' : '次日'}${formatLocalHHMM(endDt)} ${shortTz}`
+    : `${formatLocalHHMM(startDt)} ${shortTz}`;
+  return { startDt, endDt, localRange };
+}
+
 // ── 日期辅助（统一本地自然日 YYYY-MM-DD） ──
 function toLocalMidnight(d) {
   const dt = d ? new Date(d) : new Date();
@@ -261,11 +308,15 @@ async function fetchGenshin(region, bounds) {
       const cleanTitle = rawTitle.split('更')[0].trim();
       let verDate = null;
 
-      const verMatch = text.match(/〓更新時間〓\s*(\d{4}\/\d{1,2}\/\d{1,2})/);
+      const verMatch = text.match(/〓更新時間〓\s*(\d{4})\/(\d{1,2})\/(\d{1,2})(?:\s*(\d{1,2}:\d{2}))?/);
       if (verMatch) {
-        verDate = parseDateStr(verMatch[1]);
+        const startHHMM = verMatch[4] || '06:00';
+        const [sh, sm] = startHHMM.split(':').map(Number);
+        const endHHMM = `${String((sh + 5) % 24).padStart(2, '0')}:${String(sm || 0).padStart(2, '0')}`;
+        const conv = convertServerWindow(verMatch[1], verMatch[2], verMatch[3], startHHMM, endHHMM, 8);
+        verDate = conv.startDt;
         if (verDate) {
-          out.push(makeEvent('genshin', region, { title: `${cleanTitle} 更新`, date: verDate, category: 'version', source: 'live' }));
+          out.push(makeEvent('genshin', region, { title: `${cleanTitle} 更新（${conv.localRange}）`, date: verDate, category: 'version', source: 'live' }));
           out.push(makeEvent('genshin', region, { title: `${cleanTitle} 下半卡池`, date: addDays(verDate, 20), category: 'banner', source: 'live' }));
         }
       }
@@ -290,11 +341,14 @@ async function fetchGenshin(region, bounds) {
     for (const post of posts) {
       const tm = (post.sTitle || '').match(/(.+?)版本特別節目預告/);
       if (!tm) continue;
-      const dm = stripHtml(post.sContent || '').match(/將於(\d{4})\/(\d{1,2})\/(\d{1,2})/);
+      const dm = stripHtml(post.sContent || '').match(/將於(\d{4})\/(\d{1,2})\/(\d{1,2})(?:\s*(\d{1,2}:\d{2}))?/);
       if (!dm) continue;
+      const conv = dm[4]
+        ? convertServerWindow(dm[1], dm[2], dm[3], dm[4], null, 8)
+        : { startDt: parseZonedDateTime(dm[1], dm[2], dm[3], 20, 0, 8), localRange: '' };
       out.push(makeEvent('genshin', region, {
-        title: `${tm[1].trim()}版本前瞻`,
-        date: new Date(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3])),
+        title: `${tm[1].trim()}版本前瞻${conv.localRange ? `（${conv.localRange}）` : ''}`,
+        date: conv.startDt,
         category: 'preview',
         source: 'live',
       }));
@@ -332,10 +386,15 @@ async function fetchStarRail(region, bounds) {
       if (++count > 4) break;
       const text = stripHtml(post.sContent || '');
       const cleanTitle = rawTitle.replace(/說明/g, '').trim();
-      const vm = text.match(/■更新時間\s*(\d{4}\/\d{1,2}\/\d{1,2})/);
-      const verDate = vm ? parseDateStr(vm[1]) : null;
-      if (verDate) {
-        out.push(makeEvent('starrail', region, { title: cleanTitle, date: verDate, category: 'version', source: 'live' }));
+      const vm = text.match(/■更新時間\s*(\d{4})\/(\d{1,2})\/(\d{1,2})(?:\s*(\d{1,2}:\d{2}))?/);
+      let verDate = null;
+      if (vm) {
+        const sH = vm[4] || '06:00';
+        const [sh, sm] = sH.split(':').map(Number);
+        const eH = `${String((sh + 5) % 24).padStart(2, '0')}:${String(sm || 0).padStart(2, '0')}`;
+        const conv = convertServerWindow(vm[1], vm[2], vm[3], sH, eH, 8);
+        verDate = conv.startDt;
+        out.push(makeEvent('starrail', region, { title: `${cleanTitle}（${conv.localRange}）`, date: verDate, category: 'version', source: 'live' }));
         out.push(makeEvent('starrail', region, { title: `${cleanTitle.replace(/更新/g, '').trim()} 下半卡池`, date: addDays(verDate, 20), category: 'banner', source: 'live' }));
       }
       const lines = text.split('\n').map((s) => s.trim()).filter(Boolean);
@@ -383,10 +442,11 @@ async function fetchZZZ(region, bounds) {
       if (!dt) continue;
       const prevM = title.match(/(\d+\.\d+)版本[^|｜]*前瞻特別節目/);
       if (prevM) {
+        const zzzMaintRange = convertServerWindow(dt.getFullYear(), dt.getMonth() + 1, dt.getDate(), '06:00', '11:00', 8).localRange;
         out.push(makeEvent('zzz', region, { title: `${prevM[1]}版本前瞻`, date: dt, category: 'preview', source: 'live' }));
-        // 绝区零前瞻直播在周五，版本固定在 11~12 天后的周二/周三更新（官方固定 +12 天）
+        // 绝区零前瞻直播在周五，版本固定在 12 天后周三 06:00–11:00 UTC+8 更新
         const estVerDt = addDays(dt, 12);
-        out.push(makeEvent('zzz', region, { title: `${prevM[1]}版本更新`, date: estVerDt, category: 'version', source: 'live' }));
+        out.push(makeEvent('zzz', region, { title: `${prevM[1]}版本更新（${zzzMaintRange}）`, date: estVerDt, category: 'version', source: 'live' }));
         out.push(makeEvent('zzz', region, { title: `${prevM[1]}版本 下半卡池`, date: addDays(estVerDt, 21), category: 'banner', source: 'live' }));
         foundVersion = true;
       }
@@ -432,12 +492,15 @@ async function fetchWuWa(region, bounds) {
         if (details[i].status !== 'fulfilled') continue;
         const p = verPosts[i];
         const text = stripHtml(details[i].value && details[i].value.articleContent);
-        const m = text.match(/✦?更新(?:維護|维护)(?:時間|时间)：?\s*(\d{4}年\d{1,2}月\d{1,2}日)/);
+        const m = text.match(/✦?更新(?:維護|维护)(?:時間|时间)：?\s*(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2}:\d{2})\s*[~～-]\s*(?:\d{4}年\d{1,2}月\d{1,2}日\s*)?(\d{1,2}:\d{2}))?/);
         if (!m) continue;
-        const dt = parseDateStr(m[1]);
+        const conv = m[4]
+          ? convertServerWindow(m[1], m[2], m[3], m[4], m[5] || null, 8)
+          : { startDt: parseZonedDateTime(m[1], m[2], m[3], 4, 0, 8), localRange: '' };
+        const dt = conv.startDt;
         if (!dt) continue;
         const cleanTitle = (p.articleTitle || '').split('更')[0].split('》').pop().trim();
-        out.push(makeEvent('wuwa', region, { title: `${cleanTitle} 更新`, date: dt, category: 'version', source: 'live' }));
+        out.push(makeEvent('wuwa', region, { title: `${cleanTitle} 更新${conv.localRange ? `（${conv.localRange}）` : ''}`, date: dt, category: 'version', source: 'live' }));
         out.push(makeEvent('wuwa', region, { title: `${cleanTitle.replace(/版本/g, '').trim()}版本 下半卡池`, date: addDays(dt, 21), category: 'banner', source: 'live' }));
       }
 
@@ -491,7 +554,8 @@ async function fetchNteCN(region, bounds) {
       const text = stripHtml(m[2]);
       if (!/维护|更新|版本|卡池|前瞻/.test(text)) continue;
       const dm = text.match(/(202\d-\d{2}-\d{2})/);
-      const titleClean = text.replace(/202\d-\d{2}-\d{2}.*$/, '').trim().slice(0, 48);
+      const firstLine = text.split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean)[0] || text;
+      const titleClean = firstLine.replace(/202\d-\d{2}-\d{2}.*$/, '').trim().slice(0, 48);
       // 优先解析标题里具体的「X月X日」维护日
       const md = titleClean.match(/(\d{1,2})月(\d{1,2})日/);
       let dt = dm ? parseDateStr(dm[1]) : null;
@@ -533,65 +597,231 @@ async function fetchArknightsCN(region, bounds) {
     const data = await fetchJson('https://ak-webview.hypergryph.com/api/game/bulletinList?target=Android');
     const list = (data && data.data && data.data.list) || [];
     for (const item of list) {
-      const title = String(item.title || '').replace(/\\n|\n/g, ' ').trim();
+      const title = String(item.title || '').replace(/\\n|\n/g, ' ').replace(/\s+/g, ' ').trim();
       if (!title) continue;
-      // 过滤纯衍生品/周边/封号公示
-      if (/衍生品|周边|外挂|封禁|账号安全|概率公示/.test(title)) continue;
-      const dt = parseDateStr(item.displayTime);
+      // 过滤衍生品/周边/封号/纯网页应援/购物车等非游戏内排期杂项
+      if (/衍生品|周边|外挂|封禁|账号安全|概率公示|支付中心|购物车|战绩查询|创作征集|创作者应援/.test(title)) continue;
+      let dt = parseDateStr(item.displayTime);
       if (!dt) continue;
+      // 若标题自带明确「M月D日 HH:MM」日期（国服 UTC+8），换算为用户本机时区
+      const md = title.match(/(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2}:\d{2})(?:\s*[~～-]\s*(\d{1,2}:\d{2}))?)?/);
+      let timeTag = '';
+      if (md) {
+        const mo = Number(md[1]);
+        const dy = Number(md[2]);
+        const yr = dt.getFullYear() + (mo < dt.getMonth() + 1 - 6 ? 1 : 0);
+        if (md[3]) {
+          const conv = convertServerWindow(yr, mo, dy, md[3], md[4] || null, 8);
+          dt = conv.startDt;
+          timeTag = `（${conv.localRange}）`;
+        } else {
+          dt = new Date(yr, mo - 1, dy);
+        }
+      }
       let category = 'event';
       if (/闪断更新|停机维护|版本更新|客户端更新/.test(title)) category = 'maint';
       else if (/寻访|卡池|中坚甄选|定向甄选|联合行动/.test(title)) category = 'banner';
       else if (/SideStory|故事集|主线|主题曲|复刻|肉鸽|集成战略|生息演算|引航者试炼|危机合约/.test(title)) category = 'version';
       else if (/剿灭|保全派驻/.test(title)) category = 'endgame';
-      out.push(makeEvent('arknights', region, { title, date: dt, category, source: 'live' }));
+      out.push(makeEvent('arknights', region, { title: `${title}${timeTag}`, date: dt, category, source: 'live' }));
     }
   } catch {}
   return out.filter(Boolean);
 }
 
-// 9. 明日方舟：终末地（仅国服！官网适配器框架）
+// 9. 明日方舟：终末地（接入 BannerHistory 实时结构化特许寻访历史 + 下期结期轮换提醒）
 async function fetchEndfieldCN(region, bounds) {
   const out = [];
   try {
-    const html = await fetchText('https://endfield.hypergryph.com/news');
-    // 尝试提取内联的公告标题与日期
-    const matches = [...html.matchAll(/"title"\s*:\s*"([^"]{4,60})"[^}]{0,200}"(?:publishTime|displayTime|date)"\s*:\s*"?(\d{4}-\d{2}-\d{2}|\d{10,13})"?/g)].slice(0, 10);
-    for (const m of matches) {
-      const title = m[1];
-      const rawT = m[2];
-      const dt = /^\d{10,13}$/.test(rawT) ? new Date(rawT.length === 10 ? Number(rawT) * 1000 : Number(rawT)) : parseDateStr(rawT);
-      if (!dt) continue;
-      const cat = /版本|公测/.test(title) ? 'version' : (/维护|更新/.test(title) ? 'maint' : 'event');
-      out.push(makeEvent('endfield', region, { title, date: dt, category: cat, source: 'live' }));
+    const html = await fetchText('https://bannerhistory.app/zh/endfield-pickup-history', { timeout: 10000 });
+    const chunks = [...html.matchAll(/self\.__next_f\.push\(\[1,"([\s\S]*?)"\]\)/g)].map((m) => {
+      try { return JSON.parse('"' + m[1] + '"'); } catch { return m[1]; }
+    });
+    let rows = null;
+    for (const ch of chunks) {
+      if (!ch.includes('"game":"endfield"') || !ch.includes('"rows":[')) continue;
+      const anchor = ch.indexOf('"rows":[');
+      const pos = ch.indexOf('[', anchor);
+      if (pos < 0) continue;
+      let depth = 0, end = -1, inStr = false, esc = false;
+      for (let i = pos; i < ch.length; i++) {
+        const c = ch[i];
+        if (inStr) {
+          if (esc) esc = false;
+          else if (c === '\\') esc = true;
+          else if (c === '"') inStr = false;
+        } else {
+          if (c === '"') inStr = true;
+          else if (c === '[') depth++;
+          else if (c === ']') { depth--; if (depth === 0) { end = i + 1; break; } }
+        }
+      }
+      if (end > pos) {
+        rows = JSON.parse(ch.slice(pos, end));
+        break;
+      }
+    }
+
+    if (Array.isArray(rows) && rows.length) {
+      let latestNewEnd = null;
+      let latestNewName = '';
+      for (const row of rows.slice(0, 12)) {
+        const rowTitle = (row.title && (row.title.zh || row.title.en)) || '';
+        const groups = Array.isArray(row.groups) ? row.groups : [];
+        for (const grp of groups) {
+          // 优先使用精确 UTC 毫秒时间戳（自动转为本机用户时区自然日与 HH:MM）
+          const sDt = grp.startAt ? new Date(Number(grp.startAt)) : parseDateStr(grp.start);
+          const eDt = grp.endAt ? new Date(Number(grp.endAt)) : parseDateStr(grp.end);
+          if (!sDt || Number.isNaN(sDt.getTime())) continue;
+          const isRerun = Array.isArray(grp.kinds) && grp.kinds.includes('rerun');
+          const chars = (grp.members || []).map((m) => (m.name && (m.name.zh || m.name.en)) || '').filter(Boolean).join(' / ');
+          const tag = isRerun ? '复刻寻访' : '新品特许寻访';
+          const { shortTz } = getUserTimeZoneInfo();
+          const startTimeTag = grp.startAt ? `（${formatLocalHHMM(sDt)} ${shortTz}起）` : '';
+          const title = chars
+            ? `${tag}「${chars}」${!isRerun && rowTitle ? `（${rowTitle.split('·')[0].trim()}）` : ''}${startTimeTag}`
+            : `${tag}：${rowTitle}${startTimeTag}`;
+          out.push(makeEvent('endfield', region, {
+            title,
+            date: sDt,
+            endDate: eDt && !Number.isNaN(eDt.getTime()) && diffDays(eDt, sDt) <= 45 ? eDt : null,
+            category: 'banner',
+            source: 'live',
+            url: (Array.isArray(grp.sources) && grp.sources[0]) || 'https://bannerhistory.app/zh/endfield-pickup-history',
+          }));
+          if (!isRerun && eDt && !Number.isNaN(eDt.getTime()) && (!latestNewEnd || eDt > latestNewEnd)) {
+            latestNewEnd = eDt;
+            latestNewName = chars || rowTitle;
+          }
+        }
+      }
+      // 补上下期卡池结期 / 轮换节点（按用户本机时区标注精确结束时刻）
+      if (latestNewEnd && latestNewEnd >= bounds.today && latestNewEnd <= bounds.maxDate) {
+        const { shortTz } = getUserTimeZoneInfo();
+        out.push(makeEvent('endfield', region, {
+          title: `「${latestNewName}」卡池结期（${formatLocalHHMM(latestNewEnd)} ${shortTz}）/ 下期寻访轮换`,
+          date: latestNewEnd,
+          category: 'version',
+          estimated: true,
+          source: 'predict',
+          url: 'https://bannerhistory.app/zh/endfield-pickup-history',
+        }));
+      }
     }
   } catch {}
   return out.filter(Boolean);
 }
 
-// 10. 少女前线2：追放（仅国服！散爆官方新闻 JSON API）
+// 10. 少女前线2：追放（仅国服！散爆官方新闻 JSON API + 正文精确日期解析）
 async function fetchGF2CN(region, bounds) {
   const out = [];
   try {
-    const data = await fetchJson('https://gf2-web-preregister-api.sunborngame.com/website/news_list/0?page=1&limit=35');
+    const data = await fetchJson('https://gf2-web-preregister-api.sunborngame.com/website/news_list/0?page=1&limit=30');
     const list = (data && data.data && data.data.list) || [];
+    const relevant = [];
+    let maintHintPost = null;
     for (const item of list) {
       const title = String(item.Title || '').trim();
       if (!title) continue;
-      if (/表情包|壁纸|同人|手办|周边|漫画|COS|音乐/.test(title)) continue;
-      const dt = parseDateStr((item.Date || '').slice(0, 10));
-      if (!dt) continue;
+      if (/表情包|壁纸|同人|手办|周边|漫画|COS|音乐|回顾/.test(title)) continue;
+      const pubDt = parseDateStr((item.Date || '').slice(0, 10));
+      if (!pubDt) continue;
+      if (/涂装上新|外观上新/.test(title)) {
+        if (!maintHintPost) maintHintPost = { item, pubDt };
+        continue;
+      }
       let category = null;
       if (/版本更新|停机维护|维护公告|更新公告|大型活动/.test(title)) category = 'version';
       else if (/前瞻|特别节目|直播/.test(title)) category = 'preview';
-      else if (/访问|卡池|人形情报|精英人形|定向采购|军备提升/.test(title)) category = 'banner';
+      else if (/访问|卡池|定向采购|军备提升/.test(title)) category = 'banner';
       else if (/活动|尘烟前线|峰值推定|实兵演习/.test(title)) category = 'event';
       if (!category) continue;
-      out.push(makeEvent('gf2', region, { title, date: dt, category, source: 'live' }));
+      relevant.push({ item, title, pubDt, category });
+    }
+
+    const toFetch = relevant.slice(0, 12);
+    if (maintHintPost) toFetch.push({ ...maintHintPost, title: maintHintPost.item.Title, category: '_maintHint' });
+
+    const details = await Promise.allSettled(
+      toFetch.map((x) => fetchJson(`https://gf2-web-preregister-api.sunborngame.com/website/news/${x.item.Id}`, { timeout: 7000 }))
+    );
+
+    const resolveMD = (pubDt, mo, dy) => {
+      const yr = pubDt.getFullYear() + (mo < pubDt.getMonth() + 1 - 6 ? 1 : 0);
+      return new Date(yr, mo - 1, dy);
+    };
+
+    const seenPreviewDate = new Set();
+    let inferredMaintDt = null;
+    for (let i = 0; i < toFetch.length; i++) {
+      const { title, pubDt, category } = toFetch[i];
+      const content = details[i].status === 'fulfilled'
+        ? stripHtml((details[i].value && details[i].value.data && details[i].value.data.Content) || '')
+        : '';
+
+      // 捕获正文中明确写出的「M月D日维护后」版本维护日期
+      const mh = content.match(/(\d{1,2})月(\d{1,2})日\s*维护/);
+      if (mh) {
+        const md = resolveMD(pubDt, Number(mh[1]), Number(mh[2]));
+        if (!inferredMaintDt || md > inferredMaintDt) inferredMaintDt = md;
+      }
+      if (category === '_maintHint') continue;
+
+      let evStart = pubDt;
+      let evEnd = null;
+      let extraTime = '';
+      // 1) 精确区间（国服 UTC+8 → 自动换算为用户本机时区）：M月D日 HH:MM ~ M月D日 HH:MM
+      const rm = content.match(/(\d{1,2})月(\d{1,2})日\s*(\d{1,2}:\d{2})\s*[~～-]\s*(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2}:\d{2}))?/);
+      if (rm) {
+        const sBase = resolveMD(pubDt, Number(rm[1]), Number(rm[2]));
+        const convS = convertServerWindow(sBase.getFullYear(), sBase.getMonth() + 1, sBase.getDate(), rm[3], null, 8);
+        evStart = convS.startDt;
+        const eBase = resolveMD(evStart, Number(rm[4]), Number(rm[5]));
+        evEnd = rm[6]
+          ? convertServerWindow(eBase.getFullYear(), eBase.getMonth() + 1, eBase.getDate(), rm[6], null, 8).startDt
+          : eBase;
+        extraTime = `（${convS.localRange}起）`;
+      } else {
+        // 2) 直播 / 维护具体日时（国服 UTC+8 → 自动换算为用户本机时区）
+        const tm = content.match(/(?:节目时间|直播时间|维护时间|将于)[：:\s]*(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2}:\d{2}))?/);
+        if (tm) {
+          const base = resolveMD(pubDt, Number(tm[1]), Number(tm[2]));
+          if (tm[3]) {
+            const conv = convertServerWindow(base.getFullYear(), base.getMonth() + 1, base.getDate(), tm[3], null, 8);
+            evStart = conv.startDt;
+            extraTime = `（${conv.localRange}）`;
+          } else {
+            evStart = base;
+          }
+        }
+      }
+
+      if (category === 'preview') {
+        const dk = formatDate(evStart);
+        if (seenPreviewDate.has(dk)) continue;
+        seenPreviewDate.add(dk);
+      }
+
+      out.push(makeEvent('gf2', region, {
+        title: `${title}${extraTime && !title.includes(extraTime) ? extraTime : ''}`,
+        date: evStart,
+        endDate: evEnd && diffDays(evEnd, evStart) <= 45 ? evEnd : null,
+        category,
+        source: 'live',
+      }));
+    }
+
+    if (inferredMaintDt && !out.some((e) => e.category === 'version' && Math.abs(diffDays(e.date, inferredMaintDt)) <= 2)) {
+      out.push(makeEvent('gf2', region, {
+        title: '版本停服维护 & 更新（官方公告提及）',
+        date: inferredMaintDt,
+        category: 'maint',
+        source: 'live',
+      }));
     }
   } catch {}
-  // 若有版本节点则按 21 天一轮卡池小版本 / 42 天大版本预估
-  if (out.some((e) => e.category === 'version')) {
+  // 若有版本或维护节点则按 42 天大版本 / 21 天下半卡池预估
+  if (out.some((e) => e.category === 'version' || e.category === 'maint')) {
     out.push(...predictVersionsForGame('gf2', region, out, bounds, { cycleDays: 42, secondHalfOffset: 21, previewBefore: 7 }));
   }
   return out.filter(Boolean);
@@ -651,16 +881,98 @@ async function fetchBlueArchive(region, bounds) {
     try {
       const data = await fetchJson('https://prod-noticeindex.bluearchiveyostar.com/prod/index.json');
       const notices = (data && data.Notices) || [];
+      const maintNotice = notices.find((n) => /メンテナンス/.test(String((n && n.Title) || '')));
+      const maintUrl = (maintNotice && maintNotice.Url) || '';
+
+      // 1) 优先读取官方精确停服维护窗口 data.Maintenance（日服 UTC+9 → 自动换算为用户本机时区）
+      const mInfo = data && data.Maintenance;
+      let maintStartDt = null;
+      if (mInfo && mInfo.StartDate) {
+        const sd = String(mInfo.StartDate);
+        const ed = String(mInfo.EndDate || '');
+        const sdm = sd.match(/(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}:\d{2}))?/);
+        const edm = ed.match(/(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}:\d{2}))?/);
+        if (sdm) {
+          const conv = convertServerWindow(sdm[1], sdm[2], sdm[3], sdm[4] || '11:00', (edm && edm[4]) || '17:00', 9);
+          maintStartDt = conv.startDt;
+          const maintEndDt = conv.endDt;
+          out.push(makeEvent('bluearchive', 'jp', {
+            title: `定期维护（${conv.localRange}）`,
+            date: maintStartDt,
+            endDate: maintEndDt && diffDays(maintEndDt, maintStartDt) >= 1 && diffDays(maintEndDt, maintStartDt) <= 3 ? maintEndDt : null,
+            category: 'maint',
+            source: 'live',
+            url: maintUrl,
+          }));
+        }
+      }
+
+      // 2) 拉取维护公告正文 HTML，提取精准活动 / 总力战 / 大决战 / 合同火力演习排期
+      if (maintUrl) {
+        try {
+          const html = await fetchText(maintUrl, { timeout: 9000 });
+          const plain = html
+            .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+            .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+            .replace(/<br\s*\/?>/gi, '\n')
+            .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/&nbsp;/gi, ' ')
+            .replace(/[ \t]+/g, ' ')
+            .replace(/\n{2,}/g, '\n');
+
+          if (!maintStartDt) {
+            const tm = plain.match(/(\d{4})年(\d{1,2})月(\d{1,2})日[^\n]*?(\d{1,2}:\d{2})\s*[～~-]\s*(?:\d{4}年\d{1,2}月\d{1,2}日[^\d]*?)?(\d{1,2}:\d{2})/);
+            if (tm) {
+              const conv = convertServerWindow(tm[1], tm[2], tm[3], tm[4], tm[5], 9);
+              maintStartDt = conv.startDt;
+              out.push(makeEvent('bluearchive', 'jp', {
+                title: `定期维护（${conv.localRange}）`,
+                date: maintStartDt,
+                category: 'maint',
+                source: 'live',
+                url: maintUrl,
+              }));
+            }
+          }
+
+          const secRe = /(?:^|\n)\s*[（(](\d+)[）)]\s*([^\n]{4,120})([\s\S]*?)(?=(?:\n\s*[（(]\d+[）)])|$)/g;
+          let sm;
+          while ((sm = secRe.exec(plain)) !== null) {
+            const heading = sm[2].replace(/\s+/g, ' ').replace(/「\s+/g, '「').replace(/\s+」/g, '」').trim();
+            const body = sm[3] || '';
+            if (/パッケージ|ショップ|家具|修正|調整|改善|不具合/.test(heading) && !/イベント|総力戦|大決戦|合同火力演習|制約解除決戦|ピックアップ/.test(heading)) continue;
+            const pm = body.match(/開催期間[\s\S]{0,48}?(\d{4})年(\d{1,2})月(\d{1,2})日[^\n~～]*?[~～]\s*(\d{4})年(\d{1,2})月(\d{1,2})日/);
+            if (!pm) continue;
+            const sDt = new Date(Number(pm[1]), Number(pm[2]) - 1, Number(pm[3]));
+            const eDt = new Date(Number(pm[4]), Number(pm[5]) - 1, Number(pm[6]));
+            let category = 'event';
+            if (/総力戦|大決戦|合同火力演習|制約解除決戦/.test(heading)) category = 'endgame';
+            else if (/ピックアップ|募集/.test(heading)) category = 'banner';
+            else if (/イベント/.test(heading)) category = 'version';
+            else continue;
+            out.push(makeEvent('bluearchive', 'jp', {
+              title: heading.replace(/\s*開催\s*$/, '').trim(),
+              date: sDt,
+              endDate: eDt && diffDays(eDt, sDt) <= 35 ? eDt : null,
+              category,
+              source: 'live',
+              url: maintUrl,
+            }));
+          }
+        } catch {}
+      }
+
+      // 3) 其余非维护类实时公告（如生放送）；跳过 メンテナンス 避免弹窗期污染维护日期
       for (const n of notices) {
         const title = String(n.Title || '').trim();
         if (!title) continue;
-        if (/引き継ぎ|不具合|重要なお知らせ|規約|アンケート|グッズ/.test(title)) continue;
+        if (/メンテナンス|アップデート|引き継ぎ|不具合|重要なお知らせ|規約|アンケート|グッズ|誕生日カレンダー/.test(title)) continue;
         const startDt = parseDateStr((n.StartDate || '').slice(0, 10));
         const endDt = parseDateStr((n.EndDate || '').slice(0, 10));
         if (!startDt) continue;
         let category = 'event';
-        if (/メンテナンス|アップデート/.test(title)) category = 'maint';
-        else if (/ピックアップ募集|募集/.test(title)) category = 'banner';
+        if (/ピックアップ募集|募集/.test(title)) category = 'banner';
         else if (/総力戦|大決戦|制約解除決戦|合同火力演習/.test(title)) category = 'endgame';
         else if (/生放送|ブルアカらいぶ/.test(title)) category = 'preview';
         else if (/イベント/.test(title)) category = 'version';
@@ -674,17 +986,20 @@ async function fetchBlueArchive(region, bounds) {
         }));
       }
     } catch {}
-    // 日服常规双周周三维护参考（仅在无实时维护公告时由周期提示补充）
+    // 日服常规双周周三维护参考（源 11:00–17:00 UTC+9 自动换算为用户本机时区）
     if (!out.some((e) => e.category === 'maint')) {
-      out.push(...generatePeriodicSeries('bluearchive', 'jp', { title: '例行维护 / 卡池轮换（参考）', baseDate: '2026-11-18', intervalDays: 14, category: 'maint', bounds }));
+      const jpConv = convertServerWindow(2026, 12, 9, '11:00', '17:00', 9);
+      out.push(...generatePeriodicSeries('bluearchive', 'jp', { title: `例行维护 / 卡池轮换（常规 ${jpConv.localRange}）`, baseDate: formatDate(jpConv.startDt), intervalDays: 14, category: 'maint', bounds }));
     }
   } else if (region === 'asia') {
-    // 亚服 / 国际服：固定每周二轮换（约每 14 天大维护，总力战/大决战交替）
-    out.push(...generatePeriodicSeries('bluearchive', 'asia', { title: '亚服维护 & 卡池轮换（常规周期）', baseDate: '2026-11-17', intervalDays: 14, category: 'maint', bounds }));
+    // 亚服 / 国际服：固定每周二轮换（源 11:00–17:00 UTC+9 自动换算为用户本机时区）
+    const asiaConv = convertServerWindow(2026, 11, 17, '11:00', '17:00', 9);
+    out.push(...generatePeriodicSeries('bluearchive', 'asia', { title: `亚服维护 & 卡池轮换（常规 ${asiaConv.localRange}）`, baseDate: formatDate(asiaConv.startDt), intervalDays: 14, category: 'maint', bounds }));
     out.push(...generatePeriodicSeries('bluearchive', 'asia', { title: '亚服 总力战 / 大决战（常规周期）', baseDate: '2026-11-24', intervalDays: 14, category: 'endgame', bounds }));
   } else {
-    // 国服：固定双周周四更新维护
-    out.push(...generatePeriodicSeries('bluearchive', 'cn', { title: '国服维护 & 卡池轮换（常规周期）', baseDate: '2026-11-19', intervalDays: 14, category: 'maint', bounds }));
+    // 国服：固定双周周四更新维护（源 14:00–18:00 UTC+8 自动换算为用户本机时区）
+    const cnConv = convertServerWindow(2026, 11, 19, '14:00', '18:00', 8);
+    out.push(...generatePeriodicSeries('bluearchive', 'cn', { title: `国服维护 & 卡池轮换（常规 ${cnConv.localRange}）`, baseDate: formatDate(cnConv.startDt), intervalDays: 14, category: 'maint', bounds }));
     out.push(...generatePeriodicSeries('bluearchive', 'cn', { title: '国服 总力战 / 战术大赛周期参考', baseDate: '2026-11-26', intervalDays: 14, category: 'endgame', bounds }));
   }
   return out.filter(Boolean);
@@ -712,10 +1027,11 @@ async function fetchAzurPromilia(region, bounds) {
   return out.filter(Boolean);
 }
 
-// 14. NIKKE：胜利女神（全球同步，双周四固定版本维护）
+// 14. NIKKE：胜利女神（全球同步，双周四 00:00–07:00 KST/UTC+9 维护 → 自动换算为用户本机时区与日期）
 async function fetchNikke(region, bounds) {
   const out = [];
-  out.push(...generatePeriodicSeries('nikke', region, { title: '版本维护 & 新妮姬卡池轮换（双周常规）', baseDate: '2026-11-19', intervalDays: 14, category: 'maint', bounds }));
+  const nkConv = convertServerWindow(2026, 11, 19, '00:00', '07:00', 9);
+  out.push(...generatePeriodicSeries('nikke', region, { title: `版本维护 & 新妮姬卡池轮换（常规 ${nkConv.localRange}）`, baseDate: formatDate(nkConv.startDt), intervalDays: 14, category: 'maint', bounds }));
   out.push(...generatePeriodicSeries('nikke', region, { title: '个人突袭 / 联盟突袭（常规周期）', baseDate: '2026-11-26', intervalDays: 28, category: 'endgame', bounds }));
   return out.filter(Boolean);
 }
@@ -1057,8 +1373,14 @@ function createGameCalendarService({ userDataDir, log = () => {}, onUpdate = () 
       if (fs.existsSync(cacheFile)) {
         const raw = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
         if (raw && raw.version === 2 && raw.slots && typeof raw.slots === 'object') {
+          const curTz = -new Date().getTimezoneOffset();
+          // 若用户切换了系统时区（如往返中日/海外），自动作废旧时区缓存以便重算本地时间
+          if (raw.tzOffsetMin != null && Number(raw.tzOffsetMin) !== curTz) {
+            return { version: 2, tzOffsetMin: curTz, updatedAt: 0, slots: {} };
+          }
           return {
             version: 2,
+            tzOffsetMin: curTz,
             updatedAt: Number(raw.updatedAt) || 0,
             slots: raw.slots,
           };
@@ -1082,6 +1404,7 @@ function createGameCalendarService({ userDataDir, log = () => {}, onUpdate = () 
 
   function saveCache() {
     try {
+      cache.tzOffsetMin = -new Date().getTimezoneOffset();
       fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
       fs.writeFileSync(cacheFile, JSON.stringify(cache, null, 2), 'utf8');
     } catch (e) {
@@ -1264,6 +1587,89 @@ function createGameCalendarService({ userDataDir, log = () => {}, onUpdate = () 
     }
   }
 
+  async function formatBriefForChat(queryText = '') {
+    const q = String(queryText || '');
+    const aliasMap = [
+      { id: 'genshin', re: /原神|genshin/i },
+      { id: 'starrail', re: /崩铁|星铁|星穹铁道|スターレイル|hsr|star\s*rail/i },
+      { id: 'zzz', re: /绝区零|ゼンゼロ|zzz/i },
+      { id: 'hi3', re: /崩坏3|崩3|崩壊3rd|hi3/i },
+      { id: 'petitplanet', re: /星布谷地|petit\s*planet/i },
+      { id: 'wuwa', re: /鸣潮|鳴潮|wuthering|wuwa/i },
+      { id: 'arknights', re: /明日方舟(?!.*终末地)|方舟|アークナイツ|arknights/i },
+      { id: 'endfield', re: /终末地|エンドフィールド|endfield/i },
+      { id: 'nikke', re: /nikke|妮姬|ニケ/i },
+      { id: 'gf2', re: /少前2|少女前线|ドルフロ|gf2/i },
+      { id: 'reverse1999', re: /重返未来|1999|リバース/i },
+      { id: 'nte', re: /异环|nte/i },
+      { id: 'azurpromilia', re: /蓝色星原|旅谣|蓝色旅谣/i },
+      { id: 'bluearchive', re: /蔚蓝档案|ブルーアーカイブ|ブルアカ|blue\s*archive|\bba\b/i },
+    ];
+    const matchedIds = aliasMap.filter((a) => a.re.test(q)).map((a) => a.id);
+    const wantRegion = /日服|jp|日本|ブルーアーカイブ|ブルアカ/i.test(q)
+      ? 'jp'
+      : (/亚服|国际服|global|asia/i.test(q) ? 'asia' : (/国服|cn/i.test(q) ? 'cn' : (/台服|tw/i.test(q) ? 'tw' : '')));
+
+    // 若缓存过期超过 30 分钟或所问游戏尚无槽位，按需实时刷新
+    const targetPairs = [];
+    const nowMs = Date.now();
+    const targetIds = matchedIds.length ? matchedIds : GAME_CATALOG.filter((g) => g.status !== 'upcoming' && config.enabledGames[g.id]).map((g) => g.id);
+    for (const gid of targetIds) {
+      const g = GAME_CATALOG.find((x) => x.id === gid);
+      if (!g || g.status === 'upcoming') continue;
+      const regs = wantRegion && g.regions.some((r) => r.id === wantRegion)
+        ? [wantRegion]
+        : (g.regionMode === 'selectable' ? (Array.isArray(config.regions[gid]) ? config.regions[gid] : [g.defaultRegion]) : [g.defaultRegion]);
+      for (const r of regs) {
+        const key = `${gid}:${r}`;
+        const slot = cache.slots[key];
+        if (!slot || !slot.fetchedAt || (nowMs - slot.fetchedAt) > 30 * 60 * 1000) {
+          targetPairs.push({ game: g, region: r, key });
+        }
+      }
+    }
+    if (targetPairs.length) {
+      try { await fetchPairs(targetPairs); } catch {}
+    }
+
+    const nowDt = new Date();
+    const today = new Date(nowDt.getFullYear(), nowDt.getMonth(), nowDt.getDate());
+    const todayStr = formatDate(today);
+    const tzInfo = getUserTimeZoneInfo();
+    const lines = [`当前日期：${todayStr}｜用户本机时区：${tzInfo.label}（以下全部时间均已自动换算为用户当地时间）`];
+    for (const gid of targetIds) {
+      const g = GAME_CATALOG.find((x) => x.id === gid);
+      if (!g || g.status === 'upcoming') continue;
+      const regs = wantRegion && g.regions.some((r) => r.id === wantRegion)
+        ? [wantRegion]
+        : (g.regionMode === 'selectable' ? (Array.isArray(config.regions[gid]) ? config.regions[gid] : [g.defaultRegion]) : [g.defaultRegion]);
+      for (const r of regs) {
+        const slot = cache.slots[`${gid}:${r}`];
+        const regObj = g.regions.find((x) => x.id === r);
+        const regLbl = g.regionMode === 'selectable' && regObj ? `（${regObj.label}）` : '';
+        const evs = ((slot && slot.events) || []).filter((e) => {
+          const d = parseDateStr(e.date);
+          if (!d) return false;
+          const dd = diffDays(d, today);
+          if (dd >= -1 && dd <= 21) return true;
+          const ed = e.endDate ? parseDateStr(e.endDate) : null;
+          return !!(ed && diffDays(ed, today) >= 0 && dd < 0);
+        }).sort((a, b) => String(a.date).localeCompare(String(b.date)));
+        if (!evs.length) continue;
+        const items = evs.slice(0, 6).map((e) => {
+          const dd = diffDays(parseDateStr(e.date), today);
+          const ed = e.endDate ? parseDateStr(e.endDate) : null;
+          const isOngoing = dd < 0 && ed && diffDays(ed, today) >= 0;
+          const rel = isOngoing ? '进行中' : (dd === 0 ? '今天' : (dd === 1 ? '明天' : (dd === 2 ? '后天' : (dd < 0 ? '昨天' : `${dd}天后`))));
+          const range = e.endDate ? `${e.date}~${e.endDate}` : e.date;
+          return `${range}(${rel}) ${e.title}`;
+        });
+        lines.push(`- ${g.name}${regLbl}：${items.join('；')}`);
+      }
+    }
+    return lines.length > 1 ? lines.join('\n') : '';
+  }
+
   return {
     start,
     stop,
@@ -1271,6 +1677,7 @@ function createGameCalendarService({ userDataDir, log = () => {}, onUpdate = () 
     refresh,
     updateConfig,
     speakSummaryNow,
+    formatBriefForChat,
     buildVoiceBrief: (opts) => buildVoiceBrief(collectAllCachedEvents(), config, opts),
   };
 }
