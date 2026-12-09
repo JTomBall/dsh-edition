@@ -7269,9 +7269,16 @@ function humanizeAssistantVoice(value, options = {}) {
   let text = typeof value === 'string' ? value : '';
   if (!text) return '';
   text = text
-    .replace(/<[｜|\s]+DSML[｜|\s]+calls>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+calls>/gi, '')
-    .replace(/<[｜|\s]+DSML[｜|\s]+calls>[\s\S]*$/gi, '')
+    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN)\b[^\]]*\]\]/gi, '')
+    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN)\b[^\]]*$/gi, '')
+    .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+(?:function_)?calls>/gi, '')
+    .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[\s\S]*$/gi, '')
+    .replace(/<[｜|\s]+DSML[｜|\s]+invoke\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+invoke>/gi, '')
+    .replace(/<[｜|\s]+DSML[｜|\s]+invoke\b[\s\S]*$/gi, '')
     .replace(/<\/?[｜|\s]+DSML[｜|\s]+[^>]*>/gi, '');
+  if (/^\s*(?:cd\s+["']?[A-Za-z]:[/\\]|python(?:3)?\s+-c\s+|powershell(?:\.exe)?\s+-|curl\s+-[a-zA-Z]|node\s+-e\s+)/i.test(text)) {
+    return '';
+  }
   if (!text.trim()) return '';
   const partial = options && options.partial === true;
 
@@ -8654,19 +8661,48 @@ function renderTodayCards() {
     }
   }
 
-  // 日程合并进「日程 / 提醒」卡片；这一格改成日历订阅的入口
+  // 日程合并进「日程 / 提醒」卡片；这一格改成日历订阅 / Apple iCloud 日历的入口
   const setupEl = document.getElementById('tdCalendarSetup');
   const setupSub = document.getElementById('tdCalendarSetupSub');
   const calendarList = snap.calendar && snap.calendar.ok && Array.isArray(snap.calendar.value)
     ? snap.calendar.value
     : null;
+  const upcomingList = Array.isArray(snap.calendarUpcoming) ? snap.calendarUpcoming : [];
+  const calSrc = snap.calendarSources && typeof snap.calendarSources === 'object' ? snap.calendarSources : null;
   if (setupEl) {
-    const configured = Array.isArray(calendarFeedState) && calendarFeedState.some((f) => f && f.url);
+    const hasIcs = Array.isArray(calendarFeedState) && calendarFeedState.some((f) => f && f.url);
+    const hasIcloud = Boolean(
+      (calSrc && calSrc.icloud)
+      || (appleCaldavLatestState && (appleCaldavLatestState.canWrite || (appleCaldavLatestState.enabled && appleCaldavLatestState.appleId && appleCaldavLatestState.hasPassword)))
+    );
+    const hasOutlook = Boolean(calSrc && calSrc.outlook);
+    const configured = hasIcs || hasIcloud || hasOutlook || Boolean(calSrc && calSrc.feedsCount > 0);
     if (configured) {
-      setupEl.textContent = calendarList ? calendarList.length + ' 项日程' : '已连接';
-      if (setupSub) setupSub.textContent = calendarList
-        ? calendarList.slice(0, 2).map((e) => String(e.start || '').slice(11, 16) + ' ' + (e.subject || '')).join(' · ')
-        : '今天没有安排';
+      if (calendarList && calendarList.length > 0) {
+        setupEl.textContent = calendarList.length + ' 项今日日程';
+        if (setupSub) {
+          setupSub.textContent = calendarList
+            .slice(0, 2)
+            .map((e) => (e.allDay ? '全天' : String(e.start || '').slice(11, 16)) + ' ' + (e.subject || ''))
+            .join(' · ');
+        }
+      } else if (upcomingList.length > 0) {
+        setupEl.textContent = '近期 ' + upcomingList.length + ' 项';
+        if (setupSub) {
+          setupSub.textContent = upcomingList
+            .slice(0, 2)
+            .map((e) => String(e.start || '').slice(5, 10) + ' ' + (e.allDay ? '全天' : String(e.start || '').slice(11, 16)) + ' ' + (e.subject || ''))
+            .join(' · ');
+        }
+      } else {
+        const icCount = (calSrc && calSrc.icloudCount) || (appleCaldavLatestState && Array.isArray(appleCaldavLatestState.calendars) ? appleCaldavLatestState.calendars.length : 0);
+        setupEl.textContent = hasIcloud ? 'iCloud 已连' : '已连接';
+        if (setupSub) {
+          setupSub.textContent = hasIcloud
+            ? ((icCount ? icCount + ' 本日历 · ' : '') + '近期暂无日程')
+            : '近期暂无日程';
+        }
+      }
     } else {
       setupEl.textContent = '未连接';
       if (setupSub) setupSub.textContent = '点击添加';
@@ -8715,26 +8751,64 @@ function renderTodayCards() {
     }
   }
 
+  const mergedCalEvents = (() => {
+    const seen = new Set();
+    const out = [];
+    const rawAll = [
+      ...(Array.isArray(calendarList) ? calendarList : []),
+      ...(Array.isArray(upcomingList) ? upcomingList : []),
+    ];
+    for (const ev of rawAll) {
+      if (!ev || typeof ev !== 'object') continue;
+      const key = ev.uid ? ('u:' + ev.uid + '|' + String(ev.start || '')) : (String(ev.start || '') + '|' + String(ev.subject || ''));
+      if (seen.has(key)) continue;
+      seen.add(key);
+      let startMs = Number(ev.startMs);
+      if (!Number.isFinite(startMs) && ev.start) {
+        const m = String(ev.start).match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?/);
+        if (m) startMs = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4] || 0), Number(m[5] || 0), 0, 0).getTime();
+      }
+      let endMs = Number(ev.endMs);
+      if (!Number.isFinite(endMs) && Number.isFinite(startMs)) endMs = startMs + 30 * 60000;
+      if (Number.isFinite(endMs) && endMs < now - 15 * 60000) continue;
+      out.push({ ...ev, _startMs: Number.isFinite(startMs) ? startMs : Number.MAX_SAFE_INTEGER });
+    }
+    out.sort((a, b) => a._startMs - b._startMs);
+    return out;
+  })();
+
   const rEl = document.getElementById('tdReminder');
   const rSub = document.getElementById('tdReminderSub');
   if (rEl) {
     const rs = Array.isArray(snap.reminders) ? snap.reminders : [];
-    const list = Array.isArray(calendarList) ? calendarList : [];
-    const next = list[0] || null;
-    if (next) {
-      // 日程合并进这张卡：最近一项 + 剩余数量 + 提醒倒计时
-      rEl.textContent = String(next.start || '').slice(11, 16) + ' ' + (next.subject || '');
+    const firstCal = mergedCalEvents[0] || null;
+    const firstRem = rs[0] || null;
+    const calMs = firstCal ? firstCal._startMs : Number.MAX_SAFE_INTEGER;
+    const remMs = firstRem && Number.isFinite(Number(firstRem.at)) ? Number(firstRem.at) : Number.MAX_SAFE_INTEGER;
+    const totalCount = mergedCalEvents.length + rs.length;
+    if (firstCal && calMs <= remMs) {
+      const todayIso = (() => {
+        const d = new Date(now);
+        return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+      })();
+      const isToday = String(firstCal.start || '').startsWith(todayIso);
+      const whenLabel = isToday
+        ? (firstCal.allDay ? '今天 全天' : String(firstCal.start || '').slice(11, 16))
+        : (String(firstCal.start || '').slice(5, 10) + ' ' + (firstCal.allDay ? '全天' : String(firstCal.start || '').slice(11, 16)));
+      rEl.textContent = whenLabel + ' ' + (firstCal.subject || '');
       const extra = [];
-      if (list.length > 1) extra.push('还有 ' + (list.length - 1) + ' 项日程');
-      if (rs.length) {
-        const left = Math.max(0, rs[0].inMs - (now - snap.clock));
-        extra.push(rs[0].timeText + ' 提醒 · ' + formatDuration(left) + '后');
-      }
+      if (Number.isFinite(calMs) && calMs > now) extra.push(formatDuration(calMs - now) + '后');
+      else if (Number.isFinite(calMs)) extra.push('进行中');
+      if (firstCal.feedName) extra.push('来自 ' + firstCal.feedName);
+      if (totalCount > 1) extra.push('共 ' + totalCount + ' 项');
       if (rSub) rSub.textContent = extra.join(' · ');
-    } else if (rs.length) {
-      rEl.textContent = rs[0].timeText;
-      const left = Math.max(0, rs[0].inMs - (now - snap.clock));
-      if (rSub) rSub.textContent = rs.length > 1 ? '还有 ' + (rs.length - 1) + ' 个 · ' + formatDuration(left) + '后' : formatDuration(left) + '后';
+    } else if (firstRem) {
+      rEl.textContent = firstRem.timeText;
+      const left = Math.max(0, firstRem.inMs - (now - snap.clock));
+      const extra = [formatDuration(left) + '后'];
+      if (mergedCalEvents.length > 0) extra.push('另有 ' + mergedCalEvents.length + ' 项日历日程');
+      else if (rs.length > 1) extra.push('还有 ' + (rs.length - 1) + ' 个提醒');
+      if (rSub) rSub.textContent = extra.join(' · ');
     } else {
       rEl.textContent = '—';
       if (rSub) rSub.textContent = '';
@@ -10109,7 +10183,7 @@ function refreshSpeechBubblePlacement() {
 }
 
 function showSpeechBubble(text) {
-  const value = String(text == null ? '' : text);
+  const value = stripMarkdownForBubble(text);
   if (!speechBubbleEl || !value.trim()) return 0;
   if (speechBubbleRun) clearSpeechBubbleTimers(speechBubbleRun);
 
@@ -10135,10 +10209,13 @@ function showSpeechBubble(text) {
 
   const measured = speechBubbleEl.getBoundingClientRect();
   const maxWidth = Math.max(58, Math.min(356, window.innerWidth - 20));
+  const maxHeight = Math.max(120, Math.min(340, Math.round(window.innerHeight * 0.46)));
   run.width = Math.max(58, Math.min(maxWidth, Math.ceil((measured && measured.width) || 260)));
-  run.height = Math.max(38, Math.ceil((measured && measured.height) || 48));
+  run.height = Math.max(38, Math.min(maxHeight, Math.ceil((measured && measured.height) || 48)));
   speechBubbleEl.style.width = run.width + 'px';
   speechBubbleEl.style.minHeight = run.height + 'px';
+  speechBubbleEl.style.maxHeight = maxHeight + 'px';
+  speechBubbleEl.style.overflowY = 'auto';
   speechBubbleEl.textContent = '';
   positionSpeechBubble(run);
   speechBubbleEl.classList.remove('measuring');
@@ -10170,7 +10247,11 @@ function holdSpeechBubbleForVoice(token, voicePromise) {
 
 function speakChatReply(text) {
   const cleaned = String(text || '')
-    .replace(/<[｜|\s]+DSML[｜|\s]+calls>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+calls>/gi, '')
+    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN)\b[^\]]*\]\]/gi, '')
+    .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+(?:function_)?calls>/gi, '')
+    .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[\s\S]*$/gi, '')
+    .replace(/<[｜|\s]+DSML[｜|\s]+invoke\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+invoke>/gi, '')
+    .replace(/<[｜|\s]+DSML[｜|\s]+invoke\b[\s\S]*$/gi, '')
     .replace(/<\/?[｜|\s]+DSML[｜|\s]+[^>]*>/gi, '');
   const value = humanizeAssistantVoice(cleaned).trim();
   if (!value) return 0;
@@ -10258,10 +10339,81 @@ function messageBodyNode(node) {
   if (!node || typeof node.querySelector !== 'function') return null;
   return node.querySelector('.message-body') || node.querySelector('.chat-entry-bubble') || node;
 }
+function stripMarkdownForBubble(text) {
+  return String(text == null ? '' : text)
+    .replace(/\[([^\]]+)\]\(\s*<?(https?:\/\/[^>\s)]+)>?\s*\)/gi, '$1')
+    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(/\*\*\s*([^*\n]+?)\s*\*\*/g, '$1')
+    .replace(/__\s*([^_\n]+?)\s*__/g, '$1')
+    .replace(/(^|\s)\*([^*\n]+?)\*(?=\s|[，。！？、,.!?;；：:」』）】]|$)/g, '$1$2')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/(?:^|\s)\*\*(?=\s|$|[「『（(])/g, ' ')
+    .replace(/(?:[」』）)]|\s)\*\*(?=\s|$|[，。！？、,.!?;；：:])/g, (m) => m.replace(/\*\*/g, ''))
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+function appendInlineMarkdown(parent, line) {
+  const tokenRe = /\[([^\]]+)\]\(\s*<?(https?:\/\/[^>\s)]+)>?\s*\)|`([^`\n]+)`|\*\*\s*([^*\n]+?)\s*\*\*|__\s*([^_\n]+?)\s*__/g;
+  let last = 0;
+  let m;
+  while ((m = tokenRe.exec(line)) !== null) {
+    if (m.index > last) {
+      parent.appendChild(document.createTextNode(line.slice(last, m.index)));
+    }
+    if (m[1] !== undefined && m[2] !== undefined) {
+      const a = document.createElement('a');
+      a.href = m[2];
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = m[1];
+      a.style.color = '#4a6fe3';
+      a.style.textDecoration = 'underline';
+      a.style.wordBreak = 'break-all';
+      parent.appendChild(a);
+    } else if (m[3] !== undefined) {
+      const code = document.createElement('code');
+      code.textContent = m[3];
+      code.style.fontFamily = 'Consolas, monospace';
+      code.style.fontSize = '0.92em';
+      code.style.padding = '0 4px';
+      code.style.borderRadius = '4px';
+      code.style.background = 'rgba(110, 125, 165, 0.12)';
+      parent.appendChild(code);
+    } else if (m[4] !== undefined || m[5] !== undefined) {
+      const strong = document.createElement('strong');
+      strong.textContent = (m[4] !== undefined ? m[4] : m[5]).trim();
+      parent.appendChild(strong);
+    }
+    last = tokenRe.lastIndex;
+  }
+  if (last < line.length) {
+    parent.appendChild(document.createTextNode(line.slice(last)));
+  }
+}
+
 function renderMessageMarkdown(body, text) {
   const value = String(text == null ? '' : text);
   if (body && typeof body === 'object' && 'textContent' in body) {
-    body.textContent = value;
+    if (typeof document !== 'undefined' && typeof body.appendChild === 'function') {
+      body.textContent = '';
+      const lines = value.replace(/\r\n?/g, '\n').split('\n');
+      const frag = document.createDocumentFragment();
+      lines.forEach((rawLine, idx) => {
+        if (idx > 0) frag.appendChild(document.createElement('br'));
+        const heading = rawLine.match(/^\s{0,3}#{1,6}\s+(.+)$/);
+        if (heading) {
+          const strong = document.createElement('strong');
+          appendInlineMarkdown(strong, heading[1]);
+          frag.appendChild(strong);
+        } else {
+          appendInlineMarkdown(frag, rawLine);
+        }
+      });
+      body.appendChild(frag);
+    } else {
+      body.textContent = value;
+    }
   }
   return value;
 }
@@ -11409,8 +11561,10 @@ async function saveMobileNotifyFromUi(extraPatch) {
 
 // ---------- Apple iCloud CalDAV 双向日历配置（独立加密隔离区） ----------
 let appleCaldavHasSavedPassword = false;
+let appleCaldavLatestState = null;
 function renderAppleCaldavState(st) {
   if (!st || typeof st !== 'object') return;
+  appleCaldavLatestState = st;
   appleCaldavHasSavedPassword = Boolean(st.hasPassword);
   const sw = el('appleCaldavSwitch');
   const sumEl = el('appleCaldavSummary');
@@ -11483,6 +11637,7 @@ async function loadAppleCaldavSettings() {
         });
         if (passEl && passEl.value.trim()) passEl.value = '';
         renderAppleCaldavState(st);
+        if (typeof refreshTodayPanel === 'function') refreshTodayPanel(true).catch(() => {});
       } catch {}
     });
   }
@@ -11519,6 +11674,7 @@ async function loadAppleCaldavSettings() {
         if (res && res.ok) {
           if (passEl) passEl.value = '';
           if (fbEl) fbEl.textContent = '连接成功！已发现 ' + (res.calendars ? res.calendars.length : 0) + ' 本 iCloud 日历，后续提醒将自动无感同步到 iPhone 原生日历。';
+          if (typeof refreshTodayPanel === 'function') refreshTodayPanel(true).catch(() => {});
         } else {
           const code = (res && res.errorCode) || classifyClientErrorCode(res && res.error);
           const preset = PRESET_ERROR_EVENTS[code] || PRESET_ERROR_EVENTS.ERR_UNKNOWN;
@@ -11549,6 +11705,7 @@ async function loadAppleCaldavSettings() {
         if (passEl) { passEl.value = ''; passEl.placeholder = '在 account.apple.com 生成的 16 位专用密码'; }
         renderAppleCaldavState(st);
         if (fbEl) fbEl.textContent = '已清除本机保存的 Apple iCloud 账号与加密密码。';
+        if (typeof refreshTodayPanel === 'function') refreshTodayPanel(true).catch(() => {});
       } catch {}
     });
   }
