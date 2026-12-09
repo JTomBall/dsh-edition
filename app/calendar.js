@@ -101,13 +101,26 @@ function formatDateTime(d) {
 }
 
 function icsEventToShape(event) {
-  return {
+  const out = {
     subject: event.subject || '(无标题)',
     start: formatDateTime(event.start),
     end: formatDateTime(event.end),
+    allDay: Boolean(event.allDay),
     feedName: event.feedName || '',
     source: 'ics',
   };
+  if (event.eventUrl) out.eventUrl = event.eventUrl;
+  if (event.uid) out.uid = event.uid;
+  if (event.etag) out.etag = event.etag;
+  if (event.notes) out.notes = event.notes;
+  if (event.url) out.url = event.url;
+  if (event.location) out.location = event.location;
+  if (Number.isFinite(Number(event.sequence))) out.sequence = Number(event.sequence);
+  if (event.calendarUrl) out.calendarUrl = event.calendarUrl;
+  if (event.isRecurring) out.isRecurring = true;
+  if (event.start instanceof Date) out.startMs = event.start.getTime();
+  if (event.end instanceof Date) out.endMs = event.end.getTime();
+  return out;
 }
 
 async function readRangeInternal(startDate, endDate) {
@@ -204,6 +217,15 @@ async function createEvent(subject, start, end, body, reminderMinutes) {
 
 function formatEvents(events) {
   if (!Array.isArray(events) || events.length === 0) return '';
+  const todayStr = formatDate(new Date());
+  const distinctDays = new Set(events.map((e) => String((e && e.start) || '').slice(0, 10)).filter(Boolean));
+  const showDate = distinctDays.size > 1 || (distinctDays.size === 1 && !distinctDays.has(todayStr));
+  const formatWhen = (e) => {
+    const raw = String((e && e.start) || '');
+    const md = raw.slice(5, 10);
+    const hm = e && e.allDay ? '全天' : raw.slice(11, 16);
+    return showDate && md ? (md + ' ' + hm) : hm;
+  };
   // 多源时按来源分组：同名源合并成一段，方便一眼看出是谁的日程
   const withFeed = events.filter((e) => e && e.feedName);
   if (withFeed.length > 0) {
@@ -217,9 +239,9 @@ function formatEvents(events) {
     for (const [name, list] of groups) {
       const line = list
         .map((e) => {
-          const time = String(e.start || '').slice(11, 16);
+          const when = formatWhen(e);
           const tail = e.location ? ' @' + e.location : '';
-          return time + ' ' + e.subject + tail;
+          return when + ' ' + e.subject + tail;
         })
         .join('、');
       chunks.push('[' + name + '] ' + line);
@@ -228,9 +250,9 @@ function formatEvents(events) {
   }
   return events
     .map((e) => {
-      const time = String(e.start || '').slice(11, 16);
+      const when = formatWhen(e);
       const tail = e.location ? ' @' + e.location : '';
-      return time + ' ' + e.subject + tail;
+      return when + ' ' + e.subject + tail;
     })
     .join('；');
 }

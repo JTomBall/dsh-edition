@@ -27,7 +27,11 @@ function basicAuthHeader(appleId, appPassword) {
 }
 
 function xmlUnescape(str) {
-  return String(str || '')
+  let s = String(str || '').trim();
+  if (/^<!\[CDATA\[[\s\S]*\]\]>$/.test(s)) {
+    s = s.slice(9, -3);
+  }
+  return s
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
@@ -134,12 +138,20 @@ function parseCalendarListXml(xml, baseUrl) {
   return calendars;
 }
 
-function buildVEventIcs({ uid, subject, start, end, notes = '', alarmMinutes = 0 }) {
+function buildVEventIcs({ uid, subject, start, end, notes = '', url = '', location = '', alarmMinutes = 0, sequence = 0 }) {
   const startDate = start instanceof Date ? start : new Date(start);
   const endDate = end instanceof Date
     ? end
     : new Date(startDate.getTime() + 30 * 60 * 1000);
   const safeUid = String(uid || ('fishpet-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '@fishpet.local'));
+  const seqNum = Math.max(0, Math.round(Number(sequence) || 0));
+  const cleanUrl = String(url || '').replace(/[\r\n]+/g, '').trim();
+  const validUrl = /^https?:\/\/\S+$/i.test(cleanUrl) ? cleanUrl : '';
+  let finalNotes = String(notes || '').trim();
+  if (validUrl && !finalNotes.includes(validUrl)) {
+    finalNotes = finalNotes ? (finalNotes + '\n' + validUrl) : validUrl;
+  }
+  const cleanLoc = String(location || '').trim();
   const lines = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
@@ -147,12 +159,16 @@ function buildVEventIcs({ uid, subject, start, end, notes = '', alarmMinutes = 0
     'CALSCALE:GREGORIAN',
     'BEGIN:VEVENT',
     'UID:' + safeUid,
+    'SEQUENCE:' + seqNum,
     'DTSTAMP:' + formatUtcIcs(new Date()),
+    'LAST-MODIFIED:' + formatUtcIcs(new Date()),
     'DTSTART:' + formatUtcIcs(startDate),
     'DTEND:' + formatUtcIcs(endDate),
     'SUMMARY:' + icsEscape(subject || '大肥鱼的提醒'),
   ];
-  if (notes) lines.push('DESCRIPTION:' + icsEscape(notes));
+  if (cleanLoc) lines.push('LOCATION:' + icsEscape(cleanLoc));
+  if (validUrl) lines.push('URL;VALUE=URI:' + validUrl);
+  if (finalNotes) lines.push('DESCRIPTION:' + icsEscape(finalNotes));
   // 附带 iOS 原生系统闹钟提醒（到点响铃）
   const lead = Math.max(0, Math.min(120, Math.round(Number(alarmMinutes) || 0)));
   lines.push(
@@ -376,6 +392,7 @@ class AppleCalDavClient {
       + '</c:calendar-query>';
 
     const collected = [];
+    const diag = [];
     for (const cal of list) {
       try {
         const res = await davRequest(cal.url, {
@@ -384,18 +401,54 @@ class AppleCalDavClient {
           depth: 1,
           body: reportBody,
         });
-        if (!res.ok && res.status !== 207) continue;
-        const dataBlocks = extractAllTags(res.text, 'calendar-data');
-        for (const block of dataBlocks) {
+        if (!res.ok && res.status !== 207) {
+          diag.push(`${cal.name}:HTTP${res.status}`);
+          continue;
+        }
+        const responses = extractAllTags(res.text, 'response');
+        let matched = 0;
+        let blockCount = 0;
+        const processBlock = (block, eventUrl, etag) => {
+          blockCount += 1;
           const rawIcs = xmlUnescape(block);
+          const uidMatch = rawIcs.match(/^UID:(.+)$/im);
+          const uid = uidMatch ? uidMatch[1].trim() : '';
+          const seqMatch = rawIcs.match(/^SEQUENCE:(\d+)$/im);
+          const sequence = seqMatch ? Number(seqMatch[1]) || 0 : 0;
           const parsed = ics.parseIcs(rawIcs, { name: cal.name });
           for (const ev of parsed) {
-            if (ev.end >= from && ev.start <= to) {
-              collected.push(ev);
+            const meta = { eventUrl, etag, uid, sequence, calendarUrl: cal.url, calendarName: cal.name, rawIcs };
+            if (ev.recurring && typeof ics.expandRecurring === 'function') {
+              const expanded = ics.expandRecurring(ev, ev.recurring, from, to);
+              for (const item of expanded) {
+                collected.push({ ...item, ...meta, isRecurring: true });
+                matched += 1;
+              }
+            } else if (ev.start <= to && (ev.end > from || ev.start >= from)) {
+              collected.push({ ...ev, ...meta, isRecurring: false });
+              matched += 1;
             }
           }
+        };
+        if (responses.length > 0) {
+          for (const resp of responses) {
+            const href = extractFirstTag(resp, 'href');
+            const eventUrl = resolveHref(res.url || cal.url, href);
+            const etag = xmlUnescape(extractFirstTag(resp, 'getetag'));
+            const blocks = extractAllTags(resp, 'calendar-data');
+            for (const block of blocks) processBlock(block, eventUrl, etag);
+          }
+        } else {
+          const dataBlocks = extractAllTags(res.text, 'calendar-data');
+          for (const block of dataBlocks) processBlock(block, '', '');
         }
-      } catch {}
+        diag.push(`${cal.name}:${matched}/${blockCount}`);
+      } catch (err) {
+        diag.push(`${cal.name}:ERR(${(err && err.message) ? String(err.message).slice(0, 32) : 'net'})`);
+      }
+    }
+    if (typeof this.log === 'function') {
+      try { this.log('apple caldav readRange ' + diag.join(', ') + ' total=' + collected.length); } catch {}
     }
 
     collected.sort((a, b) => a.start - b.start);
@@ -403,12 +456,12 @@ class AppleCalDavClient {
     return collected;
   }
 
-  async createEvent({ subject, start, end, notes = '由大肥鱼同步写入', alarmMinutes = 0 }) {
+  async createEvent({ subject, start, end, notes = '由大肥鱼同步写入', url = '', location = '', alarmMinutes = 0 }) {
     if (!this.canWrite()) {
       return { ok: false, error: 'iCloud CalDAV 未启用或未选择写入日历' };
     }
     const auth = basicAuthHeader(this.config.appleId, this.config.appPassword);
-    const { uid, icsText } = buildVEventIcs({ subject, start, end, notes, alarmMinutes });
+    const { uid, icsText } = buildVEventIcs({ subject, start, end, notes, url, location, alarmMinutes });
     const base = this.config.writeCalendarUrl.endsWith('/')
       ? this.config.writeCalendarUrl
       : (this.config.writeCalendarUrl + '/');
@@ -433,13 +486,56 @@ class AppleCalDavClient {
     };
   }
 
+  async updateEvent(eventUrl, { uid, subject, start, end, notes = '', url = '', location = '', alarmMinutes = 0, etag = '', sequence = 0 }) {
+    if (!this.isConfigured() || !eventUrl) {
+      return { ok: false, error: 'iCloud CalDAV 未启用或缺少日程地址' };
+    }
+    const auth = basicAuthHeader(this.config.appleId, this.config.appPassword);
+    const nextSeq = Math.max(1, Math.round(Number(sequence) || 0) + 1);
+    const { uid: finalUid, icsText } = buildVEventIcs({ uid, subject, start, end, notes, url, location, alarmMinutes, sequence: nextSeq });
+    const headers = {};
+    if (etag) headers['If-Match'] = etag;
+    let res = await davRequest(eventUrl, {
+      method: 'PUT',
+      auth,
+      body: icsText,
+      contentType: 'text/calendar; charset=utf-8',
+      extraHeaders: headers,
+    });
+    if (res.status === 412 && etag) {
+      res = await davRequest(eventUrl, {
+        method: 'PUT',
+        auth,
+        body: icsText,
+        contentType: 'text/calendar; charset=utf-8',
+      });
+    }
+    if (!res.ok && res.status !== 200 && res.status !== 201 && res.status !== 204) {
+      if (typeof this.log === 'function') {
+        try { this.log('apple caldav updateEvent failed HTTP ' + res.status); } catch {}
+      }
+      return { ok: false, status: res.status, error: '修改 iCloud 日程失败（HTTP ' + res.status + '）' };
+    }
+    this.clearCache();
+    if (typeof this.log === 'function') {
+      try { this.log('apple caldav updateEvent ok HTTP ' + res.status + ' subject=' + subject); } catch {}
+    }
+    return { ok: true, uid: finalUid, eventUrl, subject, start, end };
+  }
+
   async deleteEvent(eventUrl) {
     if (!this.isConfigured() || !eventUrl) return { ok: false };
     const auth = basicAuthHeader(this.config.appleId, this.config.appPassword);
     const res = await davRequest(eventUrl, { method: 'DELETE', auth });
     if (res.ok || res.status === 204 || res.status === 404) {
       this.clearCache();
+      if (typeof this.log === 'function') {
+        try { this.log('apple caldav deleteEvent ok HTTP ' + res.status); } catch {}
+      }
       return { ok: true };
+    }
+    if (typeof this.log === 'function') {
+      try { this.log('apple caldav deleteEvent failed HTTP ' + res.status); } catch {}
     }
     return { ok: false, status: res.status };
   }

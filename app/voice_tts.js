@@ -298,7 +298,11 @@ function trimSpeech(value, maxChars) {
 function cleanSpeechText(value, maxChars) {
   const cleaned = String(value == null ? '' : value)
     .replace(/\r\n?/g, '\n')
-    .replace(/<[｜|\s]+DSML[｜|\s]+calls>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+calls>/gi, ' ')
+    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN)\b[^\]]*\]\]/gi, ' ')
+    .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+(?:function_)?calls>/gi, ' ')
+    .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[\s\S]*$/gi, ' ')
+    .replace(/<[｜|\s]+DSML[｜|\s]+invoke\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+invoke>/gi, ' ')
+    .replace(/<[｜|\s]+DSML[｜|\s]+invoke\b[\s\S]*$/gi, ' ')
     .replace(/<\/?[｜|\s]+DSML[｜|\s]+[^>]*>/gi, ' ')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/`([^`\n]+)`/g, '$1')
@@ -627,6 +631,160 @@ async function synthesizeAzure(config, speech, emotion) {
   return responseAudio(response, 'mp3');
 }
 
+// 日语高频地名/车站/日程/日常词汇假名词典（仅用于中文句子里夹杂的日语片段，防止汉字被按中文读音念歪）
+const JP_KANJI_READING_DICT = [
+  // 东京都 / 关东主要地名与车站（长词优先）
+  ['東京スカイツリー', 'とうきょうすかいつりー'], ['東京ディズニー', 'とうきょうでぃずにー'],
+  ['東京駅', 'とうきょうえき'], ['新宿駅', 'しんじゅくえき'], ['渋谷駅', 'しぶやえき'],
+  ['池袋駅', 'いけぶくろえき'], ['品川駅', 'しながわえき'], ['上野駅', 'うえのえき'],
+  ['秋葉原駅', 'あきはばらえき'], ['横浜駅', 'よこはまえき'], ['大宮駅', 'おおみやえき'],
+  ['千葉駅', 'ちばえき'], ['船橋駅', 'ふなばしえき'], ['白井駅', 'しろいえき'],
+  ['西白井駅', 'にししろいえき'], ['新鎌ヶ谷駅', 'しんかまがやえき'], ['京成高砂駅', 'けいせいたかさごえき'],
+  ['成田空港', 'なりたくうこう'], ['羽田空港', 'はねだくうこう'], ['関西空港', 'かんさいくうこう'],
+  ['大手町', 'おおてまち'], ['秋葉原', 'あきはばら'], ['表参道', 'おもてさんどう'],
+  ['六本木', 'ろっぽんぎ'], ['お台場', 'おだいば'], ['高田馬場', 'たかだのばば'],
+  ['新鎌ヶ谷', 'しんかまがや'], ['京成高砂', 'けいせいたかさご'], ['北総線', 'ほくそうせん'],
+  ['山手線', 'やまのてせん'], ['中央線', 'ちゅうおうせん'], ['京葉線', 'けいようせん'],
+  ['総武線', 'そうぶせん'], ['浅草線', 'あさくさせん'], ['東西線', 'とうざいせん'],
+  ['銀座線', 'ぎんざせん'], ['丸ノ内線', 'まるのうちせん'], ['日比谷線', 'ひびやせん'],
+  ['東京', 'とうきょう'], ['新宿', 'しんじゅく'], ['渋谷', 'しぶや'], ['池袋', 'いけぶくろ'],
+  ['品川', 'しながわ'], ['上野', 'うえの'], ['銀座', 'ぎんざ'], ['浅草', 'あさくさ'],
+  ['押上', 'おしあげ'], ['青砥', 'あおと'], ['横浜', 'よこはま'], ['川崎', 'かわさき'],
+  ['千葉', 'ちば'], ['船橋', 'ふなばし'], ['白井', 'しろい'], ['柏', 'かしわ'],
+  ['松戸', 'まつど'], ['成田', 'なりた'], ['羽田', 'はねだ'], ['鎌倉', 'かまくら'],
+  ['箱根', 'はこね'], ['日光', 'にっこう'], ['大阪', 'おおさか'], ['京都', 'きょうと'],
+  ['神戸', 'こうべ'], ['奈良', 'なら'], ['名古屋', 'なごや'], ['札幌', 'さっぽろ'],
+  ['福岡', 'ふくおか'], ['博多', 'はかた'], ['仙台', 'せんだい'], ['広島', 'ひろしま'],
+  ['沖縄', 'おきなわ'], ['日本橋', 'にほんばし'], ['日本', 'にほん'],
+  // 日常出行 / 日程 / 动词高频词
+  ['乗換案内', 'のりかえあんない'], ['乗り換え', 'のりかえ'], ['乗換', 'のりかえ'],
+  ['新幹線', 'しんかんせん'], ['特急', 'とっきゅう'], ['快速', 'かいそく'], ['急行', 'きゅうこう'],
+  ['普通電車', 'ふつうでんしゃ'], ['電車', 'でんしゃ'], ['地下鉄', 'ちかてつ'], ['終電', 'しゅうでん'],
+  ['始発', 'しはつ'], ['空港', 'くうこう'], ['出発', 'しゅっぱつ'], ['到着', 'とうちゃく'],
+  ['へ行く', 'へいく'], ['に行く', 'にいく'], ['行ってくる', 'いってくる'], ['行きます', 'いきます'],
+  ['行った', 'いった'], ['行く', 'いく'], ['来ます', 'きます'], ['来た', 'きた'], ['来る', 'くる'],
+  ['帰ります', 'かえります'], ['帰った', 'かえった'], ['帰る', 'かえる'],
+  ['食べます', 'たべます'], ['食べた', 'たべた'], ['食べる', 'たべる'],
+  ['飲みます', 'のみます'], ['飲む', 'のむ'], ['見ます', 'みます'], ['見る', 'みる'],
+  ['買います', 'かいます'], ['買う', 'かう'], ['買い物', 'かいもの'],
+  ['出かける', 'でかける'], ['出る', 'でる'], ['着く', 'つく'], ['乗る', 'のる'], ['降りる', 'おりる'],
+  ['起きる', 'おきる'], ['寝る', 'ねる'], ['休む', 'やすむ'], ['働く', 'はたらく'],
+  ['会う', 'あう'], ['待つ', 'まつ'], ['勉強', 'べんきょう'], ['仕事', 'しごと'],
+  ['会社', 'かいしゃ'], ['職場', 'しょくば'], ['自宅', 'じたく'], ['会議', 'かいぎ'],
+  ['打ち合わせ', 'うちあわせ'], ['打合せ', 'うちあわせ'], ['面接', 'めんせつ'],
+  ['病院', 'びょういん'], ['歯医者', 'はいしゃ'], ['学校', 'がっこう'], ['大学', 'だいがく'],
+  ['授業', 'じゅぎょう'], ['試験', 'しけん'], ['旅行', 'りょこう'], ['予定', 'よてい'],
+  ['予約', 'よやく'], ['誕生日', 'たんじょうび'], ['祝日', 'しゅくじつ'], ['休日', 'きゅうじつ'],
+  ['午前', 'ごぜん'], ['午後', 'ごご'], ['今日', 'きょう'], ['明日', 'あした'], ['昨日', 'きのう'],
+  ['今週', 'こんしゅう'], ['来週', 'らいしゅう'], ['時間', 'じかん'], ['運賃', 'うんちん'],
+  ['定期券', 'ていきけん'], ['改札', 'かいさつ'], ['出口', 'でぐち'], ['入口', 'いりぐち'],
+  ['駅', 'えき'], ['線', 'せん'],
+];
+
+function applyJapaneseReadingDict(jpSpan) {
+  let out = String(jpSpan || '');
+  for (const [kanji, kana] of JP_KANJI_READING_DICT) {
+    if (out.includes(kanji)) {
+      out = out.split(kanji).join(kana);
+    }
+  }
+  return out;
+}
+
+// 把中/日混排文本拆分成语言片段：含假名及其紧邻的日语汉字归为 ja 段，其余归为 zh 段
+function splitBreezeMixedSegments(speech) {
+  const raw = String(speech || '').trim();
+  if (!raw) return [];
+  const kanaRe = /[\u3040-\u309F\u30A0-\u30FF\u31F0-\u31FF\uFF65-\uFF9F]/;
+  if (!kanaRe.test(raw)) return [{ lang: 'zh', text: raw }];
+
+  // 匹配：1) 引号内含假名的日语短语（如「東京駅へ行く」）；2) 裸露的 日语汉字+假名 词组（不贪婪吞掉后面的中文正文）
+  const jpTokenRe = /[「『]([^」』]{1,40})[」』]|(?:[\u4E00-\u9FFF々ヶ]{0,6}[\u3040-\u309F\u30A0-\u30FFー・]+(?:[\u4E00-\u9FFF々ヶ]{1,4}[\u3040-\u309F\u30A0-\u30FFー・]+)*)/g;
+  const segments = [];
+  let cursor = 0;
+  let m;
+  while ((m = jpTokenRe.exec(raw)) !== null) {
+    const full = m[0];
+    const inner = m[1] !== undefined ? m[1] : full;
+    if (!kanaRe.test(inner)) continue;
+    // 若裸匹配的前缀汉字里夹着明显中文虚词（如「里的カレンダー」里的「里的」），把中文前缀切回中文段
+    let matchStart = m.index;
+    let jpText = inner;
+    if (m[1] === undefined) {
+      const zhPrefix = jpText.match(/^([\u4E00-\u9FFF]*?[的了吗呢吧哦呀啦哈嘛在去到是从和与把被让给看写说叫])([\u4E00-\u9FFF々ヶ\u3040-\u309F\u30A0-\u30FFー・]+)$/);
+      if (zhPrefix && kanaRe.test(zhPrefix[2])) {
+        matchStart += zhPrefix[1].length;
+        jpText = zhPrefix[2];
+      }
+    }
+    if (matchStart > cursor) {
+      const before = raw.slice(cursor, matchStart).trim();
+      if (before) segments.push({ lang: 'zh', text: before });
+    }
+    const jpReadable = applyJapaneseReadingDict(jpText).trim();
+    if (jpReadable) segments.push({ lang: 'ja', text: jpReadable });
+    cursor = m.index + full.length;
+  }
+  if (cursor < raw.length) {
+    const tail = raw.slice(cursor).trim();
+    if (tail) segments.push({ lang: 'zh', text: tail });
+  }
+  // 合并相邻同语言片段，过滤纯标点段
+  const merged = [];
+  for (const seg of segments) {
+    const cleaned = seg.text.replace(/^[「」『』\s]+|[「」『』\s]+$/g, '').trim();
+    if (!cleaned || /^[，,。；;：:！!？?、…\.\-~～\s]+$/.test(cleaned)) continue;
+    if (merged.length && merged[merged.length - 1].lang === seg.lang) {
+      merged[merged.length - 1].text += (seg.lang === 'ja' ? '、' : '，') + cleaned;
+    } else {
+      merged.push({ lang: seg.lang, text: cleaned });
+    }
+  }
+  return merged.length ? merged : [{ lang: 'zh', text: raw }];
+}
+
+function stripMp3Id3Header(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 10) return buf;
+  if (buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) {
+    const size = ((buf[6] & 0x7f) << 21) | ((buf[7] & 0x7f) << 14) | ((buf[8] & 0x7f) << 7) | (buf[9] & 0x7f);
+    const offset = 10 + size;
+    if (offset > 10 && offset < buf.length) return buf.subarray(offset);
+  }
+  return buf;
+}
+
+function resolveBreezeRouting(config, speech) {
+  const raw = String(speech || '');
+  const kanaMatches = raw.match(/[\u3040-\u309F\u30A0-\u30FF\u31F0-\u31FF\uFF65-\uFF9F]/g) || [];
+  const kanaCount = kanaMatches.length;
+  const customModel = text(config.breeze.modelId);
+  if (kanaCount === 0) {
+    return {
+      mode: 'zh',
+      languageCode: config.breeze.languageCode || 'zh',
+      modelId: customModel,
+    };
+  }
+  const cjkMatches = raw.match(/[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/g) || [];
+  const kanaRatio = kanaCount / Math.max(1, cjkMatches.length);
+  const hasZhProseMarker = /[的了吗呢吧哦呀啦哈嘛这那咱咱们怎么什么不是可以应该已经正在]/.test(raw);
+  // 日语为主（无明显中文口语助词，或假名占比高）→ 整句转高频词读音 + 显式走多语种模型 + ja
+  if (kanaCount >= 3 && (!hasZhProseMarker || kanaRatio >= 0.38)) {
+    return {
+      mode: 'ja',
+      languageCode: 'ja',
+      modelId: customModel || 'breeze-tts-2-multilingual',
+    };
+  }
+  // 中文句子里夹杂日语假名（如「日历里的 カレンダー 写着 東京駅へ行く」）：
+  // 拆成中文段（zh）与日语段（经词典转假名后走 breeze-tts-2-multilingual + ja）分段合成再无缝拼接 MP3
+  return {
+    mode: 'mixed-ja',
+    languageCode: '',
+    modelId: customModel,
+  };
+}
+
 async function synthesizeBreeze(config, speech, emotion) {
   if (!config.breeze.apiKey) {
     throw new Error('BreezeBlue voice is not configured');
@@ -634,22 +792,56 @@ async function synthesizeBreeze(config, speech, emotion) {
   const voiceId = config.breeze.voiceId || DEFAULT_CONFIG.breeze.voiceId;
   const endpoint = String(config.breeze.endpoint || DEFAULT_CONFIG.breeze.endpoint)
     .replace(/\/+$/, '') + '/v1/text-to-speech/' + encodeURIComponent(voiceId);
-  const body = { text: speech };
-  if (config.breeze.languageCode) body.language_code = config.breeze.languageCode;
-  if (config.breeze.modelId) body.model_id = config.breeze.modelId;
-  if (config.breeze.speed && config.breeze.speed !== 1) {
-    body.voice_settings = { speed: config.breeze.speed };
+  const routing = resolveBreezeRouting(config, speech);
+  const sendOnce = async (textToSpeak, langCode, modelId) => {
+    const body = { text: textToSpeak };
+    if (langCode) body.language_code = langCode;
+    if (modelId) body.model_id = modelId;
+    if (config.breeze.speed && config.breeze.speed !== 1) {
+      body.voice_settings = { speed: config.breeze.speed };
+    }
+    return fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'xi-api-key': config.breeze.apiKey,
+        'User-Agent': 'fishpet-cloud-voice',
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(config.timeoutMs),
+    });
+  };
+
+  // 中日混排：分段分别走 zh / ja（日语段先走高频词典转假名）再无缝拼接 MP3（段数 <= 6 时启用）
+  if (routing.mode === 'mixed-ja') {
+    const segs = splitBreezeMixedSegments(speech);
+    const hasJaSeg = segs.some((s) => s.lang === 'ja');
+    const hasZhSeg = segs.some((s) => s.lang === 'zh');
+    if (hasJaSeg && hasZhSeg && segs.length <= 6) {
+      const chunks = [];
+      for (let i = 0; i < segs.length; i += 1) {
+        const seg = segs[i];
+        const segLang = seg.lang === 'ja' ? 'ja' : (config.breeze.languageCode || 'zh');
+        const segModel = seg.lang === 'ja'
+          ? (routing.modelId || 'breeze-tts-2-multilingual')
+          : routing.modelId;
+        const resp = await sendOnce(seg.text, segLang, segModel);
+        if (!resp.ok) throw new Error('BreezeBlue voice HTTP ' + resp.status);
+        const part = await responseAudio(resp, 'mp3');
+        const buf = Buffer.isBuffer(part.audio) ? part.audio : Buffer.from(part.audio);
+        chunks.push(i === 0 ? buf : stripMp3Id3Header(buf));
+      }
+      return { audio: Buffer.concat(chunks), mime: 'audio/mpeg', format: 'mp3' };
+    }
   }
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'xi-api-key': config.breeze.apiKey,
-      'User-Agent': 'fishpet-cloud-voice',
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(config.timeoutMs),
-  });
+
+  const finalText = routing.mode === 'ja' ? applyJapaneseReadingDict(speech) : speech;
+  let response = await sendOnce(finalText, routing.languageCode, routing.modelId);
+  // 若多语种省略参数被上游拒绝（400/422），自动退回显式 multilingual + ja / zh 重试一次
+  if ((response.status === 400 || response.status === 422) && routing.mode !== 'zh') {
+    const fallbackLang = routing.mode === 'ja' ? 'ja' : (config.breeze.languageCode || 'zh');
+    response = await sendOnce(finalText, fallbackLang, 'breeze-tts-2-multilingual');
+  }
   if (!response.ok) {
     throw new Error('BreezeBlue voice HTTP ' + response.status);
   }
@@ -774,6 +966,9 @@ class VoiceTts {
       return { ok: false, reason: 'empty' };
     }
     const emotion = text(options.emotion).toLowerCase();
+    const breezeMode = this.config.provider === 'breeze'
+      ? resolveBreezeRouting(this.config, cleaned.speech).mode
+      : '';
     const cacheKey = crypto.createHash('sha256').update(JSON.stringify({
       provider: this.config.provider,
       voice: this.activeVoice(),
@@ -782,6 +977,7 @@ class VoiceTts {
       rate: this.config.rate,
       pitch: this.config.pitch,
       model: this.config.openai.model,
+      breezeMode,
     })).digest('hex');
     const cached = this.cacheGet(cacheKey);
     if (cached) return cached;
@@ -845,5 +1041,8 @@ module.exports = {
   createVoiceTts,
   cleanSpeechText,
   normalizeConfig,
+  resolveBreezeRouting,
+  splitBreezeMixedSegments,
+  applyJapaneseReadingDict,
   VoiceTts,
 };

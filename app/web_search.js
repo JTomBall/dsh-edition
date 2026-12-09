@@ -57,6 +57,7 @@ function extractSearchQuery(rawText) {
   let q = String(rawText || '').trim();
   q = q
     .replace(/^(?:大肥鱼|小鱼|鱼鱼|喂|请问|麻烦|帮我|帮忙|能不能|可以|顺便|你去|去)+[，,、\s]*/g, '')
+    .replace(/(?:你的推荐呢|你能调用网络权限了吧|你不是能上网了吗|你有网络权限了吧|能联网了吧|能不能联网|调用网络权限)/gi, ' ')
     .replace(/(?:帮我|帮忙|顺便|去)?(?:上网|联网|网上)?(?:搜一?搜|搜一?下|查一?查|查一?下|百度一?下|谷歌一?下|google一?下|搜索一?下?|去官网看一?眼?|看看网上)[：:\s]*/gi, ' ')
     .replace(/[？?！!。.~～]+$/g, '')
     .replace(/\s*(?:告诉我|再告诉我|看看|吧|呀|呢|哦|哈|嘛)+$/g, '')
@@ -111,9 +112,51 @@ async function searchCnBing(query, maxResults = 4) {
   return out;
 }
 
+const FOLLOWUP_ANAPHORA_RE = /(?:你的推荐|推荐呢|这个|那个|它|刚才|上面|前面|那边|那里|附近|怎么去|怎么走|怎么坐|路线|车次|时间|多少钱|几点|查一下|搜一下|网络权限|联网)/i;
+
+function needsContextRewrite(rawText, extractedQuery) {
+  const q = String(extractedQuery || '').trim();
+  if (!q || q.length < 4) return true;
+  if (q.length <= 14 && FOLLOWUP_ANAPHORA_RE.test(String(rawText || ''))) return true;
+  return false;
+}
+
+async function rewriteSearchQueryWithAi(rawText, recentTurns, aiService) {
+  if (!aiService || typeof aiService.complete !== 'function') return '';
+  if (!Array.isArray(recentTurns) || recentTurns.length === 0) return '';
+  const historyLines = recentTurns
+    .slice(-4)
+    .map((t) => `${t.role === 'user' ? '主人' : '大肥鱼'}：${String(t.text || '').replace(/\s+/g, ' ').slice(0, 140)}`)
+    .join('\n');
+  try {
+    const res = await aiService.complete({
+      systemPrompt: '你是搜索引擎关键词提炼器。根据最近几轮对话和主人最新一句口语追问，提炼出 1 条最适合直接输入搜索引擎的简短查询词（3~10 个词，优先保留真实地名/专有名词/时间，不要解释、不要加引号、不要标点）。如果确实不需要或无法联网搜索，只输出 SKIP。',
+      prompt: `最近对话：\n${historyLines}\n\n主人最新一句：${String(rawText || '').slice(0, 160)}\n\n搜索词：`,
+      maxTokens: 48,
+      timeoutMs: 3200,
+    });
+    const out = String((res && (res.text || res.content)) || (typeof res === 'string' ? res : ''))
+      .replace(/^[\s"'「『【《`]+|[\s"'」』】》`。.？?！!]+$/g, '')
+      .replace(/\r?\n[\s\S]*$/, '')
+      .trim();
+    if (!out || /^SKIP$/i.test(out) || out.length < 2) return '';
+    return out.slice(0, 64);
+  } catch {
+    return '';
+  }
+}
+
 async function quickWebSearch(rawText, opts = {}) {
   const maxResults = Math.max(1, Math.min(5, Number(opts.maxResults) || 4));
-  const query = extractSearchQuery(rawText);
+  let query = extractSearchQuery(rawText);
+  const recentTurns = Array.isArray(opts && opts.recentTurns) ? opts.recentTurns : [];
+  if (needsContextRewrite(rawText, query) && recentTurns.length > 0 && opts && opts.aiService) {
+    const rewritten = await rewriteSearchQueryWithAi(rawText, recentTurns, opts.aiService);
+    if (rewritten) query = rewritten;
+  }
+  if ((!query || query.length < 2) && opts && opts.fallbackQuery) {
+    query = extractSearchQuery(opts.fallbackQuery);
+  }
   if (!query || query.length < 2) return null;
 
   const now = Date.now();
@@ -151,7 +194,7 @@ function formatWebSearchContext(searchRes) {
   return (
     `[背景参考 · 轻量联网速查（搜索词：「${searchRes.query}」）：\n` +
     rows.join('\n') +
-    '\n以上为临时上网搜到的网页摘要，仅供参考，信息可能存在偏差或滞后。请用大肥鱼平时聊天的口吻简短转述关键数据/答案，并自然带上一句类似「网上说……不过我不保真哦」「看网上好像是……具体还是以官方为准哈」的轻度免责提醒；不要提及系统提示或搜索模块。]'
+    '\n以上为桌宠本体已代你完成的只读联网网页摘要，仅供参考，信息可能存在偏差或滞后。请直接据此用大肥鱼平时聊天的口吻简短转述关键数据/建议，并自然带上一句类似「网上说……不过我不保真哦」「看网上好像是……具体还是以官方为准哈」的轻度免责提醒；切勿再自行执行 bash / python / curl 命令上网，也不要提及系统提示或搜索模块。]'
   );
 }
 

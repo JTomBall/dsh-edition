@@ -65,11 +65,21 @@ function parseRRule(value) {
     parts[piece.slice(0, idx).toUpperCase()] = piece.slice(idx + 1);
   }
   if (!parts.FREQ) return null;
+  const dayMap = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 };
+  const byDay = parts.BYDAY
+    ? parts.BYDAY.split(',')
+        .map((token) => {
+          const m = token.trim().toUpperCase().match(/^([+-]?\d+)?(SU|MO|TU|WE|TH|FR|SA)$/);
+          return m ? { nth: m[1] ? Number(m[1]) : 0, dow: dayMap[m[2]] } : null;
+        })
+        .filter(Boolean)
+    : [];
   return {
     freq: parts.FREQ.toUpperCase(),
     interval: Math.max(1, Number(parts.INTERVAL || 1) || 1),
     count: parts.COUNT ? Math.max(1, Number(parts.COUNT)) : 0,
     until: parts.UNTIL ? parseIcsDate(parts.UNTIL) : null,
+    byDay,
   };
 }
 
@@ -79,47 +89,109 @@ function addDays(date, days) {
   return next;
 }
 
-// 展开重复事件到 [from, to] 区间；只覆盖常见的日/周/月/年
+function sameLocalDayKey(d) {
+  return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate();
+}
+
+// 展开重复事件到 [from, to] 区间；支持日/周(含 BYDAY)/月/年、EXDATE 排除与老事件快进
 function expandRecurring(event, rule, from, to, limit = 300) {
   const out = [];
   const duration = Math.max(0, (event.end - event.start));
+  const exSet = new Set(Array.isArray(event.exdates) ? event.exdates.map(sameLocalDayKey) : []);
   let cursor = new Date(event.start.getTime());
-  let produced = 0;
-  let guard = 0;
+  let totalSeen = 0;
 
-  while (cursor < to && guard < limit * 4) {
-    guard += 1;
-    if (rule.until && cursor > rule.until) break;
-    if (rule.count && produced >= rule.count) break;
+  // 若无 COUNT 限制且原始开始时间远早于查询起点，先安全快进到 from 附近，避免几年前的每日/每周日程提前撞上限
+  if (!rule.count && cursor.getTime() + duration < from.getTime()) {
+    const gapMs = from.getTime() - cursor.getTime();
+    const dayMs = 86400000;
+    if (rule.freq === 'DAILY') {
+      const stepDays = rule.interval;
+      const jumps = Math.max(0, Math.floor((gapMs / dayMs - 2) / stepDays));
+      if (jumps > 0) cursor = addDays(cursor, jumps * stepDays);
+    } else if (rule.freq === 'WEEKLY') {
+      const stepDays = 7 * rule.interval;
+      const jumps = Math.max(0, Math.floor((gapMs / dayMs - 8) / stepDays));
+      if (jumps > 0) cursor = addDays(cursor, jumps * stepDays);
+    } else if (rule.freq === 'MONTHLY') {
+      const approxMonths = Math.max(0, Math.floor((gapMs / (31 * dayMs) - 2) / rule.interval));
+      if (approxMonths > 0) {
+        const next = new Date(cursor.getTime());
+        next.setMonth(next.getMonth() + approxMonths * rule.interval);
+        cursor = next;
+      }
+    } else if (rule.freq === 'YEARLY') {
+      const approxYears = Math.max(0, Math.floor((gapMs / (366 * dayMs) - 1) / rule.interval));
+      if (approxYears > 0) {
+        const next = new Date(cursor.getTime());
+        next.setFullYear(next.getFullYear() + approxYears * rule.interval);
+        cursor = next;
+      }
+    }
+  }
 
-    const start = new Date(cursor.getTime());
-    if (start <= to && new Date(start.getTime() + duration) >= from) {
+  const pushIfMatch = (candStart) => {
+    if (candStart < event.start) return false;
+    if (rule.until && candStart > rule.until) return false;
+    if (rule.count && totalSeen >= rule.count) return false;
+    totalSeen += 1;
+    if (exSet.has(sameLocalDayKey(candStart))) return true;
+    const candEnd = new Date(candStart.getTime() + duration);
+    const overlaps = duration === 0
+      ? (candStart >= from && candStart <= to)
+      : (candStart <= to && candEnd > from);
+    if (overlaps) {
       out.push({
         subject: event.subject,
-        start: new Date(start.getTime()),
-        end: new Date(start.getTime() + duration),
+        start: new Date(candStart.getTime()),
+        end: candEnd,
+        allDay: Boolean(event.allDay),
         feed: event.feed,
         feedName: event.feedName,
       });
-      produced += 1;
     }
+    return true;
+  };
 
-    if (rule.freq === 'DAILY') {
-      cursor = addDays(cursor, rule.interval);
-    } else if (rule.freq === 'WEEKLY') {
-      cursor = addDays(cursor, 7 * rule.interval);
-    } else if (rule.freq === 'MONTHLY') {
-      const next = new Date(cursor.getTime());
-      next.setMonth(next.getMonth() + rule.interval);
-      cursor = next;
-    } else if (rule.freq === 'YEARLY') {
-      const next = new Date(cursor.getTime());
-      next.setFullYear(next.getFullYear() + rule.interval);
-      cursor = next;
+  let guard = 0;
+  const maxGuard = Math.max(limit * 8, 4000);
+  while (cursor <= to && guard < maxGuard) {
+    guard += 1;
+    if (rule.until && cursor > rule.until) break;
+    if (rule.count && totalSeen >= rule.count) break;
+
+    if (rule.freq === 'WEEKLY' && Array.isArray(rule.byDay) && rule.byDay.length > 0) {
+      // 按所在周的周日为起点遍历所有 BYDAY 星期
+      const weekSun = addDays(cursor, -cursor.getDay());
+      const dows = [...new Set(rule.byDay.map((b) => b.dow))].sort((a, b) => a - b);
+      for (const dow of dows) {
+        const cand = addDays(weekSun, dow);
+        cand.setHours(event.start.getHours(), event.start.getMinutes(), event.start.getSeconds(), 0);
+        if (cand < event.start) continue;
+        if (cand > to) break;
+        if (!pushIfMatch(cand)) break;
+        if (out.length >= limit) break;
+      }
+      cursor = addDays(weekSun, 7 * rule.interval);
     } else {
-      break;
+      pushIfMatch(cursor);
+      if (rule.freq === 'DAILY') {
+        cursor = addDays(cursor, rule.interval);
+      } else if (rule.freq === 'WEEKLY') {
+        cursor = addDays(cursor, 7 * rule.interval);
+      } else if (rule.freq === 'MONTHLY') {
+        const next = new Date(cursor.getTime());
+        next.setMonth(next.getMonth() + rule.interval);
+        cursor = next;
+      } else if (rule.freq === 'YEARLY') {
+        const next = new Date(cursor.getTime());
+        next.setFullYear(next.getFullYear() + rule.interval);
+        cursor = next;
+      } else {
+        break;
+      }
     }
-    if (out.length > limit) break;
+    if (out.length >= limit) break;
   }
   return out;
 }
@@ -129,17 +201,21 @@ function parseIcs(text, feed) {
   const events = [];
   let current = null;
   let inEvent = false;
+  let inAlarm = false;
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) continue;
     if (line === 'BEGIN:VEVENT') {
       inEvent = true;
+      inAlarm = false;
       current = {
         subject: '',
         start: null,
         end: null,
+        allDay: false,
         rrule: null,
+        exdates: [],
         feed: feed && feed.url,
         feedName: feed && feed.name,
       };
@@ -148,7 +224,7 @@ function parseIcs(text, feed) {
     if (line === 'END:VEVENT') {
       if (current && current.start) {
         const start = current.start;
-        const end = current.end || new Date(start.getTime() + 30 * 60000);
+        const end = current.end || new Date(start.getTime() + (current.allDay ? 86400000 : 30 * 60000));
         if (current.rrule) {
           events.push({ ...current, start, end, recurring: current.rrule });
         } else {
@@ -156,16 +232,24 @@ function parseIcs(text, feed) {
             subject: current.subject,
             start,
             end,
+            allDay: current.allDay,
             feed: current.feed,
             feedName: current.feedName,
+            notes: current.notes || '',
+            url: current.url || '',
+            location: current.location || '',
           });
         }
       }
       inEvent = false;
+      inAlarm = false;
       current = null;
       continue;
     }
     if (!inEvent || !current) continue;
+    if (line === 'BEGIN:VALARM') { inAlarm = true; continue; }
+    if (line === 'END:VALARM') { inAlarm = false; continue; }
+    if (inAlarm) continue;
 
     const idx = line.indexOf(':');
     if (idx <= 0) continue;
@@ -175,8 +259,15 @@ function parseIcs(text, feed) {
 
     if (key === 'SUMMARY') {
       current.subject = unescapeText(value);
+    } else if (key === 'DESCRIPTION') {
+      current.notes = unescapeText(value);
+    } else if (key === 'URL') {
+      current.url = value.trim();
+    } else if (key === 'LOCATION') {
+      current.location = unescapeText(value);
     } else if (key === 'DTSTART') {
       const tz = (left.match(/TZID=([^;]+)/) || [])[1];
+      if (/VALUE=DATE\b/i.test(left) || /^\d{8}$/.test(value.trim())) current.allDay = true;
       current.start = parseIcsDate(value, tz);
     } else if (key === 'DTEND') {
       const tz = (left.match(/TZID=([^;]+)/) || [])[1];
@@ -185,6 +276,12 @@ function parseIcs(text, feed) {
       if (current.start) current.end = new Date(current.start.getTime() + parseDuration(value));
     } else if (key === 'RRULE') {
       current.rrule = parseRRule(value);
+    } else if (key === 'EXDATE') {
+      const tz = (left.match(/TZID=([^;]+)/) || [])[1];
+      for (const piece of value.split(',')) {
+        const dt = parseIcsDate(piece, tz);
+        if (dt) current.exdates.push(dt);
+      }
     }
   }
 
@@ -269,7 +366,7 @@ async function readRange(feeds, from, to) {
       for (const event of events) {
         if (event.recurring) {
           collected.push(...expandRecurring(event, event.recurring, from, to));
-        } else if (event.end >= from && event.start <= to) {
+        } else if (event.start <= to && (event.end > from || event.start >= from)) {
           collected.push(event);
         }
       }
@@ -288,5 +385,6 @@ function clearCache() {
 module.exports = {
   readRange,
   parseIcs,
+  expandRecurring,
   clearCache,
 };
