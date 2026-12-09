@@ -2154,15 +2154,16 @@ ipcMain.handle('pet:tts-synthesize', (event, payload) => {
 ipcMain.handle('pet:display-layout', () => {
   if (!win || win.isDestroyed()) return null;
   const bounds = win.getBounds();
-  const base = stageBounds || bounds;
+  // 以窗口真实中心查屏，避免跨屏过渡或不同分辨率/DPI 时 stageBounds 滞后导致 bounds 与 workArea 错屏。
   const anchor = {
-    x: base.x + Math.round(base.width / 2),
-    y: base.y + Math.round(base.height / 2),
+    x: bounds.x + Math.round(bounds.width / 2),
+    y: bounds.y + Math.round(bounds.height / 2),
   };
   const display = screen.getDisplayNearestPoint({
     x: anchor.x,
     y: anchor.y,
   });
+  const base = stageBounds || bounds;
   return {
     bounds,
     stageBounds: { ...base },
@@ -2278,6 +2279,7 @@ ipcMain.on('pet:dragMove', (_e, sx, sy) => {
   });
 });
 
+let stageJumpSettleTimer = null;
 ipcMain.on('pet:move-stage-to', (_e, dir) => {
   if (!win || win.isDestroyed() || !dir) return;
   const b = win.getBounds();
@@ -2300,32 +2302,66 @@ ipcMain.on('pet:move-stage-to', (_e, dir) => {
     return da - dc;
   });
   const targetDisplay = candidates[0];
-  const twa = targetDisplay.workArea;
-  const nextW = Math.min(Math.round(twa.width * 0.99), twa.width);
-  const nextH = targetDisplay.bounds.height;
-  const next = {
-    x: twa.x + Math.round((twa.width - nextW) / 2),
-    y: twa.y,
-    width: nextW,
-    height: nextH,
+  const calcDisplayRect = (disp) => {
+    const twa = disp.workArea;
+    const nextW = Math.min(Math.round(twa.width * 0.99), twa.width);
+    const nextH = disp.bounds.height;
+    return {
+      twa,
+      rect: {
+        x: twa.x + Math.round((twa.width - nextW) / 2),
+        y: twa.y,
+        width: nextW,
+        height: nextH,
+      },
+    };
   };
+  const { twa, rect: next } = calcDisplayRect(targetDisplay);
+  // Windows 下 resizable:false 窗口跨不同 DPI 缩放比显示器时，单次 setBounds 会沿用旧屏缩放导致尺寸错乱；
+  // 临时放开 resizable 并做二次落位校正，确保窗口真实尺寸与目标屏完全一致。
+  try { win.setResizable(true); } catch {}
   try { win.setBounds(next); } catch {}
   try { win.setSkipTaskbar(true); } catch {}
-  // 窗口换了屏，模型框必须同步换屏，避免 savePos() 写入旧屏矩形。
-  const modelW = (stageBounds && stageBounds.width) || next.width;
-  const modelH = (stageBounds && stageBounds.height) || next.height;
-  stageBounds = {
-    x: Math.round(next.x + next.width / 2 - modelW / 2),
-    y: next.y,
-    width: modelW,
-    height: modelH,
-  };
+  // 窗口换了屏，stageBounds 同步采用新屏尺寸与位置，避免旧屏宽高残留。
+  stageBounds = { ...next };
   win.webContents.send('pet:stage-bounds', {
     bounds: { ...next },
     stageBounds: { ...stageBounds },
     workArea: twa,
     jumpedDir: dir,
   });
+  if (stageJumpSettleTimer) {
+    clearTimeout(stageJumpSettleTimer);
+    stageJumpSettleTimer = null;
+  }
+  const targetId = targetDisplay.id;
+  stageJumpSettleTimer = setTimeout(() => {
+    stageJumpSettleTimer = null;
+    if (!win || win.isDestroyed()) return;
+    try {
+      const freshDisp = screen.getAllDisplays().find((d) => d.id === targetId) || targetDisplay;
+      const { twa: freshTwa, rect: freshRect } = calcDisplayRect(freshDisp);
+      const cur = win.getBounds();
+      const drifted = Math.abs(cur.x - freshRect.x) > 2
+        || Math.abs(cur.y - freshRect.y) > 2
+        || Math.abs(cur.width - freshRect.width) > 2
+        || Math.abs(cur.height - freshRect.height) > 2;
+      if (drifted) {
+        win.setBounds(freshRect);
+        log('stage jump DPI settle corrected bounds ' + JSON.stringify(cur) + ' -> ' + JSON.stringify(freshRect));
+      }
+      try { win.setResizable(false); } catch {}
+      try { win.setSkipTaskbar(true); } catch {}
+      const settled = win.getBounds();
+      stageBounds = { ...settled };
+      win.webContents.send('pet:stage-bounds', {
+        bounds: { ...settled },
+        stageBounds: { ...stageBounds },
+        workArea: freshTwa,
+        settledAfterJump: true,
+      });
+    } catch {}
+  }, 65);
   log('stage jumped to display ' + targetDisplay.id + ' bounds=' + JSON.stringify(next));
 });
 ipcMain.on('pet:dragEnd', () => { drag = null; savePos(); });
