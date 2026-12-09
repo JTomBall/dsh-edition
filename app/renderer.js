@@ -6164,9 +6164,10 @@ async function boot() {
   try { tickerFn({ deltaMS: 16 }); } catch (e) { console.error('[pet] TICKERR ' + e.message); }
   window.addEventListener('resize', () => {
     if (chatTransitioning) return;
+    if (petModelStage) petModelStage = clampModelStage(petModelStage);
     dockAnchorDirty = true;
     layout();
-    refreshOverlayPlacement();
+    scheduleStarRelocate([0, 110]);
   });
   initStageBoundsSync();
   let latestMainBounds = null;
@@ -6701,6 +6702,9 @@ function applyStageBoundsChange(payload) {
       x: clamp(targetX, 40, Math.max(40, newW - 40)),
       y: clamp(targetY, 0, maxY),
     };
+    try { localStorage.setItem('petModelStage', JSON.stringify(petModelStage)); } catch {}
+    // 作废跳屏前仍在途的旧屏异步 refreshOverlayPlacement，防止旧坐标反写并清掉 dockAnchorDirty。
+    overlayLayoutToken += 1;
     const jev = PET_DRAG.pendingJumpEv;
     if (jev) {
       if (pressState) {
@@ -6743,6 +6747,10 @@ function applyStageBoundsChange(payload) {
     stageBounds: payload.stageBounds,
     workArea: payload.workArea || (overlayDisplayInfo && overlayDisplayInfo.workArea),
   };
+  if (payload.settledAfterJump && petModelStage) {
+    petModelStage = clampModelStage(petModelStage);
+    try { localStorage.setItem('petModelStage', JSON.stringify(petModelStage)); } catch {}
+  }
   dockAnchorDirty = true;
   layout();
   if (chatLayoutInfo) {
@@ -6760,7 +6768,7 @@ function applyStageBoundsChange(payload) {
   if (panelEl.classList.contains('on') && chatLayoutInfo) {
     positionChatPanel(chatLayoutInfo);
     positionEmotionDashboard();
-    if (payload.jumpedDir) {
+    if (payload.jumpedDir || payload.settledAfterJump) {
       requestAnimationFrame(() => {
         layout();
         if (panelEl.classList.contains('on') && chatLayoutInfo) {
@@ -6771,6 +6779,9 @@ function applyStageBoundsChange(payload) {
         }
       });
     }
+  } else if (payload.jumpedDir || payload.settledAfterJump) {
+    // 跳屏后（含 65ms 跨 DPI 校正后）强制按新屏重定位小星星，彻底避免同分辨率不触发 resize 或异分辨率飞出窗外。
+    scheduleStarRelocate(payload.jumpedDir ? [0, 95, 220] : [0, 120]);
   }
   positionSpeechBubble();
   positionPhaseCapsule();
@@ -6783,8 +6794,38 @@ function initStageBoundsSync() {
 
 // 收起状态的气泡仍按窗口与显示器工作区的交集夹紧，避免贴边时一起出屏。
 let overlayLayoutToken = 0;
-async function refreshOverlayPlacement() {
+let starRelocateTimers = [];
+function scheduleStarRelocate(delays = [0, 95, 220]) {
+  for (const tid of starRelocateTimers) clearTimeout(tid);
+  starRelocateTimers = [];
+  overlayLayoutToken += 1;
+  dockAnchorDirty = true;
+  const runOnce = () => {
+    dockAnchorDirty = true;
+    try { refreshOverlayPlacement({ forceDock: true }); } catch {}
+  };
+  for (const ms of delays) {
+    if (ms <= 0) {
+      requestAnimationFrame(runOnce);
+    } else {
+      const tid = setTimeout(runOnce, ms);
+      starRelocateTimers.push(tid);
+    }
+  }
+}
+function isDockOutOfViewport(dockSize) {
+  if (!dockEl) return false;
+  const vw = window.innerWidth || 0;
+  const vh = window.innerHeight || 0;
+  if (vw < 80 || vh < 80) return false;
+  const curLeft = parseFloat(dockEl.style.left);
+  const curTop = parseFloat(dockEl.style.top);
+  if (!Number.isFinite(curLeft) || !Number.isFinite(curTop)) return true;
+  return curLeft < 0 || curTop < 0 || curLeft > vw - Math.min(dockSize, 32) || curTop > vh - Math.min(dockSize, 32);
+}
+async function refreshOverlayPlacement(opts = {}) {
   if (!window.pet || !window.pet.displayLayout) return;
+  if (opts && opts.forceDock) dockAnchorDirty = true;
   const token = ++overlayLayoutToken;
   try {
     if (panelEl.classList.contains('on') && chatLayoutInfo) {
@@ -6812,17 +6853,30 @@ async function refreshOverlayPlacement() {
       panelEl.classList.contains('on')
     ) return;
     overlayDisplayInfo = info;
+    if (petModelStage) {
+      const clampedStage = clampModelStage(petModelStage);
+      if (clampedStage.x !== petModelStage.x || clampedStage.y !== petModelStage.y) {
+        petModelStage = clampedStage;
+      }
+    }
     if (info.stageBounds) layout();
-    const { bounds, workArea } = info;
-    const visible = {
+    const { bounds, workArea: rawWorkArea } = info;
+    const vw = Math.max(80, window.innerWidth || (bounds && bounds.width) || 800);
+    const vh = Math.max(80, window.innerHeight || (bounds && bounds.height) || 600);
+    let workArea = rawWorkArea;
+    let visible = {
       left: Math.max(0, workArea.x - bounds.x),
       top: Math.max(0, workArea.y - bounds.y),
-      right: Math.min(window.innerWidth, workArea.x + workArea.width - bounds.x),
-      bottom: Math.min(window.innerHeight, workArea.y + workArea.height - bounds.y),
+      right: Math.min(vw, workArea.x + workArea.width - bounds.x),
+      bottom: Math.min(vh, workArea.y + workArea.height - bounds.y),
     };
     const visibleW = visible.right - visible.left;
     const visibleH = visible.bottom - visible.top;
-    if (visibleW < 80 || visibleH < 80) return;
+    // 跨屏/DPI 切换瞬间 bounds 与 workArea 偶发短暂错位时，回退到当前视口，绝不直接 return 抛弃星星。
+    if (visibleW < 80 || visibleH < 80) {
+      visible = { left: 0, top: 0, right: vw, bottom: vh };
+      workArea = { x: bounds.x, y: bounds.y, width: vw, height: vh };
+    }
 
     const dockSize = Math.max(36, Math.round(dockEl.offsetWidth || 44));
     const dockMargin = 12;
@@ -6909,21 +6963,28 @@ async function refreshOverlayPlacement() {
       ? visibleModelScreen.top + dockTopInset - halfDock
       : workArea.y + dockMargin;
     const minLeft = Math.max(visible.left, workArea.x - bounds.x + dockMargin);
-    const maxLeft = Math.min(visible.right - dockSize, workArea.x + workArea.width - bounds.x - dockMargin - dockSize);
+    const maxLeft = Math.max(minLeft, Math.min(visible.right - dockSize, workArea.x + workArea.width - bounds.x - dockMargin - dockSize));
     const minTop = Math.max(visible.top, workArea.y - bounds.y + dockMargin);
-    const maxTop = Math.min(visible.bottom - dockSize, workArea.y + workArea.height - bounds.y - dockMargin - dockSize);
-    const dockLeft = Math.max(minLeft, Math.min(maxLeft, desiredScreenLeft - bounds.x));
-    const dockTop = Math.max(minTop, Math.min(maxTop, desiredScreenTop - bounds.y));
-    // 只在首次拿到真实轮廓或布局确实变化时校准一次。角色待机摆头时
+    const maxTop = Math.max(minTop, Math.min(visible.bottom - dockSize, workArea.y + workArea.height - bounds.y - dockMargin - dockSize));
+    const clampedLeft = Math.max(minLeft, Math.min(maxLeft, desiredScreenLeft - bounds.x));
+    const clampedTop = Math.max(minTop, Math.min(maxTop, desiredScreenTop - bounds.y));
+    // 最终按当前真实视口硬钳制，保证星星绝对不会飞到窗口外被裁掉。
+    const vpMaxLeft = Math.max(8, vw - dockSize - 8);
+    const vpMaxTop = Math.max(8, vh - dockSize - 8);
+    const dockLeft = Math.max(8, Math.min(vpMaxLeft, clampedLeft));
+    const dockTop = Math.max(8, Math.min(vpMaxTop, clampedTop));
+    const dockEscaped = isDockOutOfViewport(dockSize);
+    const boundsViewportAligned = Math.abs((bounds.width || vw) - vw) <= 24 && Math.abs((bounds.height || vh) - vh) <= 64;
+    // 只在首次拿到真实轮廓、布局变化、或检测到星星掉出当前视口时校准。角色待机摆头时
     // 命中掩码会周期性重建，但按钮固定在使用者看到的位置，不再跟着晃动。
-    if (dockAnchorDirty && (visibleModelLocal || !dockAnchorInitialized)) {
+    if ((dockAnchorDirty || dockEscaped) && (visibleModelLocal || !dockAnchorInitialized || dockEscaped)) {
       dockEl.classList.toggle('side-left', side === 'left');
       dockEl.style.left = Math.round(dockLeft) + 'px';
       dockEl.style.top = Math.round(dockTop) + 'px';
       dockEl.style.right = 'auto';
       dockEl.style.bottom = 'auto';
     }
-    if (visibleModelLocal) {
+    if (visibleModelLocal && boundsViewportAligned) {
       dockAnchorInitialized = true;
       dockAnchorDirty = false;
     }
@@ -9000,6 +9061,8 @@ window.addEventListener('mousemove', (e) => {
       PET_DRAG.edgeJumped = false;
       if (window.pet && window.pet.dragEnd) window.pet.dragEnd();
       if (stageEl) stageEl.style.cursor = dragEnabled ? 'grab' : 'pointer';
+      // 窗外松手（常见于刚跳屏时鼠标还在原屏）同样强制校准小星星位置
+      scheduleStarRelocate([0, 120]);
     }
     pressState = null;
   }
@@ -9089,7 +9152,7 @@ window.addEventListener('mouseup', (e) => {
         );
       }
     } catch (e2) {}
-    setTimeout(refreshOverlayPlacement, 80);
+    scheduleStarRelocate([0, 90, 220]);
     return;
   }
   const b = modelRect;
@@ -9531,7 +9594,10 @@ async function togglePanel(force) {
   }
   if (token !== panelToggleToken) return;
   dockEl.setAttribute('aria-expanded', on ? 'true' : 'false');
-  if (!on) refreshOverlayPlacement();
+  if (!on) {
+    dockAnchorDirty = true;
+    refreshOverlayPlacement({ forceDock: true });
+  }
   // 关面板后旧的鼠标坐标会误触穿透，清掉等真实移动再判断
   if (!on) lastPointer = null;
   if (!on && window.pet && typeof window.pet.setFocusable === 'function') window.pet.setFocusable(true);
@@ -9556,7 +9622,10 @@ async function togglePanel(force) {
     if (token !== panelToggleToken) return;
     layout();
     if (on && chatLayoutInfo) positionChatPanel(chatLayoutInfo);
-    else refreshOverlayPlacement();
+    else {
+      dockAnchorDirty = true;
+      refreshOverlayPlacement({ forceDock: true });
+    }
   });
 }
 
