@@ -208,6 +208,14 @@ function formatLocalHm(ms) {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
+function formatLocalDateTimeShort(ms) {
+  const d = new Date(ms);
+  if (!Number.isFinite(d.getTime())) return '';
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${mm}-${dd} ${formatLocalHm(ms)}`;
+}
+
 function formatLocalShortEvent(ms, nowMs = Date.now()) {
   const d = new Date(ms);
   const n = new Date(nowMs);
@@ -525,7 +533,7 @@ async function fetchYahooChart(symbol) {
   const invert = Boolean(invPair);
   let lastErr = null;
   for (const host of YAHOO_HOSTS) {
-    const url = `https://${host}/v8/finance/chart/${encodeURIComponent(querySym)}?interval=2m&range=1d`;
+    const url = `https://${host}/v8/finance/chart/${encodeURIComponent(querySym)}?interval=2m&range=1d&includePrePost=true`;
     try {
       const res = await fetch(url, {
         headers: {
@@ -585,14 +593,67 @@ async function fetchYahooChart(symbol) {
       const holidayClosed = Boolean(session.isOpen && session.marketId !== 'FX' && session.marketId !== 'CRYPTO' && hasReg && !inYahooReg);
       // Strict trading state: NEVER stays true after scheduled close/lunch/weekend or exchange holiday
       const isTrading = session.isOpen && !holidayClosed;
+      // Extended hours (pre/post market): Yahoo v8 chart includes extended bars when includePrePost=true
+      let extSession = '';
+      let extPrice = null;
+      let extChangePct = null;
+      const lastBar = bars.length ? bars[bars.length - 1] : null;
+      const prePeriod = meta.currentTradingPeriod && meta.currentTradingPeriod.pre;
+      const postPeriod = meta.currentTradingPeriod && meta.currentTradingPeriod.post;
+      if (!invert && !isTrading) {
+        if (lastBar && Number.isFinite(lastBar.t) && Number.isFinite(lastBar.c) && lastBar.c > 0) {
+          const lbSec = Math.floor(lastBar.t / 1000);
+          if (postPeriod && lbSec >= Number(postPeriod.start) && lbSec <= Number(postPeriod.end) + 300) {
+            extSession = 'post';
+            extPrice = lastBar.c;
+            extChangePct = price > 0 ? ((extPrice - price) / price) * 100 : null;
+          } else if (prePeriod && lbSec >= Number(prePeriod.start) && lbSec <= Number(prePeriod.end) + 300) {
+            extSession = 'pre';
+            extPrice = lastBar.c;
+            extChangePct = price > 0 ? ((extPrice - price) / price) * 100 : null;
+          }
+        }
+        if (!extSession) {
+          const postP = Number(meta.postMarketPrice);
+          const preP = Number(meta.preMarketPrice);
+          const postT = Number(meta.postMarketTime) || 0;
+          const preT = Number(meta.preMarketTime) || 0;
+          if (Number.isFinite(postP) && postP > 0 && postT >= preT) {
+            extSession = 'post';
+            extPrice = postP;
+            const postPct = Number(meta.postMarketChangePercent);
+            extChangePct = Number.isFinite(postPct) ? postPct : (price > 0 ? ((postP - price) / price) * 100 : null);
+          } else if (Number.isFinite(preP) && preP > 0) {
+            extSession = 'pre';
+            extPrice = preP;
+            const prePct = Number(meta.preMarketChangePercent);
+            extChangePct = Number.isFinite(prePct) ? prePct : (price > 0 ? ((preP - price) / price) * 100 : null);
+          }
+        }
+      }
+      // Keep only regular-session bars for intraday flash/trend alerts so thin pre/post bars don't distort regular analysis
+      const regularBars = (hasReg && bars.length)
+        ? bars.filter((b) => b.t >= (Number(reg.start) - 60) * 1000 && b.t <= (Number(reg.end) + 60) * 1000)
+        : bars;
+      const effectiveBars = regularBars.length ? regularBars : bars;
+      const regTimeSec = Number(meta.regularMarketTime);
+      const quoteTimeMs = (extSession && lastBar)
+        ? lastBar.t
+        : ((Number.isFinite(regTimeSec) && regTimeSec > 0)
+          ? regTimeSec * 1000
+          : (effectiveBars.length ? effectiveBars[effectiveBars.length - 1].t : nowMs));
       return {
         ok: true,
         source: invert ? 'yahoo-inv' : 'yahoo',
         symbol: symUpper,
+        nameFromMeta: String(meta.shortName || meta.longName || '').trim(),
         price,
         prevClose: Number.isFinite(prevClose) ? prevClose : price,
         change,
         changePct,
+        extSession,
+        extPrice,
+        extChangePct,
         currency: invert ? symUpper.slice(3, 6) : String(meta.currency || ''),
         exchange: String(meta.exchangeName || ''),
         isTrading,
@@ -600,8 +661,9 @@ async function fetchYahooChart(symbol) {
         marketId: session.marketId,
         marketPhase: holidayClosed ? 'holiday' : session.phase,
         updatedAt: nowMs,
-        lastBarAt: bars.length ? bars[bars.length - 1].t : nowMs,
-        bars: bars.slice(-120),
+        quoteTimeMs,
+        lastBarAt: effectiveBars.length ? effectiveBars[effectiveBars.length - 1].t : nowMs,
+        bars: effectiveBars.slice(-120),
       };
     } catch (err) {
       lastErr = err;
@@ -864,8 +926,142 @@ async function fetchEastMoneyFallback(symbol) {
   };
 }
 
-async function fetchQuote(symbol) {
+async function fetchYahooJpFallback(symbol) {
+  const symUpper = String(symbol || '').trim().toUpperCase();
+  if (!symUpper.endsWith('.T')) throw new Error('yahoo-jp-unmapped');
+  const url = `https://finance.yahoo.co.jp/quote/${encodeURIComponent(symUpper)}`;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+    signal: AbortSignal.timeout(5500),
+  });
+  if (!res.ok) throw new Error('yahoo-jp HTTP ' + res.status);
+  const html = await res.text();
+  const priceM = html.match(/_CommonPriceBoard__price_[^"]*">[\s\S]{0,400}?_StyledNumber__value_[^"]*">([\d,]+(?:\.\d+)?)</);
+  if (!priceM) throw new Error('yahoo-jp price not found');
+  const price = Number(priceM[1].replace(/,/g, ''));
+  if (!Number.isFinite(price) || price <= 0) throw new Error('yahoo-jp invalid price');
+  let change = 0;
+  let changePct = 0;
+  const chgBlock = html.match(/前日比<\/dt><dd[^>]*>([\s\S]{0,600}?)<\/dd>/);
+  if (chgBlock) {
+    const plain = chgBlock[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+    const vals = [...plain.matchAll(/([+-]?\d[\d,]*(?:\.\d+)?)\s*(%?)/g)];
+    if (vals.length >= 1) change = Number(vals[0][1].replace(/,/g, '')) || 0;
+    const pctHit = vals.find((v) => v[2] === '%');
+    if (pctHit) {
+      changePct = Number(pctHit[1].replace(/,/g, '')) || 0;
+    } else if (price - change > 0) {
+      changePct = (change / (price - change)) * 100;
+    }
+  }
+  const prevClose = (price - change > 0) ? (price - change) : price;
+  const titleM = html.match(/<title>([^<]+)<\/title>/i);
+  const nameFromMeta = titleM ? titleM[1].split('【')[0].trim().slice(0, 24) : '';
+  const nowMs = Date.now();
+  const session = getMarketSessionInfo(symUpper, nowMs);
+  return {
+    ok: true,
+    source: 'yahoo-jp',
+    symbol: symUpper,
+    nameFromMeta,
+    price,
+    prevClose,
+    change,
+    changePct,
+    extSession: '',
+    extPrice: null,
+    extChangePct: null,
+    currency: 'JPY',
+    exchange: 'TSE',
+    isTrading: session.isOpen,
+    holidayClosed: false,
+    marketId: session.marketId,
+    marketPhase: session.phase,
+    updatedAt: nowMs,
+    quoteTimeMs: nowMs,
+    lastBarAt: nowMs,
+    bars: [{ t: nowMs, c: price }],
+  };
+}
+
+async function fetchStooqFallback(symbol) {
+  const stooqSym = mapSymbolToStooq(symbol);
+  if (!stooqSym) throw new Error('stooq-unmapped');
+  const url = `https://stooq.com/q/l/?s=${encodeURIComponent(stooqSym)}&f=sd2t2ohlcvn&h&e=csv`;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+    signal: AbortSignal.timeout(5500),
+  });
+  if (!res.ok) throw new Error('stooq HTTP ' + res.status);
+  const text = (await res.text()).trim();
+  const lines = text.split(/\r?\n/).filter(Boolean);
+  if (lines.length < 2) throw new Error('stooq empty');
+  const cols = lines[1].split(',');
+  // Symbol,Date,Time,Open,High,Low,Close,Volume,Name
+  const dateStr = String(cols[1] || '').trim();
+  const timeStr = String(cols[2] || '').trim();
+  const open = Number(cols[3]);
+  const close = Number(cols[6]);
+  if (!Number.isFinite(close) || close <= 0) throw new Error('stooq invalid close');
+  let prevClose = (Number.isFinite(open) && open > 0) ? open : close;
+  // Try fetching last 2 daily bars to compute accurate close-to-close changePct
+  try {
+    const dUrl = `https://stooq.com/q/d/l/?s=${encodeURIComponent(stooqSym)}&i=d`;
+    const dr = await fetch(dUrl, {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (dr.ok) {
+      const dLines = (await dr.text()).trim().split(/\r?\n/).filter(Boolean);
+      if (dLines.length >= 3) {
+        const lastRow = dLines[dLines.length - 1].split(',');
+        const prevRow = dLines[dLines.length - 2].split(',');
+        const prevC = Number(prevRow[4]);
+        const lastD = String(lastRow[0] || '').trim();
+        if (Number.isFinite(prevC) && prevC > 0 && lastD === dateStr) {
+          prevClose = prevC;
+        }
+      }
+    }
+  } catch {}
+  const change = close - prevClose;
+  const changePct = prevClose > 0 ? (change / prevClose) * 100 : 0;
+  const nowMs = Date.now();
+  const parsedTs = Date.parse(`${dateStr}T${timeStr || '15:30:00'}Z`);
+  const quoteTimeMs = Number.isFinite(parsedTs) ? parsedTs : nowMs;
+  const session = getMarketSessionInfo(symbol, nowMs);
+  return {
+    ok: true,
+    source: 'stooq',
+    symbol: String(symbol || '').trim().toUpperCase(),
+    nameFromMeta: String(cols[8] || '').trim(),
+    price: close,
+    prevClose,
+    change,
+    changePct,
+    extSession: '',
+    extPrice: null,
+    extChangePct: null,
+    currency: String(symbol || '').toUpperCase().endsWith('.T') ? 'JPY' : '',
+    exchange: 'stooq',
+    isTrading: session.isOpen,
+    holidayClosed: false,
+    marketId: session.marketId,
+    marketPhase: session.phase,
+    updatedAt: nowMs,
+    quoteTimeMs,
+    lastBarAt: quoteTimeMs,
+    bars: [{ t: quoteTimeMs, c: close }],
+  };
+}
+
+async function fetchQuote(symbol, options = {}) {
   const simulateGfw = process.env.FISHPET_SIMULATE_GFW === '1';
+  const forceFresh = Boolean(options && options.forceFresh);
+  if (forceFresh) {
+    // Manual refresh clears Yahoo cooldown so transient hiccups do not lock users out for 10 min
+    yahooBlockedUntil = 0;
+  }
   const now = Date.now();
   let yahooErr = null;
 
@@ -882,10 +1078,12 @@ async function fetchQuote(symbol) {
     yahooErr = new Error(simulateGfw ? 'simulated-gfw' : 'yahoo-gfw-cooldown');
   }
 
-  // Mainland-China GFW-safe fallback chain: Tencent -> Sina -> EastMoney -> ER-API
+  // Fallback chain: Tencent -> Sina -> EastMoney -> YahooJP (.T) -> Stooq -> ER-API
   try { return await fetchTencentFallback(symbol); } catch {}
   try { return await fetchSinaFallback(symbol); } catch {}
   try { return await fetchEastMoneyFallback(symbol); } catch {}
+  try { return await fetchYahooJpFallback(symbol); } catch {}
+  try { return await fetchStooqFallback(symbol); } catch {}
   try { return await fetchErApiFxFallback(symbol); } catch {}
   throw yahooErr || new Error('quote-fetch-failed');
 }
@@ -1132,9 +1330,138 @@ class MarketWatchService {
     return true;
   }
 
+  unmuteSymbolToday(symbol) {
+    const sym = String(symbol || '').trim().toUpperCase();
+    if (!sym || sym === 'ALL') {
+      let count = 0;
+      for (const [, st] of this.stateBySymbol.entries()) {
+        if (st && st.mutedDay) {
+          st.mutedDay = '';
+          count++;
+        }
+      }
+      this.log('market-watch unmuted all today count=' + count);
+      return count;
+    }
+    const st = this.stateBySymbol.get(sym);
+    if (st && st.mutedDay) {
+      st.mutedDay = '';
+      this.log('market-watch unmuted today: ' + sym);
+      return 1;
+    }
+    return 0;
+  }
+
   isMutedToday(symbol) {
     const st = this.stateBySymbol.get(String(symbol || '').trim().toUpperCase());
     return Boolean(st && st.mutedDay === todayKey());
+  }
+
+  findWatchedItem(rawQuery) {
+    const q = String(rawQuery || '').trim();
+    if (!q) return null;
+    const qu = q.toUpperCase();
+    const list = this.config.symbols || [];
+    const exact = list.find((s) => s.symbol.toUpperCase() === qu || s.name.toUpperCase() === qu);
+    if (exact) return exact;
+    const numM = q.match(/^#?(\d+)$/);
+    if (numM) {
+      const idx = Number(numM[1]) - 1;
+      if (idx >= 0 && idx < list.length) return list[idx];
+    }
+    return list.find((s) => s.symbol.toUpperCase().includes(qu) || s.name.toLowerCase().includes(q.toLowerCase())) || null;
+  }
+
+  async addSymbol(rawSymbol, customName = '') {
+    const symbol = String(rawSymbol || '').trim().toUpperCase();
+    if (!symbol || symbol.length > 24) {
+      return { ok: false, error: '代码格式无效（示例：NVDA、7203.T、^N225、USDJPY=X）' };
+    }
+    const existing = (this.config.symbols || []).find((s) => s.symbol === symbol);
+    const verified = await this.verifySymbol(symbol);
+    if (!verified.ok) return verified;
+    const q = verified.quote;
+    const displayName = String(customName || (existing && existing.name) || q.nameFromMeta || symbol).trim().slice(0, 24) || symbol;
+    if (existing) {
+      existing.enabled = true;
+      if (customName) existing.name = displayName;
+      this.quotes.set(symbol, { ...q, name: existing.name, analysis: analyzeBars(q.bars, this.config, symbol) });
+      this.saveConfig({ symbols: this.config.symbols });
+      return { ok: true, existed: true, item: { ...existing }, quote: q };
+    }
+    if ((this.config.symbols || []).length >= 12) {
+      return { ok: false, error: '自选列表最多支持 12 个标的，请先用 /market del 删除不需要的标的。' };
+    }
+    const nextItem = { symbol, name: displayName, enabled: true };
+    const nextSymbols = [...(this.config.symbols || []), nextItem];
+    this.quotes.set(symbol, { ...q, name: displayName, analysis: analyzeBars(q.bars, this.config, symbol) });
+    this.saveConfig({ symbols: nextSymbols });
+    return { ok: true, existed: false, item: nextItem, quote: q };
+  }
+
+  removeSymbol(rawQuery) {
+    const target = this.findWatchedItem(rawQuery);
+    if (!target) {
+      return { ok: false, error: `自选列表中未找到「${rawQuery}」` };
+    }
+    const nextSymbols = (this.config.symbols || []).filter((s) => s.symbol !== target.symbol);
+    this.quotes.delete(target.symbol);
+    this.saveConfig({ symbols: nextSymbols });
+    return { ok: true, removed: target };
+  }
+
+  async refreshSymbol(rawSymbol, { emitAlerts = false, forceFresh = true } = {}) {
+    const watched = this.findWatchedItem(rawSymbol);
+    const symbol = watched ? watched.symbol : String(rawSymbol || '').trim().toUpperCase();
+    if (!symbol) return { ok: false, error: '请指定标的代码' };
+    try {
+      const q = await this.fetchQuoteFn(symbol, { forceFresh });
+      const analysis = analyzeBars(q.bars, this.config, symbol);
+      const name = watched ? watched.name : (q.nameFromMeta || symbol);
+      const enriched = { ...q, name, analysis };
+      if (watched) {
+        this.quotes.set(symbol, enriched);
+        this.lastUpdatedAt = Date.now();
+        if (emitAlerts && this.config.enabled) {
+          const alerts = this.evaluateQuoteAlerts(watched, enriched);
+          for (const alert of alerts) {
+            try { this.onAlert(alert); } catch (e) { this.log('market-watch onAlert err: ' + ((e && e.message) || e)); }
+          }
+        }
+        try { this.onUpdate(this.getSnapshot()); } catch {}
+      }
+      return { ok: true, watched: Boolean(watched), symbol, name, quote: enriched };
+    } catch (err) {
+      const rawMsg = String((err && err.message) || err || '查询失败');
+      return {
+        ok: false,
+        watched: Boolean(watched),
+        symbol,
+        error: (err && err.notFound)
+          ? `未找到代码「${symbol}」（示例：NVDA、7203.T、^N225、USDJPY=X）`
+          : ('拉取行情失败：' + rawMsg),
+      };
+    }
+  }
+
+  formatSingleQuote(res, nowMs = Date.now()) {
+    if (!res || !res.ok || !res.quote) {
+      return `⚠️ ${(res && res.error) || '行情拉取失败'}`;
+    }
+    const q = res.quote;
+    const session = getMarketSessionInfo(q.symbol, nowMs);
+    const isHoliday = Boolean(q.holidayClosed && session.isOpen);
+    const phaseLabel = isHoliday ? '节假日休市' : session.label;
+    const nextHint = session.nextEvent ? ` · ${session.nextEvent.localText}` : '';
+    const extStr = (q.extPrice != null && q.extSession)
+      ? `\n• ${q.extSession === 'post' ? '盘后' : '盘前'}：${formatPrice(q.extPrice)}${q.extChangePct != null ? `（${formatSignedPct(q.extChangePct)}）` : ''}`
+      : '';
+    const qt = q.quoteTimeMs ? formatLocalDateTimeShort(q.quoteTimeMs) : formatLocalDateTimeShort(q.updatedAt || nowMs);
+    const srcTag = q.source ? ` · ${q.source}` : '';
+    return `📊 ${res.name || q.symbol}（${q.symbol}）\n`
+      + `• 现价：${formatPrice(q.price)}（较昨收 ${formatSignedPct(q.changePct)}）${extStr}\n`
+      + `• 状态：${phaseLabel}${nextHint}\n`
+      + `• 报价时间：${qt}${srcTag}`;
   }
 
   async verifySymbol(rawSymbol) {
@@ -1143,7 +1470,7 @@ class MarketWatchService {
       return { ok: false, errorCode: 'ERR_FIELD_EMPTY', error: '请先输入股票或指数代码（如 ^N225、1306.T、USDJPY=X）' };
     }
     try {
-      const q = await this.fetchQuoteFn(symbol);
+      const q = await this.fetchQuoteFn(symbol, { forceFresh: true });
       return { ok: true, quote: q };
     } catch (err) {
       const rawMsg = String((err && err.message) || err || '查询失败');
@@ -1347,7 +1674,7 @@ class MarketWatchService {
     const refreshed = [];
     await Promise.allSettled(list.map(async (item) => {
       try {
-        const q = await this.fetchQuoteFn(item.symbol);
+        const q = await this.fetchQuoteFn(item.symbol, { forceFresh: true });
         const analysis = analyzeBars(q.bars, this.config, item.symbol);
         const enriched = { ...q, name: item.name, analysis };
         this.quotes.set(item.symbol, enriched);
@@ -1491,20 +1818,31 @@ class MarketWatchService {
         if (prev.phase === 'open' && (cur.phase === 'closed' || cur.phase === 'weekend') && nearCloseWindow && !this.emittedBells.has(closeKey)) {
           this.emittedBells.add(closeKey);
           if (this.config.sessionAlerts) {
-            let refreshed = [];
-            if (!skipNetwork) {
-              refreshed = await this.refreshMarketSymbols(items);
-            }
-            const allHoliday = profile.mode === 'sessions'
-              && refreshed.length > 0
-              && refreshed.every((q) => q && q.holidayClosed);
-            if (allHoliday) {
-              this.log(`market-watch holiday skip close bell: ${marketId} (${prev.tradingDay})`);
+            const emitCloseBell = async () => {
+              let refreshed = [];
+              if (!skipNetwork) {
+                refreshed = await this.refreshMarketSymbols(items);
+              }
+              const allHoliday = profile.mode === 'sessions'
+                && refreshed.length > 0
+                && refreshed.every((q) => q && q.holidayClosed);
+              if (allHoliday) {
+                this.log(`market-watch holiday skip close bell: ${marketId} (${prev.tradingDay})`);
+              } else {
+                const alert = this.buildSessionBellAlert('close', profile, items, cur, Date.now());
+                emitted.push(alert);
+                this.log(`market-watch bell close: ${marketId} (${prev.tradingDay})`);
+                try { this.onAlert(alert); } catch (e) { this.log('market-watch onAlert err: ' + ((e && e.message) || e)); }
+              }
+            };
+            // For stock exchanges right at close bell (e.g. TSE 15:30:01), wait 90s so Yahoo settles closing auction price
+            const needAuctionSettle = !skipNetwork && profile.mode === 'sessions'
+              && zNow.mins <= (profile.sessions[profile.sessions.length - 1][1] + 1);
+            if (needAuctionSettle) {
+              this.log(`market-watch close bell settle wait 90s: ${marketId} (${prev.tradingDay})`);
+              setTimeout(() => { emitCloseBell().catch(() => {}); }, 90 * 1000);
             } else {
-              const alert = this.buildSessionBellAlert('close', profile, items, cur, nowMs);
-              emitted.push(alert);
-              this.log(`market-watch bell close: ${marketId} (${prev.tradingDay})`);
-              try { this.onAlert(alert); } catch (e) { this.log('market-watch onAlert err: ' + ((e && e.message) || e)); }
+              await emitCloseBell();
             }
           }
         }
@@ -1524,37 +1862,50 @@ class MarketWatchService {
     return emitted;
   }
 
-  async refreshAll({ emitAlerts = true } = {}) {
-    if (this.polling) return this.getSnapshot();
+  async refreshAll({ emitAlerts = true, forceFresh = false } = {}) {
+    if (this.polling) {
+      if (this.pollingPromise) {
+        try { await this.pollingPromise; } catch {}
+      }
+      // If caller asked for a manual forceFresh refresh and data is older than 2s or any item failed, run a fresh pass
+      if (!forceFresh || (Date.now() - this.lastUpdatedAt < 2000 && this.getSnapshot().items.every((i) => !i.enabled || i.ok))) {
+        return this.getSnapshot();
+      }
+    }
     const active = (this.config.symbols || []).filter((s) => s.enabled !== false);
     if (!active.length) return this.getSnapshot();
     this.polling = true;
-    try {
-      const results = await Promise.allSettled(active.map(async (item) => {
-        const q = await this.fetchQuoteFn(item.symbol);
-        const analysis = analyzeBars(q.bars, this.config, item.symbol);
-        const enriched = { ...q, name: item.name, analysis };
-        this.quotes.set(item.symbol, enriched);
-        if (emitAlerts && this.config.enabled) {
-          const alerts = this.evaluateQuoteAlerts(item, enriched);
-          for (const alert of alerts) {
-            try { this.onAlert(alert); } catch (e) { this.log('market-watch onAlert err: ' + ((e && e.message) || e)); }
+    const run = (async () => {
+      try {
+        const results = await Promise.allSettled(active.map(async (item) => {
+          const q = await this.fetchQuoteFn(item.symbol, { forceFresh });
+          const analysis = analyzeBars(q.bars, this.config, item.symbol);
+          const enriched = { ...q, name: item.name, analysis };
+          this.quotes.set(item.symbol, enriched);
+          if (emitAlerts && this.config.enabled) {
+            const alerts = this.evaluateQuoteAlerts(item, enriched);
+            for (const alert of alerts) {
+              try { this.onAlert(alert); } catch (e) { this.log('market-watch onAlert err: ' + ((e && e.message) || e)); }
+            }
           }
+          return enriched;
+        }));
+        this.lastUpdatedAt = Date.now();
+        const failCount = results.filter((r) => r.status === 'rejected').length;
+        if (failCount) {
+          this.log(`market-watch refresh partial fail=${failCount}/${active.length}`);
         }
-        return enriched;
-      }));
-      this.lastUpdatedAt = Date.now();
-      const failCount = results.filter((r) => r.status === 'rejected').length;
-      if (failCount) {
-        this.log(`market-watch refresh partial fail=${failCount}/${active.length}`);
+        this.reschedule(false);
+        const snap = this.getSnapshot();
+        try { this.onUpdate(snap); } catch {}
+        return snap;
+      } finally {
+        this.polling = false;
+        this.pollingPromise = null;
       }
-      this.reschedule(false);
-      const snap = this.getSnapshot();
-      try { this.onUpdate(snap); } catch {}
-      return snap;
-    } finally {
-      this.polling = false;
-    }
+    })();
+    this.pollingPromise = run;
+    return await run;
   }
 
   getSnapshot(nowMs = Date.now()) {
@@ -1593,6 +1944,13 @@ class MarketWatchService {
         marketHoursText: session.localHoursText,
         nextEventText: session.nextEvent ? session.nextEvent.localText : '',
         currency: q ? q.currency : '',
+        source: q ? (q.source || '') : '',
+        extSession: q ? (q.extSession || '') : '',
+        extPrice: q && q.extPrice != null ? q.extPrice : null,
+        extPriceText: q && q.extPrice != null ? formatPrice(q.extPrice) : '',
+        extChangePct: q && q.extChangePct != null ? q.extChangePct : null,
+        extChangePctText: q && q.extChangePct != null ? formatSignedPct(q.extChangePct) : '',
+        quoteTimeMs: q ? (q.quoteTimeMs || q.updatedAt || 0) : 0,
         trendTag,
         updatedAt: q ? q.updatedAt : 0,
       };
@@ -1609,10 +1967,16 @@ class MarketWatchService {
     const lines = snap.items.filter((i) => i.enabled).map((i) => {
       if (!i.ok) return `• ${i.name}（${i.symbol}）：暂未拉取（${i.marketPhaseLabel}）`;
       const state = i.marketPhaseLabel + (i.nextEventText ? ` · ${i.nextEventText}` : '');
+      const extTag = (i.extPrice != null && i.extSession)
+        ? `｜${i.extSession === 'post' ? '盘后' : '盘前'} ${i.extPriceText}${i.extChangePct != null ? ' ' + i.extChangePctText : ''}`
+        : '';
+      const muteTag = i.mutedToday ? ' 🔕' : '';
       const tag = i.trendTag ? ` · ${i.trendTag}` : '';
-      return `• ${i.name}：${i.priceText}（${i.changePctText}，${state}${tag}）`;
+      return `• ${i.name}：${i.priceText}（${i.changePctText}${extTag}，${state}${tag}）${muteTag}`;
     });
-    return lines.length ? lines.join('\n') : '尚未配置关注标的。';
+    if (!lines.length) return '尚未配置关注标的。';
+    const updatedTag = snap.lastUpdatedAt ? `\n🕒 刷新于 ${formatLocalDateTimeShort(snap.lastUpdatedAt)}` : '';
+    return lines.join('\n') + updatedTag;
   }
 
   hasAnyOpenMarket(nowMs = Date.now()) {
@@ -1702,4 +2066,6 @@ module.exports = {
   fetchSinaFallback,
   fetchErApiFxFallback,
   fetchEastMoneyFallback,
+  fetchYahooJpFallback,
+  fetchStooqFallback,
 };

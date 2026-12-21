@@ -40,6 +40,7 @@ const { createAgentState, reduceAgentState } = require('./agent_state');
 const { createActivityMonitor } = require('./activity_monitor');
 const { createVoiceTts } = require('./voice_tts');
 const { createMobileNotifier } = require('./mobile_notify');
+const { createTelegramBotExt } = require('./telegram_bot_ext');
 const { createPriceWatch, parsePriceWatchChatIntent } = require('./price_watch');
 const { createGameCalendarService } = require('./game_calendar');
 const { shouldWebSearch, quickWebSearch, formatWebSearchContext } = require('./web_search');
@@ -1190,7 +1191,14 @@ async function executeAssistantCalendarTags(rawText, turnKey = '') {
       notices.push('⚠️ 执行 iCloud 日历同步时出错：' + ((err && err.message) || '网络异常'));
     }
   }
-  if (notices.length) emitChatTurn(notices.join('\n'));
+  if (notices.length) {
+    const joined = notices.join('\n');
+    emitChatTurn(joined);
+    if (lastTelegramChatActivity && (Date.now() - lastTelegramChatActivity.at < 90000) && mobileNotifier && mobileNotifier.telegramReady()) {
+      const tgText = joined.replace(/\[([^\]]+)\]\(<(https?:\/\/[^>]+)>\)/g, '$1\n$2');
+      mobileNotifier.sendTelegramMessage(tgText, { chatId: lastTelegramChatActivity.chatId }).catch(() => {});
+    }
+  }
   return true;
 }
 function sanitizeContextSnippet(text) {
@@ -4228,6 +4236,7 @@ const POWER_ACTIONS = {
   shutdown: { label: '关机', cmd: ['/s', '/t', '8'], tip: '8 秒后关机' },
   reboot: { label: '重启', cmd: ['/r', '/t', '8'], tip: '8 秒后重启' },
   logoff: { label: '注销', cmd: ['/l'], tip: '马上注销' },
+  sleep: { label: '睡眠', cmd: null, tip: '马上进入睡眠' },
   lock: { label: '锁屏', cmd: null, tip: '马上锁屏' },
 };
 let pendingPowerAction = null;
@@ -4238,6 +4247,7 @@ function matchPowerAction(text) {
   if (/^(?:执行)?关机(?:指令)?$/.test(s)) return 'shutdown';
   if (/^(?:执行)?重启(?:电脑|指令)?$/.test(s)) return 'reboot';
   if (/^(?:执行)?注销(?:指令)?$/.test(s)) return 'logoff';
+  if (/^(?:执行)?(?:睡眠|休眠)(?:电脑|指令)?$/.test(s)) return 'sleep';
   if (/^(?:执行)?锁屏(?:指令)?$/.test(s)) return 'lock';
   return '';
 }
@@ -4249,6 +4259,11 @@ function executePowerAction(action) {
   try {
     if (action === 'lock') {
       execFile('rundll32.exe', ['user32.dll,LockWorkStation'], { windowsHide: true });
+    } else if (action === 'sleep') {
+      execFile('powershell.exe', [
+        '-NoProfile', '-WindowStyle', 'Hidden', '-Command',
+        'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState("Suspend", $false, $false)',
+      ], { windowsHide: true });
     } else {
       execFile('shutdown.exe', def.cmd, { windowsHide: true });
     }
@@ -5407,6 +5422,45 @@ function destroyTray() {
 
 // ---------- 自用版专属：iOS 推送通知与 Telegram 远程互动（Bark + Telegram Bot） ----------
 let pendingTelegramChat = null;
+let lastTelegramChatActivity = null;
+let _telegramBotExt = null;
+function getTelegramBotExt() {
+  if (!_telegramBotExt) {
+    _telegramBotExt = createTelegramBotExt({
+      marketWatch,
+      getGameCalendar: () => gameCalendar,
+      calendar,
+      reminderCenter,
+      routePlanner,
+      weather,
+      quickWebSearch,
+      shouldWebSearch,
+      formatWebSearchContext,
+      aiService,
+      uacWatcher,
+      getLogFilePath: () => LOG,
+      getDefaultMapProviderId,
+      setDefaultMapProviderId: (id) => {
+        petPrefs.mapProvider = routePlanner.normalizeProviderId(id);
+        savePrefs();
+      },
+      getTelegramChatTarget,
+      powerActions: POWER_ACTIONS,
+      executePowerAction,
+      buildVoiceToggleMarkup,
+      ensureKnownIcloudEvents,
+      refreshTodayCache,
+      extraBriefSection: async () => {
+        if (!priceWatch) return '';
+        const snap = priceWatch.getSnapshot();
+        if (!snap || !Array.isArray(snap.items) || !snap.items.length) return '';
+        return '🛍 海外商品盯梢：\n' + priceWatch.formatBriefText();
+      },
+      log,
+    });
+  }
+  return _telegramBotExt;
+}
 // 2026-12-07：Telegram 消息目标（/work、/chat、/target 切换，持久化到 petPrefs）
 function getTelegramChatTarget() {
   return (petPrefs && petPrefs.telegramChatTarget === 'work') ? 'work' : 'chat';
@@ -5885,7 +5939,7 @@ async function formatRemoteHwStatus() {
   return parts.length ? ('家里电脑当前状态：\n' + parts.join('\n')) : '传感器暂时读不到数据呢……';
 }
 
-async function handleTelegramRemoteCommand({ chatId, text, caption, photo, document, notifier }) {
+async function handleTelegramRemoteCommand({ chatId, text, caption, photo, document, voice, notifier }) {
   let trimmed = String(text || '').trim();
   if (chatId) lastStrictChatId = String(chatId);
   // 任意 Telegram 输入均刷新当前单侧模式的空闲倒计时（/chat 5 分钟无输入静默解除；/work 10 分钟空闲解除）
@@ -5893,6 +5947,10 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
   else if (telegramReceiveScope === 'work') touchWorkStrictActivity(chatId);
   // 不再用 emitChatTurn(assistant/message) 把用户手机消息当大肥鱼发言念出来；走 chat 通道时 DSH 自身会同步 user/message 到面板
   const capText = String(caption || '').trim();
+
+  if (voice && !trimmed && !photo && !document) {
+    if (await getTelegramBotExt().handleCommand({ chatId, text: '', voice, notifier })) return;
+  }
 
   // A. 收到图片或文件 → 自动走本机安全备份回路（绝不传给外部 AI/视觉模型）
   if (photo || document) {
@@ -6062,20 +6120,129 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       return;
     }
   }
-  // 0.8 /market 或口语行情查询（/work 模式下仅显式 /market 触发）
+  // 0.7 /price 海外商品盯梢指令与手机转发商品链接自动盯梢（自用版专属）
+  if (/^\/price(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const pm = trimmed.match(/^\/price(@\w+)?(?:\s+([\s\S]+))?$/i);
+    const pArg = String((pm && pm[2]) || '').trim();
+    try {
+      if (!pArg || /^list|列表$/i.test(pArg)) {
+        const snap = priceWatch.getSnapshot();
+        const items = Array.isArray(snap.items) ? snap.items : [];
+        const rows = [];
+        if (items.length) {
+          rows.push([{ text: '🔄 全部立即复查', callback_data: 'pw:refresh:ALL' }]);
+          items.slice(0, 6).forEach((it, idx) => {
+            rows.push([
+              { text: `🔄 复查 #${idx + 1}`, callback_data: 'pw:refresh:' + it.id },
+              { text: `🛑 停盯 #${idx + 1}`, callback_data: 'pw:remove:' + it.id },
+            ]);
+          });
+        }
+        await notifier.sendTelegramMessage('🛍 海外商品盯梢列表：\n' + priceWatch.formatBriefText() + '\n\n用法：/price add <商品链接> [目标价] · /price refresh · /price del <序号>', {
+          chatId,
+          replyMarkup: rows.length ? { inline_keyboard: rows } : undefined,
+        });
+        return;
+      }
+      if (/^(?:refresh|刷新|复查)$/i.test(pArg)) {
+        await notifier.sendTelegramMessage('🛍 正在逐项复查盯梢商品最新价格与库存，稍等片刻…', { chatId, silent: true });
+        await priceWatch.refreshAll({ emitAlerts: false });
+        await notifier.sendTelegramMessage('🛍 全部盯梢商品最新状态：\n' + priceWatch.formatBriefText(), {
+          chatId,
+          replyMarkup: { inline_keyboard: [[{ text: '🔄 再次复查', callback_data: 'pw:refresh:ALL' }]] },
+        });
+        return;
+      }
+      const addM = pArg.match(/^(?:add\s+)?(https?:\/\/\S+)(?:\s+[¥￥$£€]?(\d+(?:\.\d{1,2})?))?/i);
+      if (addM) {
+        const url = addM[1].trim();
+        const targetPrice = addM[2] ? Number(addM[2]) : null;
+        await notifier.sendTelegramMessage('🛍 正在抓首帧价格与库存并加入盯梢…', { chatId, silent: true });
+        const res = await priceWatch.addItem({ url, targetPrice });
+        if (!res.ok) {
+          await notifier.sendTelegramMessage('⚠️ 添加盯梢失败：' + (res.message || res.error || '链接不可用'), { chatId });
+        } else {
+          await notifier.sendTelegramMessage(
+            `✅ ${res.existed ? '已更新' : '已加入'}海外商品盯梢：\n` + priceWatch.formatItemSummary(res.item),
+            {
+              chatId,
+              replyMarkup: {
+                inline_keyboard: [
+                  [{ text: '🔗 打开商品页', url: res.item.url }],
+                  [
+                    { text: '🔄 立即复查', callback_data: 'pw:refresh:' + res.item.id },
+                    { text: '🛑 停止盯梢', callback_data: 'pw:remove:' + res.item.id },
+                  ],
+                ],
+              },
+            }
+          );
+        }
+        return;
+      }
+      const delM = pArg.match(/^(?:del|rm|remove|delete|删除|取消)\s+(.+)$/i);
+      if (delM) {
+        const r = priceWatch.removeItem(delM[1].trim());
+        await notifier.sendTelegramMessage(
+          r.ok ? `🛑 已停止盯梢：${priceWatch.formatItemSummary(r.removed)}` : '未找到对应的盯梢商品，可先发 /price 查看序号。',
+          { chatId }
+        );
+        return;
+      }
+      await notifier.sendTelegramMessage('用法：/price（查看列表）、/price add <商品链接> [目标价]、/price refresh、/price del <序号>', { chatId });
+    } catch (err) {
+      await notifier.sendTelegramMessage('处理商品盯梢指令出错：' + ((err && err.message) || '未知错误'), { chatId });
+    }
+    return;
+  }
+
+  // 非 /work 模式下直接把海外购物链接发给 Bot → 自动走海外商品盯梢
+  if (getTelegramChatTarget() !== 'work' && /^https?:\/\//i.test(trimmed)) {
+    const pwIntent = parsePriceWatchChatIntent(trimmed);
+    if (pwIntent && pwIntent.action === 'add' && pwIntent.url) {
+      await notifier.sendTelegramMessage('🛍 识别到海外商品链接，正在抓取价格并加入盯梢…', { chatId, silent: true });
+      const res = await priceWatch.addItem({ url: pwIntent.url, targetPrice: pwIntent.targetPrice });
+      if (res.ok) {
+        await notifier.sendTelegramMessage(
+          `✅ ${res.existed ? '已更新' : '已加入'}海外商品盯梢：\n` + priceWatch.formatItemSummary(res.item),
+          {
+            chatId,
+            replyMarkup: {
+              inline_keyboard: [
+                [{ text: '🔗 打开商品页', url: res.item.url }],
+                [
+                  { text: '🔄 立即复查', callback_data: 'pw:refresh:' + res.item.id },
+                  { text: '🛑 停止盯梢', callback_data: 'pw:remove:' + res.item.id },
+                ],
+              ],
+            },
+          }
+        );
+      } else {
+        await notifier.sendTelegramMessage('⚠️ ' + (res.message || '该链接暂不支持商品盯梢'), { chatId });
+      }
+      return;
+    }
+  }
+
+  // 0.8 统一扩展指令（/brief /market增强 /game /today /cal /route /weather /search /sleep /shutdown确认 /uac /notify /logs）
+  if (await getTelegramBotExt().handleCommand({ chatId, text: trimmed, voice, notifier })) {
+    return;
+  }
+
+  // 0.85 口语行情查询（非 /work 模式）
   if (
-    /^\/market(@\w+)?$/i.test(trimmed)
-    || (getTelegramChatTarget() !== 'work' && (
+    getTelegramChatTarget() !== 'work' && (
       MARKET_QUERY_PATTERN.test(trimmed)
       || /^(?:看看|查一下)?(?:自选)?(?:行情|股市|大盘|日经|TOPIX|指数|汇率)[吗呢呀？?。]*$/i.test(trimmed)
-    ))
+    )
   ) {
     try {
-      await marketWatch.refreshAll({ emitAlerts: false });
+      await marketWatch.refreshAll({ emitAlerts: false, forceFresh: true });
       const brief = marketWatch.formatBriefText();
-      await notifier.sendTelegramMessage('📊 当前自选行情：\n' + brief, {
+      await notifier.sendTelegramMessage('📊 当前自选行情（已强制刷新）：\n' + brief, {
         chatId,
-        replyMarkup: { inline_keyboard: [[{ text: '🔄 再刷新一次', callback_data: 'mkt:refresh:ALL' }]] },
+        replyMarkup: getTelegramBotExt().buildMarketReplyMarkup(),
       });
     } catch (error) {
       await notifier.sendTelegramMessage('拉取行情失败了：' + ((error && error.message) || '网络异常'), { chatId });
@@ -6386,7 +6553,16 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
         }
       } catch {}
     }
-    const tgRemCtx = targetChannel === 'chat' ? [buildRecentReminderContext(reminderCenter, tgAcked), buildRecentScreenPeekContext()].filter(Boolean).join('\n') : '';
+    let tgDomainCtx = '';
+    if (targetChannel === 'chat') {
+      lastTelegramChatActivity = { chatId, at: Date.now() };
+      try {
+        tgDomainCtx = await getTelegramBotExt().buildChatContextForTelegram(trimmed);
+      } catch {}
+    }
+    const tgRemCtx = targetChannel === 'chat'
+      ? [buildRecentReminderContext(reminderCenter, tgAcked), buildRecentScreenPeekContext(), tgDomainCtx].filter(Boolean).join('\n')
+      : '';
     const timeTag = formatCurrentTimeTag();
     const res = await agentTransport.send({
       channel: targetChannel,
@@ -6526,6 +6702,9 @@ const reminderCenter = createReminderCenter({
 });
 
 async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier }) {
+  if (await getTelegramBotExt().handleCallback({ chatId, messageId, text, callbackQueryId, data, notifier })) {
+    return;
+  }
   const parts = String(data || '').split(':');
   if (parts[0] === 'uac') {
     const uAct = parts[1];
@@ -6775,6 +6954,16 @@ const gameCalendar = createGameCalendarService({
     log('game-cal voice-alert speak=' + !!payload.speak + ' auto=' + !!payload.auto);
     if (win && !win.isDestroyed()) {
       try { win.webContents.send('pet:game-cal-alert', payload); } catch {}
+    }
+    if (payload.auto === true) {
+      pushMobileNotification({
+        event: 'gameCalendar',
+        title: '🎮 二游更新日历提醒',
+        body: payload.text,
+        priority: 'normal',
+        barkCall: false,
+        replyMarkup: { inline_keyboard: [[{ text: '🎮 查看近 14 天二游日历', callback_data: 'gc:refresh' }]] },
+      });
     }
   },
 });
