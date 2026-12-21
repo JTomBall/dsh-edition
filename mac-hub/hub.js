@@ -1,0 +1,1026 @@
+#!/usr/bin/env node
+/* ===========================================================================
+ * 大肥鱼桌宠 · Mac mini 24×7 永续无头家庭中枢（fishpet-hub）
+ * ---------------------------------------------------------------------------
+ * 纯 Node.js 常驻运行（零 Electron 依赖，~45-70 MB 内存，开机未登录也能跑）：
+ * - 直接复用 ../app/ 的全部纯 Node 核心模块（行情/海外商品盯梢/二游日历/iCloud日历/
+ *   Google Maps 路线规划/天气/联网速查/提醒中心/备份保险箱/MEGA/外部语音 API/AI）
+ * - 新增 Mac mini 家庭中枢专属能力：
+ *   1. /wol [设备]    局域网 Wake-on-LAN 一键远程唤醒家里 ASUS 台式机 + 上线探测回执
+ *   2. /home & /ac    直连本机 Home Assistant（小米 Hub 蓝牙设备 + 红外老空调）
+ *   3. /clip [内容]   跨端私有剪贴板同步（Telegram + macOS pbcopy/pbpaste + Tailscale HTTP API）
+ *   4. /say <内容>    严格走 BreezeBlue 外部声源 API + macOS afplay 实体音箱原声播报
+ *   5. /update        远程 git pull 并安全退出，交由 launchd 自动拉起新版
+ *   6. HTTP API       供 iPhone 背面轻点剪贴板 & 「嘿 Siri 问大肥鱼」快捷指令调用（Bearer 鉴权）
+ * =========================================================================== */
+'use strict';
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+const crypto = require('crypto');
+const { execFile } = require('child_process');
+
+const APP_DIR = path.resolve(__dirname, '..', 'app');
+const DATA_DIR = process.env.FISHPET_HUB_DATA_DIR
+  ? path.resolve(process.env.FISHPET_HUB_DATA_DIR)
+  : path.join(os.homedir(), 'fishpet-hub-data');
+const USER_ACCOUNTS_DIR = path.join(DATA_DIR, 'user-accounts');
+const BACKUP_VAULT_DIR = path.join(DATA_DIR, 'backups');
+const LOG_FILE = path.join(DATA_DIR, 'hub.log');
+const HUB_CONFIG_FILE = path.join(DATA_DIR, 'hub-config.json');
+
+fs.mkdirSync(USER_ACCOUNTS_DIR, { recursive: true });
+fs.mkdirSync(BACKUP_VAULT_DIR, { recursive: true });
+
+function log(line) {
+  const ts = new Date().toISOString().slice(11, 19);
+  const out = `${ts} ${String(line || '').trim()}\n`;
+  try {
+    fs.appendFileSync(LOG_FILE, out, 'utf8');
+  } catch {}
+  process.stdout.write(out);
+}
+
+// 复用 ../app/ 纯 Node.js 模块
+const { createMobileNotifier } = require(path.join(APP_DIR, 'mobile_notify'));
+const { createTelegramBotExt } = require(path.join(APP_DIR, 'telegram_bot_ext'));
+const { createMarketWatchService } = require(path.join(APP_DIR, 'market_watch'));
+const { createPriceWatch, parsePriceWatchChatIntent } = require(path.join(APP_DIR, 'price_watch'));
+const { createGameCalendarService } = require(path.join(APP_DIR, 'game_calendar'));
+const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, matchReminderAckReply, buildRecentReminderContext } = require(path.join(APP_DIR, 'reminder_center'));
+const { createBackupVault } = require(path.join(APP_DIR, 'backup_vault'));
+const { createMegaBackupClient } = require(path.join(APP_DIR, 'mega_backup'));
+const { createVoiceTts } = require(path.join(APP_DIR, 'voice_tts'));
+const { shouldWebSearch, quickWebSearch, formatWebSearchContext } = require(path.join(APP_DIR, 'web_search'));
+const routePlanner = require(path.join(APP_DIR, 'route_planner'));
+const weather = require(path.join(APP_DIR, 'weather'));
+const calendar = require(path.join(APP_DIR, 'calendar'));
+const aiService = require(path.join(APP_DIR, 'ai_service'));
+
+const wol = require('./wol');
+const { createSmartHomeClient } = require('./smart_home');
+
+function readJsonSafe(file, fallback = {}) {
+  try {
+    if (fs.existsSync(file)) {
+      return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) || fallback;
+    }
+  } catch {}
+  return fallback;
+}
+
+function loadHubConfig() {
+  const raw = readJsonSafe(HUB_CONFIG_FILE, {});
+  let dirty = false;
+  if (!raw.apiToken) {
+    raw.apiToken = crypto.randomBytes(24).toString('hex');
+    dirty = true;
+  }
+  const cfg = {
+    petName: String(raw.petName || '大肥鱼'),
+    mapProvider: routePlanner.normalizeProviderId(raw.mapProvider || 'google'),
+    httpBind: String(raw.httpBind || '0.0.0.0'),
+    httpPort: Number(raw.httpPort) || 18790,
+    apiToken: String(raw.apiToken),
+    subnetBroadcast: String(raw.subnetBroadcast || '192.168.1.255'),
+    wolTargets: Array.isArray(raw.wolTargets) && raw.wolTargets.length
+      ? raw.wolTargets
+      : [{ name: 'asus', label: '主力 ASUS 台式机', mac: 'BC-FC-E7-1A-CF-F0', ip: '192.168.1.7' }],
+    homeAssistant: {
+      url: String((raw.homeAssistant && raw.homeAssistant.url) || 'http://127.0.0.1:8123'),
+      token: String((raw.homeAssistant && raw.homeAssistant.token) || ''),
+    },
+    dailyBriefCronHm: String(raw.dailyBriefCronHm || ''), // e.g. "08:00"
+  };
+  if (dirty || !fs.existsSync(HUB_CONFIG_FILE)) {
+    fs.writeFileSync(HUB_CONFIG_FILE, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+  }
+  return cfg;
+}
+
+const hubConfig = loadHubConfig();
+function saveHubConfig() {
+  try {
+    fs.writeFileSync(HUB_CONFIG_FILE, JSON.stringify(hubConfig, null, 2) + '\n', 'utf8');
+  } catch (e) {
+    log('saveHubConfig failed: ' + ((e && e.message) || e));
+  }
+}
+
+// 1. AI & 外部声源初始化（严格走外部 TTS API，禁用系统机械音）
+try { aiService.configure({ userDataDir: DATA_DIR }); } catch {}
+const voiceTts = createVoiceTts({
+  configFile: path.join(DATA_DIR, 'pet-voice.json'),
+  log: (m) => log('tts ' + m),
+});
+
+async function synthesizeExternalVoice(text) {
+  try {
+    const res = await voiceTts.synthesize(String(text || '').trim());
+    if (res && res.ok && res.audio) return { audio: res.audio, mime: res.mime || 'audio/mpeg' };
+  } catch (e) {
+    log('tts synth err: ' + ((e && e.message) || e));
+  }
+  return null;
+}
+
+async function speakOnMacSpeaker(text) {
+  const voiceRes = await synthesizeExternalVoice(text);
+  if (!voiceRes || !voiceRes.audio) return { ok: false, error: '外部声源 API 未就绪' };
+  if (process.platform !== 'darwin') {
+    return { ok: true, skippedLocalPlay: true, audio: voiceRes.audio, mime: voiceRes.mime };
+  }
+  const tmpMp3 = path.join(os.tmpdir(), 'fishpet-hub-say-' + Date.now() + '.mp3');
+  fs.writeFileSync(tmpMp3, voiceRes.audio);
+  execFile('afplay', [tmpMp3], { timeout: 60000 }, () => {
+    try { fs.unlinkSync(tmpMp3); } catch {}
+  });
+  return { ok: true, played: true, audio: voiceRes.audio, mime: voiceRes.mime };
+}
+
+// 2. 日历配置加载（Apple iCloud CalDAV + ICS，强制关闭 Windows Outlook COM）
+const calVault = readJsonSafe(path.join(USER_ACCOUNTS_DIR, 'apple-ics.json'), {});
+calendar.configure({
+  feeds: Array.isArray(calVault.feeds) ? calVault.feeds : [],
+  outlookEnabled: false,
+  appleCaldav: calVault.appleCaldav || {},
+});
+if (calendar.appleCaldav) calendar.appleCaldav.log = log;
+
+// 3. 智能家居客户端（Home Assistant）
+const smartHome = createSmartHomeClient({
+  getConfig: () => hubConfig.homeAssistant,
+  log,
+});
+
+// 4. 剪贴板跨端存储 + macOS pbcopy/pbpaste 联动
+let clipboardStore = { text: '', updatedAt: 0, source: '' };
+
+function writeLocalClipboard(text) {
+  const val = String(text || '');
+  clipboardStore = { text: val, updatedAt: Date.now(), source: 'hub' };
+  if (process.platform === 'darwin') {
+    try {
+      const child = execFile('pbcopy');
+      child.stdin.end(val, 'utf8');
+    } catch {}
+  }
+  return clipboardStore;
+}
+
+function readLocalClipboard() {
+  return new Promise((resolve) => {
+    if (process.platform !== 'darwin') {
+      resolve(clipboardStore.text || '');
+      return;
+    }
+    execFile('pbpaste', { maxBuffer: 2 * 1024 * 1024 }, (err, stdout) => {
+      if (!err && stdout) resolve(String(stdout));
+      else resolve(clipboardStore.text || '');
+    });
+  });
+}
+
+// 5. Mac mini 电源与系统状态
+const MAC_POWER_ACTIONS = {
+  sleep: { label: '睡眠', tip: 'Mac mini 即将进入睡眠' },
+  reboot: { label: '重启', tip: 'Mac mini 即将重启' },
+  shutdown: { label: '关机', tip: 'Mac mini 即将关机' },
+  lock: { label: '锁屏', tip: 'Mac mini 即将锁屏' },
+};
+
+function executeMacPowerAction(action) {
+  if (process.platform !== 'darwin') {
+    log('skip mac power action on non-darwin: ' + action);
+    return false;
+  }
+  try {
+    if (action === 'lock') execFile('pmset', ['displaysleepnow']);
+    else if (action === 'sleep') execFile('pmset', ['sleepnow']);
+    else if (action === 'reboot') execFile('osascript', ['-e', 'tell app "System Events" to restart']);
+    else if (action === 'shutdown') execFile('osascript', ['-e', 'tell app "System Events" to shut down']);
+    return true;
+  } catch (e) {
+    log('mac power action failed: ' + ((e && e.message) || e));
+    return false;
+  }
+}
+
+async function formatMacHubStatus() {
+  const load = os.loadavg().map((n) => n.toFixed(2)).join(' / ');
+  const totalGb = (os.totalmem() / 1073741824).toFixed(1);
+  const freeGb = (os.freemem() / 1073741824).toFixed(1);
+  const upH = (os.uptime() / 3600).toFixed(1);
+  const memMb = Math.round(process.memoryUsage().rss / 1048576);
+  const lines = [
+    `🍎 Mac mini 大肥鱼中枢在线（${os.hostname()}）`,
+    `• 运行时长：${upH} 小时 · 负载：${load}`,
+    `• 系统内存：空闲 ${freeGb} / ${totalGb} GB · 中枢占用：${memMb} MB`,
+    `• 智能家居 HA：${smartHome.isConfigured() ? '已配置' : '未配置'}`,
+  ];
+  for (const t of hubConfig.wolTargets) {
+    const up = await wol.probeHostOnline(t.ip, { timeoutMs: 1200 }).catch(() => false);
+    lines.push(`• ${t.label || t.name}（${t.ip}）：${up ? '🟢 在线' : '⚪ 离线（可发 /wol 唤醒）'}`);
+  }
+  return lines.join('\n');
+}
+
+// 6. 业务服务初始化：备份箱 / MEGA / 提醒 / 行情 / 海外商品 / 二游日历
+const backupVault = createBackupVault({ rootDir: BACKUP_VAULT_DIR, log });
+const megaBackup = createMegaBackupClient({
+  configFile: path.join(USER_ACCOUNTS_DIR, 'mega-vault.json'),
+  log,
+});
+
+let mobileNotifier = null;
+function pushNotify(payload) {
+  if (!mobileNotifier) return;
+  mobileNotifier.notify(payload).catch((e) => log('notify err: ' + ((e && e.message) || e)));
+}
+
+const reminderCenter = createReminderCenter({
+  storageFile: path.join(DATA_DIR, 'pet-reminders.json'),
+  log,
+  readCalendarDay: (d) => calendar.readDay(d),
+  calendarLeadMinutes: 10,
+  onFire: async (item) => {
+    const hm = formatHm(item.at);
+    const msg = item.missed
+      ? `刚才错过了 ${hm} 的提醒：「${item.label}」，记得处理一下哦～`
+      : `「${item.label}」时间到啦，现在 ${hm} 了。`;
+    const spoken = await speakOnMacSpeaker(msg);
+    pushNotify({
+      event: 'reminder',
+      title: item.urgent ? '大肥鱼 · 重要提醒' : '大肥鱼 · 定时提醒',
+      body: msg,
+      priority: 'reminder',
+      barkCall: item.urgent === true,
+      audioBytes: spoken && spoken.audio ? spoken.audio : null,
+      audioMime: spoken && spoken.mime ? spoken.mime : 'audio/mpeg',
+      replyMarkup: {
+        inline_keyboard: [[
+          { text: '✅ 知道了', callback_data: 'rem:ack:' + item.id },
+          { text: '⏰ 10分钟后', callback_data: 'rem:snooze:' + item.id + ':10' },
+          { text: '⏰ 30分钟后', callback_data: 'rem:snooze:' + item.id + ':30' },
+        ]],
+      },
+    });
+  },
+  onFollowup: async (item) => {
+    pushNotify({
+      event: 'reminder',
+      title: '大肥鱼 · 二次追催',
+      body: `再轻轻催你一次～「${item.label}」还没点确认哦！`,
+      priority: 'urgent',
+      barkCall: true,
+      replyMarkup: {
+        inline_keyboard: [[
+          { text: '✅ 知道了', callback_data: 'rem:ack:' + item.id },
+          { text: '⏰ 10分钟后', callback_data: 'rem:snooze:' + item.id + ':10' },
+        ]],
+      },
+    });
+  },
+  onCalendarDue: async (ev) => {
+    const msg = ev.minsLeft > 0
+      ? `还有 ${ev.minsLeft} 分钟（${ev.timeText}）有日程：「${ev.label}」，提前准备一下哦～`
+      : `日程「${ev.label}」到点了（${ev.timeText}）！`;
+    speakOnMacSpeaker(msg).catch(() => {});
+    pushNotify({ event: 'reminder', title: '大肥鱼 · 日程即将开始', body: msg, priority: 'reminder', barkCall: ev.urgent === true });
+  },
+});
+
+const marketWatch = createMarketWatchService({
+  storageFile: path.join(USER_ACCOUNTS_DIR, 'market-watch.json'),
+  log,
+  onAlert: (alert) => {
+    const isBell = alert.kind === 'session_open' || alert.kind === 'session_close';
+    const buttons = isBell
+      ? [[{ text: '🔄 刷新全部行情', callback_data: 'mkt:refresh:ALL' }]]
+      : [[
+          { text: '🔄 刷新最新价', callback_data: 'mkt:refresh:' + alert.symbol },
+          { text: '🔕 今日静音', callback_data: 'mkt:mute:' + alert.symbol },
+        ]];
+    pushNotify({
+      event: 'marketAlert',
+      title: alert.pushTitle,
+      body: alert.pushBody,
+      priority: alert.severe ? 'urgent' : 'normal',
+      barkCall: false,
+      replyMarkup: { inline_keyboard: buttons },
+    });
+  },
+});
+
+const priceWatch = createPriceWatch({
+  dataFile: path.join(USER_ACCOUNTS_DIR, 'price-watch.json'),
+  BrowserWindow: null, // 无头模式走 Layer 1 HTTP（0 常驻内存）
+  log,
+  onAlert: (alert) => {
+    pushNotify({
+      event: 'priceWatch',
+      title: alert.pushTitle,
+      body: alert.pushBody,
+      priority: alert.severe ? 'urgent' : 'normal',
+      barkCall: false,
+      replyMarkup: {
+        inline_keyboard: [
+          [{ text: '🔗 打开商品页', url: alert.url }],
+          [
+            { text: '🔄 立即复查', callback_data: 'pw:refresh:' + (alert.item && alert.item.id ? alert.item.id : 'ALL') },
+            { text: '🛑 停止盯梢', callback_data: 'pw:remove:' + (alert.item && alert.item.id ? alert.item.id : '') },
+          ],
+        ],
+      },
+    });
+  },
+});
+
+const gameCalendar = createGameCalendarService({
+  userDataDir: USER_ACCOUNTS_DIR,
+  log: (l) => log('game-cal ' + l),
+  polishVoiceText: async (rawText) => {
+    const res = await aiService.complete({
+      systemPrompt: '你是家庭智能助手「大肥鱼」（活泼傲娇又贴心的小蓝鱼）。把二游日程事实改写成 200 字以内自然中文口语播报，保留全部准确日期游戏名与区服，不编造、无 Markdown。',
+      prompt: rawText,
+      timeoutMs: 12000,
+      maxTokens: 320,
+      temperature: 0.65,
+    });
+    return (res && res.ok && res.text) ? res.text : '';
+  },
+  onVoiceAlert: (payload) => {
+    if (!payload || !payload.text) return;
+    if (payload.auto === true) {
+      speakOnMacSpeaker(payload.text).catch(() => {});
+      pushNotify({
+        event: 'gameCalendar',
+        title: '🎮 二游更新日历提醒',
+        body: payload.text,
+        priority: 'normal',
+        barkCall: false,
+        replyMarkup: { inline_keyboard: [[{ text: '🎮 查看近 14 天二游日历', callback_data: 'gc:refresh' }]] },
+      });
+    }
+  },
+});
+
+// 7. 扩展 Telegram 指令引擎 + 对话记忆
+const chatHistory = [];
+const telegramBotExt = createTelegramBotExt({
+  marketWatch,
+  getGameCalendar: () => gameCalendar,
+  calendar,
+  reminderCenter,
+  routePlanner,
+  weather,
+  quickWebSearch,
+  shouldWebSearch,
+  formatWebSearchContext,
+  aiService,
+  uacWatcher: null,
+  getLogFilePath: () => LOG_FILE,
+  getDefaultMapProviderId: () => hubConfig.mapProvider,
+  setDefaultMapProviderId: (id) => {
+    hubConfig.mapProvider = routePlanner.normalizeProviderId(id);
+    saveHubConfig();
+  },
+  getTelegramChatTarget: () => 'chat',
+  powerActions: MAC_POWER_ACTIONS,
+  executePowerAction: executeMacPowerAction,
+  extraBriefSection: async () => {
+    const parts = [];
+    const pwSnap = priceWatch.getSnapshot();
+    if (pwSnap && Array.isArray(pwSnap.items) && pwSnap.items.length) {
+      parts.push('🛍 海外商品盯梢：\n' + priceWatch.formatBriefText());
+    }
+    if (smartHome.isConfigured()) {
+      try {
+        const dash = await smartHome.buildDashboard();
+        if (dash.configured) parts.push(dash.text);
+      } catch {}
+    }
+    return parts.join('\n\n');
+  },
+  log,
+});
+
+async function runCompanionChat(rawText, source = 'telegram') {
+  const s = String(rawText || '').trim();
+  const domainCtx = await telegramBotExt.buildChatContextForTelegram(s).catch(() => '');
+  const homeCtx = smartHome.isConfigured() && /(?:家里|房间|温度|湿度|空调|灯|开关|传感|门窗|家电|扫地|机器人|回充)/.test(s)
+    ? await smartHome.buildChatContext().catch(() => '')
+    : '';
+  const nowStr = new Date().toLocaleString('zh-CN', { hour12: false });
+  const histText = chatHistory.slice(-8).map((t) => `${t.role === 'user' ? '主人' : hubConfig.petName}：${t.text}`).join('\n');
+  const prompt = [
+    `[当前时间：${nowStr}]`,
+    domainCtx,
+    homeCtx,
+    histText ? `[近期对话]\n${histText}` : '',
+    `[主人通过 ${source} 说]\n${s}`,
+  ].filter(Boolean).join('\n\n');
+
+  const res = await aiService.complete({
+    systemPrompt: `你是常驻在主人家里 Mac mini 上的智能助手「${hubConfig.petName}」（活泼、有一点傲娇但非常靠谱贴心的小蓝鱼女仆）。请结合给定的真实背景参考（天气、日程、路线、二游、家居状态、联网结果）自然简洁地回复主人，不要编造未查到的数据。若需要生成路线直链，按背景协议在末尾附 [[ROUTE_PLAN ...]]。`,
+    prompt,
+    timeoutMs: 25000,
+    maxTokens: 600,
+    temperature: 0.7,
+  });
+  let reply = (res && res.ok && res.text) ? res.text.trim() : '刚刚大脑打了个盹，再问我一次吧～';
+  // 解析 [[ROUTE_PLAN ...]] 转为可点击的 Google Maps 精确时间戳直链
+  const routeTagRe = /\[\[ROUTE_PLAN\b([^\]]*)\]\]/gi;
+  const routeLinks = [];
+  for (const m of reply.matchAll(routeTagRe)) {
+    const attrStr = m[1] || '';
+    const pick = (k) => {
+      const am = attrStr.match(new RegExp(k + '\\s*=\\s*["“]([^"”]+)["”]', 'i'));
+      return am ? am[1].trim() : '';
+    };
+    const origin = pick('origin') || pick('from');
+    const destination = pick('destination') || pick('to');
+    if (origin && destination) {
+      const built = routePlanner.buildRoutePlanUrl({
+        provider: pick('map') || hubConfig.mapProvider,
+        origin,
+        destination,
+        time: pick('time') || pick('arrive_by') || new Date(),
+        timeMode: pick('time_mode') || 'depart',
+        travelMode: pick('travel_mode') || 'transit',
+      });
+      if (built && built.ok && built.url) {
+        routeLinks.push(`🗺️ ${built.providerName}（${built.origin} → ${built.destination}${built.timeLabel ? ' · ' + built.timeLabel : ''}）：\n${built.url}`);
+      }
+    }
+  }
+  reply = reply.replace(routeTagRe, '').trim();
+  if (routeLinks.length) reply += '\n\n' + routeLinks.join('\n');
+  chatHistory.push({ role: 'user', text: s.slice(0, 200) }, { role: 'assistant', text: reply.slice(0, 300) });
+  if (chatHistory.length > 20) chatHistory.splice(0, chatHistory.length - 20);
+  return reply;
+}
+
+// 8. Telegram 指令与回调总路由
+async function handleTelegramCommand({ chatId, text, caption, photo, document, voice, notifier }) {
+  const trimmed = String(text || '').trim();
+  const capText = String(caption || '').trim();
+
+  // 附件自动备份
+  if (photo || document) {
+    const isDoc = Boolean(document);
+    const dl = await notifier.downloadTelegramFile(isDoc ? document.file_id : photo.file_id);
+    if (!dl || !dl.ok) {
+      await notifier.sendTelegramMessage('下载附件失败：' + ((dl && dl.error) || '未知错误'), { chatId });
+      return;
+    }
+    const originalName = isDoc ? String(document.file_name || '') : path.basename(dl.filePath || 'photo.jpg');
+    const rec = backupVault.saveBuffer({
+      buffer: dl.buffer,
+      kind: isDoc ? 'file' : 'photo',
+      label: capText,
+      caption: capText,
+      originalName,
+      ext: path.extname(originalName) || (isDoc ? '.bin' : '.jpg'),
+      mime: isDoc ? String(document.mime_type || '') : 'image/jpeg',
+    });
+    let megaLine = '';
+    if (megaBackup.isConfigured()) {
+      const up = await megaBackup.uploadBuffer({ relPath: rec.relPath, fileName: rec.fileName, buffer: dl.buffer });
+      if (up && up.ok) {
+        backupVault.setMegaInfo(rec.id, { nodeId: up.nodeId, remotePath: up.remotePath });
+        megaLine = `\n• ☁️ MEGA 双重备份：${up.remotePath}`;
+      }
+    }
+    await notifier.sendTelegramMessage(`✅ 已安全备份到 Mac mini 保险箱！\n• 文件：${rec.fileName}（${rec.sizeText}）${megaLine}`, { chatId });
+    return;
+  }
+
+  // /wol 远程唤醒台式电脑
+  if (/^\/wol(@\w+)?(?:\s+(.+))?$/i.test(trimmed)) {
+    const m = trimmed.match(/^\/wol(@\w+)?(?:\s+(.+))?$/i);
+    const q = String((m && m[2]) || '').trim().toLowerCase();
+    const target = q
+      ? hubConfig.wolTargets.find((t) => String(t.name).toLowerCase() === q || String(t.label || '').toLowerCase().includes(q))
+      : hubConfig.wolTargets[0];
+    if (!target) {
+      await notifier.sendTelegramMessage('未找到对应主机，当前可唤醒列表：' + hubConfig.wolTargets.map((t) => t.name).join('、'), { chatId });
+      return;
+    }
+    try {
+      await notifier.sendTelegramMessage(`⚡ 正在通过局域网向「${target.label || target.name}」（${target.mac}）发送魔术包，开机后自动通知你…`, { chatId });
+      const res = await wol.wakeAndWait({
+        mac: target.mac,
+        ip: target.ip,
+        subnetBroadcast: hubConfig.subnetBroadcast,
+        maxWaitSec: 75,
+        intervalSec: 5,
+      });
+      await notifier.sendTelegramMessage(
+        res.online
+          ? `✅ 「${target.label || target.name}」（${target.ip}）已成功开机上线（耗时约 ${res.waitedSec} 秒）！`
+          : `⚠️ 已发送魔术包（${res.sentCount} 次），但 75 秒内未探测到 ${target.ip} 上线。请确认 ASUS BIOS 已开启 Power On By PCI-E 且网线已接通。`,
+        { chatId }
+      );
+    } catch (err) {
+      await notifier.sendTelegramMessage('发送唤醒包失败：' + ((err && err.message) || err), { chatId });
+    }
+    return;
+  }
+
+  // /clip 跨端剪贴板共享
+  if (/^\/clip(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const m = trimmed.match(/^\/clip(@\w+)?(?:\s+([\s\S]+))?$/i);
+    const content = String((m && m[2]) || '').trim();
+    if (!content) {
+      const cur = await readLocalClipboard();
+      await notifier.sendTelegramMessage(
+        cur ? `📋 Mac mini 当前剪贴板：\n${cur.slice(0, 3500)}` : '📋 当前剪贴板为空。发 /clip 内容 可直接写入 Mac mini 剪贴板。',
+        { chatId }
+      );
+      return;
+    }
+    writeLocalClipboard(content);
+    await notifier.sendTelegramMessage(`📋 已同步写入 Mac mini 剪贴板（${content.length} 字），可直接 Cmd+V 粘贴～`, { chatId });
+    return;
+  }
+
+  // /home & /ac 智能家居控制（Home Assistant / 小米 Hub）
+  if (/^\/home(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const m = trimmed.match(/^\/home(@\w+)?(?:\s+([\s\S]+))?$/i);
+    const arg = String((m && m[2]) || '').trim();
+    try {
+      if (!arg) {
+        const dash = await smartHome.buildDashboard();
+        await notifier.sendTelegramMessage(dash.text, {
+          chatId,
+          replyMarkup: dash.buttons.length ? { inline_keyboard: dash.buttons } : undefined,
+        });
+        return;
+      }
+      const actM = arg.match(/^(.+?)\s+(on|off|toggle|开|关|切换)$/i);
+      const query = actM ? actM[1].trim() : arg;
+      const rawAct = actM ? actM[2].toLowerCase() : 'toggle';
+      const act = (rawAct === 'on' || rawAct === '开') ? 'on' : ((rawAct === 'off' || rawAct === '关') ? 'off' : 'toggle');
+      const r = await smartHome.toggleOrSet(query, act);
+      await notifier.sendTelegramMessage(
+        r.ok ? `🏠 ${r.actionText}「${(r.entity.attributes && r.entity.attributes.friendly_name) || r.entity.entity_id}」` : `⚠️ ${r.error}`,
+        { chatId }
+      );
+    } catch (err) {
+      await notifier.sendTelegramMessage('智能家居请求失败：' + ((err && err.message) || err), { chatId });
+    }
+    return;
+  }
+
+  if (/^\/ac(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const m = trimmed.match(/^\/ac(@\w+)?(?:\s+([\s\S]+))?$/i);
+    const arg = String((m && m[2]) || '').trim();
+    try {
+      const r = await smartHome.controlClimate(arg);
+      await notifier.sendTelegramMessage(r.ok ? r.text : `⚠️ ${r.error}`, { chatId });
+    } catch (err) {
+      await notifier.sendTelegramMessage('调节空调失败：' + ((err && err.message) || err), { chatId });
+    }
+    return;
+  }
+
+  // /clean 扫地机器人控制（小米扫地机 / HA vacuum）
+  if (/^\/clean(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const m = trimmed.match(/^\/clean(@\w+)?(?:\s+([\s\S]+))?$/i);
+    const arg = String((m && m[2]) || '').trim();
+    try {
+      const r = await smartHome.controlVacuum(arg);
+      await notifier.sendTelegramMessage(r.ok ? r.text : `⚠️ ${r.error}`, {
+        chatId,
+        replyMarkup: r.buttons ? { inline_keyboard: r.buttons } : undefined,
+      });
+    } catch (err) {
+      await notifier.sendTelegramMessage('控制扫地机器人失败：' + ((err && err.message) || err), { chatId });
+    }
+    return;
+  }
+
+  // /status Mac mini 状态 + 台式机在线检测
+  if (/^\/status(@\w+)?$/i.test(trimmed)) {
+    await notifier.sendTelegramMessage(await formatMacHubStatus(), { chatId });
+    return;
+  }
+
+  // /say 外部声源 API + Mac mini 音箱播报
+  if (/^\/say(@\w+)?\s+([\s\S]+)/i.test(trimmed)) {
+    const sentence = trimmed.replace(/^\/say(@\w+)?\s+/i, '').trim();
+    const res = await speakOnMacSpeaker(sentence);
+    await notifier.sendTelegramMessage(
+      res.ok ? `🔊 已通过外部声源在 Mac mini 播报：「${sentence}」` : `⚠️ 播报失败：${res.error}`,
+      { chatId }
+    );
+    return;
+  }
+
+  // /update 远程 git pull + 重启（交由 launchd KeepAlive 自动拉起）
+  if (/^\/update(@\w+)?$/i.test(trimmed)) {
+    await notifier.sendTelegramMessage('🔄 正在拉取最新代码并重启 Mac mini 大肥鱼中枢…', { chatId });
+    execFile('git', ['pull', '--ff-only'], { cwd: path.resolve(__dirname, '..'), timeout: 20000 }, async (err, stdout, stderr) => {
+      if (err) {
+        await notifier.sendTelegramMessage('⚠️ git pull 失败：' + ((stderr || err.message || '').slice(0, 300)), { chatId });
+        return;
+      }
+      await notifier.sendTelegramMessage('✅ 代码更新完成：\n' + String(stdout || 'Already up to date.').trim().slice(0, 400) + '\n即将重启恢复服务～', { chatId });
+      setTimeout(() => process.exit(0), 800);
+    });
+    return;
+  }
+
+  if (/^\/restart(@\w+)?$/i.test(trimmed)) {
+    await notifier.sendTelegramMessage('收到，Mac mini 大肥鱼中枢这就重启，10 秒内自动恢复～', { chatId });
+    setTimeout(() => process.exit(0), 700);
+    return;
+  }
+
+  // /price 海外商品盯梢
+  if (/^\/price(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const pm = trimmed.match(/^\/price(@\w+)?(?:\s+([\s\S]+))?$/i);
+    const pArg = String((pm && pm[2]) || '').trim();
+    if (!pArg || /^list|列表$/i.test(pArg)) {
+      const snap = priceWatch.getSnapshot();
+      const rows = snap.items.length ? [[{ text: '🔄 全部立即复查', callback_data: 'pw:refresh:ALL' }]] : [];
+      await notifier.sendTelegramMessage('🛍 海外商品盯梢：\n' + priceWatch.formatBriefText() + '\n\n用法：/price add <链接> [目标价] · /price refresh · /price del <序号>', {
+        chatId,
+        replyMarkup: rows.length ? { inline_keyboard: rows } : undefined,
+      });
+      return;
+    }
+    if (/^(?:refresh|刷新|复查)$/i.test(pArg)) {
+      await priceWatch.refreshAll({ emitAlerts: false });
+      await notifier.sendTelegramMessage('🛍 复查完成：\n' + priceWatch.formatBriefText(), { chatId });
+      return;
+    }
+    const addM = pArg.match(/^(?:add\s+)?(https?:\/\/\S+)(?:\s+[¥￥$£€]?(\d+(?:\.\d{1,2})?))?/i);
+    if (addM) {
+      const res = await priceWatch.addItem({ url: addM[1].trim(), targetPrice: addM[2] ? Number(addM[2]) : null });
+      await notifier.sendTelegramMessage(res.ok ? '✅ 已加入海外商品盯梢：\n' + priceWatch.formatItemSummary(res.item) : '⚠️ ' + (res.message || '添加失败'), { chatId });
+      return;
+    }
+    const delM = pArg.match(/^(?:del|rm|remove|delete|删除|取消)\s+(.+)$/i);
+    if (delM) {
+      const r = priceWatch.removeItem(delM[1].trim());
+      await notifier.sendTelegramMessage(r.ok ? '🛑 已停止盯梢：' + priceWatch.formatItemSummary(r.removed) : '未找到对应商品。', { chatId });
+      return;
+    }
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    const pwIntent = parsePriceWatchChatIntent(trimmed);
+    if (pwIntent && pwIntent.action === 'add' && pwIntent.url) {
+      const res = await priceWatch.addItem({ url: pwIntent.url, targetPrice: pwIntent.targetPrice });
+      await notifier.sendTelegramMessage(res.ok ? '✅ 已加入海外商品盯梢：\n' + priceWatch.formatItemSummary(res.item) : '⚠️ ' + (res.message || '暂不支持'), { chatId });
+      return;
+    }
+  }
+
+  // /reminders & /remind
+  if (/^\/reminders(@\w+)?$/i.test(trimmed)) {
+    const list = reminderCenter.listUpcoming();
+    if (!list.length) {
+      await notifier.sendTelegramMessage('目前没有待触发的提醒～发 /remind 18:30 买牛奶 新建。', { chatId });
+      return;
+    }
+    const lines = list.map((r, i) => `${i + 1}. ${r.dateTimeText} — ${r.label}`);
+    const buttons = list.slice(0, 8).map((r, i) => ([{ text: `🗑 取消 #${i + 1}`, callback_data: 'rem:del:' + r.id }]));
+    await notifier.sendTelegramMessage('当前待触发提醒：\n' + lines.join('\n'), { chatId, replyMarkup: { inline_keyboard: buttons } });
+    return;
+  }
+
+  const parsedRem = parseReminderText(trimmed, Date.now(), hubConfig.petName);
+  if (parsedRem) {
+    const item = reminderCenter.add({ ...parsedRem, source: 'telegram-hub' });
+    if (item) {
+      await notifier.sendTelegramMessage(`⏰ 记好啦～会在 ${formatReminderWhen(item)} 提醒你：「${item.label}」`, {
+        chatId,
+        replyMarkup: { inline_keyboard: [[{ text: '🗑 撤销这条提醒', callback_data: 'rem:del:' + item.id }]] },
+      });
+      return;
+    }
+  }
+
+  // /backups & /find & /backup
+  if (/^\/backups(@\w+)?$/i.test(trimmed)) {
+    const list = backupVault.list(10);
+    await notifier.sendTelegramMessage(
+      list.length ? '📦 Mac mini 最近备份：\n' + list.map((it, i) => `${i + 1}. [${it.timeText}] ${it.label}（${it.sizeText}）`).join('\n') : '📦 备份保险箱为空。',
+      { chatId }
+    );
+    return;
+  }
+  const findM = trimmed.match(/^\/find(?:@\w+)?\s+(.+)$/i);
+  if (findM) {
+    const hits = backupVault.search(findM[1].trim(), 8);
+    if (!hits.length) {
+      await notifier.sendTelegramMessage('没找到相关备份哦～', { chatId });
+      return;
+    }
+    const loaded = backupVault.readFile(hits[0].id);
+    if (loaded) {
+      const cap = `📦 ${loaded.record.label}（${loaded.record.timeText}）`;
+      if (loaded.record.kind === 'photo') await notifier.sendTelegramPhoto(loaded.buffer, cap, { chatId });
+      else await notifier.sendTelegramDocument(loaded.buffer, loaded.record.fileName, cap, { chatId });
+    }
+    return;
+  }
+  const bkM = trimmed.match(/^\/backup(?:@\w+)?\s+([\s\S]+)$/i);
+  if (bkM) {
+    const rec = backupVault.saveTextNote(bkM[1].trim());
+    await notifier.sendTelegramMessage(`✅ 文字已备份到 Mac mini 保险箱：${rec.fileName}（${rec.sizeText}）`, { chatId });
+    return;
+  }
+
+  // 统一扩展指令（/brief /market /game /today /cal /route /weather /search /sleep /shutdown /notify /logs /voice条）
+  if (await telegramBotExt.handleCommand({ chatId, text: trimmed, voice, notifier })) {
+    return;
+  }
+
+  // /voice 开关
+  if (/^\/voice(@\w+)?(?:\s+(.*))?$/i.test(trimmed)) {
+    const vm = trimmed.match(/^\/voice(@\w+)?(?:\s+(.*))?$/i);
+    const arg = String((vm && vm[2]) || '').trim().toLowerCase();
+    if (/^(on|1|开)$/i.test(arg)) notifier.config.telegram.sendVoice = true;
+    else if (/^(off|0|关)$/i.test(arg)) notifier.config.telegram.sendVoice = false;
+    notifier.saveConfig();
+    const on = notifier.config.telegram.sendVoice !== false;
+    await notifier.sendTelegramMessage(on ? '🔊 /chat 外部语音朗读：已开启' : '🔇 /chat 外部语音朗读：已关闭', { chatId });
+    return;
+  }
+
+  // 普通自然语言陪聊（内置提醒口语确认 + 全域智能上下文 + 外部声源语音）
+  try {
+    const pendingRems = reminderCenter.listPendingAck();
+    const ack = matchReminderAckReply(trimmed, pendingRems, hubConfig.petName);
+    if (ack && ack.matched && ack.items.length) {
+      for (const it of ack.items) { reminderCenter.confirm(it.id); reminderCenter.acknowledge(it.id); }
+      await notifier.sendTelegramMessage('好哒～已帮你确认「' + ack.items.map((x) => x.label).join('、') + '」啦！', { chatId });
+      return;
+    }
+  } catch {}
+
+  const reply = await runCompanionChat(trimmed, 'Telegram');
+  await notifier.sendTelegramMessage(reply, { chatId });
+  if (notifier.config.telegram.sendVoice !== false) {
+    const audioRes = await synthesizeExternalVoice(reply);
+    if (audioRes && audioRes.audio) {
+      await notifier.sendTelegramAudio(audioRes.audio, hubConfig.petName + '回复', { chatId, mime: audioRes.mime });
+    }
+  }
+}
+
+async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier }) {
+  if (await telegramBotExt.handleCallback({ chatId, messageId, text, callbackQueryId, data, notifier })) return;
+  const parts = String(data || '').split(':');
+
+  if (parts[0] === 'ha') {
+    if (parts[1] === 'refresh') {
+      await notifier.answerCallbackQuery(callbackQueryId, '正在刷新家居状态…');
+      const dash = await smartHome.buildDashboard();
+      if (messageId) await notifier.editTelegramMessageText(chatId, messageId, dash.text, { inline_keyboard: dash.buttons });
+      return;
+    }
+    if (parts[1] === 'vac') {
+      const vacAct = parts[2] || 'status';
+      try {
+        const r = await smartHome.controlVacuum(vacAct);
+        await notifier.answerCallbackQuery(callbackQueryId, r.ok ? '指令已下发 ✅' : '执行失败');
+        await notifier.sendTelegramMessage(r.ok ? r.text : `⚠️ ${r.error}`, {
+          chatId,
+          replyMarkup: r.buttons ? { inline_keyboard: r.buttons } : undefined,
+        });
+      } catch (err) {
+        await notifier.answerCallbackQuery(callbackQueryId, '操作失败：' + ((err && err.message) || ''));
+      }
+      return;
+    }
+    if (parts[1] === 'tog') {
+      const entityId = parts.slice(2).join(':');
+      try {
+        await smartHome.toggleOrSet(entityId, 'toggle');
+        await notifier.answerCallbackQuery(callbackQueryId, '已切换 ✅');
+        const dash = await smartHome.buildDashboard();
+        if (messageId) await notifier.editTelegramMessageText(chatId, messageId, dash.text, { inline_keyboard: dash.buttons });
+      } catch (err) {
+        await notifier.answerCallbackQuery(callbackQueryId, '操作失败：' + ((err && err.message) || ''));
+      }
+      return;
+    }
+  }
+
+  if (parts[0] === 'pw') {
+    const pwId = parts.slice(2).join(':');
+    if (parts[1] === 'refresh') {
+      await notifier.answerCallbackQuery(callbackQueryId, '正在复查商品…');
+      if (pwId && pwId !== 'ALL') {
+        const r = await priceWatch.checkOne(pwId, { emitAlerts: false });
+        await notifier.sendTelegramMessage('🛍 复查结果：\n' + (r && r.item ? priceWatch.formatItemSummary(r.item) : '已不在列表'), { chatId });
+      } else {
+        await priceWatch.refreshAll({ emitAlerts: false });
+        await notifier.sendTelegramMessage('🛍 全部盯梢商品：\n' + priceWatch.formatBriefText(), { chatId });
+      }
+      return;
+    }
+    if (parts[1] === 'remove' && pwId) {
+      const r = priceWatch.removeItem(pwId);
+      await notifier.answerCallbackQuery(callbackQueryId, r.ok ? '已停止盯梢 🛑' : '已不在列表');
+      return;
+    }
+  }
+
+  if (parts[0] === 'rem') {
+    const remId = parts[2] || '';
+    if (parts[1] === 'ack') {
+      reminderCenter.acknowledge(remId);
+      await notifier.answerCallbackQuery(callbackQueryId, '已确认 ✅');
+      if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || '提醒') + '\n\n✅ 已确认');
+      return;
+    }
+    if (parts[1] === 'snooze') {
+      const mins = Math.max(1, Number(parts[3]) || 10);
+      reminderCenter.snooze(remId, mins);
+      await notifier.answerCallbackQuery(callbackQueryId, `已延后 ${mins} 分钟 ⏰`);
+      return;
+    }
+    if (parts[1] === 'del') {
+      reminderCenter.remove(remId);
+      await notifier.answerCallbackQuery(callbackQueryId, '已取消提醒 🗑');
+      if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || '提醒') + '\n\n🗑 已取消');
+      return;
+    }
+  }
+
+  await notifier.answerCallbackQuery(callbackQueryId);
+}
+
+// 9. 本机 / Tailscale HTTP API（iPhone 背面轻点剪贴板 + 嘿 Siri 问大肥鱼 + 快捷 WoL）
+function readJsonBody(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (c) => {
+      total += c.length;
+      if (total <= 1024 * 1024) chunks.push(c);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      try { resolve(JSON.parse(raw || '{}')); } catch { resolve({ text: raw }); }
+    });
+    req.on('error', () => resolve({}));
+  });
+}
+
+function startHubHttpServer() {
+  const srv = http.createServer(async (req, res) => {
+    const send = (code, obj) => {
+      res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(obj));
+    };
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    if (u.pathname === '/api/health') {
+      return send(200, { ok: true, mode: 'mac-hub', uptimeSec: Math.round(process.uptime()), hostname: os.hostname() });
+    }
+    const auth = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim() || String(u.searchParams.get('token') || '');
+    if (!hubConfig.apiToken || auth !== hubConfig.apiToken) {
+      return send(401, { ok: false, error: 'unauthorized' });
+    }
+    try {
+      if (u.pathname === '/api/clip' && req.method === 'GET') {
+        const text = await readLocalClipboard();
+        return send(200, { ok: true, text, updatedAt: clipboardStore.updatedAt });
+      }
+      if (u.pathname === '/api/clip' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const st = writeLocalClipboard(body.text || '');
+        return send(200, { ok: true, length: st.text.length, updatedAt: st.updatedAt });
+      }
+      if (u.pathname === '/api/wol' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const t = (body.name && hubConfig.wolTargets.find((x) => x.name === body.name)) || hubConfig.wolTargets[0];
+        if (!t) return send(404, { ok: false, error: 'no-wol-target' });
+        const r = await wol.sendMagicPacket(t.mac, { subnetBroadcast: hubConfig.subnetBroadcast });
+        return send(200, { ok: true, target: t.name, ...r });
+      }
+      if (u.pathname === '/api/ask' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const q = String(body.text || '').trim();
+        if (!q) return send(400, { ok: false, error: 'empty-text' });
+        const answer = await runCompanionChat(q, body.source || 'Siri');
+        if (body.speakLocal === true) speakOnMacSpeaker(answer).catch(() => {});
+        return send(200, { ok: true, text: answer });
+      }
+      if (u.pathname === '/api/home' && req.method === 'GET') {
+        return send(200, { ok: true, ...(await smartHome.buildDashboard()) });
+      }
+      send(404, { ok: false, error: 'not-found' });
+    } catch (err) {
+      send(500, { ok: false, error: (err && err.message) || 'internal-error' });
+    }
+  });
+  srv.listen(hubConfig.httpPort, hubConfig.httpBind, () => {
+    log(`fishpet-hub http api listening on ${hubConfig.httpBind}:${hubConfig.httpPort}`);
+  });
+  return srv;
+}
+
+function boot() {
+  mobileNotifier = createMobileNotifier({
+    configFile: path.join(DATA_DIR, 'pet-notify.json'),
+    log,
+    onTelegramCommand: handleTelegramCommand,
+    onTelegramCallback: handleTelegramCallback,
+  });
+  mobileNotifier.customCommands = [
+    { command: 'brief', description: '今日综合简报（天气/日程/行情/二游/商品/家居）' },
+    { command: 'wol', description: '局域网一键远程开机家里 ASUS 台式机' },
+    { command: 'home', description: '智能家居状态与开关（小米 Hub / HA）' },
+    { command: 'ac', description: '调节老式空调（/ac 制热 24 或 /ac 关）' },
+    { command: 'clean', description: '控制小米扫地机器人（/clean start|pause|dock|locate）' },
+    { command: 'clip', description: '跨端同步剪贴板（/clip 内容 或无参读取）' },
+    { command: 'market', description: '自选行情、单股查询与增删（/market NVDA）' },
+    { command: 'price', description: '海外商品盯梢（/price add 链接）' },
+    { command: 'game', description: '二游更新日历与维护倒计时' },
+    { command: 'today', description: '今日日程与待办提醒' },
+    { command: 'cal', description: '近7天日程或新建（/cal add 明天 14:30 标题）' },
+    { command: 'route', description: '出行路线规划（默认Google Maps，支持到达反推）' },
+    { command: 'weather', description: '实时天气与未来3天预报' },
+    { command: 'search', description: '联网实时速查' },
+    { command: 'reminders', description: '查看/取消待触发提醒' },
+    { command: 'remind', description: '新建提醒（/remind 18:30 买牛奶）' },
+    { command: 'backups', description: '查看 Mac mini 备份保险箱列表' },
+    { command: 'find', description: '搜索并取回备份原件' },
+    { command: 'backup', description: '保存文字到备份保险箱' },
+    { command: 'status', description: 'Mac mini 状态与台式机在线检测' },
+    { command: 'say', description: '通过外部声源在 Mac mini 音箱播报' },
+    { command: 'voice', description: '开关 /chat 外部语音朗读' },
+    { command: 'notify', description: '远程开关推送与策略' },
+    { command: 'logs', description: '查看最近脱敏运行日志' },
+    { command: 'update', description: '远程 git pull 更新并自动重启' },
+    { command: 'restart', description: '重启 Mac mini 大肥鱼中枢' },
+    { command: 'sleep', description: 'Mac mini 睡眠（需20秒确认）' },
+    { command: 'reboot', description: 'Mac mini 重启（需20秒确认）' },
+  ];
+  mobileNotifier.helpTextBuilder = () => (
+    '🍎 大肥鱼 Mac mini 永续家庭助手在线！\n'
+    + '⚡ 台式机 & 剪贴板：/wol 唤醒台式机；/clip [文字] 读写跨端剪贴板\n'
+    + '🏠 智能家居：/home 控制面板与开关；/ac [制热/制冷 温度|关] 调空调；/clean [start|pause|dock|locate] 扫地机\n'
+    + '📋 简报与信息：/brief 综合简报；/weather [城市]；/search 关键词\n'
+    + '📊 行情与商品：/market [代码|add|del|unmute]；/price [add 链接|refresh|del]\n'
+    + '📅 日程与出行：/today /cal [add 日期时间 标题]；/route 起点 到 终点 [时间/几点前到]；/game 二游日历\n'
+    + '⏰ 提醒与备份：/remind /reminders；发图/文件自动备份，/backups /find /backup\n'
+    + '🛠 运维：/status 查状态；/say 音箱播报；/notify 切推送；/logs 查日志；/update 热更新；/restart 重启'
+  );
+
+  reminderCenter.start();
+  marketWatch.start();
+  priceWatch.start();
+  gameCalendar.start();
+  if (mobileNotifier.telegramConfigured()) {
+    mobileNotifier.setCommands().catch(() => {});
+    mobileNotifier.startPolling();
+  } else {
+    log('WARN: Telegram botToken not configured yet in ' + path.join(DATA_DIR, 'pet-notify.json'));
+  }
+
+  // 可选每日定时晨报推送（例如 hubConfig.dailyBriefCronHm = "08:00"）
+  let lastBriefDay = '';
+  const briefTimer = setInterval(() => {
+    if (!hubConfig.dailyBriefCronHm || !mobileNotifier.telegramReady()) return;
+    const now = new Date();
+    const hm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const day = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
+    if (hm === hubConfig.dailyBriefCronHm && lastBriefDay !== day) {
+      lastBriefDay = day;
+      telegramBotExt.handleCommand({ chatId: mobileNotifier.config.telegram.chatId, text: '/brief', notifier: mobileNotifier }).catch(() => {});
+    }
+  }, 30000);
+
+  const httpServer = startHubHttpServer();
+
+  const shutdown = () => {
+    log('fishpet-hub shutting down...');
+    clearInterval(briefTimer);
+    try { httpServer.close(); } catch {}
+    try { mobileNotifier.dispose(); } catch {}
+    try { reminderCenter.stop(); } catch {}
+    try { marketWatch.stop(); } catch {}
+    try { priceWatch.stop(); } catch {}
+    try { gameCalendar.stop(); } catch {}
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+  log('fishpet-hub booted OK! dataDir=' + DATA_DIR);
+}
+
+if (require.main === module) {
+  boot();
+}
+
+module.exports = { boot, loadHubConfig };

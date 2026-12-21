@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# =============================================================================
+# 大肥鱼 Mac mini 24×7 永续无头中枢 · 一键安装与 launchd 守护脚本
+# 用法：
+#   git clone -b asus-local https://github.com/JTomBall/dsh-edition.git ~/fishpet-hub
+#   bash ~/fishpet-hub/mac-hub/setup-macmini.sh
+# =============================================================================
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+HUB_ENTRY="$REPO_DIR/mac-hub/hub.js"
+DATA_DIR="${FISHPET_HUB_DATA_DIR:-$HOME/fishpet-hub-data}"
+PLIST_PATH="$HOME/Library/LaunchAgents/com.fishpet.hub.plist"
+
+echo "=== 1. 检查 Node.js 环境 ==="
+NODE_BIN="$(command -v node || true)"
+if [[ -z "$NODE_BIN" ]]; then
+  for cand in /opt/homebrew/bin/node /usr/local/bin/node; do
+    if [[ -x "$cand" ]]; then NODE_BIN="$cand"; break; fi
+  done
+fi
+if [[ -z "$NODE_BIN" ]]; then
+  echo "❌ 未检测到 Node.js，请先在 Mac mini 运行：brew install node"
+  exit 1
+fi
+echo "✅ Node.js: $NODE_BIN ($("$NODE_BIN" -v))"
+
+echo "=== 2. 准备数据目录：$DATA_DIR ==="
+mkdir -p "$DATA_DIR/user-accounts" "$DATA_DIR/backups"
+
+if [[ ! -f "$DATA_DIR/hub-config.json" ]]; then
+  API_TOKEN="$("$NODE_BIN" -e "console.log(require('crypto').randomBytes(24).toString('hex'))")"
+  cat > "$DATA_DIR/hub-config.json" <<EOF
+{
+  "petName": "大肥鱼",
+  "mapProvider": "google",
+  "httpBind": "0.0.0.0",
+  "httpPort": 18790,
+  "apiToken": "$API_TOKEN",
+  "subnetBroadcast": "192.168.1.255",
+  "wolTargets": [
+    {
+      "name": "asus",
+      "label": "主力 ASUS 台式机",
+      "mac": "BC-FC-E7-1A-CF-F0",
+      "ip": "192.168.1.7"
+    }
+  ],
+  "homeAssistant": {
+    "url": "http://127.0.0.1:8123",
+    "token": ""
+  },
+  "dailyBriefCronHm": "08:00"
+}
+EOF
+  echo "✅ 已生成初始配置：$DATA_DIR/hub-config.json"
+  echo "🔑 你的私有快捷指令 API Token（请妥善保存，用于 iPhone 剪贴板/Siri 快捷指令）："
+  echo "   $API_TOKEN"
+else
+  echo "ℹ️ 保留现有配置：$DATA_DIR/hub-config.json"
+fi
+
+echo "=== 3. 配置 Mac mini 永不休眠 + 来电自动开机（需管理员密码，可跳过） ==="
+if sudo -n true 2>/dev/null || read -r -p "是否立即配置 pmset 永不休眠与来电自启？[Y/n] " ans && [[ "${ans:-Y}" =~ ^[Yy]$ ]]; then
+  sudo pmset -a sleep 0 displaysleep 10 disksleep 0 autorestart 1 womp 1
+  echo "✅ pmset 永续电源策略已生效"
+fi
+
+echo "=== 4. 写入并启动 macOS launchd 守护进程 ==="
+mkdir -p "$HOME/Library/LaunchAgents"
+cat > "$PLIST_PATH" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.fishpet.hub</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$NODE_BIN</string>
+    <string>$HUB_ENTRY</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>$REPO_DIR</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>FISHPET_HUB_DATA_DIR</key>
+    <string>$DATA_DIR</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>$DATA_DIR/launchd-stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>$DATA_DIR/launchd-stderr.log</string>
+</dict>
+</plist>
+EOF
+
+launchctl bootout "gui/$(id -u)" "$PLIST_PATH" 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH"
+launchctl kickstart -k "gui/$(id -u)/com.fishpet.hub"
+
+sleep 2
+echo "=== 5. 状态自检 ==="
+curl -fsS http://127.0.0.1:18790/api/health && echo ""
+echo "🎉 大肥鱼 Mac mini 永续中枢已启动！"
+echo "   • 日志查看：tail -f $DATA_DIR/hub.log"
+echo "   • 把 Windows 迁移包里的配置放到 $DATA_DIR 后执行：launchctl kickstart -k gui/$(id -u)/com.fishpet.hub"
