@@ -38,6 +38,7 @@ const DEFAULT_NOTIFY_CONFIG = Object.freeze({
     idlePeek: true,
     workDone: true,
     uacAlert: true,
+    gameCalendar: true,
   },
 });
 
@@ -123,6 +124,7 @@ function normalizeConfig(rawValue) {
       idlePeek: rawEvents.idlePeek !== false,
       workDone: rawEvents.workDone !== false,
       uacAlert: rawEvents.uacAlert !== false,
+      gameCalendar: rawEvents.gameCalendar !== false,
     },
   };
 }
@@ -675,25 +677,43 @@ class MobileNotifier {
     return { ok: anyOk, results };
   }
 
-    // 2026-12-07：注册 Telegram 命令菜单（手机端输入 / 能看到命令列表）
+    // 注册 Telegram 命令菜单（手机端输入 / 能看到完整命令列表）
     async setCommands() {
       if (!this.telegramConfigured()) return { ok: false, skipped: 'not-configured' };
-      const commands = [
-        { command: 'status', description: '电脑状态 / 温度' },
-        { command: 'fan', description: '查看或调节风扇（/fan 65）' },
-        { command: 'screen', description: '远程截屏' },
-        { command: 'say', description: '让桌宠说话（/say 内容）' },
-        { command: 'reminders', description: '查看待触发提醒' },
-        { command: 'shutdown', description: '关机（8 秒后）' },
-        { command: 'reboot', description: '重启电脑（8 秒后）' },
-        { command: 'restart', description: '重启大肥鱼桌宠' },
-        { command: 'logoff', description: '注销' },
-        { command: 'lock', description: '锁屏' },
-        { command: 'work', description: '切到主工作区（严格单侧，空闲10分钟解除并补推）' },
-        { command: 'chat', description: '切回陪聊（严格单侧，5分钟无输入静默解除并补推）' },
-        { command: 'voice', description: '开关 /chat 外部语音朗读（/voice on|off）' },
-        { command: 'target', description: '查看当前收发模式与单侧锁定状态' },
-      ];
+      const commands = Array.isArray(this.customCommands) && this.customCommands.length
+        ? this.customCommands
+        : [
+            { command: 'brief', description: '今日综合简报（天气/日程/二游/商品）' },
+            { command: 'price', description: '海外商品盯梢列表与添加（/price add 链接）' },
+            { command: 'game', description: '二游更新日历与维护倒计时' },
+            { command: 'today', description: '查看今日日程与待办提醒' },
+            { command: 'cal', description: '查看近7天日程或新建（/cal add 明天 14:30 标题）' },
+            { command: 'route', description: '出行路线规划（默认Google Maps，支持到达反推）' },
+            { command: 'weather', description: '实时天气与未来3天预报（/weather 城市）' },
+            { command: 'search', description: '联网实时速查（/search 关键词）' },
+            { command: 'reminders', description: '查看或取消待触发提醒' },
+            { command: 'remind', description: '新建提醒（/remind 18:30 买牛奶）' },
+            { command: 'backups', description: '查看备份保险箱最近列表' },
+            { command: 'find', description: '搜索并取回备份原件（/find 关键词）' },
+            { command: 'backup', description: '保存文字到备份保险箱（/backup 内容）' },
+            { command: 'status', description: '电脑硬件状态 / 温度' },
+            { command: 'fan', description: '查看或调节风扇（/fan 65）' },
+            { command: 'screen', description: '远程截屏查看电脑桌面' },
+            { command: 'say', description: '让桌面大肥鱼当场说话（/say 内容）' },
+            { command: 'uac', description: '查询当前 UAC 授权弹窗状态' },
+            { command: 'notify', description: '远程开关推送/仅离席模式（/notify on|off|away）' },
+            { command: 'logs', description: '查看最近运行日志（已脱敏）' },
+            { command: 'work', description: '切到主工作区（严格单侧，空闲10分钟解除并补推）' },
+            { command: 'chat', description: '切回陪聊（严格单侧，5分钟无输入静默解除并补推）' },
+            { command: 'voice', description: '开关 /chat 外部语音朗读（/voice on|off）' },
+            { command: 'target', description: '查看当前收发模式与单侧锁定状态' },
+            { command: 'sleep', description: '电脑睡眠（需20秒内确认）' },
+            { command: 'lock', description: '立即锁屏' },
+            { command: 'restart', description: '重启大肥鱼桌宠' },
+            { command: 'reboot', description: '重启电脑（需20秒内确认）' },
+            { command: 'shutdown', description: '关机（需20秒内确认）' },
+            { command: 'logoff', description: '注销（需20秒内确认）' },
+          ];
       try {
         const res = await fetch(this.tgApiUrl('setMyCommands'), {
           method: 'POST',
@@ -852,9 +872,10 @@ class MobileNotifier {
     const caption = String(msg.caption || '').trim();
     const photos = Array.isArray(msg.photo) && msg.photo.length ? msg.photo : null;
     const document = msg.document && msg.document.file_id ? msg.document : null;
-    if (!text && !photos && !document) return;
+    const voice = (msg.voice && msg.voice.file_id) ? msg.voice : ((msg.audio && msg.audio.file_id) ? msg.audio : null);
+    if (!text && !photos && !document && !voice) return;
     // 2026-12-07：诊断日志——记录收到的 Telegram 消息
-    this.log('telegram recv chatId=' + chatId + ' text=' + (text || caption || '').slice(0, 60));
+    this.log('telegram recv chatId=' + chatId + ' text=' + (text || caption || (voice ? '[voice]' : '')).slice(0, 60));
 
     // 自动首次绑定（绑定后锁定只接受你本人的 chatId，拒绝陌生人）
     if (!this.config.telegram.chatId) {
@@ -875,14 +896,18 @@ class MobileNotifier {
     }
 
     if (text && (/^\/start(@\w+)?$/i.test(text) || /^\/help(@\w+)?$/i.test(text))) {
-      await this.sendTelegramMessage(
-        '大肥鱼远程助手在线！\n'
-        + '📦 备份保险箱：直接发图片/文件给我就自动安全备份到家里电脑（绝不上传云端 AI）；也可发 /backup 文本、/backups 查看列表、/find 关键词 找回原件\n'
-        + '⏰ 提醒同步：/remind 18:30 买牛奶 或直接发「明天下午3点提醒我开会」；/reminders 查看/取消\n'
-        + '🖥 电脑状态：/status 查温度风扇；/fan 65 调风扇；/screen 看屏幕；/say 内容；/restart 重启\n'
-        + '💬 直接发任意文字：远程和大肥鱼聊天（支持回传原声语音）',
-        { chatId }
-      );
+      const helpText = typeof this.helpTextBuilder === 'function'
+        ? this.helpTextBuilder()
+        : ('大肥鱼远程助手在线！\n'
+          + '📋 简报与信息：/brief 综合简报；/weather [城市] 天气预报；/search 关键词 联网速查\n'
+          + '🛍 商品盯梢：/price [add 链接|refresh|del] 海外商品盯梢\n'
+          + '📅 日程与出行：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/game 二游日历\n'
+          + '⏰ 提醒同步：/remind 18:30 买牛奶 或直接发「明天下午3点提醒我开会」；/reminders 查看/取消\n'
+          + '📦 备份保险箱：发图片/文件自动备份到电脑；/backup 文本；/backups 列表；/find 关键词 找回\n'
+          + '🖥 电脑与排错：/status 温度硬件；/fan 65 调风扇；/screen 截屏；/uac 查授权；/notify 切推送；/logs 查日志；/say 说话\n'
+          + '⚡ 电源管理：/lock 锁屏；/sleep 睡眠；/restart 重启桌宠；/reboot 重启；/shutdown 关机；/logoff 注销（高危操作需20秒内确认）\n'
+          + '💬 会话模式：/work 主工作区；/chat 陪聊（支持天气/日程/路线/二游/联网智能上下文与原声语音）；/voice 开关语音；/target 查状态');
+      await this.sendTelegramMessage(helpText, { chatId });
       return;
     }
 
@@ -894,6 +919,7 @@ class MobileNotifier {
           caption,
           photo: photos ? photos[photos.length - 1] : null,
           document,
+          voice,
           notifier: this,
         });
       } catch (error) {
