@@ -176,6 +176,12 @@ function redactLogLines(rawText, maxLines = 30) {
 function createTelegramBotExt(deps = {}) {
   const {
     marketWatch = null,
+    portfolioTracker = null,
+    profitGuard = null,
+    kabuGateway = null,
+    marketRitual = null,
+    docScanner = null,
+    dispatchProfitGuardTest = null,
     getGameCalendar = null,
     calendar = null,
     reminderCenter = null,
@@ -201,6 +207,8 @@ function createTelegramBotExt(deps = {}) {
 
   const pendingPowerTokens = new Map(); // token -> { action, chatId, expiresAt }
   const pendingRouteTokens = new Map(); // token -> { origin, destination, url, time, timeMode, providerName, timeLabel, expiresAt }
+  const pendingScanBuffers = new Map(); // token -> { chatId, buffer, mime, caption, expiresAt }
+  const pendingScanResults = new Map(); // token -> { chatId, scanRes, onArchiveBackup, expiresAt }
   const cachedGameSlots = new Map(); // chatId -> upcoming events array for quick remind
 
   function cleanExpiredTokens() {
@@ -211,17 +219,113 @@ function createTelegramBotExt(deps = {}) {
     for (const [k, v] of pendingRouteTokens.entries()) {
       if (!v || v.expiresAt <= now) pendingRouteTokens.delete(k);
     }
+    for (const [k, v] of pendingScanBuffers.entries()) {
+      if (!v || v.expiresAt <= now) pendingScanBuffers.delete(k);
+    }
+    for (const [k, v] of pendingScanResults.entries()) {
+      if (!v || v.expiresAt <= now) pendingScanResults.delete(k);
+    }
+  }
+
+  function registerPendingScanBuffer({ chatId, buffer, mime = 'image/jpeg', caption = '' }) {
+    if (!docScanner || !buffer) return '';
+    cleanExpiredTokens();
+    const token = crypto.randomBytes(4).toString('hex');
+    pendingScanBuffers.set(token, {
+      chatId: String(chatId),
+      buffer,
+      mime,
+      caption,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+    return token;
+  }
+
+  async function handleScannedImage({ chatId, buffer, mime = 'image/jpeg', caption = '', notifier, onArchiveBackup = null }) {
+    if (!docScanner) {
+      await notifier.sendTelegramMessage('当前未启用生活单据识别模块。', { chatId });
+      return;
+    }
+    await notifier.sendTelegramMessage('📄 正在识别单据中的日期、时间、番号与地点，稍等几秒…', { chatId, silent: true });
+    const scanRes = await docScanner.scanLifeDocumentImage({
+      aiService,
+      buffer,
+      mime,
+      caption,
+    });
+    if (!scanRes || !scanRes.ok) {
+      await notifier.sendTelegramMessage(`⚠️ 单据识别失败：${(scanRes && scanRes.error) || '请确认图片清晰'}`, { chatId });
+      return;
+    }
+    const token = crypto.randomBytes(4).toString('hex');
+    pendingScanResults.set(token, {
+      chatId: String(chatId),
+      scanRes,
+      onArchiveBackup,
+      expiresAt: Date.now() + 15 * 60 * 1000,
+    });
+    const kb = [];
+    if (scanRes.startObj) {
+      kb.push([
+        { text: '✅ 日历 + 强提醒双写入', callback_data: 'scan:both:' + token },
+      ]);
+      kb.push([
+        { text: '📅 仅写 iCloud 日历', callback_data: 'scan:cal:' + token },
+        { text: '⏰ 仅设强提醒', callback_data: 'scan:rem:' + token },
+      ]);
+    }
+    if (typeof onArchiveBackup === 'function') {
+      kb.push([{ text: '📦 顺便备份原图到保险箱', callback_data: 'scan:bak:' + token }]);
+    }
+    await notifier.sendTelegramMessage(docScanner.formatScanSummaryText(scanRes), {
+      chatId,
+      replyMarkup: kb.length ? { inline_keyboard: kb } : undefined,
+    });
   }
 
   function buildMarketReplyMarkup() {
     if (!marketWatch) return undefined;
     const snap = marketWatch.getSnapshot();
     const anyMuted = Array.isArray(snap.items) && snap.items.some((i) => i.mutedToday);
-    const row = [{ text: '🔄 强制刷新全部', callback_data: 'mkt:refresh:ALL' }];
+    const row1 = [{ text: '🔄 强制刷新全部', callback_data: 'mkt:refresh:ALL' }];
     if (anyMuted) {
-      row.push({ text: '🔔 取消全部静音', callback_data: 'mkt:unmute:ALL' });
+      row1.push({ text: '🔔 取消全部静音', callback_data: 'mkt:unmute:ALL' });
     }
-    return { inline_keyboard: [row] };
+    const rows = [row1];
+    const row2 = [];
+    if (portfolioTracker) row2.push({ text: '💰 持仓收益', callback_data: 'pos:refresh' });
+    if (profitGuard) row2.push({ text: '🛡 锁盈哨兵', callback_data: 'grd:refresh' });
+    if (row2.length) rows.push(row2);
+    return { inline_keyboard: rows };
+  }
+
+  function buildPosReplyMarkup() {
+    const row1 = [
+      { text: '🔄 刷新实时收益', callback_data: 'pos:refresh' },
+      { text: '📜 交易流水', callback_data: 'pos:history' },
+    ];
+    const rows = [row1];
+    if (profitGuard) {
+      rows.push([{ text: '🛡 查看/设置锁盈哨兵', callback_data: 'grd:refresh' }]);
+    }
+    return { inline_keyboard: rows };
+  }
+
+  function buildGuardReplyMarkup(rules = []) {
+    const rows = [[
+      { text: '🔄 刷新哨兵状态', callback_data: 'grd:refresh' },
+      { text: '🚨 演练三联警报', callback_data: 'grd:test' },
+    ]];
+    if (portfolioTracker) {
+      rows[0].push({ text: '💰 持仓收益', callback_data: 'pos:refresh' });
+    }
+    for (const r of rules.slice(0, 5)) {
+      rows.push([
+        { text: `🔄 重防 ${r.name}`, callback_data: 'grd:rearm:' + r.id },
+        { text: `🗑 删除 ${r.name}`, callback_data: 'grd:del:' + r.id },
+      ]);
+    }
+    return { inline_keyboard: rows };
   }
 
   async function buildMergedScheduleText(days = 7) {
@@ -379,9 +483,17 @@ function createTelegramBotExt(deps = {}) {
       return true;
     }
 
-    const trimmed = String(text || '').trim();
+    let trimmed = String(text || '').trim();
     if (!trimmed) return false;
-    const isWorkMode = getTelegramChatTarget() === 'work';
+    // 0.5 统一兼容 Telegram 菜单下级分支补全指令（/pos_buy -> /pos buy、/guard_add -> /guard add、/kabu_sync -> /kabu sync 等）
+    const subCmdAlias = trimmed.match(/^\/(pos|guard|market|kabu|ritual)_([a-z]+)(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    if (subCmdAlias) {
+      const rootCmd = subCmdAlias[1].toLowerCase();
+      const subCmd = subCmdAlias[2].toLowerCase();
+      const rest = String(subCmdAlias[3] || '').trim();
+      trimmed = rest ? `/${rootCmd} ${subCmd} ${rest}` : `/${rootCmd} ${subCmd}`;
+    }
+    const isWorkMode = getTelegramChatTarget() !== 'chat';
 
     // 1. /market 增强（查全自选 / 查单只 / add / del / unmute）
     if (marketWatch && /^\/market(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
@@ -456,6 +568,400 @@ function createTelegramBotExt(deps = {}) {
       return true;
     }
 
+    // 1.5 /pos /pnl /buy /sell 持仓购入记录与实时收益计算
+    if (portfolioTracker && /^\/(pos|pnl|portfolio|buy|sell)(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+      const pm = trimmed.match(/^\/(pos|pnl|portfolio|buy|sell)(@\w+)?(?:\s+([\s\S]+))?$/i);
+      const subCmd = String((pm && pm[1]) || 'pos').toLowerCase();
+      let pArg = String((pm && pm[3]) || '').trim();
+      try {
+        if (subCmd === 'buy' || subCmd === 'sell') {
+          pArg = `${subCmd} ${pArg}`.trim();
+        }
+        if (!pArg || /^(?:list|status|refresh|刷新|收益|持仓)$/i.test(pArg)) {
+          const qInfo = await portfolioTracker.ensureLiveQuotes({ forceFresh: true });
+          const rep = portfolioTracker.computeReport({ quotesMap: qInfo.map, jpyCnyRate: qInfo.jpyCnyRate });
+          await notifier.sendTelegramMessage(
+            '💰 持仓与实时收益：\n\n' + portfolioTracker.formatSummaryText(rep),
+            {
+              chatId,
+              replyMarkup: buildPosReplyMarkup(),
+            }
+          );
+          return true;
+        }
+        if (/^(?:buy|sell|买入|购入|卖出)$/i.test(pArg)) {
+          const isSell = /^(?:sell|卖出)$/i.test(pArg);
+          await notifier.sendTelegramMessage(
+            isSell
+              ? '🔴 记录卖出示例（可直接复制改数字）：\n• /pos_sell MX225 65000 5\n• 或 /pos sell MX225 65000 5\n• 或直接说「卖出 mx225 5口 65000」'
+              : '🟢 记录买入示例（可直接复制改数字）：\n• /pos_buy MX225 59480 10\n• 或 /pos buy MX225 59480 10\n• 或直接说「记录 mx225 1口59480购入10口」',
+            { chatId, replyMarkup: buildPosReplyMarkup() }
+          );
+          return true;
+        }
+        if (/^(?:history|log|logs|records|明细|流水|记录)$/i.test(pArg)) {
+          const list = portfolioTracker.listTrades(10);
+          const rows = list.slice(0, 6).map((t, i) => ([{
+            text: `🗑 撤销 #${i + 1}（${t.name} ${t.qty}${t.unit}@${t.price}）`,
+            callback_data: 'pos:del:' + t.id,
+          }]));
+          rows.unshift([{ text: '💰 返回持仓收益', callback_data: 'pos:refresh' }]);
+          await notifier.sendTelegramMessage('📜 最近交易流水：\n' + portfolioTracker.formatHistoryText(10), {
+            chatId,
+            replyMarkup: { inline_keyboard: rows },
+          });
+          return true;
+        }
+        const delM = pArg.match(/^(?:del|rm|remove|delete|删除|撤销)\s+(.+)$/i);
+        if (delM) {
+          const r = portfolioTracker.removeTrade(delM[1].trim());
+          await notifier.sendTelegramMessage(
+            r.ok
+              ? `🗑 已撤销交易记录：${r.removed.name}（${r.removed.symbol}）${r.removed.qty}${r.removed.unit} @ ${r.removed.price}`
+              : `⚠️ ${r.error || '未找到对应记录'}`,
+            { chatId }
+          );
+          return true;
+        }
+        const tradeM = pArg.match(/^(buy|sell|买入|购入|卖出)\s+([\s\S]+)$/i);
+        if (tradeM) {
+          const sideWord = tradeM[1].toLowerCase();
+          const side = (sideWord === 'sell' || sideWord === '卖出') ? 'sell' : 'buy';
+          const rest = tradeM[2].trim();
+          let parsed = null;
+          // 结构化：/pos buy MX225 59480 10 [备注]
+          const std = rest.match(/^(\S+)\s+[¥￥$£€]?(\d+(?:,\d{3})*(?:\.\d+)?)\s+(\d+(?:\.\d+)?)(口|股|份|手)?(?:\s+([\s\S]+))?$/i);
+          if (std) {
+            parsed = {
+              side,
+              query: std[1],
+              price: Number(std[2].replace(/,/g, '')),
+              qty: Number(std[3]),
+              unit: std[4] || '',
+              note: String(std[5] || '').trim(),
+              at: Date.now(),
+            };
+          } else {
+            const nl = portfolioTracker.parseIntent ? portfolioTracker.parseIntent(`${side === 'sell' ? '卖出' : '购入'} ${rest}`) : null;
+            if (nl && nl.action === 'trade') parsed = nl;
+          }
+          if (!parsed) {
+            await notifier.sendTelegramMessage(
+              '格式没看懂哦～示例：\n• /pos buy MX225 59480 10\n• /pos sell MX225 65000 5\n• 或直接说「记录 mx225 1口59480购入10口」',
+              { chatId }
+            );
+            return true;
+          }
+          const rec = portfolioTracker.recordTrade({
+            side: parsed.side,
+            symbol: parsed.query,
+            price: parsed.price,
+            qty: parsed.qty,
+            unit: parsed.unit,
+            at: parsed.at || Date.now(),
+            note: parsed.note || '',
+            source: 'telegram-cmd',
+          });
+          if (!rec.ok) {
+            await notifier.sendTelegramMessage('⚠️ 记录失败：' + (rec.error || '参数无效'), { chatId });
+            return true;
+          }
+          const qInfo = await portfolioTracker.ensureLiveQuotes({ forceFresh: true, symbolFilter: rec.trade.symbol });
+          const rep = portfolioTracker.computeReport({ quotesMap: qInfo.map, jpyCnyRate: qInfo.jpyCnyRate, symbolFilter: rec.trade.symbol });
+          const verb = rec.trade.side === 'sell' ? '卖出' : '购入';
+          await notifier.sendTelegramMessage(
+            `✅ 已记录${verb}：${rec.trade.name}（${rec.trade.symbol}）${rec.trade.qty}${rec.trade.unit} @ ${rec.trade.price}\n\n`
+            + portfolioTracker.formatSummaryText(rep),
+            {
+              chatId,
+              replyMarkup: {
+                inline_keyboard: [[
+                  { text: '🔄 刷新实时收益', callback_data: 'pos:refresh' },
+                  { text: '🗑 撤销这笔', callback_data: 'pos:del:' + rec.trade.id },
+                ]],
+              },
+            }
+          );
+          return true;
+        }
+        // 单标的持仓收益查询：/pos MX225
+        const qInfo = await portfolioTracker.ensureLiveQuotes({ forceFresh: true, symbolFilter: pArg });
+        const rep = portfolioTracker.computeReport({ quotesMap: qInfo.map, jpyCnyRate: qInfo.jpyCnyRate, symbolFilter: pArg });
+        await notifier.sendTelegramMessage('💰 持仓与实时收益：\n\n' + portfolioTracker.formatSummaryText(rep), {
+          chatId,
+          replyMarkup: {
+            inline_keyboard: [[
+              { text: '🔄 刷新实时收益', callback_data: 'pos:refresh' },
+              { text: '📜 交易流水', callback_data: 'pos:history' },
+            ]],
+          },
+        });
+      } catch (err) {
+        await notifier.sendTelegramMessage('处理持仓收益失败：' + ((err && err.message) || '未知错误'), { chatId });
+      }
+      return true;
+    }
+
+    // 1.6 /guard 锁盈抛售哨兵（固定门槛锁盈 + 移动追踪止盈）
+    if (profitGuard && /^\/guard(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+      const m = trimmed.match(/^\/guard(@\w+)?(?:\s+([\s\S]+))?$/i);
+      const gArg = String((m && m[2]) || '').trim();
+      const parseTok = (raw) => {
+        const s = String(raw || '').trim().replace(/,/g, '');
+        if (!s) return null;
+        const pctM = s.match(/^([+-]?\d+(?:\.\d+)?)\s*(?:%|％)$/);
+        if (pctM) return { value: Number(pctM[1]), type: 'pct' };
+        const wanM = s.match(/^[¥￥$£€]?\s*([+-]?\d+(?:\.\d+)?)\s*万(?:日元|元|円)?$/);
+        if (wanM) return { value: Number(wanM[1]) * 10000, type: 'pnl' };
+        const curM = s.match(/^[¥￥$£€]\s*([+-]?\d+(?:\.\d+)?)$/) || s.match(/^([+-]?\d+(?:\.\d+)?)\s*(?:日元|円|元|美元)$/);
+        if (curM) return { value: Number(curM[1]), type: 'pnl' };
+        const numM = s.match(/^([+-]?\d+(?:\.\d+)?)$/);
+        if (numM) return { value: Number(numM[1]), type: 'price' };
+        return null;
+      };
+      try {
+        if (!gArg || /^(?:list|status|show|查看|列表)$/i.test(gArg)) {
+          if (marketWatch && profitGuard.listRules().length) {
+            await marketWatch.refreshAll({ emitAlerts: false, forceFresh: true }).catch(() => {});
+          }
+          const rules = profitGuard.listRules();
+          await notifier.sendTelegramMessage('🛡 锁盈抛售哨兵状态：\n\n' + profitGuard.formatListText(), {
+            chatId,
+            replyMarkup: buildGuardReplyMarkup(rules),
+          });
+          return true;
+        }
+        if (/^(?:add|fixed|trail|trailing)$/i.test(gArg)) {
+          const isTrail = /^(?:trail|trailing)$/i.test(gArg);
+          let sampleSym = 'MX225';
+          try {
+            if (portfolioTracker) {
+              const rep = portfolioTracker.computeReport();
+              if (rep && rep.positions && rep.positions[0]) sampleSym = rep.positions[0].name || rep.positions[0].symbol;
+            }
+          } catch {}
+          await notifier.sendTelegramMessage(
+            isTrail
+              ? `🛡 新增【追踪止盈】哨兵用法（涨不封顶，回撤锁盈）：\n• /guard_trail ${sampleSym} 8% 1.5%（到+8%上膛，高点回撤1.5%报警卖）\n• /guard_trail ${sampleSym} 10% 2% 8%（带+8%硬保底线）\n• 或直接说「${sampleSym} 收益到8%激活，回撤1.5%追踪止盈」`
+              : `🛡 新增【固定门槛锁盈】哨兵用法（达标上膛，跌破报警卖）：\n• /guard_add ${sampleSym} 10% 9.5%（到+10%上膛，跌破+9.5%报警卖）\n• /guard_add ${sampleSym} 60000円 55000円（按浮盈金额）\n• /guard_add ${sampleSym} 66000 65500（按绝对价格）\n• 或直接说「${sampleSym} 收益到10%上膛，跌破9.5%报警抛售」`,
+            { chatId, replyMarkup: buildGuardReplyMarkup(profitGuard.listRules()) }
+          );
+          return true;
+        }
+        const testM = gArg.match(/^test(?:\s+(.+))?$/i);
+        if (testM) {
+          const ev = profitGuard.buildTestAlert((testM[1] || '').trim());
+          if (typeof dispatchProfitGuardTest === 'function') {
+            await dispatchProfitGuardTest(ev);
+          } else {
+            await notifier.sendTelegramMessage(`${ev.title}\n\n${ev.body}`, { chatId });
+          }
+          return true;
+        }
+        const delM = gArg.match(/^(?:del|rm|remove|delete|删除|移除)\s+(.+)$/i);
+        if (delM) {
+          const r = profitGuard.removeRule(delM[1].trim());
+          await notifier.sendTelegramMessage(r.ok ? `🗑 已移除锁盈哨兵：${r.removed.name}（${r.removed.id}）` : `⚠️ ${r.error}`, { chatId });
+          return true;
+        }
+        const pauseM = gArg.match(/^(?:pause|stop|暂停|停止)\s+(.+)$/i);
+        if (pauseM) {
+          const r = profitGuard.pauseRule(pauseM[1].trim());
+          await notifier.sendTelegramMessage(r.ok ? `⏸ 已暂停 ${r.rule.name} 的锁盈哨兵` : `⚠️ ${r.error}`, { chatId });
+          return true;
+        }
+        const rearmM = gArg.match(/^(?:rearm|resume|arm|重防|重新布防|恢复)\s+(.+)$/i);
+        if (rearmM) {
+          const r = profitGuard.rearmRule(rearmM[1].trim());
+          await notifier.sendTelegramMessage(r.ok ? `🔄 已重新布防 ${r.rule.name} 的锁盈哨兵` : `⚠️ ${r.error}`, { chatId });
+          return true;
+        }
+        const addM = gArg.match(/^(add|fixed|trail|trailing)\s+(\S+)\s+(\S+)(?:\s+(\S+))?(?:\s+(\S+))?$/i);
+        if (addM) {
+          const modeWord = addM[1].toLowerCase();
+          const mode = (modeWord === 'trail' || modeWord === 'trailing') ? 'trailing' : 'fixed';
+          const symQ = addM[2];
+          const t1 = parseTok(addM[3]);
+          const t2 = addM[4] ? parseTok(addM[4]) : null;
+          const t3 = addM[5] ? parseTok(addM[5]) : null;
+          if (!t1) {
+            await notifier.sendTelegramMessage('阈值格式不对哦～示例：\n• /guard add MX225 10% 9.5%\n• /guard trail MX225 8% 1.5%\n• /guard add 1346.T 66000 65500', { chatId });
+            return true;
+          }
+          const metricType = t1.type;
+          const r = profitGuard.addRule({
+            symbol: symQ,
+            mode,
+            metricType,
+            armValue: t1.value,
+            floorValue: mode === 'fixed' ? (t2 ? t2.value : null) : (t3 ? t3.value : null),
+            trailDrop: mode === 'trailing' ? (t2 ? Math.abs(t2.value) : null) : null,
+          });
+          if (!r.ok) {
+            await notifier.sendTelegramMessage('⚠️ 设置锁盈哨兵失败：' + (r.error || '参数无效'), { chatId });
+            return true;
+          }
+          const rule = r.rule;
+          const floor = profitGuard.computeEffectiveFloor(rule);
+          const fmt = (v) => (rule.metricType === 'pct' ? `${v >= 0 ? '+' : ''}${Number(v).toFixed(2)}%` : `${v}`);
+          const bufTip = r.autoBuffered ? '\n💡 未指定保护线，已自动预留防抖缓冲防微震洗出。' : '';
+          await notifier.sendTelegramMessage(
+            `🛡 已启用「${mode === 'trailing' ? '追踪止盈' : '固定锁盈'}」哨兵：\n`
+            + `• 标的：${rule.name}（${rule.symbol}）｜ ID: ${rule.id}\n`
+            + `• 达标上膛：${fmt(rule.armValue)}\n`
+            + (mode === 'trailing' ? `• 高点回撤触发：${rule.trailDrop}${rule.metricType === 'pct' ? '%' : ''}\n` : '')
+            + `• 当前保护线：${fmt(floor)}\n`
+            + `• 当前状态：${rule.state === 'armed' ? '🎯 已上膛（30秒高频盯盘中）' : '👀 蹲守中'}\n`
+            + `• 警报通道：Telegram 卡片 + Bark 强响 + 桌面大肥鱼口癖语音${bufTip}`,
+            {
+              chatId,
+              replyMarkup: {
+                inline_keyboard: [[
+                  { text: '🔄 查看哨兵', callback_data: 'grd:refresh' },
+                  { text: '🗑 移除', callback_data: 'grd:del:' + rule.id },
+                ]],
+              },
+            }
+          );
+          return true;
+        }
+        await notifier.sendTelegramMessage(
+          '🛡 锁盈抛售哨兵用法：\n'
+          + '• /guard — 查看全部哨兵状态\n'
+          + '• /guard add MX225 10% 9.5% — 固定锁盈（到10%上膛，跌破9.5%报警卖）\n'
+          + '• /guard trail MX225 8% 1.5% — 追踪止盈（到8%上膛，高点回撤1.5%报警卖）\n'
+          + '• /guard test MX225 — 演练一次三联强警报\n'
+          + '• /guard pause|rearm|del <标的或ID>',
+          { chatId }
+        );
+      } catch (err) {
+        await notifier.sendTelegramMessage('处理锁盈哨兵失败：' + ((err && err.message) || '未知错误'), { chatId });
+      }
+      return true;
+    }
+
+    // 1.7 /kabu UFJ kabuステーション 安全交易网关
+    if (kabuGateway && /^\/kabu(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+      const m = trimmed.match(/^\/kabu(@\w+)?(?:\s+([\s\S]+))?$/i);
+      const kArg = String((m && m[2]) || '').trim();
+      const kbRows = [[
+        { text: '🔄 刷新绿灯状态', callback_data: 'kabu:status' },
+        { text: '📥 同步实盘持仓', callback_data: 'kabu:sync' },
+      ], [
+        { text: '🧪 验证端口测试', callback_data: 'kabu:sim' },
+        { text: '⛔ 紧急熔断停止', callback_data: 'kabu:stop' },
+      ]];
+      try {
+        if (!kArg || /^status|状态$/i.test(kArg)) {
+          await notifier.sendTelegramMessage(await kabuGateway.formatStatusText(), {
+            chatId,
+            replyMarkup: { inline_keyboard: kbRows },
+          });
+          return true;
+        }
+        if (/^sync|同步$/i.test(kArg)) {
+          const ov = await kabuGateway.fetchOverview('live');
+          await notifier.sendTelegramMessage(kabuGateway.formatOverviewText(ov), {
+            chatId,
+            replyMarkup: { inline_keyboard: kbRows },
+          });
+          return true;
+        }
+        if (/^sim|test|验证$/i.test(kArg)) {
+          const ov = await kabuGateway.fetchOverview('sim');
+          await notifier.sendTelegramMessage(kabuGateway.formatOverviewText(ov), {
+            chatId,
+            replyMarkup: { inline_keyboard: kbRows },
+          });
+          return true;
+        }
+        if (/^stop|freeze|熔断|停止$/i.test(kArg)) {
+          const r = await kabuGateway.emergencyStop();
+          await notifier.sendTelegramMessage(`⛔ UFJ 网关紧急熔断已生效：\n• ${r.note}\n• 发 /kabu unfreeze 可解除冻结`, { chatId });
+          return true;
+        }
+        if (/^unfreeze|resume|解冻$/i.test(kArg)) {
+          kabuGateway.unfreeze();
+          await notifier.sendTelegramMessage('✅ 已解除 UFJ 网关熔断冻结（实盘下单仍需二次按钮确认）。', { chatId });
+          return true;
+        }
+        const realM = kArg.match(/^real\s+(on|off)$/i);
+        if (realM) {
+          const on = realM[1].toLowerCase() === 'on';
+          kabuGateway.setRealOrderEnabled(on);
+          await notifier.sendTelegramMessage(
+            on
+              ? '⚡ 已解锁 UFJ 半自动实盘下单权限（仍受白名单 + 资金笼子限额 + 手机二次按钮确认三重保护）。'
+              : '🔒 已切回 UFJ 安全只读/模拟模式。',
+            { chatId }
+          );
+          return true;
+        }
+        await notifier.sendTelegramMessage(await kabuGateway.formatStatusText(), {
+          chatId,
+          replyMarkup: { inline_keyboard: kbRows },
+        });
+      } catch (err) {
+        await notifier.sendTelegramMessage('UFJ 网关操作异常：' + ((err && err.message) || '未知错误'), { chatId });
+      }
+      return true;
+    }
+
+    // 1.8 /ritual 盘前作战简报 (08:45 JST) & 收盘盈亏复盘卡 (15:40 JST)
+    if (marketRitual && /^\/ritual(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+      const m = trimmed.match(/^\/ritual(@\w+)?(?:\s+([\s\S]+))?$/i);
+      const rArg = String((m && m[2]) || '').trim().toLowerCase();
+      const rRows = [[
+        { text: '🌅 演练盘前简报', callback_data: 'ritual:pre' },
+        { text: '🌇 演练收盘复盘', callback_data: 'ritual:post' },
+      ], [
+        { text: marketRitual.isEnabled() ? '🔕 暂停每日战报' : '🔔 开启每日战报', callback_data: 'ritual:toggle' },
+      ]];
+      try {
+        if (!rArg || rArg === 'status') {
+          await notifier.sendTelegramMessage(marketRitual.formatStatusText(), {
+            chatId,
+            replyMarkup: { inline_keyboard: rRows },
+          });
+          return true;
+        }
+        if (rArg === 'pre') {
+          const brief = await marketRitual.buildPreMarketBrief({ force: true });
+          await notifier.sendTelegramMessage(brief.text, { chatId, replyMarkup: brief.replyMarkup });
+          return true;
+        }
+        if (rArg === 'post') {
+          const rev = await marketRitual.buildPostMarketReview({ force: true });
+          await notifier.sendTelegramMessage(rev.text, { chatId, replyMarkup: rev.replyMarkup });
+          return true;
+        }
+        if (rArg === 'toggle' || rArg === 'on' || rArg === 'off') {
+          const next = rArg === 'on' ? true : (rArg === 'off' ? false : !marketRitual.isEnabled());
+          marketRitual.setEnabled(next);
+          await notifier.sendTelegramMessage(
+            next ? '🔔 已开启工作日 08:45 盘前作战简报 & 15:40 收盘盈亏复盘！' : '🔕 已暂停每日盘前/收盘自动战报。',
+            { chatId }
+          );
+          return true;
+        }
+      } catch (err) {
+        await notifier.sendTelegramMessage('生成盘前/收盘战报失败：' + ((err && err.message) || '未知错误'), { chatId });
+      }
+      return true;
+    }
+
+    // 1.9 /scan 日本生活单据拍照识别使用说明
+    if (docScanner && /^\/scan(@\w+)?(?:\s+[\s\S]*)?$/i.test(trimmed)) {
+      await notifier.sendTelegramMessage(
+        '📄 日本生活单据拍照一键入日历/提醒：\n'
+        + '• 直接在 Telegram 发一张单据照片（粗大回收券、换机通知、不在票、医院/役所预约单、水电账单），附言写「识别」即可自动提取日期/时间/番号/地点！\n'
+        + '• 或者直接发图后，点底部弹出的「📄 识别单据入日历/提醒」按钮。\n'
+        + '• 识别到地点时会自动生成带精确到达时间的 Google Maps 路线写入 iCloud 日历！',
+        { chatId }
+      );
+      return true;
+    }
+
     // 2. /brief 今日综合简报
     if (/^\/brief(@\w+)?$/i.test(trimmed) || (!isWorkMode && /^(?:发一下|看看|来一份)?(?:今日|今天)?(?:综合)?(?:简报|晨报|早报|晚报)[吗呢呀吧？?。]*$/i.test(trimmed))) {
       const sections = [];
@@ -481,6 +987,16 @@ function createTelegramBotExt(deps = {}) {
         tasks.push((async () => {
           await marketWatch.refreshAll({ emitAlerts: false, forceFresh: true });
           sections.push({ order: 3, text: `📊 自选行情：\n${marketWatch.formatBriefText()}` });
+          if (portfolioTracker && portfolioTracker.listTrades(1).length) {
+            const qInfo = portfolioTracker.getQuotesMap();
+            const rep = portfolioTracker.computeReport({ quotesMap: qInfo.map, jpyCnyRate: qInfo.jpyCnyRate });
+            const compactPnl = portfolioTracker.formatSummaryText(rep, { compact: true });
+            if (compactPnl) sections.push({ order: 3.5, text: `💰 持仓实时盈亏：\n${compactPnl}` });
+          }
+          if (profitGuard && profitGuard.listRules().length) {
+            const compactGrd = profitGuard.formatListText({ compact: true });
+            if (compactGrd) sections.push({ order: 3.6, text: `🛡 锁盈抛售哨兵：\n${compactGrd}` });
+          }
         })());
       }
 
@@ -977,6 +1493,335 @@ function createTelegramBotExt(deps = {}) {
       return true;
     }
 
+    // F. 持仓收益回调
+    if (parts[0] === 'pos' && portfolioTracker) {
+      const pAct = parts[1];
+      const pArg = parts.slice(2).join(':');
+      if (pAct === 'refresh') {
+        await notifier.answerCallbackQuery(callbackQueryId, '正在刷新持仓实时收益…');
+        const qInfo = await portfolioTracker.ensureLiveQuotes({ forceFresh: true });
+        const rep = portfolioTracker.computeReport({ quotesMap: qInfo.map, jpyCnyRate: qInfo.jpyCnyRate });
+        await notifier.sendTelegramMessage('💰 持仓与实时收益（已刷新）：\n\n' + portfolioTracker.formatSummaryText(rep), {
+          chatId,
+          replyMarkup: buildPosReplyMarkup(),
+        });
+        return true;
+      }
+      if (pAct === 'history') {
+        await notifier.answerCallbackQuery(callbackQueryId, '正在加载交易流水…');
+        const list = portfolioTracker.listTrades(10);
+        const rows = list.slice(0, 6).map((t, i) => ([{
+          text: `🗑 撤销 #${i + 1}（${t.name} ${t.qty}${t.unit}@${t.price}）`,
+          callback_data: 'pos:del:' + t.id,
+        }]));
+        rows.unshift([{ text: '💰 返回持仓收益', callback_data: 'pos:refresh' }]);
+        await notifier.sendTelegramMessage('📜 最近交易流水：\n' + portfolioTracker.formatHistoryText(10), {
+          chatId,
+          replyMarkup: { inline_keyboard: rows },
+        });
+        return true;
+      }
+      if (pAct === 'del' && pArg) {
+        const r = portfolioTracker.removeTrade(pArg);
+        await notifier.answerCallbackQuery(callbackQueryId, r.ok ? '已撤销该笔交易 🗑' : '记录已不存在');
+        if (messageId && r.ok) {
+          await notifier.editTelegramMessageText(chatId, messageId, (text || '交易记录') + '\n\n🗑 已撤销该笔记录');
+        }
+        return true;
+      }
+      return false;
+    }
+
+    // G. 锁盈抛售哨兵回调
+    if (parts[0] === 'grd' && profitGuard) {
+      const gAct = parts[1];
+      const gId = parts.slice(2).join(':');
+      if (gAct === 'refresh') {
+        await notifier.answerCallbackQuery(callbackQueryId, '正在刷新锁盈哨兵状态…');
+        if (marketWatch && profitGuard.listRules().length) {
+          await marketWatch.refreshAll({ emitAlerts: false, forceFresh: true }).catch(() => {});
+        }
+        const rules = profitGuard.listRules();
+        await notifier.sendTelegramMessage('🛡 锁盈抛售哨兵（已刷新）：\n\n' + profitGuard.formatListText(), {
+          chatId,
+          replyMarkup: buildGuardReplyMarkup(rules),
+        });
+        return true;
+      }
+      if (gAct === 'test') {
+        await notifier.answerCallbackQuery(callbackQueryId, '正在演练三联锁盈抛售警报…');
+        const ev = profitGuard.buildTestAlert(gId || '');
+        if (typeof dispatchProfitGuardTest === 'function') {
+          await dispatchProfitGuardTest(ev);
+        } else {
+          await notifier.sendTelegramMessage(`${ev.title}\n\n${ev.body}`, { chatId });
+        }
+        return true;
+      }
+      if (gAct === 'rearm' && gId) {
+        const r = profitGuard.rearmRule(gId);
+        await notifier.answerCallbackQuery(callbackQueryId, r.ok ? '已重新布防 🔄' : '哨兵不存在');
+        if (messageId && r.ok) {
+          await notifier.editTelegramMessageText(chatId, messageId, (text || '锁盈哨兵') + `\n\n🔄 已重新布防（${r.rule.name} 回到蹲守状态）`);
+        }
+        return true;
+      }
+      if (gAct === 'mute' && gId) {
+        const r = profitGuard.muteRuleToday(gId);
+        await notifier.answerCallbackQuery(callbackQueryId, r.ok ? '今日已静默 🔕' : '哨兵不存在');
+        if (messageId && r.ok) {
+          await notifier.editTelegramMessageText(chatId, messageId, (text || '锁盈哨兵') + `\n\n🔕 ${r.rule.name} 今日已静默`);
+        }
+        return true;
+      }
+      if (gAct === 'del' && gId) {
+        const r = profitGuard.removeRule(gId);
+        await notifier.answerCallbackQuery(callbackQueryId, r.ok ? '已移除哨兵 🗑' : '哨兵已不存在');
+        if (messageId && r.ok) {
+          await notifier.editTelegramMessageText(chatId, messageId, (text || '锁盈哨兵') + '\n\n🗑 已移除该锁盈哨兵');
+        }
+        return true;
+      }
+      if (gAct === 'sold' && gId) {
+        const rules = profitGuard.listRules();
+        const rule = rules.find((x) => x.id === gId);
+        if (!rule) {
+          await notifier.answerCallbackQuery(callbackQueryId, '哨兵记录已不存在');
+          return true;
+        }
+        let note = '已暂停该哨兵';
+        if (portfolioTracker) {
+          const rep = portfolioTracker.computeReport({ symbolFilter: rule.symbol });
+          const pos = rep && rep.positions ? rep.positions.find((p) => p.symbol === rule.symbol && p.qty > 0) : null;
+          const sellPrice = rule.lastPrice || (pos && pos.livePrice) || 0;
+          if (pos && pos.qty > 0 && sellPrice > 0) {
+            const rec = portfolioTracker.recordTrade({
+              side: 'sell',
+              symbol: rule.symbol,
+              name: rule.name,
+              price: sellPrice,
+              qty: pos.qty,
+              unit: pos.unit,
+              at: Date.now(),
+              note: '锁盈哨兵一键卖出记账',
+              source: 'profit-guard-btn',
+            });
+            if (rec && rec.ok) {
+              note = `已记入卖出 ${pos.qty}${pos.unit} @ ${sellPrice}，并暂停哨兵`;
+            }
+          }
+        }
+        profitGuard.pauseRule(gId);
+        await notifier.answerCallbackQuery(callbackQueryId, '✅ ' + note);
+        if (messageId) {
+          await notifier.editTelegramMessageText(chatId, messageId, (text || '锁盈哨兵') + `\n\n✅ ${note}`);
+        }
+        return true;
+      }
+      return false;
+    }
+
+    // H. UFJ kabuステーション 网关回调
+    if (parts[0] === 'kabu' && kabuGateway) {
+      const kAct = parts[1];
+      const kArg = parts.slice(2).join(':');
+      if (kAct === 'status') {
+        await notifier.answerCallbackQuery(callbackQueryId, '正在探测 UFJ 端口状态…');
+        await notifier.sendTelegramMessage(await kabuGateway.formatStatusText(), { chatId });
+        return true;
+      }
+      if (kAct === 'sync' || kAct === 'sim') {
+        await notifier.answerCallbackQuery(callbackQueryId, kAct === 'sim' ? '正在联调验证端口…' : '正在同步 UFJ 实盘账户…');
+        const ov = await kabuGateway.fetchOverview(kAct === 'sim' ? 'sim' : 'live');
+        await notifier.sendTelegramMessage(kabuGateway.formatOverviewText(ov), { chatId });
+        return true;
+      }
+      if (kAct === 'stop') {
+        const r = await kabuGateway.emergencyStop();
+        await notifier.answerCallbackQuery(callbackQueryId, '⛔ 已紧急熔断冻结');
+        await notifier.sendTelegramMessage(`⛔ UFJ 网关紧急熔断已生效：\n• ${r.note}`, { chatId });
+        return true;
+      }
+      if (kAct === 'propose_sell' && profitGuard) {
+        const rule = profitGuard.listRules().find((r) => r.id === kArg);
+        if (!rule) {
+          await notifier.answerCallbackQuery(callbackQueryId, '对应哨兵已不存在');
+          return true;
+        }
+        const pos = portfolioTracker ? (portfolioTracker.computeReport({ symbolFilter: rule.symbol }).positions.find((p) => p.symbol === rule.symbol && p.qty > 0) || null) : null;
+        const qty = (pos && pos.qty > 0) ? pos.qty : (rule.fixedQty || 1);
+        const refPrice = rule.lastPrice || (pos && pos.livePrice) || 0;
+        const env = kabuGateway.config.allowRealOrder ? 'live' : 'sim';
+        const prop = kabuGateway.createOrderProposal({
+          symbol: rule.symbol,
+          side: 'sell',
+          qty,
+          price: refPrice,
+          orderType: 'market',
+          env,
+          reason: `锁盈哨兵 ${rule.id} 触发抛售`,
+        });
+        if (!prop.ok) {
+          await notifier.answerCallbackQuery(callbackQueryId, '风控拦截');
+          await notifier.sendTelegramMessage(`⚠️ 无法生成 UFJ 抛售单：${prop.error}`, { chatId });
+          return true;
+        }
+        await notifier.answerCallbackQuery(callbackQueryId, '已生成二次确认抛售单');
+        const p = prop.proposal;
+        await notifier.sendTelegramMessage(
+          `🔴 UFJ 抛售二次确认单（${p.env === 'live' ? '本番实盘 18080' : '验证环境 18081'} · 3分钟有效）\n`
+          + `• 标的：${p.symbol}（${rule.name}）\n`
+          + `• 方向：现物卖出（成行）｜ 数量：${p.qty}\n`
+          + `• 参考价：¥${p.price || '--'} ｜ 预估额：¥${(p.estAmount || 0).toLocaleString()}\n`
+          + `• 原因：${p.reason}\n\n请确认后点击下方执行：`,
+          {
+            chatId,
+            replyMarkup: {
+              inline_keyboard: [[
+                { text: '🔴 确认立即发单', callback_data: 'kabu:confirm:' + p.token },
+                { text: '❌ 取消放弃', callback_data: 'kabu:cancel:' + p.token },
+              ]],
+            },
+          }
+        );
+        return true;
+      }
+      if (kAct === 'confirm' && kArg) {
+        await notifier.answerCallbackQuery(callbackQueryId, '正在向 UFJ 提交订单…');
+        const res = await kabuGateway.confirmAndSendOrder(kArg);
+        const note = res.ok
+          ? `✅ UFJ 下单已受理！OrderId: ${res.orderId}`
+          : `❌ ${res.error}`;
+        if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || 'UFJ 确认单') + '\n\n' + note);
+        else await notifier.sendTelegramMessage(note, { chatId });
+        return true;
+      }
+      if (kAct === 'cancel' && kArg) {
+        kabuGateway.pendingProposals.delete(kArg);
+        await notifier.answerCallbackQuery(callbackQueryId, '已取消该笔交易单');
+        if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || 'UFJ 确认单') + '\n\n❌ 已取消放弃');
+        return true;
+      }
+      return false;
+    }
+
+    // I. 盘前/收盘每日战报回调
+    if (parts[0] === 'ritual' && marketRitual) {
+      const rAct = parts[1];
+      if (rAct === 'pre') {
+        await notifier.answerCallbackQuery(callbackQueryId, '正在生成盘前作战简报…');
+        const brief = await marketRitual.buildPreMarketBrief({ force: true });
+        await notifier.sendTelegramMessage(brief.text, { chatId, replyMarkup: brief.replyMarkup });
+        return true;
+      }
+      if (rAct === 'post') {
+        await notifier.answerCallbackQuery(callbackQueryId, '正在生成收盘盈亏复盘…');
+        const rev = await marketRitual.buildPostMarketReview({ force: true });
+        await notifier.sendTelegramMessage(rev.text, { chatId, replyMarkup: rev.replyMarkup });
+        return true;
+      }
+      if (rAct === 'toggle') {
+        const next = !marketRitual.isEnabled();
+        marketRitual.setEnabled(next);
+        await notifier.answerCallbackQuery(callbackQueryId, next ? '🔔 已开启每日战报' : '🔕 已暂停每日战报');
+        if (messageId) await notifier.editTelegramMessageText(chatId, messageId, marketRitual.formatStatusText());
+        return true;
+      }
+      return false;
+    }
+
+    // J. 日本生活单据拍照识别回调
+    if (parts[0] === 'scan' && docScanner) {
+      const sAct = parts[1];
+      const sTok = parts[2] || '';
+      if (sAct === 'run') {
+        const bufEntry = pendingScanBuffers.get(sTok);
+        pendingScanBuffers.delete(sTok);
+        if (!bufEntry) {
+          await notifier.answerCallbackQuery(callbackQueryId, '图片缓存已过期，请重发图片');
+          return true;
+        }
+        await notifier.answerCallbackQuery(callbackQueryId, '📄 正在识别单据…');
+        await handleScannedImage({
+          chatId,
+          buffer: bufEntry.buffer,
+          mime: bufEntry.mime,
+          caption: bufEntry.caption,
+          notifier,
+        });
+        return true;
+      }
+      const entry = pendingScanResults.get(sTok);
+      if (!entry) {
+        await notifier.answerCallbackQuery(callbackQueryId, '识别确认单已过期');
+        return true;
+      }
+      const sr = entry.scanRes;
+      const p = sr.parsed;
+      if (sAct === 'bak') {
+        await notifier.answerCallbackQuery(callbackQueryId, '📦 正在备份原图…');
+        if (typeof entry.onArchiveBackup === 'function') await entry.onArchiveBackup();
+        return true;
+      }
+      if (sAct === 'cal' || sAct === 'rem' || sAct === 'both') {
+        const doneParts = [];
+        let routeUrl = '';
+        if (p.location && sr.startObj && routePlanner && typeof routePlanner.buildRouteUrl === 'function') {
+          try {
+            const rt = routePlanner.buildRouteUrl({
+              provider: getDefaultMapProviderId(),
+              origin: '自宅',
+              destination: p.location,
+              time: sr.startObj.date,
+              timeMode: 'arrive',
+              travelMode: 'transit',
+            });
+            if (rt && rt.ok && rt.url) routeUrl = rt.url;
+          } catch {}
+        }
+        if ((sAct === 'cal' || sAct === 'both') && sr.startObj) {
+          const notes = docScanner.buildCalendarNotes(p) + (routeUrl ? `\n\n🗺 到达路线：${routeUrl}` : '');
+          try {
+            if (calendar && calendar.appleCaldav && typeof calendar.appleCaldav.canWrite === 'function' && calendar.appleCaldav.canWrite()) {
+              const r = await calendar.appleCaldav.createEvent({
+                subject: p.title,
+                start: sr.startObj.date,
+                end: sr.endObj ? sr.endObj.date : new Date(sr.startObj.date.getTime() + 3600000),
+                notes,
+                url: routeUrl || '',
+                location: p.location || '',
+              });
+              if (r && r.ok) {
+                try { calendar.appleCaldav.clearCache(); } catch {}
+                if (typeof refreshTodayCache === 'function') refreshTodayCache(true).catch(() => {});
+                doneParts.push(`📅 已写入 iCloud 日历${routeUrl ? '（含 Google Maps 到达路线）' : ''}`);
+              }
+            } else if (calendar && typeof calendar.createEvent === 'function') {
+              await calendar.createEvent(p.title, sr.startObj.date, sr.endObj ? sr.endObj.date : new Date(sr.startObj.date.getTime() + 3600000), notes);
+              doneParts.push('📅 已写入本地日历');
+            }
+          } catch (e) {
+            doneParts.push('⚠️ 写日历失败：' + ((e && e.message) || '未知'));
+          }
+        }
+        if ((sAct === 'rem' || sAct === 'both') && sr.startObj && reminderCenter) {
+          const leadMs = Math.max(0, Number(p.remindBeforeMinutes || 60)) * 60 * 1000;
+          let remAt = sr.startObj.date.getTime() - leadMs;
+          if (remAt <= Date.now() + 60000) remAt = Math.max(Date.now() + 120000, sr.startObj.date.getTime());
+          const label = p.refNumber ? `${p.title}（番号 ${p.refNumber}）` : p.title;
+          const added = reminderCenter.add({ at: remAt, label, repeat: 'none', urgent: true, source: 'doc-scanner' });
+          if (added) doneParts.push(`⏰ 已设强提醒：${added.dateTimeText || ''}「${label}」`);
+        }
+        pendingScanResults.delete(sTok);
+        const msg = doneParts.length ? doneParts.join('\n') : '未识别到有效日期，跳过写入';
+        await notifier.answerCallbackQuery(callbackQueryId, '✅ 处理完成');
+        if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || '单据识别') + '\n\n' + msg);
+        else await notifier.sendTelegramMessage(msg, { chatId });
+        return true;
+      }
+      return false;
+    }
+
     return false;
   }
 
@@ -1071,6 +1916,8 @@ function createTelegramBotExt(deps = {}) {
     buildChatContextForTelegram,
     buildMarketReplyMarkup,
     buildMergedScheduleText,
+    registerPendingScanBuffer,
+    handleScannedImage,
   };
 }
 

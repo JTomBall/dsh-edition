@@ -88,7 +88,7 @@ cat > "$PLIST_PATH" <<EOF
     <key>FISHPET_HUB_DATA_DIR</key>
     <string>$DATA_DIR</string>
     <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -109,7 +109,16 @@ launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH"
 launchctl kickstart -k "gui/$(id -u)/com.fishpet.hub"
 
 sleep 2
-echo "=== 5. 状态自检 ==="
+echo "=== 5. 检查 Antigravity CLI（/agy 首席参谋） ==="
+if [[ -x "$HOME/.local/bin/agy" ]] || command -v agy >/dev/null 2>&1; then
+  echo "✅ 已检测到 Antigravity CLI：$(command -v agy || echo "$HOME/.local/bin/agy")"
+else
+  echo "ℹ️ 尚未安装 Antigravity CLI，可在 Mac mini 运行以下两行让反重力常驻："
+  echo "   curl -fsSL https://antigravity.google/cli/install.sh | bash"
+  echo "   ~/.local/bin/agy login"
+fi
+
+echo "=== 6. 状态自检 ==="
 curl -fsS http://127.0.0.1:18790/api/health && echo ""
 echo "🎉 大肥鱼 Mac mini 永续中枢已启动！"
 echo "   • 日志查看：tail -f $DATA_DIR/hub.log"

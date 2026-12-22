@@ -808,6 +808,18 @@
   [data-mkt-scheme="cn-jp"] .mkt-pct.down{background:rgba(22,163,74,.12);color:#15803d}
   [data-mkt-scheme="intl"] .mkt-pct.up{background:rgba(22,163,74,.12);color:#15803d}
   [data-mkt-scheme="intl"] .mkt-pct.down{background:rgba(220,38,38,.12);color:#dc2626}
+  .pg-bar-wrap{height:5px;border-radius:99px;background:rgba(148,163,184,.22);overflow:hidden;margin-top:4px}
+  .pg-bar-fill{height:100%;border-radius:99px;background:linear-gradient(90deg,#38bdf8,#6366f1);transition:width .25s ease}
+  .pg-bar-fill.armed{background:linear-gradient(90deg,#22c55e,#10b981)}
+  .pg-bar-fill.triggered{background:linear-gradient(90deg,#ef4444,#f97316)}
+  .pg-badge{display:inline-block;padding:1px 6px;border-radius:99px;font-size:10px;font-weight:700;margin-left:4px;background:rgba(148,163,184,.18);color:#475569}
+  .pg-badge.armed{background:rgba(16,185,129,.16);color:#047857}
+  .pg-badge.triggered{background:rgba(239,68,68,.16);color:#b91c1c}
+  .pg-acts{display:flex;gap:4px;margin-top:4px;flex-wrap:wrap}
+  .pg-form{display:none;margin-top:6px;padding:6px;border-radius:8px;background:rgba(241,245,249,.75);border:1px solid rgba(148,163,184,.26);font-size:11px}
+  .pg-form.open{display:block}
+  .pg-form-row{display:flex;gap:4px;margin-top:4px;align-items:center}
+  .pg-form input,.pg-form select{flex:1;min-width:0;padding:3px 6px;border-radius:6px;border:1px solid rgba(148,163,184,.36);font-size:11px;background:#fff;color:#0f172a}
   .mkt-grid-2{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:8px}
   .mkt-num-field{display:flex;flex-direction:column;gap:3px}
   .mkt-num-field label{font-size:10.5px;color:#475569;font-weight:600}
@@ -5083,6 +5095,35 @@
         </div>
         <div id="tdMarketList" class="mkt-list">
           <em style="font-size:11px;color:#64748b">正在拉取实时行情…</em>
+        </div>
+      </div>
+      <div class="today-card wide" id="tdPortfolioGuardCard" data-mkt-scheme="cn-jp">
+        <div class="mkt-head">
+          <span>💰 持仓与锁盈哨兵</span>
+          <span class="mkt-head-acts">
+            <button id="tdPgAddToggleBtn" class="mkt-mini-btn" type="button" title="快捷新建锁盈哨兵">＋ 设哨兵</button>
+            <button id="tdPgRefreshBtn" class="mkt-mini-btn" type="button" title="刷新持仓收益与哨兵">⟳ 刷新</button>
+          </span>
+        </div>
+        <div id="tdPgQuickForm" class="pg-form">
+          <div class="pg-form-row">
+            <input id="pgSymInput" type="text" placeholder="标的如 MX225" value="MX225" aria-label="标的">
+            <select id="pgModeSelect" aria-label="模式">
+              <option value="fixed">固定锁盈</option>
+              <option value="trailing">追踪止盈</option>
+            </select>
+          </div>
+          <div class="pg-form-row">
+            <input id="pgArmInput" type="text" placeholder="激活回报% 如 10" value="10" aria-label="激活阈值">
+            <input id="pgFloorInput" type="text" placeholder="保护%/回撤% 如 9.5" value="9.5" aria-label="保护线或回撤">
+            <button id="pgSubmitBtn" class="mkt-mini-btn" type="button">保存</button>
+          </div>
+        </div>
+        <div id="tdPortfolioList" class="mkt-list" style="margin-top:4px">
+          <em style="font-size:11px;color:#64748b">读取持仓收益中…</em>
+        </div>
+        <div id="tdGuardList" class="mkt-list" style="margin-top:6px;padding-top:6px;border-top:1px dashed rgba(148,163,184,.28)">
+          <em style="font-size:11px;color:#64748b">暂无锁盈哨兵，点右上角「＋ 设哨兵」添加</em>
         </div>
       </div>
     </div>

@@ -1,0 +1,484 @@
+/* ===========================================================================
+ * 大肥鱼桌宠 —— 三菱UFJ eスマート証券 kabuステーション® 安全交易网关 (kabu_gateway.js)
+ * ---------------------------------------------------------------------------
+ * 跨平台解耦设计：
+ *   • Windows 主力机：直连本机 http://127.0.0.1:18080/kabusapi（本番）或 18081（验证）
+ *   • Mac mini 中枢：配置 remoteBaseUrl + remoteToken 无缝指向 VMware Win11 虚机中继
+ *
+ * 三层风控「资金笼子」护栏：
+ *   1) 密码零明文落盘：仅从 Windows DPAPI 加密文件或环境变量读取
+ *   2) 默认只读 + 半自动二次确认（提案 Token 3 分钟过期 + 防重放）
+ *   3) 硬限额与一键熔断：单笔限额 / 日累计限额 / 标的纯数字白名单 / 紧急停止 (/kabu_stop)
+ * =========================================================================== */
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { execFileSync } = require('child_process');
+
+function localDayKey(ts = Date.now()) {
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function normalizeJpCode(raw) {
+  const s = String(raw || '').trim().toUpperCase();
+  if (!s) return '';
+  if (/^MX225$/i.test(s)) return '1346';
+  if (/^GX225$/i.test(s)) return '632A';
+  if (/^(?:上場高配当|高配当)$/i.test(s)) return '1489';
+  return s.replace(/\.T$/i, '').replace(/@\d+$/, '');
+}
+
+function loadWindowsDpapiFile(filePath) {
+  if (process.platform !== 'win32' || !filePath || !fs.existsSync(filePath)) return '';
+  try {
+    const ps = [
+      '$enc = Get-Content -Raw -LiteralPath $env:KABU_SECRET_FILE;',
+      '$sec = ConvertTo-SecureString $enc;',
+      '$ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec);',
+      'try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }',
+    ].join(' ');
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', ps], {
+      env: { ...process.env, KABU_SECRET_FILE: filePath },
+      encoding: 'utf8',
+      timeout: 6000,
+      windowsHide: true,
+    });
+    return String(out || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+class KabuGatewayService {
+  constructor(options = {}) {
+    this.storageFile = options.storageFile || '';
+    this.secretDir = options.secretDir || (this.storageFile ? path.dirname(this.storageFile) : '');
+    this.log = typeof options.log === 'function' ? options.log : () => {};
+    this.tokenCache = { live: { token: '', at: 0 }, sim: { token: '', at: 0 } };
+    this.pendingProposals = new Map(); // token -> proposal
+    this.config = this._load();
+  }
+
+  _defaultConfig() {
+    return {
+      version: 1,
+      enabled: true,
+      remoteBaseUrl: '', // Mac mini 指向 Windows 虚机中继时填写，例如 http://192.168.56.10:18090
+      remoteToken: '',
+      livePort: 18080,
+      simPort: 18081,
+      allowRealOrder: false, // 默认安全锁：只允许模拟/只读，需显式开启才放行真单
+      frozen: false, // 一键紧急熔断状态
+      maxOrderJpy: 100000, // 单笔上限（默认 10 万日元）
+      maxDailyJpy: 300000, // 单日累计上限（默认 30 万日元）
+      whitelist: ['1346', '1489', '1571', '1357', '632A'],
+      dailyUsed: { day: localDayKey(), amountJpy: 0, orderCount: 0 },
+      auditLog: [],
+    };
+  }
+
+  _load() {
+    const def = this._defaultConfig();
+    try {
+      if (this.storageFile && fs.existsSync(this.storageFile)) {
+        const raw = JSON.parse(fs.readFileSync(this.storageFile, 'utf8'));
+        if (raw && typeof raw === 'object') {
+          return {
+            ...def,
+            ...raw,
+            whitelist: Array.isArray(raw.whitelist) ? raw.whitelist : def.whitelist,
+            dailyUsed: raw.dailyUsed && typeof raw.dailyUsed === 'object' ? raw.dailyUsed : def.dailyUsed,
+            auditLog: Array.isArray(raw.auditLog) ? raw.auditLog.slice(-40) : [],
+          };
+        }
+      }
+    } catch (e) {
+      this.log('kabu-gateway load err: ' + ((e && e.message) || e));
+    }
+    return def;
+  }
+
+  _save() {
+    if (!this.storageFile) return;
+    try {
+      const dir = path.dirname(this.storageFile);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const tmp = this.storageFile + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(this.config, null, 2), 'utf8');
+      fs.renameSync(tmp, this.storageFile);
+    } catch (e) {
+      this.log('kabu-gateway save err: ' + ((e && e.message) || e));
+    }
+  }
+
+  _getApiPassword() {
+    if (process.env.KABU_API_PASSWORD) return String(process.env.KABU_API_PASSWORD).trim();
+    const candidates = [
+      path.join(this.secretDir, 'kabu-secret.dpapi'),
+      path.join(process.env.APPDATA || '', 'FishPet', 'kabu-secret.dpapi'),
+    ];
+    for (const p of candidates) {
+      const val = loadWindowsDpapiFile(p);
+      if (val) return val;
+    }
+    return '';
+  }
+
+  _getTradePassword() {
+    if (process.env.KABU_TRADE_PASSWORD) return String(process.env.KABU_TRADE_PASSWORD).trim();
+    const candidates = [
+      path.join(this.secretDir, 'kabu-trade-pass.dpapi'),
+      path.join(process.env.APPDATA || '', 'FishPet', 'kabu-trade-pass.dpapi'),
+    ];
+    for (const p of candidates) {
+      const val = loadWindowsDpapiFile(p);
+      if (val) return val;
+    }
+    return '';
+  }
+
+  getBaseUrl(env = 'live') {
+    if (this.config.remoteBaseUrl) {
+      return String(this.config.remoteBaseUrl).replace(/\/+$/, '') + (env === 'sim' ? '/sim' : '');
+    }
+    const port = env === 'sim' ? (this.config.simPort || 18081) : (this.config.livePort || 18080);
+    return `http://127.0.0.1:${port}/kabusapi`;
+  }
+
+  async _reqJson(url, opts = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), opts.timeoutMs || 5000);
+    try {
+      const headers = {
+        'Content-Type': 'application/json',
+        ...(opts.headers || {}),
+      };
+      if (this.config.remoteBaseUrl && this.config.remoteToken) {
+        headers['X-Hub-Token'] = this.config.remoteToken;
+      }
+      const res = await fetch(url, {
+        method: opts.method || 'GET',
+        headers,
+        body: opts.body ? JSON.stringify(opts.body) : undefined,
+        signal: controller.signal,
+      });
+      const text = await res.text();
+      let data = null;
+      try { data = JSON.parse(text); } catch { data = text; }
+      return { ok: res.ok, status: res.status, data };
+    } catch (err) {
+      return { ok: false, status: 0, error: (err && err.message) || 'connect-failed' };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async probeOnline(env = 'live') {
+    const base = this.getBaseUrl(env);
+    const r = await this._reqJson(`${base}/token`, {
+      method: 'POST',
+      body: { APIPassword: '' },
+      timeoutMs: 1800,
+    });
+    return {
+      online: r.status > 0,
+      status: r.status,
+      baseUrl: base,
+      error: r.status > 0 ? '' : (r.error || '端口无响应（kabuステーション 未启动或未开启 API）'),
+    };
+  }
+
+  async getToken(env = 'live', { forceFresh = false } = {}) {
+    const bucket = env === 'sim' ? 'sim' : 'live';
+    const cached = this.tokenCache[bucket];
+    if (!forceFresh && cached && cached.token && (Date.now() - cached.at < 30 * 60 * 1000)) {
+      return { ok: true, token: cached.token };
+    }
+    const apiPassword = this._getApiPassword();
+    if (!apiPassword) {
+      return { ok: false, error: '尚未保存 kabuステーション API 密码（请先在电脑运行 kabu_smoke_test.js --save-secret）' };
+    }
+    const base = this.getBaseUrl(bucket);
+    const r = await this._reqJson(`${base}/token`, {
+      method: 'POST',
+      body: { APIPassword: apiPassword },
+      timeoutMs: 5000,
+    });
+    if (!r.ok || !r.data || !r.data.Token) {
+      return { ok: false, error: `获取 Token 失败（HTTP ${r.status}）：${(r.data && r.data.Message) || r.error || '请确认 kabuステーション 已登录且绿灯亮起'}` };
+    }
+    this.tokenCache[bucket] = { token: r.data.Token, at: Date.now() };
+    return { ok: true, token: r.data.Token };
+  }
+
+  async fetchOverview(env = 'live') {
+    const bucket = env === 'sim' ? 'sim' : 'live';
+    const tok = await this.getToken(bucket);
+    if (!tok.ok) return { ok: false, error: tok.error };
+    const base = this.getBaseUrl(bucket);
+    const headers = { 'X-API-KEY': tok.token };
+    const [wallet, positions, orders] = await Promise.all([
+      this._reqJson(`${base}/wallet/cash`, { headers }),
+      this._reqJson(`${base}/positions?product=0`, { headers }),
+      this._reqJson(`${base}/orders?product=0`, { headers }),
+    ]);
+    return {
+      ok: Boolean(wallet.ok || positions.ok),
+      env: bucket,
+      wallet: wallet.ok ? wallet.data : null,
+      positions: positions.ok && Array.isArray(positions.data) ? positions.data : [],
+      orders: orders.ok && Array.isArray(orders.data) ? orders.data : [],
+      errors: [
+        !wallet.ok ? `wallet: HTTP ${wallet.status}` : '',
+        !positions.ok ? `positions: HTTP ${positions.status}` : '',
+      ].filter(Boolean),
+    };
+  }
+
+  _ensureDailyBucket() {
+    const today = localDayKey();
+    if (!this.config.dailyUsed || this.config.dailyUsed.day !== today) {
+      this.config.dailyUsed = { day: today, amountJpy: 0, orderCount: 0 };
+    }
+  }
+
+  _cleanExpiredProposals() {
+    const now = Date.now();
+    for (const [k, v] of this.pendingProposals.entries()) {
+      if (!v || v.expiresAt <= now) this.pendingProposals.delete(k);
+    }
+  }
+
+  /**
+   * 校验并生成一张 3 分钟有效的交易提案（半自动批单入口，绝不直接发单）
+   */
+  createOrderProposal({ symbol, side = 'sell', qty = 0, price = 0, orderType = 'market', env = 'sim', reason = '' } = {}) {
+    this._cleanExpiredProposals();
+    this._ensureDailyBucket();
+    const code = normalizeJpCode(symbol);
+    if (!code) return { ok: false, error: '标的编码无效' };
+    if (this.config.frozen) {
+      return { ok: false, error: '⛔ UFJ 交易网关已处于紧急熔断冻结状态（发 /kabu unfreeze 解除）' };
+    }
+    const targetEnv = env === 'live' ? 'live' : 'sim';
+    if (targetEnv === 'live' && !this.config.allowRealOrder) {
+      return { ok: false, error: '🔒 当前处于「只读/模拟保护模式」，未开放实盘下单权限（如需解锁可发 /kabu real on）' };
+    }
+    if (!this.config.whitelist.includes(code)) {
+      return { ok: false, error: `🚫 标的 ${code} 不在风控白名单内（当前允许：${this.config.whitelist.join('、')}）` };
+    }
+    const numQty = Number(qty);
+    const estPrice = Number(price) || 0;
+    if (!Number.isFinite(numQty) || numQty <= 0) {
+      return { ok: false, error: '下单数量必须大于 0' };
+    }
+    const estAmount = estPrice > 0 ? Math.round(numQty * estPrice) : 0;
+    if (estAmount > 0 && estAmount > this.config.maxOrderJpy) {
+      return { ok: false, error: `🚫 预估金额 ¥${estAmount.toLocaleString()} 超出单笔资金笼子上限 ¥${this.config.maxOrderJpy.toLocaleString()}` };
+    }
+    if (estAmount > 0 && (this.config.dailyUsed.amountJpy + estAmount) > this.config.maxDailyJpy) {
+      return { ok: false, error: `🚫 将超出今日累计资金笼子上限 ¥${this.config.maxDailyJpy.toLocaleString()}（今日已用 ¥${this.config.dailyUsed.amountJpy.toLocaleString()}）` };
+    }
+
+    const token = crypto.randomBytes(6).toString('hex');
+    const proposal = {
+      token,
+      env: targetEnv,
+      symbol: code,
+      side: side === 'buy' ? 'buy' : 'sell',
+      qty: numQty,
+      price: estPrice,
+      estAmount,
+      orderType: orderType === 'limit' ? 'limit' : 'market',
+      reason: String(reason || '').trim(),
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 3 * 60 * 1000,
+    };
+    this.pendingProposals.set(token, proposal);
+    return { ok: true, proposal };
+  }
+
+  /**
+   * 仅当用户点击手机确认按钮后才真正调用 /sendorder
+   */
+  async confirmAndSendOrder(token) {
+    this._cleanExpiredProposals();
+    const proposal = this.pendingProposals.get(String(token || ''));
+    if (!proposal) return { ok: false, error: '该交易确认单已过期或已执行' };
+    this.pendingProposals.delete(proposal.token);
+
+    if (this.config.frozen) return { ok: false, error: '⛔ 网关已紧急熔断，拒绝执行下单' };
+    if (proposal.env === 'live' && !this.config.allowRealOrder) {
+      return { ok: false, error: '🔒 实盘下单权限未解锁' };
+    }
+    const tradePass = this._getTradePassword();
+    if (proposal.env === 'live' && !tradePass) {
+      return { ok: false, error: '尚未配置交易密码（kabu-trade-pass.dpapi / KABU_TRADE_PASSWORD），拒绝发实盘单' };
+    }
+
+    const tok = await this.getToken(proposal.env);
+    if (!tok.ok) return { ok: false, error: tok.error };
+
+    const base = this.getBaseUrl(proposal.env);
+    const body = {
+      Password: tradePass || 'sim_test_only',
+      Symbol: proposal.symbol,
+      Exchange: 1, // 東証
+      SecurityType: 1, // 株式/ETF
+      Side: proposal.side === 'buy' ? '2' : '1', // 1=売, 2=買
+      CashMargin: 1, // 現物
+      DelivType: proposal.side === 'buy' ? 2 : 0, // 2=お預り金, 0=指定なし(売)
+      AccountType: 4, // 特定口座
+      Qty: proposal.qty,
+      FrontOrderType: proposal.orderType === 'limit' ? 20 : 10, // 10=成行, 20=指値
+      Price: proposal.orderType === 'limit' ? proposal.price : 0,
+      ExpireDay: 0, // 当日
+    };
+
+    const res = await this._reqJson(`${base}/sendorder`, {
+      method: 'POST',
+      headers: { 'X-API-KEY': tok.token },
+      body,
+      timeoutMs: 8000,
+    });
+
+    this._ensureDailyBucket();
+    if (res.ok && res.data && res.data.Result === 0) {
+      if (proposal.env === 'live' && proposal.estAmount > 0) {
+        this.config.dailyUsed.amountJpy += proposal.estAmount;
+        this.config.dailyUsed.orderCount += 1;
+      }
+      this.config.auditLog.push({
+        at: Date.now(),
+        env: proposal.env,
+        symbol: proposal.symbol,
+        side: proposal.side,
+        qty: proposal.qty,
+        price: proposal.price,
+        orderId: res.data.OrderId || null,
+        ok: true,
+      });
+      this.config.auditLog = this.config.auditLog.slice(-40);
+      this._save();
+      return { ok: true, orderId: res.data.OrderId || '(sim)', proposal, raw: res.data };
+    }
+
+    const errDetail = (res.data && (res.data.Message || JSON.stringify(res.data))) || res.error || `HTTP ${res.status}`;
+    this.config.auditLog.push({
+      at: Date.now(),
+      env: proposal.env,
+      symbol: proposal.symbol,
+      side: proposal.side,
+      qty: proposal.qty,
+      ok: false,
+      error: String(errDetail).slice(0, 120),
+    });
+    this.config.auditLog = this.config.auditLog.slice(-40);
+    this._save();
+    return { ok: false, error: `发单失败：${errDetail}`, proposal };
+  }
+
+  async emergencyStop() {
+    this.config.frozen = true;
+    this.pendingProposals.clear();
+    this._save();
+    // 若本番在线且配齐交易密码，尝试撤销全部可撤未成交挂单
+    let canceledCount = 0;
+    let cancelNote = '已冻结网关全部下单权限并清空待确认提案';
+    try {
+      const probe = await this.probeOnline('live');
+      const tradePass = this._getTradePassword();
+      if (probe.online && tradePass) {
+        const ov = await this.fetchOverview('live');
+        if (ov.ok && Array.isArray(ov.orders)) {
+          const active = ov.orders.filter((o) => o && (o.State === 1 || o.State === 2 || o.State === 3) && o.ID);
+          const tok = await this.getToken('live');
+          if (tok.ok && active.length) {
+            const base = this.getBaseUrl('live');
+            for (const o of active) {
+              const r = await this._reqJson(`${base}/cancelorder`, {
+                method: 'PUT',
+                headers: { 'X-API-KEY': tok.token },
+                body: { OrderId: o.ID, Password: tradePass },
+              });
+              if (r.ok) canceledCount += 1;
+            }
+            cancelNote += `，并已自动撤销 ${canceledCount}/${active.length} 笔未成交挂单`;
+          }
+        }
+      }
+    } catch {}
+    return { ok: true, frozen: true, canceledCount, note: cancelNote };
+  }
+
+  unfreeze() {
+    this.config.frozen = false;
+    this._save();
+    return { ok: true, frozen: false };
+  }
+
+  setRealOrderEnabled(enabled) {
+    this.config.allowRealOrder = Boolean(enabled);
+    this._save();
+    return { ok: true, allowRealOrder: this.config.allowRealOrder };
+  }
+
+  async formatStatusText() {
+    this._ensureDailyBucket();
+    const [liveP, simP] = await Promise.all([
+      this.probeOnline('live'),
+      this.probeOnline('sim'),
+    ]);
+    const hasApiPass = Boolean(this._getApiPassword());
+    const hasTradePass = Boolean(this._getTradePassword());
+    return [
+      '🏦 三菱UFJ eスマート（kabuステーション®）网关面板',
+      `• 本番端口 (18080)：${liveP.online ? '🟢 在线就绪' : '⚪ 离线（未启动或未亮绿灯）'}`,
+      `• 验证端口 (18081)：${simP.online ? '🟢 在线就绪' : '⚪ 离线'}`,
+      `• 本机加密凭据：API 密码 ${hasApiPass ? '✅' : '⚪ 未存'} ｜ 交易密码 ${hasTradePass ? '✅' : '⚪ 未存'}`,
+      `• 风控资金笼子：${this.config.frozen ? '⛔ 已紧急熔断冻结' : (this.config.allowRealOrder ? '⚡ 半自动实盘已解锁（需二次确认）' : '🔒 安全只读/模拟模式')}`,
+      `• 限额护栏：单笔 ≤ ¥${this.config.maxOrderJpy.toLocaleString()} ｜ 今日已用 ¥${this.config.dailyUsed.amountJpy.toLocaleString()} / ¥${this.config.maxDailyJpy.toLocaleString()}`,
+      `• 白名单标的：${this.config.whitelist.join('、')}`,
+      '',
+      '快捷指令：/kabu_sync 同步持仓 ｜ /kabu_sim 验证联调 ｜ /kabu_stop 紧急熔断',
+    ].join('\n');
+  }
+
+  formatOverviewText(ov) {
+    if (!ov || !ov.ok) {
+      return `⚠️ 无法拉取 UFJ 账户数据：${(ov && ov.error) || '请确认 kabuステーション 已启动并亮起右上角绿灯'}`;
+    }
+    const envLabel = ov.env === 'sim' ? '验证环境(18081)' : '本番实盘(18080)';
+    const lines = [`🏦 UFJ eスマート 实时账户快照（${envLabel}）`];
+    if (ov.wallet) {
+      const cash = Number(ov.wallet.StockAccountWallet || 0);
+      lines.push(`• 现物买力：¥${Math.round(cash).toLocaleString()}`);
+    }
+    lines.push(`• 当前持仓（${ov.positions.length} 只）：`);
+    if (!ov.positions.length) {
+      lines.push('  （暂无持仓或验证环境返回空）');
+    } else {
+      for (const p of ov.positions.slice(0, 12)) {
+        const pnl = Number(p.ProfitLoss || 0);
+        const sign = pnl >= 0 ? '+' : '';
+        lines.push(`  - ${p.Symbol} ${p.SymbolName || ''}：${p.LeavesQty} 股/口 @ ¥${p.Price} → 现价 ¥${p.CurrentPrice}（${sign}¥${Math.round(pnl).toLocaleString()}）`);
+      }
+    }
+    lines.push(`• 当日委托：${ov.orders.length} 笔`);
+    return lines.join('\n');
+  }
+}
+
+function createKabuGateway(options) {
+  return new KabuGatewayService(options);
+}
+
+module.exports = {
+  createKabuGateway,
+  KabuGatewayService,
+  normalizeJpCode,
+};

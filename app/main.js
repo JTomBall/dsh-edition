@@ -41,6 +41,8 @@ const { createActivityMonitor } = require('./activity_monitor');
 const { createVoiceTts } = require('./voice_tts');
 const { createMobileNotifier } = require('./mobile_notify');
 const { createTelegramBotExt } = require('./telegram_bot_ext');
+const { createAgyBridge } = require('./agy_bridge');
+const { detectAgentHandoff, getTargetLabel, buildSwitchBackMarkup } = require('./agent_handoff');
 const { createPriceWatch, parsePriceWatchChatIntent } = require('./price_watch');
 const { createGameCalendarService } = require('./game_calendar');
 const { shouldWebSearch, quickWebSearch, formatWebSearchContext } = require('./web_search');
@@ -49,6 +51,11 @@ const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, r
 const { createBackupVault } = require('./backup_vault');
 const { createMegaBackupClient } = require('./mega_backup');
 const { createMarketWatchService } = require('./market_watch');
+const { createPortfolioTracker, parsePortfolioChatIntent } = require('./portfolio_tracker');
+const { createProfitGuardService, parseGuardChatIntent, formatMetric: formatGuardMetric } = require('./profit_guard');
+const { createKabuGateway } = require('./kabu_gateway');
+const { createMarketRitualService } = require('./market_ritual');
+const docScanner = require('./doc_scanner');
 const { createUpdater } = require('./updater');
 const { ensureDshSetup, publicDshStatus } = require('./dsh_setup');
 const weather = require('./weather');
@@ -201,6 +208,7 @@ function loadPrefs() {
       calendarOutlook: j.calendarOutlook === true,
       dshAutoHideOnMinimize: j.dshAutoHideOnMinimize !== false,
       mapProvider: routePlanner.normalizeProviderId(j.mapProvider || 'google'),
+      telegramChatTarget: (j.telegramChatTarget === 'work' || j.telegramChatTarget === 'agy') ? j.telegramChatTarget : 'chat',
     };
   } catch (e) {
     return {
@@ -4063,14 +4071,27 @@ function startHwAlerts() {
         const msg = isCpuHot
           ? ('警报！CPU 温度飙到 ' + Math.round(cpuTemp) + '°C 了（阈值 ' + cfg.cpuTempAlertC + '°C），快看看散热或风扇！')
           : ('警报！显卡温度飙到 ' + Math.round(gpuTemp) + '°C 了（阈值 ' + cfg.gpuTempAlertC + '°C），注意一下机箱散热哦。');
+        const alertTitle = thermalFanBoostActive ? '大肥鱼 · 高温警报（已自动提速散热）' : '大肥鱼 · 高温警报';
         emitChatTurn(msg);
-        pushMobileNotification({
-          event: 'hardwareAlert',
-          title: thermalFanBoostActive ? '大肥鱼 · 高温警报（已自动提速散热）' : '大肥鱼 · 高温警报',
-          body: msg,
-          priority: 'urgent',
-        });
         showWindowsSystemNotification('大肥鱼 · 高温警报', msg);
+        dispatchWithAgyEscalation(
+          {
+            event: 'hardwareAlert',
+            title: alertTitle,
+            body: msg,
+            priority: 'urgent',
+          },
+          {
+            category: 'hardware',
+            dedupeKey: isCpuHot ? 'hw:cpu_temp' : 'hw:gpu_temp',
+            title: alertTitle,
+            summary: msg,
+            details: `CPU: ${Number.isFinite(cpuTemp) ? Math.round(cpuTemp) + '°C' : '-'} / 负载 ${Number.isFinite(cpu) ? Math.round(cpu) + '%' : '-'}；GPU: ${Number.isFinite(gpuTemp) ? Math.round(gpuTemp) + '°C' : '-'}；内存: ${hw.memUsedGB || '-'}/${hw.memTotalGB || '-'} GB；自动满转散热: ${thermalFanBoostActive ? '已触发' : '未触发'}`,
+            severe: true,
+            ignoreQuietHours: true,
+            timeoutSec: 25,
+          }
+        );
         log('hw alert: temp cpu=' + cpuTemp + 'C gpu=' + gpuTemp + 'C');
       } else if (Number.isFinite(cpu) && cpu >= cfg.cpuLoadAlertPct) {
         hwAlertLastAt = now;
@@ -4630,6 +4651,92 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
         return localAck();
       }
     }
+    // 0.4 持仓买卖记录与实时收益查询（桌面端自然语言直出，绝不让 AI 幻觉吐 DSML bash）
+    const pfIntent = parsePortfolioChatIntent(trimmedText);
+    if (pfIntent) {
+      if (pfIntent.action === 'history') {
+        emitChatTurn('📜 最近交易流水：\n' + portfolioTracker.formatHistoryText(10, pfIntent.query));
+        return localAck();
+      }
+      if (pfIntent.action === 'remove') {
+        const r = portfolioTracker.removeTrade(pfIntent.target);
+        emitChatTurn(
+          r.ok
+            ? `好哒，已撤销交易记录：${r.removed.name}（${r.removed.symbol}）${r.removed.qty}${r.removed.unit} @ ${r.removed.price}`
+            : (r.error || '没找到对应的交易记录哦～')
+        );
+        return localAck();
+      }
+      if (pfIntent.action === 'trade') {
+        const rec = portfolioTracker.recordTrade({
+          side: pfIntent.side,
+          symbol: pfIntent.query,
+          price: pfIntent.price,
+          qty: pfIntent.qty,
+          unit: pfIntent.unit,
+          at: pfIntent.at,
+          source: 'desktop-chat',
+        });
+        if (!rec.ok) {
+          emitChatTurn('记录持仓失败了：' + (rec.error || '请确认标的、单价和数量'));
+          return localAck();
+        }
+        const verb = rec.trade.side === 'sell' ? '卖出' : '购入';
+        (async () => {
+          const qInfo = await portfolioTracker.ensureLiveQuotes({ forceFresh: true, symbolFilter: rec.trade.symbol });
+          const rep = portfolioTracker.computeReport({ quotesMap: qInfo.map, jpyCnyRate: qInfo.jpyCnyRate, symbolFilter: rec.trade.symbol });
+          emitChatTurn(`记好啦～已记录${verb} ${rec.trade.name}（${rec.trade.symbol}）${rec.trade.qty}${rec.trade.unit} @ ${rec.trade.price}：\n\n` + portfolioTracker.formatSummaryText(rep));
+        })().catch(() => {
+          emitChatTurn(`记好啦～已记录${verb} ${rec.trade.name}（${rec.trade.symbol}）${rec.trade.qty}${rec.trade.unit} @ ${rec.trade.price}！`);
+        });
+        return localAck();
+      }
+      if (pfIntent.action === 'summary') {
+        (async () => {
+          const qInfo = await portfolioTracker.ensureLiveQuotes({ forceFresh: true, symbolFilter: pfIntent.query });
+          const rep = portfolioTracker.computeReport({ quotesMap: qInfo.map, jpyCnyRate: qInfo.jpyCnyRate, symbolFilter: pfIntent.query });
+          emitChatTurn('💰 持仓与实时收益：\n\n' + portfolioTracker.formatSummaryText(rep));
+        })().catch((e) => emitChatTurn('拉取实时持仓收益出错了：' + ((e && e.message) || '网络异常')));
+        return localAck();
+      }
+    }
+
+    const grdIntent = parseGuardChatIntent(trimmedText);
+    if (grdIntent) {
+      if (grdIntent.action === 'list') {
+        emitChatTurn('🛡 当前锁盈抛售哨兵：\n\n' + profitGuard.formatListText());
+        return localAck();
+      }
+      if (grdIntent.action === 'remove') {
+        const r = profitGuard.removeRule(grdIntent.query);
+        emitChatTurn(r.ok ? `好哒，已移除 ${r.removed.name} 的锁盈哨兵～` : `没找到对应的锁盈哨兵：${r.error || ''}`);
+        return localAck();
+      }
+      if (grdIntent.action === 'pause') {
+        const r = profitGuard.pauseRule(grdIntent.query);
+        emitChatTurn(r.ok ? `已暂停 ${r.rule.name} 的锁盈哨兵，想恢复时跟我说重新布防就行～` : `暂停失败：${r.error || ''}`);
+        return localAck();
+      }
+      if (grdIntent.action === 'rearm') {
+        const r = profitGuard.rearmRule(grdIntent.query);
+        emitChatTurn(r.ok ? `好哒，已重新布防 ${r.rule.name} 的锁盈哨兵啦！` : `重新布防失败：${r.error || ''}`);
+        return localAck();
+      }
+      if (grdIntent.action === 'add') {
+        const r = profitGuard.addRule(grdIntent);
+        if (!r.ok) {
+          emitChatTurn('设置锁盈哨兵失败：' + (r.error || '参数无效'));
+        } else {
+          const rule = r.rule;
+          const floor = profitGuard.computeEffectiveFloor(rule);
+          const modeLabel = rule.mode === 'trailing' ? '追踪止盈' : '固定锁盈';
+          const bufTip = r.autoBuffered ? '（已自动预留防抖缓冲，防微震误卖）' : '';
+          emitChatTurn(`🛡 设好啦！已为 ${rule.name}（${rule.symbol}）开启「${modeLabel}」：达到 ${formatGuardMetric(rule.armValue, rule.metricType, rule.currency)} 上膛，跌破 ${formatGuardMetric(floor, rule.metricType, rule.currency)} 触发三联抛售警报${bufTip}！`);
+        }
+        return localAck();
+      }
+    }
+
     const pwIntent = parsePriceWatchChatIntent(trimmedText);
     if (pwIntent) {
       if (pwIntent.action === 'list') {
@@ -4799,6 +4906,13 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
       if (remCtx) injected.push(remCtx);
       const peekCtx = buildRecentScreenPeekContext();
       if (peekCtx) injected.push(peekCtx);
+      const partnerCtx = buildAgyPartnerContextForFish();
+      if (partnerCtx) injected.push(partnerCtx);
+    } catch {}
+    try {
+      if (trimmedText && trimmedText.length <= 180) {
+        recordPartnerJournal('fish', 'user_desktop', `主人在桌面跟${getPetName()}说：「${trimmedText.slice(0, 70)}」`);
+      }
     } catch {}
 
     // 5. 日程查询 → 注入对应日期范围给 DSH 自然回答
@@ -5363,10 +5477,19 @@ function restartPetApp(reason = 'manual') {
 
     let launched = false;
     try {
-      cp.execFileSync('schtasks', [
-        '/create', '/tn', taskName, '/tr', 'wscript.exe //B //Nologo "' + vbsPath + '"',
-        '/sc', 'once', '/st', '00:00', '/f',
-      ], { stdio: 'ignore', windowsHide: true });
+      // 若当前大肥鱼已具备管理员权限，则保留 /rl highest 创建重启计划任务，避免自重启时被降权再弹一次冗余 UAC；
+      // 若当前非管理员，/rl highest 会正常失败并自动回退普通计划任务（不绕过系统 UAC）。
+      try {
+        cp.execFileSync('schtasks', [
+          '/create', '/tn', taskName, '/tr', 'wscript.exe //B //Nologo "' + vbsPath + '"',
+          '/sc', 'once', '/st', '00:00', '/rl', 'highest', '/f',
+        ], { stdio: 'ignore', windowsHide: true });
+      } catch (_elevErr) {
+        cp.execFileSync('schtasks', [
+          '/create', '/tn', taskName, '/tr', 'wscript.exe //B //Nologo "' + vbsPath + '"',
+          '/sc', 'once', '/st', '00:00', '/f',
+        ], { stdio: 'ignore', windowsHide: true });
+      }
       cp.execFileSync('schtasks', ['/run', '/tn', taskName], {
         stdio: 'ignore', windowsHide: true,
       });
@@ -5390,6 +5513,7 @@ function restartPetApp(reason = 'manual') {
   }
 
   try { if (typeof reminderCenter !== 'undefined' && reminderCenter) reminderCenter.stop(); priceWatch.stop(); gameCalendar.stop(); closeGameCalendarWindow(); } catch (e) {}
+  try { if (_agyBridge) _agyBridge.stopUsageWatcher(); } catch (e) {}
   try { if (typeof megaBackup !== 'undefined' && megaBackup) megaBackup.dispose(); } catch (e) {}
   try { if (typeof mobileNotifier !== 'undefined' && mobileNotifier) mobileNotifier.dispose(); } catch (e) {}
   try { destroyTray(); } catch (e) {}
@@ -5428,6 +5552,12 @@ function getTelegramBotExt() {
   if (!_telegramBotExt) {
     _telegramBotExt = createTelegramBotExt({
       marketWatch,
+      portfolioTracker,
+      profitGuard,
+      kabuGateway,
+      marketRitual,
+      docScanner,
+      dispatchProfitGuardTest: async (ev) => { await dispatchProfitGuardSellAlert(ev); },
       getGameCalendar: () => gameCalendar,
       calendar,
       reminderCenter,
@@ -5461,12 +5591,538 @@ function getTelegramBotExt() {
   }
   return _telegramBotExt;
 }
-// 2026-12-07：Telegram 消息目标（/work、/chat、/target 切换，持久化到 petPrefs）
+// 2026-12-22：猫鱼共享交接小本本（大肥鱼 DS ↔ 哈基米/反重力首席参谋 双向通气记忆）
+const PARTNER_JOURNAL_FILE = path.join(app.getPath('userData'), 'partner-journal.json');
+let _partnerJournalCache = null;
+
+function loadPartnerJournal() {
+  if (_partnerJournalCache) return _partnerJournalCache;
+  try {
+    if (fs.existsSync(PARTNER_JOURNAL_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PARTNER_JOURNAL_FILE, 'utf8').replace(/^\uFEFF/, ''));
+      if (Array.isArray(parsed)) {
+        _partnerJournalCache = parsed;
+        return _partnerJournalCache;
+      }
+    }
+  } catch {}
+  _partnerJournalCache = [];
+  return _partnerJournalCache;
+}
+
+function recordPartnerJournal(actor, kind, text) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  if (!clean) return;
+  const list = loadPartnerJournal();
+  const now = Date.now();
+  const last = list[list.length - 1];
+  if (last && last.actor === actor && last.text === clean && now - Number(last.at || 0) < 10000) {
+    return;
+  }
+  list.push({ at: now, actor: actor === 'agy' ? 'agy' : 'fish', kind: String(kind || 'note'), text: clean });
+  // 保留最近 48 小时且最多 20 条，避免膨胀
+  const cutoff = now - 48 * 3600 * 1000;
+  _partnerJournalCache = list.filter((x) => x && Number(x.at || 0) >= cutoff).slice(-20);
+  try {
+    fs.mkdirSync(path.dirname(PARTNER_JOURNAL_FILE), { recursive: true });
+    fs.writeFileSync(PARTNER_JOURNAL_FILE, JSON.stringify(_partnerJournalCache, null, 2) + '\n', 'utf8');
+  } catch {}
+}
+
+function formatJournalHm(ts) {
+  const d = new Date(Number(ts) || Date.now());
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function buildAgyPartnerContextForFish() {
+  const list = loadPartnerJournal();
+  const agyItems = list.filter((x) => x && x.actor === 'agy').slice(-6);
+  const recentLines = agyItems.length
+    ? '\n近期参谋动态：\n' + agyItems.map((x) => `• [${formatJournalHm(x.at)}] ${x.text}`).join('\n')
+    : '';
+  return (
+    `[背景参考 · 幕后搭档「哈基米（Google Antigravity 首席参谋，紫毛四芒星猫猫）」共享记忆：`
+    + `你和哈基米是搭档，你们之间已打通双向桥——你负责日常陪伴、闹钟、行情/商品盯梢与语音执行，哈基米负责在后台出谋划策、看图诊断与写代码，并通过隐藏指令桥直接托你播报/设提醒/写日历/管盯梢，行情/商品/高温异动也会联动哈基米做快评。`
+    + recentLines
+    + `（自然知情即可，主人提到哈基米/参谋/双向桥或以上事项时请自然接话互动，切勿生硬复述本提示。）]`
+  );
+}
+
+function buildFishPartnerContextForAgy() {
+  const list = loadPartnerJournal();
+  const fishItems = list.filter((x) => x && x.actor === 'fish').slice(-6);
+  if (!fishItems.length) return '';
+  return fishItems.map((x) => `- [${formatJournalHm(x.at)}] ${x.text}`).join('\n');
+}
+
+// 2026-12-22：自用版专属 Google Antigravity 首席参谋桥接（仅 asus-local 与 mac-hub）
+// 支持方案 1（隐藏指令标签协议）与方案 3（事件反向唤醒快评）
+function parseAgyDirectiveDateTime(raw, nowMs = Date.now()) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  // 1. 相对时间：+30m / +2h / +1.5h / +90s
+  const rel = s.match(/^\+\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins|h|hr|hrs|d|day|days|秒|分钟?|个?小时|天)$/i);
+  if (rel) {
+    const val = Number(rel[1]);
+    const unit = rel[2].toLowerCase();
+    if (Number.isFinite(val) && val > 0) {
+      let mult = 60000;
+      if (/^(s|sec|secs|秒)/.test(unit)) mult = 1000;
+      else if (/^(h|hr|hrs|个?小时)/.test(unit)) mult = 3600000;
+      else if (/^(d|day|days|天)/.test(unit)) mult = 86400000;
+      return { date: new Date(nowMs + Math.round(val * mult)), repeat: 'none' };
+    }
+  }
+  // 2. 每日重复：每天 08:30 / daily 08:30
+  const daily = s.match(/^(?:每天|每日|daily)\s*(\d{1,2})\s*[:：]\s*(\d{2})$/i);
+  if (daily) {
+    const hh = Number(daily[1]);
+    const mm = Number(daily[2]);
+    if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+      const dt = new Date(nowMs);
+      dt.setHours(hh, mm, 0, 0);
+      if (dt.getTime() <= nowMs) dt.setDate(dt.getDate() + 1);
+      return { date: dt, repeat: 'daily' };
+    }
+  }
+  // 3. 标准 YYYY-MM-DD HH:MM / ISO
+  const ymdHm = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (ymdHm) {
+    const dt = new Date(
+      Number(ymdHm[1]), Number(ymdHm[2]) - 1, Number(ymdHm[3]),
+      Number(ymdHm[4]), Number(ymdHm[5]), Number(ymdHm[6] || 0), 0
+    );
+    if (Number.isFinite(dt.getTime())) return { date: dt, repeat: 'none' };
+  }
+  // 4. 当日/次日 HH:MM
+  const hmOnly = s.match(/^(\d{1,2})\s*[:：]\s*(\d{2})$/);
+  if (hmOnly) {
+    const hh = Number(hmOnly[1]);
+    const mm = Number(hmOnly[2]);
+    if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+      const dt = new Date(nowMs);
+      dt.setHours(hh, mm, 0, 0);
+      if (dt.getTime() <= nowMs - 60000) dt.setDate(dt.getDate() + 1);
+      return { date: dt, repeat: 'none' };
+    }
+  }
+  // 5. 中文自然表达兜底（复用 reminder_center 解析器）
+  try {
+    const parsed = parseReminderText(`${s}提醒我这件事`, nowMs, getPetName());
+    if (parsed && Number.isFinite(parsed.at)) {
+      return { date: new Date(parsed.at), repeat: parsed.repeat || 'none' };
+    }
+  } catch {}
+  const direct = Date.parse(s);
+  if (Number.isFinite(direct)) return { date: new Date(direct), repeat: 'none' };
+  return null;
+}
+
+async function polishAgyVoiceLine(rawText) {
+  const clean = String(rawText || '').trim();
+  if (!clean) return '';
+  if (!aiService || typeof aiService.complete !== 'function') return clean;
+  try {
+    const res = await aiService.complete({
+      systemPrompt: '你是桌面宠物「大肥鱼」（活泼、带一点傲娇又贴心照顾主人的小蓝鱼女仆）。请把参谋转达给你的事实播报，改写成一段自然俏皮的大肥鱼口语台词，供外部云端语音 API 直接朗读：1) 严格保留真实日期、时间、标的、价格等核心事实，绝不编造或遗漏；2) 避免数字粘连和 Markdown/星号/括号/颜文字；3) 精炼顺口（100字以内），只输出最终要说出来的台词。',
+      prompt: clean,
+      timeoutMs: 10000,
+      maxTokens: 200,
+      temperature: 0.65,
+    });
+    if (res && res.ok && res.text && res.text.trim()) {
+      return res.text.trim();
+    }
+  } catch (e) {
+    log('agy directive polish voice err: ' + ((e && e.message) || e));
+  }
+  return clean;
+}
+
+async function handleAgyDirective(dir) {
+  if (!dir || !dir.type || !dir.payload) {
+    return { ok: false, summary: '指令格式无效' };
+  }
+  const type = String(dir.type).toUpperCase();
+  const p = dir.payload;
+  log(`agy directive exec type=${type}`);
+
+  // 1. 桌面气泡 + 外部云端声源大肥鱼口癖播报（严禁系统机械音）
+  if (type === 'FISH_SAY') {
+    const raw = String(p.text || p.message || '').trim();
+    if (!raw) return { ok: false, summary: 'FISH_SAY 缺少 text' };
+    const spoken = p.polish === false ? raw : await polishAgyVoiceLine(raw);
+    emitChatTurn(spoken);
+    return {
+      ok: true,
+      summary: `桌面口癖播报：「${spoken.slice(0, 32)}${spoken.length > 32 ? '…' : ''}」`,
+    };
+  }
+
+  // 2. 热写入提醒中心 + 同步 iCloud
+  if (type === 'FISH_REMIND') {
+    const label = String(p.label || p.title || p.text || '').trim();
+    const parsed = parseAgyDirectiveDateTime(p.time || p.at || p.when);
+    if (!label || !parsed) {
+      return { ok: false, summary: `设提醒失败（无法解析时间或内容：${p.time || ''}）` };
+    }
+    const repeat = p.repeat === 'daily' ? 'daily' : parsed.repeat;
+    const item = reminderCenter.add({
+      at: parsed.date.getTime(),
+      label,
+      repeat,
+      urgent: Boolean(p.urgent),
+      source: 'agy-directive',
+    });
+    if (!item) return { ok: false, summary: '写入提醒中心失败' };
+    syncReminderToAppleCalendar(item).catch(() => {});
+    const whenText = formatReminderWhen(item);
+    return {
+      ok: true,
+      summary: `已设提醒：${whenText}「${item.label}」${item.urgent ? '（🔔强提醒）' : ''}`,
+    };
+  }
+
+  // 3. 写入日程（含起终点时自动生成默认 Google Maps 精确到达/出发时间路线）
+  if (type === 'FISH_CAL') {
+    const title = String(p.title || p.subject || '').trim();
+    const startParsed = parseAgyDirectiveDateTime(p.start || p.time);
+    if (!title || !startParsed) {
+      return { ok: false, summary: `写日程失败（缺少标题或有效开始时间：${p.start || ''}）` };
+    }
+    const start = startParsed.date;
+    const endParsed = p.end ? parseAgyDirectiveDateTime(p.end, start.getTime()) : null;
+    const end = (endParsed && endParsed.date.getTime() > start.getTime())
+      ? endParsed.date
+      : new Date(start.getTime() + 60 * 60000);
+
+    let routeUrl = String(p.url || '').trim();
+    let routeNote = '';
+    const origin = String(p.origin || '').trim();
+    const destination = String(p.destination || '').trim();
+    if (origin && destination && routePlanner && typeof routePlanner.buildRoutePlanUrl === 'function') {
+      const provId = routePlanner.normalizeProviderId(p.provider || getDefaultMapProviderId());
+      const built = routePlanner.buildRoutePlanUrl({
+        provider: provId,
+        origin,
+        destination,
+        time: start,
+        timeMode: p.timeMode === 'depart' ? 'depart' : 'arrive',
+        travelMode: p.travelMode || 'transit',
+      });
+      if (built && built.ok && built.url) {
+        routeUrl = built.url;
+        const modeLabel = built.timeMode === 'arrive' ? '按到达时间反推' : '按出发时间规划';
+        routeNote = `${built.providerName} ${modeLabel}：${built.origin} → ${built.destination}\n${built.url}`;
+      }
+    }
+    const notes = [String(p.notes || p.body || '').trim(), routeNote, '由反重力首席参谋经大肥鱼写入']
+      .filter(Boolean)
+      .join('\n\n');
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const timeLabel = `${pad2(start.getMonth() + 1)}-${pad2(start.getDate())} ${pad2(start.getHours())}:${pad2(start.getMinutes())}`;
+
+    if (calendar && calendar.appleCaldav && typeof calendar.appleCaldav.canWrite === 'function' && calendar.appleCaldav.canWrite()) {
+      const r = await calendar.appleCaldav.createEvent({
+        subject: title,
+        start,
+        end,
+        notes,
+        url: routeUrl,
+        location: String(p.location || destination || '').trim(),
+        alarmMinutes: Number.isFinite(Number(p.alarmMinutes)) ? Number(p.alarmMinutes) : 15,
+      });
+      if (r && r.ok) {
+        try { calendar.appleCaldav.clearCache(); } catch {}
+        try { refreshTodayCache(true).catch(() => {}); } catch {}
+        return {
+          ok: true,
+          summary: `已写 iCloud 日历：${timeLabel}「${title}」${routeUrl ? '（含地图规划直链）' : ''}`,
+        };
+      }
+    }
+    if (calendar && typeof calendar.createEvent === 'function') {
+      const r = await calendar.createEvent(title, start, end, notes);
+      if (r && r.ok) {
+        return {
+          ok: true,
+          summary: `已写本地日历：${timeLabel}「${title}」${routeUrl ? '（含地图规划直链）' : ''}`,
+        };
+      }
+    }
+    const fallbackRem = reminderCenter.add({ at: start.getTime(), label: title, repeat: 'none', urgent: false, source: 'agy-cal' });
+    return fallbackRem
+      ? { ok: true, summary: `已记入提醒（未配置可写日历）：${timeLabel}「${title}」` }
+      : { ok: false, summary: '写入日程失败' };
+  }
+
+  // 4. 自选行情增删 / 静音管理
+  if (type === 'FISH_WATCH_MARKET') {
+    const action = String(p.action || 'add').toLowerCase();
+    const symbol = String(p.symbol || '').trim();
+    if (!symbol && action !== 'unmute') {
+      return { ok: false, summary: '行情指令缺少 symbol' };
+    }
+    if (action === 'add') {
+      const r = await marketWatch.addSymbol(symbol, String(p.name || '').trim());
+      return r && r.ok
+        ? { ok: true, summary: `已加入行情自选：${r.item.name}（${r.item.symbol}）` }
+        : { ok: false, summary: `加入行情失败：${(r && r.error) || symbol}` };
+    }
+    if (action === 'remove' || action === 'del' || action === 'delete') {
+      const r = marketWatch.removeSymbol(symbol);
+      return r && r.ok
+        ? { ok: true, summary: `已移除行情自选：${r.removed.name}（${r.removed.symbol}）` }
+        : { ok: false, summary: `移除行情失败：${(r && r.error) || symbol}` };
+    }
+    if (action === 'mute') {
+      marketWatch.muteSymbolToday(symbol);
+      return { ok: true, summary: `今日已静音行情异动：${symbol}` };
+    }
+    if (action === 'unmute') {
+      const cnt = marketWatch.unmuteSymbolToday(symbol || 'ALL');
+      return { ok: true, summary: `已取消行情静音（${cnt} 项）` };
+    }
+    return { ok: false, summary: `未知行情动作：${action}` };
+  }
+
+  // 5. 海外商品盯梢增删
+  if (type === 'FISH_WATCH_PRICE') {
+    const action = String(p.action || 'add').toLowerCase();
+    if (action === 'add') {
+      const url = String(p.url || '').trim();
+      if (!url) return { ok: false, summary: '商品盯梢缺少 url' };
+      const targetPrice = p.targetPrice != null && Number.isFinite(Number(p.targetPrice)) ? Number(p.targetPrice) : null;
+      const r = await priceWatch.addItem({ url, targetPrice });
+      return r && r.ok
+        ? { ok: true, summary: `已加入商品盯梢：${priceWatch.formatItemSummary(r.item)}` }
+        : { ok: false, summary: `加入商品盯梢失败：${(r && (r.message || r.error)) || '链接不可用'}` };
+    }
+    if (action === 'remove' || action === 'del' || action === 'delete') {
+      const query = String(p.id || p.url || p.query || '').trim();
+      const r = priceWatch.removeItem(query);
+      return r && r.ok
+        ? { ok: true, summary: `已停止商品盯梢：${(r.removed && (r.removed.title || r.removed.url)) || query}` }
+        : { ok: false, summary: `未找到盯梢商品：${query}` };
+    }
+    return { ok: false, summary: `未知商品盯梢动作：${action}` };
+  }
+
+  // 6. 持仓买卖记录与收益管理
+  if (type === 'FISH_PORTFOLIO') {
+    const action = String(p.action || 'buy').toLowerCase();
+    if (action === 'remove' || action === 'del' || action === 'delete') {
+      const r = portfolioTracker.removeTrade(p.id || p.target || 'latest');
+      return r && r.ok
+        ? { ok: true, summary: `已撤销交易记录：${r.removed.name} ${r.removed.qty}${r.removed.unit}@${r.removed.price}` }
+        : { ok: false, summary: `撤销交易失败：${(r && r.error) || '未找到记录'}` };
+    }
+    if (action === 'buy' || action === 'sell') {
+      let tradeAt = Date.now();
+      if (p.at) {
+        const parsedAt = parseAgyDirectiveDateTime(p.at);
+        if (parsedAt && parsedAt.date) tradeAt = parsedAt.date.getTime();
+        else if (Number.isFinite(Number(p.at))) tradeAt = Number(p.at);
+      }
+      const r = portfolioTracker.recordTrade({
+        side: action,
+        symbol: p.symbol || p.name,
+        name: p.name || '',
+        price: p.price,
+        qty: p.qty,
+        unit: p.unit || '',
+        at: tradeAt,
+        note: p.note || '',
+        source: 'agy-directive',
+      });
+      if (!r || !r.ok) return { ok: false, summary: `记录持仓失败：${(r && r.error) || '参数无效'}` };
+      const verb = action === 'sell' ? '卖出' : '购入';
+      return { ok: true, summary: `已记录${verb}：${r.trade.name}（${r.trade.symbol}）${r.trade.qty}${r.trade.unit} @ ${r.trade.price}` };
+    }
+    return { ok: false, summary: `未知持仓动作：${action}` };
+  }
+
+  // 6.5 锁盈抛售哨兵规则管理
+  if (type === 'FISH_GUARD') {
+    const action = String(p.action || 'add').toLowerCase();
+    if (action === 'remove' || action === 'del' || action === 'delete') {
+      const r = profitGuard.removeRule(p.id || p.symbol || p.query);
+      return r.ok
+        ? { ok: true, summary: `已移除锁盈哨兵：${r.removed.name}（${r.removed.id}）` }
+        : { ok: false, summary: `移除锁盈哨兵失败：${r.error || '未找到'}` };
+    }
+    if (action === 'pause') {
+      const r = profitGuard.pauseRule(p.id || p.symbol || p.query);
+      return r.ok
+        ? { ok: true, summary: `已暂停锁盈哨兵：${r.rule.name}` }
+        : { ok: false, summary: `暂停失败：${r.error || '未找到'}` };
+    }
+    if (action === 'rearm') {
+      const r = profitGuard.rearmRule(p.id || p.symbol || p.query);
+      return r.ok
+        ? { ok: true, summary: `已重新布防锁盈哨兵：${r.rule.name}` }
+        : { ok: false, summary: `重新布防失败：${r.error || '未找到'}` };
+    }
+    if (action === 'add') {
+      const r = profitGuard.addRule({
+        symbol: p.symbol || p.query,
+        mode: p.mode === 'trailing' ? 'trailing' : 'fixed',
+        metricType: p.metricType || 'pct',
+        armValue: p.armValue,
+        floorValue: p.floorValue,
+        trailDrop: p.trailDrop,
+        basePrice: p.basePrice,
+        qty: p.qty,
+        confirmTicks: p.confirmTicks,
+      });
+      if (!r.ok) return { ok: false, summary: `设置锁盈哨兵失败：${r.error || '参数无效'}` };
+      const floor = profitGuard.computeEffectiveFloor(r.rule);
+      return {
+        ok: true,
+        summary: `已启用${r.rule.mode === 'trailing' ? '追踪止盈' : '固定锁盈'}哨兵：${r.rule.name} 达 ${formatGuardMetric(r.rule.armValue, r.rule.metricType, r.rule.currency)} 上膛，跌破 ${formatGuardMetric(floor, r.rule.metricType, r.rule.currency)} 三联报警`,
+      };
+    }
+    return { ok: false, summary: `未知哨兵动作：${action}` };
+  }
+
+  // 7. Bark 强提醒推送
+  if (type === 'FISH_PUSH') {
+    const title = String(p.title || `${getPetName()} · 参谋提醒`).trim();
+    const body = String(p.body || p.text || '').trim();
+    if (!body) return { ok: false, summary: 'FISH_PUSH 缺少 body' };
+    if (p.bark !== false && mobileNotifier && mobileNotifier.barkConfigured()) {
+      await mobileNotifier.sendBark({
+        title,
+        body,
+        priority: p.urgent ? 'urgent' : 'normal',
+        url: mobileNotifier.barkTapUrl(),
+      });
+      return { ok: true, summary: `已发送 Bark 推送：「${title}」` };
+    }
+    emitChatTurn(`${title}：${body}`);
+    return { ok: true, summary: `已通过桌面气泡提醒：「${title}」` };
+  }
+
+  return { ok: false, summary: `不支持的指令类型：${type}` };
+}
+
+/**
+ * 方案 3 辅助：大肥鱼高价值异动警报在推手机前，尝试异步请首席参谋做一次独立无状态快评，
+ * 将快评与「🧠 找参谋深聊」按钮合并进同一张通知卡；若参谋忙/冷却/关闭/超时则无感回退原警报。
+ */
+function dispatchWithAgyEscalation(notifyPayload, escSpec) {
+  (async () => {
+    let finalPayload = notifyPayload;
+    try {
+      const bridge = getAgyBridge();
+      const esc = await bridge.escalateEvent(escSpec);
+      if (esc && esc.ok && esc.analysis) {
+        const prevRows = (notifyPayload.replyMarkup && Array.isArray(notifyPayload.replyMarkup.inline_keyboard))
+          ? notifyPayload.replyMarkup.inline_keyboard.map((r) => (Array.isArray(r) ? [...r] : r))
+          : [];
+        prevRows.push([{ text: '🧠 找参谋深聊这条异动', callback_data: 'agy:escalate:consult' }]);
+        finalPayload = {
+          ...notifyPayload,
+          body: `${notifyPayload.body || ''}\n\n🧠 首席参谋快判：\n${esc.analysis}`.trim(),
+          replyMarkup: { inline_keyboard: prevRows },
+        };
+      }
+    } catch (e) {
+      log('agy escalation wrapper err: ' + ((e && e.message) || e));
+    }
+    pushMobileNotification(finalPayload);
+  })().catch(() => {
+    pushMobileNotification(notifyPayload);
+  });
+}
+
+let _agyBridge = null;
+function getAgyBridge() {
+  if (!_agyBridge) {
+    _agyBridge = createAgyBridge({
+      stateFile: path.join(app.getPath('userData'), 'agy-bridge.json'),
+      hostLabel: 'Windows 主力电脑',
+      petName: getPetName(),
+      log,
+      onDirective: async (dir, ctx) => {
+        const res = await handleAgyDirective(dir, ctx);
+        if (res && res.ok && res.summary) {
+          recordPartnerJournal('agy', 'directive', `哈基米通过指令桥托${getPetName()}执行：${res.summary}`);
+        }
+        return res;
+      },
+      onTurnComplete: ({ prompt, replyText }) => {
+        const cleanQ = String(prompt || '')
+          .replace(/\[主人通过 Telegram 发来一张\/一份[\s\S]*?\]\s*/g, '[发图/文件] ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 42);
+        const cleanA = String(replyText || '').replace(/\s+/g, ' ').trim().slice(0, 56);
+        if (cleanQ || cleanA) {
+          recordPartnerJournal('agy', 'chat', `主人问哈基米「${cleanQ}」→ 哈基米回「${cleanA}」`);
+        }
+      },
+      onEscalationComplete: ({ title, analysis }) => {
+        const t = String(title || '异动快评').slice(0, 32);
+        const a = String(analysis || '').replace(/\s+/g, ' ').trim().slice(0, 65);
+        recordPartnerJournal('agy', 'escalate', `哈基米异动快评（${t}）：${a}`);
+      },
+      getContextSnapshot: async () => {
+        const parts = [];
+        try {
+          const fishRecent = buildFishPartnerContextForAgy();
+          if (fishRecent) parts.push(`${getPetName()}近期与主人互动摘录：\n` + fishRecent);
+        } catch {}
+        try {
+          const up = reminderCenter.listUpcoming().slice(0, 6);
+          if (up.length) parts.push('待触发提醒：\n' + up.map((r) => `- ${r.dateTimeText} ${r.label}`).join('\n'));
+        } catch {}
+        try {
+          const mBrief = marketWatch && marketWatch.formatBriefText ? marketWatch.formatBriefText() : '';
+          if (mBrief) parts.push('自选行情：\n' + mBrief);
+        } catch {}
+        try {
+          if (portfolioTracker && portfolioTracker.listTrades(1).length) {
+            const rep = portfolioTracker.computeReport();
+            const pText = portfolioTracker.formatSummaryText(rep, { compact: true });
+            if (pText) parts.push('持仓与实时盈亏：\n' + pText);
+          }
+        } catch {}
+        try {
+          if (profitGuard && profitGuard.listRules().length) {
+            const gText = profitGuard.formatListText({ compact: true });
+            if (gText) parts.push('锁盈抛售哨兵：\n' + gText);
+          }
+        } catch {}
+        try {
+          const pBrief = priceWatch && priceWatch.formatBriefText ? priceWatch.formatBriefText() : '';
+          if (pBrief && !/暂无/.test(pBrief)) parts.push('海外商品盯梢：\n' + pBrief);
+        } catch {}
+        try {
+          const gBrief = gameCalendar && gameCalendar.formatBriefText ? gameCalendar.formatBriefText() : '';
+          if (gBrief) parts.push('二游日历：\n' + gBrief.slice(0, 400));
+        } catch {}
+        try {
+          const hw = await hwmon.readSnapshot();
+          if (hw && hw.ok) {
+            parts.push(`主力机状态：CPU ${hw.maxTemp != null ? Math.round(hw.maxTemp) + '°C' : '-'} / ${hw.cpuLoad != null ? Math.round(hw.cpuLoad) + '%' : '-'}，GPU ${hw.gpuTemp != null ? Math.round(hw.gpuTemp) + '°C' : '-'}`);
+          }
+        } catch {}
+        return parts.join('\n\n');
+      },
+    });
+  }
+  return _agyBridge;
+}
+
+// 2026-12-07：Telegram 消息目标（/work、/chat、/agy、/target 切换，持久化到 petPrefs）
 function getTelegramChatTarget() {
-  return (petPrefs && petPrefs.telegramChatTarget === 'work') ? 'work' : 'chat';
+  const cur = petPrefs && petPrefs.telegramChatTarget;
+  if (cur === 'work' || cur === 'agy') return cur;
+  return 'chat';
 }
 function setTelegramChatTarget(mode) {
-  const next = mode === 'work' ? 'work' : 'chat';
+  const next = (mode === 'work' || mode === 'agy') ? mode : 'chat';
   if (petPrefs) {
     petPrefs.telegramChatTarget = next;
     savePrefs();
@@ -5668,8 +6324,134 @@ function buildVoiceToggleMarkup(enabled) {
 
 // 2026-12-07：主工作区（work 绑定会话）实时最终结果捕获 → 允许接收 work 时自动推 Telegram 完整最终结果 + Bark 简短引导直跳 Telegram
 let workSessionMeta = { sessionId: '', title: '' };
-let workTurnBuffer = { turn: null, messages: [], delta: '', startedAt: 0 };
+let workTurnBuffer = { turn: null, messages: [], delta: '', startedAt: 0, lastActivityAt: 0, stepCount: 0, lastEventLabel: '待命' };
 let lastWorkDelivered = { key: '', at: 0 };
+const WORK_HEARTBEAT_STEPS_SEC = [30, 45, 60, 90, 120, 180];
+const WORK_MAX_WAIT_MS = 20 * 60 * 1000; // 20 分钟单轮追踪上限（活跃自动续命）
+let workProgressMonitor = null; // { chatId, startedAt, heartbeatTimer, watchdogTimer, stepIdx, idleWarnStage }
+
+function formatWorkElapsed(ms) {
+  const sec = Math.max(1, Math.round(ms / 1000));
+  if (sec < 60) return `${sec}秒`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s > 0 ? `${m}分${s}秒` : `${m}分钟`;
+}
+
+function buildWorkProgressMarkup() {
+  return {
+    inline_keyboard: [[
+      { text: '📊 查主工作区进度', callback_data: 'work:status' },
+      { text: '📸 截屏看电脑', callback_data: 'work:screen' },
+    ], [
+      { text: '💬 切回大肥鱼', callback_data: 'agy:chat' },
+      { text: '🧠 切去哈基米', callback_data: 'agy:lock' },
+    ]],
+  };
+}
+
+function buildWorkStatusSummaryText() {
+  const title = getWorkBindingTitle();
+  const running = Boolean(workTurnBuffer.startedAt > 0 || workProgressMonitor);
+  const now = Date.now();
+  const lines = [
+    `📋 DSH 主工作区状态 · 【${title}】`,
+    `• 连接流：${agentStreams.work ? '🟢 SSE 实时流在线' : '⚪ 未建立（切入 /work 自动拉起）'}`,
+    `• 当前通道：${formatReceiveScopeStatus()}`,
+  ];
+  if (running) {
+    const startTs = workTurnBuffer.startedAt || (workProgressMonitor && workProgressMonitor.startedAt) || now;
+    const actTs = workTurnBuffer.lastActivityAt || startTs;
+    const idleSec = Math.max(0, Math.round((now - actTs) / 1000));
+    lines.push(`• 运行状态：🏃 执行中（已用 ${formatWorkElapsed(now - startTs)}）`);
+    lines.push(`• 活跃度：已收 ${workTurnBuffer.stepCount || 0} 步事件 · 最近阶段：${workTurnBuffer.lastEventLabel || '执行中'} · ${idleSec <= 30 ? '持续活跃中' : `距上次输出 ${idleSec}s`}`);
+    lines.push('• 守护策略：递增阶梯静默心跳（30s→+45s→+60s→+90s→+120s→每3分），追踪上限 20 分钟');
+  } else {
+    lines.push('• 运行状态：🟢 空闲待命中（直接发消息即可向主工作区下达任务）');
+  }
+  return lines.join('\n');
+}
+
+function stopWorkProgressMonitor() {
+  if (!workProgressMonitor) return;
+  if (workProgressMonitor.heartbeatTimer) clearTimeout(workProgressMonitor.heartbeatTimer);
+  if (workProgressMonitor.watchdogTimer) clearInterval(workProgressMonitor.watchdogTimer);
+  workProgressMonitor = null;
+}
+
+function startWorkProgressMonitor(chatId = '') {
+  stopWorkProgressMonitor();
+  const targetChatId = String(chatId || lastStrictChatId || '').trim();
+  const now = Date.now();
+  const mon = {
+    chatId: targetChatId,
+    startedAt: workTurnBuffer.startedAt || now,
+    heartbeatTimer: null,
+    watchdogTimer: null,
+    stepIdx: 0,
+    idleWarnStage: 0,
+  };
+  workProgressMonitor = mon;
+
+  const scheduleNext = () => {
+    if (workProgressMonitor !== mon) return;
+    const delaySec = WORK_HEARTBEAT_STEPS_SEC[Math.min(mon.stepIdx, WORK_HEARTBEAT_STEPS_SEC.length - 1)];
+    mon.stepIdx += 1;
+    mon.heartbeatTimer = setTimeout(() => {
+      mon.heartbeatTimer = null;
+      if (workProgressMonitor !== mon) return;
+      if (!mobileNotifier || !mobileNotifier.telegramReady()) {
+        scheduleNext();
+        return;
+      }
+      const curNow = Date.now();
+      const elapsedStr = formatWorkElapsed(curNow - mon.startedAt);
+      const actTs = workTurnBuffer.lastActivityAt || mon.startedAt;
+      const idleSec = Math.max(0, Math.round((curNow - actTs) / 1000));
+      const aliveHint = idleSec <= 30 ? '持续活跃中' : `距上次输出 ${idleSec}s`;
+      const stepPart = workTurnBuffer.stepCount > 0 ? ` · 已推进 ${workTurnBuffer.stepCount} 步（${workTurnBuffer.lastEventLabel || '执行中'}）` : ` · ${workTurnBuffer.lastEventLabel || '思考执行中'}`;
+      if (canTelegramReceiveChannel('work') || (pendingTelegramChat && pendingTelegramChat.channel === 'work')) {
+        touchWorkStrictActivity(mon.chatId);
+        mobileNotifier.sendTelegramMessage(
+          `📋 主工作区【${getWorkBindingTitle()}】仍在执行（已用 ${elapsedStr}${stepPart} · ${aliveHint}）`,
+          {
+            ...(mon.chatId ? { chatId: mon.chatId } : {}),
+            silent: true,
+            replyMarkup: buildWorkProgressMarkup(),
+          }
+        ).catch(() => {});
+      }
+      scheduleNext();
+    }, delaySec * 1000);
+    if (mon.heartbeatTimer && typeof mon.heartbeatTimer.unref === 'function') mon.heartbeatTimer.unref();
+  };
+
+  scheduleNext();
+  mon.watchdogTimer = setInterval(() => {
+    if (workProgressMonitor !== mon) return;
+    const curNow = Date.now();
+    const actTs = workTurnBuffer.lastActivityAt || mon.startedAt;
+    const idleSec = (curNow - actTs) / 1000;
+    if (idleSec >= 360 && mon.idleWarnStage < 2) {
+      mon.idleWarnStage = 2;
+      if (mobileNotifier && mobileNotifier.telegramReady() && (canTelegramReceiveChannel('work') || (pendingTelegramChat && pendingTelegramChat.channel === 'work'))) {
+        mobileNotifier.sendTelegramMessage(
+          `⏳ 主工作区【${getWorkBindingTitle()}】已连续 6 分钟无新输出，可能在等桌面确认或长脚本卡住；可点下方截屏看电脑画面（完成后结果仍会自动送达）。`,
+          { ...(mon.chatId ? { chatId: mon.chatId } : {}), silent: true, replyMarkup: buildWorkProgressMarkup() }
+        ).catch(() => {});
+      }
+    } else if (idleSec >= 180 && mon.idleWarnStage < 1) {
+      mon.idleWarnStage = 1;
+      if (mobileNotifier && mobileNotifier.telegramReady() && (canTelegramReceiveChannel('work') || (pendingTelegramChat && pendingTelegramChat.channel === 'work'))) {
+        mobileNotifier.sendTelegramMessage(
+          `⏳ 主工作区【${getWorkBindingTitle()}】已静默 3 分钟（无新事件输出），可能正在深度思考或等待审批，点下方可查进度或截屏查看～`,
+          { ...(mon.chatId ? { chatId: mon.chatId } : {}), silent: true, replyMarkup: buildWorkProgressMarkup() }
+        ).catch(() => {});
+      }
+    }
+  }, 15000);
+  if (mon.watchdogTimer && typeof mon.watchdogTimer.unref === 'function') mon.watchdogTimer.unref();
+}
 let chatTurnPassiveBuffer = { turn: null, messages: [], delta: '' };
 let lastChatPassiveDelivered = { key: '', at: 0 };
 
@@ -5746,19 +6528,41 @@ function captureWorkTurnFrame(frame) {
   const data = frame.data && typeof frame.data === 'object' ? frame.data : {};
 
   if (type === 'turn/start') {
-    workTurnBuffer = { turn: Number(data.turn) || null, messages: [], delta: '', startedAt: Date.now() };
+    const now = Date.now();
+    workTurnBuffer = { turn: Number(data.turn) || null, messages: [], delta: '', startedAt: now, lastActivityAt: now, stepCount: 1, lastEventLabel: '启动任务' };
+    if (canTelegramReceiveChannel('work') || (pendingTelegramChat && pendingTelegramChat.channel === 'work')) {
+      const cid = (pendingTelegramChat && pendingTelegramChat.channel === 'work' && pendingTelegramChat.chatId) || lastStrictChatId || '';
+      startWorkProgressMonitor(cid);
+    }
     return;
+  }
+  if (workTurnBuffer.startedAt > 0 || workProgressMonitor) {
+    workTurnBuffer.lastActivityAt = Date.now();
+    if (workProgressMonitor) workProgressMonitor.idleWarnStage = 0;
   }
   if (type === 'assistant/message' && typeof data.text === 'string' && data.text.trim()) {
     const clean = stripDsmlArtifacts(data.text);
-    if (clean) workTurnBuffer.messages.push(clean);
+    if (clean) {
+      workTurnBuffer.messages.push(clean);
+      workTurnBuffer.stepCount = (workTurnBuffer.stepCount || 0) + 1;
+      workTurnBuffer.lastEventLabel = '阶段回复';
+    }
     return;
   }
   if (type === 'assistant/delta' && typeof data.delta === 'string') {
     workTurnBuffer.delta += data.delta;
+    workTurnBuffer.lastEventLabel = '生成文本';
     return;
   }
+  if (type && type !== 'turn/end' && type !== 'turn/error') {
+    workTurnBuffer.stepCount = (workTurnBuffer.stepCount || 0) + 1;
+    if (/tool|exec|cmd|shell/i.test(type)) workTurnBuffer.lastEventLabel = '工具执行';
+    else if (/approv|perm/i.test(type)) workTurnBuffer.lastEventLabel = '等待审批';
+    else if (/think|reason/i.test(type)) workTurnBuffer.lastEventLabel = '深度思考';
+    else workTurnBuffer.lastEventLabel = type.slice(0, 20);
+  }
   if (type === 'turn/end' || type === 'turn/error') {
+    stopWorkProgressMonitor();
     const reasonKind = String(
       (data.reason && typeof data.reason === 'object' ? data.reason.kind : data.reason)
       || (type === 'turn/error' ? 'error' : 'completed')
@@ -5771,7 +6575,7 @@ function captureWorkTurnFrame(frame) {
       finalText = String(data.error || data.message || (data.reason && data.reason.message) || '').trim();
     }
     const turnNum = Number(data.turn) || workTurnBuffer.turn || 0;
-    workTurnBuffer = { turn: null, messages: [], delta: '', startedAt: 0 };
+    workTurnBuffer = { turn: null, messages: [], delta: '', startedAt: 0, lastActivityAt: 0, stepCount: 0, lastEventLabel: '待命' };
 
     const hadPendingWork = Boolean(pendingTelegramChat && pendingTelegramChat.channel === 'work');
     let chatIdOverride = '';
@@ -5939,7 +6743,101 @@ async function formatRemoteHwStatus() {
   return parts.length ? ('家里电脑当前状态：\n' + parts.join('\n')) : '传感器暂时读不到数据呢……';
 }
 
-async function handleTelegramRemoteCommand({ chatId, text, caption, photo, document, voice, notifier }) {
+// 2026-12-22：/agy 对话模式下隔离文件/图片自动存档，待用户手动确认后再决定给参谋看或交给大肥鱼备份
+const pendingAgyAttachments = new Map(); // token -> { chatId, isDoc, fileId, originalName, ext, mime, capText, fileSize, expiresAt }
+const AGY_ATTACHMENT_TTL_MS = 10 * 60 * 1000;
+
+function cleanupExpiredAgyAttachments() {
+  const now = Date.now();
+  for (const [k, v] of pendingAgyAttachments.entries()) {
+    if (!v || v.expiresAt <= now) pendingAgyAttachments.delete(k);
+  }
+}
+
+function formatByteSizeShort(bytes) {
+  const n = Number(bytes) || 0;
+  if (n <= 0) return '';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function saveTempAgyAttachment(buffer, originalName, ext) {
+  const osMod = require('os');
+  const inboxDir = path.join(osMod.tmpdir(), 'fishpet-agy-inbox');
+  fs.mkdirSync(inboxDir, { recursive: true });
+  // 清理 2 小时前的临时文件，避免占盘
+  const cutoff = Date.now() - 2 * 3600 * 1000;
+  try {
+    for (const f of fs.readdirSync(inboxDir)) {
+      const fp = path.join(inboxDir, f);
+      try {
+        const st = fs.statSync(fp);
+        if (st.isFile() && st.mtimeMs < cutoff) fs.unlinkSync(fp);
+      } catch {}
+    }
+  } catch {}
+  const base = path.basename(String(originalName || 'attachment'), path.extname(String(originalName || '')))
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .slice(0, 48) || 'attachment';
+  const cleanExt = String(ext || '.bin').replace(/[^a-zA-Z0-9._-]/g, '') || '.bin';
+  const outName = `${Date.now()}-${base}${cleanExt.startsWith('.') ? cleanExt : '.' + cleanExt}`;
+  const outPath = path.join(inboxDir, outName);
+  fs.writeFileSync(outPath, buffer);
+  return outPath;
+}
+
+async function archiveTelegramAttachmentToVault({ chatId, buffer, isDoc, capText, originalName, ext, mime, notifier }) {
+  try {
+    const rec = backupVault.saveBuffer({
+      buffer,
+      kind: isDoc ? 'file' : 'photo',
+      label: capText,
+      caption: capText,
+      originalName,
+      ext,
+      mime,
+    });
+    let megaLine = '';
+    if (megaBackup.isConfigured()) {
+      const up = await megaBackup.uploadBuffer({ relPath: rec.relPath, fileName: rec.fileName, buffer });
+      if (up && up.ok) {
+        backupVault.setMegaInfo(rec.id, { nodeId: up.nodeId, remotePath: up.remotePath });
+        megaLine = `\n• ☁️ MEGA 双重备份：已加密同步至 ${up.remotePath}`;
+      } else {
+        megaLine = `\n• ⚠️ MEGA 暂未同步（本地已安全保存）：${(up && up.error) || '网络异常'}`;
+      }
+    }
+    const privacyTip = rec.sensitive
+      ? '\n🔒 识别为敏感资料，已归入本机 sensitive 隔离区，全程未发给任何外部 AI。'
+      : '';
+    await notifier.sendTelegramMessage(
+      `✅ 已安全备份到家里电脑啦！\n`
+      + `• 标签：${rec.label}\n`
+      + `• 文件：${rec.fileName}（${rec.sizeText}）\n`
+      + `• 校验：sha256 ${rec.sha256.slice(0, 12)}…\n`
+      + `• 本地：${rec.fullPath}`
+      + megaLine
+      + privacyTip,
+      {
+        chatId,
+        replyMarkup: {
+          inline_keyboard: [[
+            { text: '📋 查看最近备份', callback_data: 'bk:list' },
+            { text: '🗑 删除这份备份', callback_data: 'bk:del:' + rec.id },
+          ]],
+        },
+      }
+    );
+    emitChatTurn('收到你在手机发来的「' + rec.label + '」，已经安全存进电脑备份箱啦～');
+    return { ok: true, rec };
+  } catch (error) {
+    await notifier.sendTelegramMessage('本地写入备份失败：' + ((error && error.message) || '未知错误'), { chatId });
+    return { ok: false, error: (error && error.message) || 'unknown' };
+  }
+}
+
+async function handleTelegramRemoteCommand({ chatId, text, caption, photo, document, voice, notifier, _handoffDepth = 0 }) {
   let trimmed = String(text || '').trim();
   if (chatId) lastStrictChatId = String(chatId);
   // 任意 Telegram 输入均刷新当前单侧模式的空闲倒计时（/chat 5 分钟无输入静默解除；/work 10 分钟空闲解除）
@@ -5952,79 +6850,204 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     if (await getTelegramBotExt().handleCommand({ chatId, text: '', voice, notifier })) return;
   }
 
-  // A. 收到图片或文件 → 自动走本机安全备份回路（绝不传给外部 AI/视觉模型）
+  // A. 收到图片或文件：
+  //    - 处于 /agy（反重力参谋）对话模式时：严格隔离自动备份与云端上传，先询问用户要给参谋查看还是交给大肥鱼存档
+  //    - 其他模式（/chat、/work）：保持原有本机安全备份回路（绝不传给外部 AI/视觉模型）
   if (photo || document) {
     const isDoc = Boolean(document);
     const fileId = isDoc ? document.file_id : photo.file_id;
+    const rawName = isDoc ? String(document.file_name || 'document.bin') : 'photo.jpg';
+    const mime = isDoc ? String(document.mime_type || 'application/octet-stream') : 'image/jpeg';
+    const fileSize = isDoc ? Number(document.file_size || 0) : Number(photo.file_size || 0);
+
+    if (getTelegramChatTarget() === 'agy') {
+      cleanupExpiredAgyAttachments();
+      const token = require('crypto').randomBytes(4).toString('hex');
+      pendingAgyAttachments.set(token, {
+        chatId: String(chatId),
+        isDoc,
+        fileId,
+        originalName: rawName,
+        ext: path.extname(rawName) || (isDoc ? '.bin' : '.jpg'),
+        mime,
+        capText,
+        fileSize,
+        expiresAt: Date.now() + AGY_ATTACHMENT_TTL_MS,
+      });
+      const sizePart = formatByteSizeShort(fileSize);
+      const kindLabel = isDoc ? `文件「${rawName}」` : '图片';
+      const capLine = capText ? `\n• 附言：${capText.slice(0, 120)}` : '';
+      await notifier.sendTelegramMessage(
+        `📎 已隔离自动存档（当前正与反重力参谋对话，未写入备份箱也未传给 AI）\n`
+        + `• 附件：${kindLabel}${sizePart ? `（${sizePart}）` : ''}${capLine}\n\n`
+        + `请问要怎么处理这份附件？（10 分钟内有效）`,
+        {
+          chatId,
+          replyMarkup: {
+            inline_keyboard: [
+              [{ text: '🧠 发给哈基米（参谋）查看', callback_data: 'agyfile:send:' + token }],
+              [{ text: '📄 识别生活单据入日历/提醒', callback_data: 'agyfile:scan:' + token }],
+              [
+                { text: '📦 交给大肥鱼上传存档', callback_data: 'agyfile:backup:' + token },
+                { text: '❌ 取消丢弃', callback_data: 'agyfile:cancel:' + token },
+              ],
+            ],
+          },
+        }
+      );
+      return;
+    }
+
     const dl = await notifier.downloadTelegramFile(fileId);
     if (!dl || !dl.ok) {
       await notifier.sendTelegramMessage('下载附件失败了，没备份成功：' + ((dl && dl.error) || '未知错误'), { chatId });
       return;
     }
-    try {
-      const originalName = isDoc ? String(document.file_name || '') : path.basename(dl.filePath || 'photo.jpg');
-      const ext = path.extname(originalName) || path.extname(dl.filePath || '') || (isDoc ? '.bin' : '.jpg');
-      const rec = backupVault.saveBuffer({
+    const originalName = isDoc ? String(document.file_name || '') : path.basename(dl.filePath || 'photo.jpg');
+    const ext = path.extname(originalName) || path.extname(dl.filePath || '') || (isDoc ? '.bin' : '.jpg');
+    // 若用户发图时附言明确要求识别单据/入日历（如「识别」「扫描」「粗大」「不在票」「入日历」「账单」），直接执行拍照识别
+    if (!isDoc && capText && /(?:识别|扫描|单据|入日历|写日历|粗大|不在票|快递单|账单|预约单|换机|通知单|\/scan)/i.test(capText)) {
+      await getTelegramBotExt().handleScannedImage({
+        chatId,
         buffer: dl.buffer,
-        kind: isDoc ? 'file' : 'photo',
-        label: capText,
+        mime,
         caption: capText,
-        originalName,
-        ext,
-        mime: isDoc ? String(document.mime_type || '') : 'image/jpeg',
+        notifier,
+        onArchiveBackup: async () => {
+          await archiveTelegramAttachmentToVault({ chatId, buffer: dl.buffer, isDoc, capText, originalName, ext, mime, notifier });
+        },
       });
-      let megaLine = '';
-      if (megaBackup.isConfigured()) {
-        const up = await megaBackup.uploadBuffer({ relPath: rec.relPath, fileName: rec.fileName, buffer: dl.buffer });
-        if (up && up.ok) {
-          backupVault.setMegaInfo(rec.id, { nodeId: up.nodeId, remotePath: up.remotePath });
-          megaLine = `\n• ☁️ MEGA 双重备份：已加密同步至 ${up.remotePath}`;
-        } else {
-          megaLine = `\n• ⚠️ MEGA 暂未同步（本地已安全保存）：${(up && up.error) || '网络异常'}`;
-        }
-      }
-      const privacyTip = rec.sensitive
-        ? '\n🔒 识别为敏感资料，已归入本机 sensitive 隔离区，全程未发给任何外部 AI。'
-        : '';
-      await notifier.sendTelegramMessage(
-        `✅ 已安全备份到家里电脑啦！\n`
-        + `• 标签：${rec.label}\n`
-        + `• 文件：${rec.fileName}（${rec.sizeText}）\n`
-        + `• 校验：sha256 ${rec.sha256.slice(0, 12)}…\n`
-        + `• 本地：${rec.fullPath}`
-        + megaLine
-        + privacyTip,
-        {
+      return;
+    }
+    await archiveTelegramAttachmentToVault({
+      chatId,
+      buffer: dl.buffer,
+      isDoc,
+      capText,
+      originalName,
+      ext,
+      mime,
+      notifier,
+    });
+    if (!isDoc) {
+      const scanTok = getTelegramBotExt().registerPendingScanBuffer({
+        chatId,
+        buffer: dl.buffer,
+        mime,
+        caption: capText,
+      });
+      if (scanTok) {
+        await notifier.sendTelegramMessage('💡 如果这张是日本生活单据/预约通知/不在票，可点下方一键提取日期番号入日历（仅点击后才调用视觉识别）：', {
           chatId,
+          silent: true,
           replyMarkup: {
-            inline_keyboard: [[
-              { text: '📋 查看最近备份', callback_data: 'bk:list' },
-              { text: '🗑 删除这份备份', callback_data: 'bk:del:' + rec.id },
-            ]],
+            inline_keyboard: [[{ text: '📄 识别单据入日历/提醒', callback_data: 'scan:run:' + scanTok }]],
           },
-        }
-      );
-      emitChatTurn('收到你在手机发来的「' + rec.label + '」，已经安全存进电脑备份箱啦～');
-    } catch (error) {
-      await notifier.sendTelegramMessage('本地写入备份失败：' + ((error && error.message) || '未知错误'), { chatId });
+        });
+      }
     }
     return;
   }
 
   if (!trimmed) return;
 
+  // A0. 紧急逃生舱：显式 /restart 永远优先于所有扩展模块，防止扩展抛错时把远程重启锁死
+  if (/^\/restart(@\w+)?$/i.test(trimmed)) {
+    await notifier.sendTelegramMessage('收到，家里电脑上的大肥鱼这就重启，几秒后回来～', { chatId });
+    setTimeout(() => restartPetApp('telegram'), 700);
+    return;
+  }
+
+  // A1. 多 Agent 喊错人自动交接路由（如在 /agy 中喊「大肥鱼 ...」或在 /chat 中喊「哈基米 ...」）
+  if (_handoffDepth < 1 && !/^\//.test(trimmed)) {
+    const handoff = detectAgentHandoff(trimmed, getTelegramChatTarget(), getPetName());
+    if (handoff) {
+      const fromLabel = getTargetLabel(handoff.fromTarget, getPetName());
+      const toLabel = getTargetLabel(handoff.toTarget, getPetName());
+      setTelegramChatTarget(handoff.toTarget);
+      if (handoff.toTarget === 'agy') {
+        clearStrictUnlockTimer();
+        telegramReceiveScope = 'both';
+      } else if (handoff.toTarget === 'chat') {
+        enterChatStrictMode(chatId);
+      } else if (handoff.toTarget === 'work') {
+        armWorkStrictLock(chatId);
+        try { if (!agentStreams.work) startAgentStream('work'); } catch {}
+      }
+      log(`agent handoff ${handoff.fromTarget} -> ${handoff.toTarget} alias=${handoff.calledAlias} switchOnly=${handoff.switchOnly}`);
+      try {
+        recordPartnerJournal(
+          handoff.fromTarget === 'agy' ? 'agy' : 'fish',
+          'handoff',
+          `主人喊「${handoff.calledAlias}」，已自动从${fromLabel}交接给${toLabel}`
+        );
+      } catch {}
+      const switchBackMarkup = buildSwitchBackMarkup(handoff.fromTarget, getPetName());
+      if (handoff.switchOnly) {
+        await notifier.sendTelegramMessage(
+          `🔀 已自动从 ${fromLabel} 交接给 ${toLabel}～现在直接发消息就发给这边啦！`,
+          { chatId, replyMarkup: switchBackMarkup }
+        );
+        if (handoff.toTarget === 'chat' || handoff.toTarget === 'work') {
+          flushHeldMessages(handoff.toTarget, chatId).catch(() => {});
+        }
+        return;
+      }
+      await notifier.sendTelegramMessage(
+        `🔀 检测到你在喊「${handoff.calledAlias}」，已自动从 ${fromLabel} 交接给 ${toLabel} 并转达消息～`,
+        { chatId, silent: true, replyMarkup: switchBackMarkup }
+      );
+      if (handoff.toTarget === 'chat' || handoff.toTarget === 'work') {
+        flushHeldMessages(handoff.toTarget, chatId).catch(() => {});
+      }
+      await handleTelegramRemoteCommand({
+        chatId,
+        text: handoff.forwardedText,
+        caption: '',
+        photo: null,
+        document: null,
+        voice: null,
+        notifier,
+        _handoffDepth: _handoffDepth + 1,
+      });
+      return;
+    }
+  }
+
+  // A2. 反重力首席参谋显式指令（/agy、/agy_* 下级快捷命令、/consult，仅自用版）
+  if (/^\/(?:agy(?:_[a-z]+)?|consult)(?:@\w+)?(?:\s|$)/i.test(trimmed)) {
+    const handledAgy = await getAgyBridge().handleTelegramCommand({
+      chatId,
+      text: trimmed,
+      notifier,
+      getTarget: getTelegramChatTarget,
+      setTarget: (nextMode) => {
+        setTelegramChatTarget(nextMode);
+        if (nextMode === 'agy') {
+          clearStrictUnlockTimer();
+          telegramReceiveScope = 'both';
+        }
+      },
+    });
+    if (handledAgy) return;
+  }
+
   // B. 备份列表查询（/backups / 口语模糊查询）
   if (
     /^\/backups(@\w+)?$/i.test(trimmed)
-    || /^(?:看看|查一下|查看|列出|打开)?(?:我的|最近的?)?(?:备份|备份列表|备份记录|保险箱)(?:里有什么|记录|列表)?[吗呢呀吧？?。]*$/i.test(trimmed)
-    || /^(?:我都?(?:存|备份)了(?:什么|些啥|啥)|看看我(?:存|备份)了(?:什么|啥))[吗呢呀？?。]*$/i.test(trimmed)
+    || (getTelegramChatTarget() === 'chat' && (
+      /^(?:看看|查一下|查看|列出|打开)?(?:我的|最近的?)?(?:备份|备份列表|备份记录|保险箱)(?:里有什么|记录|列表)?[吗呢呀吧？?。]*$/i.test(trimmed)
+      || /^(?:我都?(?:存|备份)了(?:什么|些啥|啥)|看看我(?:存|备份)了(?:什么|啥))[吗呢呀？?。]*$/i.test(trimmed)
+    ))
   ) {
     await sendBackupListToTelegram(notifier, chatId, backupVault.list(10));
     return;
   }
 
   // C. 检索并取回备份（/find 关键词 / 自然口语查找）
-  const findBackupMatch = trimmed.match(/^(?:\/find(?:@\w+)?|(?:请|麻烦|帮我)?(?:找|查|搜|取|取回|翻)(?:一下|下)?(?:之前|上次|刚才|我)?(?:备份|存|保存|留档)的?|(?:找备份|查备份|取备份|取回备份|搜备份))\s*(.+)$/i);
+  const findBackupMatch = (getTelegramChatTarget() === 'chat' || /^\/find\b/i.test(trimmed))
+    ? trimmed.match(/^(?:\/find(?:@\w+)?|(?:请|麻烦|帮我)?(?:找|查|搜|取|取回|翻)(?:一下|下)?(?:之前|上次|刚才|我)?(?:备份|存|保存|留档)的?|(?:找备份|查备份|取备份|取回备份|搜备份))\s*(.+)$/i)
+    : null;
   if (findBackupMatch && findBackupMatch[1] && !/^(?:一下|下)?(?:备份|存一下|留档)$/.test(findBackupMatch[1].trim())) {
     const kw = findBackupMatch[1].replace(/^(?:一下|下|一份|那个|关于|的)+/, '').replace(/(?:发给我|给我看看|在哪|在哪里|给我|吧|呀|呢|哦|[？?。！!])+$/g, '').trim();
     const hits = backupVault.search(kw, 8);
@@ -6041,8 +7064,12 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
   }
 
   // D. 纯文字备份（支持 /backup、前置「帮我存一下/留个底/备份 xxx」与后置「xxx 帮我备份一下」）
-  const textBkPrefix = trimmed.match(/^(?:\/backup(?:@\w+)?|(?:请|麻烦|帮我)?(?:把这(?:个|条|段))?(?:备份|存一下|存进保险箱|记到保险箱|留个底|留档|保存一份|收起来)(?:一下)?)[：:\s]*([\s\S]+)$/i);
-  const textBkSuffix = !textBkPrefix ? trimmed.match(/^([\s\S]{2,}?)[，,\s]+(?:请|麻烦)?(?:帮我)?(?:备份|存一下|存进保险箱|记到保险箱|留个底|留档|保存一下)(?:一下)?[吧呀呢哦~～!！。]*$/i) : null;
+  const textBkPrefix = (getTelegramChatTarget() === 'chat' || /^\/backup\b/i.test(trimmed))
+    ? trimmed.match(/^(?:\/backup(?:@\w+)?|(?:请|麻烦|帮我)?(?:把这(?:个|条|段))?(?:备份|存一下|存进保险箱|记到保险箱|留个底|留档|保存一份|收起来)(?:一下)?)[：:\s]*([\s\S]+)$/i)
+    : null;
+  const textBkSuffix = (!textBkPrefix && getTelegramChatTarget() === 'chat')
+    ? trimmed.match(/^([\s\S]{2,}?)[，,\s]+(?:请|麻烦)?(?:帮我)?(?:备份|存一下|存进保险箱|记到保险箱|留个底|留档|保存一下)(?:一下)?[吧呀呢哦~～!！。]*$/i)
+    : null;
   if (textBkPrefix || textBkSuffix) {
     const body = String((textBkPrefix ? textBkPrefix[1] : textBkSuffix[1]) || '').trim();
     if (body) {
@@ -6077,8 +7104,8 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     }
   }
 
-  // 0. /reminders 查看/管理待触发提醒（/work 模式下仅显式 /reminders 触发，不拦截普通工作指令）
-  if (/^\/reminders(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() !== 'work' && /^(?:看看|查一下|查看)?(?:我的|还有(?:哪些|啥)|我设了哪些)?(?:待办)?提醒(?:列表|事项)?[吗呢呀？?。]*$/i.test(trimmed))) {
+  // 0. /reminders 查看/管理待触发提醒（/work 或 /agy 模式下仅显式 /reminders 触发）
+  if (/^\/reminders(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() === 'chat' && /^(?:看看|查一下|查看)?(?:我的|还有(?:哪些|啥)|我设了哪些)?(?:待办)?提醒(?:列表|事项)?[吗呢呀？?。]*$/i.test(trimmed))) {
     const list = reminderCenter.listUpcoming();
     if (!list.length) {
       await notifier.sendTelegramMessage('目前没有待触发的提醒哦～\n直接发「20分钟后提醒我喝水」或「明天下午3点提醒我开会」就能新建。', { chatId });
@@ -6100,8 +7127,8 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     return;
   }
 
-  // 0.5 /remind 或自然语言设定提醒（/work 模式下仅显式 /remind 触发）
-  const parsedRem = (getTelegramChatTarget() !== 'work' || /^\/remind\b/i.test(trimmed))
+  // 0.5 /remind 或自然语言设定提醒（/work 或 /agy 模式下仅显式 /remind 触发）
+  const parsedRem = (getTelegramChatTarget() === 'chat' || /^\/remind\b/i.test(trimmed))
     ? parseReminderText(trimmed, Date.now(), getPetName())
     : null;
   if (parsedRem) {
@@ -6196,8 +7223,8 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     return;
   }
 
-  // 非 /work 模式下直接把海外购物链接发给 Bot → 自动走海外商品盯梢
-  if (getTelegramChatTarget() !== 'work' && /^https?:\/\//i.test(trimmed)) {
+  // 仅 /chat 模式下直接把海外购物链接发给 Bot → 自动走海外商品盯梢
+  if (getTelegramChatTarget() === 'chat' && /^https?:\/\//i.test(trimmed)) {
     const pwIntent = parsePriceWatchChatIntent(trimmed);
     if (pwIntent && pwIntent.action === 'add' && pwIntent.url) {
       await notifier.sendTelegramMessage('🛍 识别到海外商品链接，正在抓取价格并加入盯梢…', { chatId, silent: true });
@@ -6226,13 +7253,168 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
   }
 
   // 0.8 统一扩展指令（/brief /market增强 /game /today /cal /route /weather /search /sleep /shutdown确认 /uac /notify /logs）
-  if (await getTelegramBotExt().handleCommand({ chatId, text: trimmed, voice, notifier })) {
-    return;
+  try {
+    if (await getTelegramBotExt().handleCommand({ chatId, text: trimmed, voice, notifier })) {
+      return;
+    }
+  } catch (extErr) {
+    log('telegramBotExt.handleCommand error: ' + ((extErr && extErr.stack) || (extErr && extErr.message) || extErr));
+    if (/^\//.test(trimmed)) {
+      await notifier.sendTelegramMessage('扩展指令执行出错：' + ((extErr && extErr.message) || 'unknown'), { chatId });
+      return;
+    }
   }
 
-  // 0.85 口语行情查询（非 /work 模式）
+  // 0.82 口语持仓购入记录与实时收益查询（仅 /chat 模式）
+  if (getTelegramChatTarget() === 'chat') {
+    const pfIntent = parsePortfolioChatIntent(trimmed);
+    if (pfIntent) {
+      try {
+        if (pfIntent.action === 'history') {
+          const list = portfolioTracker.listTrades(10, pfIntent.query);
+          const rows = list.slice(0, 6).map((t, i) => ([{
+            text: `🗑 撤销 #${i + 1}（${t.name} ${t.qty}${t.unit}@${t.price}）`,
+            callback_data: 'pos:del:' + t.id,
+          }]));
+          rows.unshift([{ text: '💰 返回持仓收益', callback_data: 'pos:refresh' }]);
+          await notifier.sendTelegramMessage('📜 最近交易流水：\n' + portfolioTracker.formatHistoryText(10, pfIntent.query), {
+            chatId,
+            replyMarkup: { inline_keyboard: rows },
+          });
+          return;
+        }
+        if (pfIntent.action === 'remove') {
+          const r = portfolioTracker.removeTrade(pfIntent.target);
+          await notifier.sendTelegramMessage(
+            r.ok
+              ? `🗑 已撤销交易记录：${r.removed.name}（${r.removed.symbol}）${r.removed.qty}${r.removed.unit} @ ${r.removed.price}`
+              : `⚠️ ${r.error || '未找到对应记录'}`,
+            { chatId }
+          );
+          return;
+        }
+        if (pfIntent.action === 'trade') {
+          const rec = portfolioTracker.recordTrade({
+            side: pfIntent.side,
+            symbol: pfIntent.query,
+            price: pfIntent.price,
+            qty: pfIntent.qty,
+            unit: pfIntent.unit,
+            at: pfIntent.at,
+            source: 'telegram-chat',
+          });
+          if (!rec.ok) {
+            await notifier.sendTelegramMessage('⚠️ 记录持仓失败：' + (rec.error || '请检查标的/单价/数量'), { chatId });
+            return;
+          }
+          const qInfo = await portfolioTracker.ensureLiveQuotes({ forceFresh: true, symbolFilter: rec.trade.symbol });
+          const rep = portfolioTracker.computeReport({ quotesMap: qInfo.map, jpyCnyRate: qInfo.jpyCnyRate, symbolFilter: rec.trade.symbol });
+          const verb = rec.trade.side === 'sell' ? '卖出' : '购入';
+          await notifier.sendTelegramMessage(
+            `✅ 已记录${verb}：${rec.trade.name}（${rec.trade.symbol}）${rec.trade.qty}${rec.trade.unit} @ ${rec.trade.price}\n\n`
+            + portfolioTracker.formatSummaryText(rep),
+            {
+              chatId,
+              replyMarkup: {
+                inline_keyboard: [[
+                  { text: '🔄 刷新实时收益', callback_data: 'pos:refresh' },
+                  { text: '🗑 撤销这笔', callback_data: 'pos:del:' + rec.trade.id },
+                ]],
+              },
+            }
+          );
+          return;
+        }
+        if (pfIntent.action === 'summary') {
+          const qInfo = await portfolioTracker.ensureLiveQuotes({ forceFresh: true, symbolFilter: pfIntent.query });
+          const rep = portfolioTracker.computeReport({ quotesMap: qInfo.map, jpyCnyRate: qInfo.jpyCnyRate, symbolFilter: pfIntent.query });
+          await notifier.sendTelegramMessage('💰 持仓与实时收益：\n\n' + portfolioTracker.formatSummaryText(rep), {
+            chatId,
+            replyMarkup: {
+              inline_keyboard: [[
+                { text: '🔄 刷新实时收益', callback_data: 'pos:refresh' },
+                { text: '📜 交易流水', callback_data: 'pos:history' },
+              ]],
+            },
+          });
+          return;
+        }
+      } catch (err) {
+        await notifier.sendTelegramMessage('处理持仓收益失败：' + ((err && err.message) || '未知错误'), { chatId });
+        return;
+      }
+    }
+  }
+
+  // 0.83 口语锁盈抛售哨兵（仅 /chat 模式）
+  if (getTelegramChatTarget() === 'chat') {
+    const grdIntent = parseGuardChatIntent(trimmed);
+    if (grdIntent) {
+      try {
+        if (grdIntent.action === 'list') {
+          await notifier.sendTelegramMessage(
+            '🛡 当前锁盈抛售哨兵：\n\n' + profitGuard.formatListText(),
+            {
+              chatId,
+              replyMarkup: { inline_keyboard: [[{ text: '🔄 刷新哨兵状态', callback_data: 'grd:refresh' }]] },
+            }
+          );
+          return;
+        }
+        if (grdIntent.action === 'remove') {
+          const r = profitGuard.removeRule(grdIntent.query);
+          await notifier.sendTelegramMessage(r.ok ? `🗑 已移除 ${r.removed.name} 的锁盈哨兵` : `⚠️ ${r.error || '未找到对应哨兵'}`, { chatId });
+          return;
+        }
+        if (grdIntent.action === 'pause') {
+          const r = profitGuard.pauseRule(grdIntent.query);
+          await notifier.sendTelegramMessage(r.ok ? `⏸ 已暂停 ${r.rule.name} 的锁盈哨兵` : `⚠️ ${r.error || '未找到对应哨兵'}`, { chatId });
+          return;
+        }
+        if (grdIntent.action === 'rearm') {
+          const r = profitGuard.rearmRule(grdIntent.query);
+          await notifier.sendTelegramMessage(r.ok ? `🔄 已重新布防 ${r.rule.name} 的锁盈哨兵` : `⚠️ ${r.error || '未找到对应哨兵'}`, { chatId });
+          return;
+        }
+        if (grdIntent.action === 'add') {
+          const r = profitGuard.addRule(grdIntent);
+          if (!r.ok) {
+            await notifier.sendTelegramMessage('⚠️ 设置锁盈哨兵失败：' + (r.error || '参数无效'), { chatId });
+            return;
+          }
+          const rule = r.rule;
+          const floor = profitGuard.computeEffectiveFloor(rule);
+          const modeLabel = rule.mode === 'trailing' ? '追踪止盈' : '固定锁盈';
+          const bufTip = r.autoBuffered ? '\n💡 未指定保护线，已自动预留防抖缓冲防微震误卖。' : '';
+          await notifier.sendTelegramMessage(
+            `🛡 已开启「${modeLabel}」哨兵：\n`
+            + `• 标的：${rule.name}（${rule.symbol}）\n`
+            + `• 达标激活线：${formatGuardMetric(rule.armValue, rule.metricType, rule.currency)}\n`
+            + `• 抛售保护线：${formatGuardMetric(floor, rule.metricType, rule.currency)}\n`
+            + `• 当前状态：${rule.state === 'armed' ? '🎯 已上膛（30秒高频盯盘中）' : '👀 蹲守中'}\n`
+            + `• 报警方式：Telegram 卡片 + Bark 强响 + 桌面大肥鱼口癖语音${bufTip}`,
+            {
+              chatId,
+              replyMarkup: {
+                inline_keyboard: [[
+                  { text: '🔄 查看全部哨兵', callback_data: 'grd:refresh' },
+                  { text: '🗑 移除此哨兵', callback_data: 'grd:del:' + rule.id },
+                ]],
+              },
+            }
+          );
+          return;
+        }
+      } catch (err) {
+        await notifier.sendTelegramMessage('处理锁盈哨兵失败：' + ((err && err.message) || '未知错误'), { chatId });
+        return;
+      }
+    }
+  }
+
+  // 0.85 口语行情查询（仅 /chat 模式）
   if (
-    getTelegramChatTarget() !== 'work' && (
+    getTelegramChatTarget() === 'chat' && (
       MARKET_QUERY_PATTERN.test(trimmed)
       || /^(?:看看|查一下)?(?:自选)?(?:行情|股市|大盘|日经|TOPIX|指数|汇率)[吗呢呀？?。]*$/i.test(trimmed)
     )
@@ -6288,8 +7470,15 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       return;
     }
   }
-  // 0. /work、/chat 与 /target 双向模式切换（严格单侧接收；仅 /work 满 10 分钟空闲自动解除）
+  // 0. /work（含 /work_status 分支）、/chat 与 /target 双向模式切换（严格单侧接收；仅 /work 满 10 分钟空闲自动解除）
   {
+    if (/^\/work_status(@\w+)?$/i.test(trimmed) || /^\/work(@\w+)?\s+status$/i.test(trimmed)) {
+      await notifier.sendTelegramMessage(buildWorkStatusSummaryText(), {
+        chatId,
+        replyMarkup: buildWorkProgressMarkup(),
+      });
+      return;
+    }
     const workCmd = trimmed.match(/^\/work(@\w+)?(?:\s+([\s\S]+))?$/i);
     if (workCmd) {
       setTelegramChatTarget('work');
@@ -6308,9 +7497,10 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
         await notifier.sendTelegramMessage(
           `📋 已进入 /work 模式，当前主工作区：【${wTitle}】\n`
           + `• 🔒 已锁定严格仅接收主工作区消息（陪聊侧暂存不打扰）；空闲满 10 分钟后自动解除限制并补推暂存消息（标注多久前）\n`
+          + `• ⏱ 已启用 20 分钟阶梯分段心跳守护（30s→+45s→+60s→+90s→+120s→每3分静默报进度，绝不黑盒干等）\n`
           + `• 每次【${wTitle}】运行结束（成功 / 出错），最终结果发到这里，Bark 发简短摘要引导点进 Telegram\n`
-          + `• 现在直接发文字即可下达指令（发 /chat 切回陪聊）`,
-          { chatId }
+          + `• 现在直接发文字即可下达指令（/work_status 随时查进度，/chat 切回陪聊）`,
+          { chatId, replyMarkup: buildWorkProgressMarkup() }
         );
         await flushHeldMessages('work', chatId);
         return;
@@ -6339,12 +7529,25 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       const voiceOn = notifier.config.telegram.sendVoice !== false;
       if (!arg) {
         const cur = getTelegramChatTarget();
+        const curLabel = cur === 'work'
+          ? `📋 主工作区【${wTitle}】`
+          : (cur === 'agy' ? '🧠 反重力首席参谋（Antigravity）' : '💬 大肥鱼陪聊通道');
         await notifier.sendTelegramMessage(
-          '当前发送目标：' + (cur === 'work' ? `📋 主工作区【${wTitle}】` : '💬 大肥鱼陪聊通道')
+          '当前发送目标：' + curLabel
           + '\n当前接收范围：' + formatReceiveScopeStatus()
           + '\n/chat 语音朗读：' + (voiceOn ? '🔊 已开启' : '🔇 已关闭')
-          + '\n\n切换：/work（主工作区）· /chat（陪聊）· /voice（开关朗读）',
+          + '\n\n切换：/agy（反重力参谋）· /work（主工作区）· /chat（陪聊）· /voice（开关朗读）',
           { chatId, replyMarkup: buildVoiceToggleMarkup(voiceOn) }
+        );
+        return;
+      }
+      if (arg === 'agy' || arg === 'antigravity') {
+        setTelegramChatTarget('agy');
+        clearStrictUnlockTimer();
+        telegramReceiveScope = 'both';
+        await notifier.sendTelegramMessage(
+          '已切换：🧠 反重力首席参谋（Antigravity）\n现在直接发文字就会发给反重力参谋，发 /chat 随时切回大肥鱼陪聊～',
+          { chatId }
         );
         return;
       }
@@ -6389,8 +7592,8 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     }
   }
 
-  // 1. /status 或 硬件/温度查询（/work 模式下仅显式 /status 触发）
-  if (/^\/status(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() !== 'work' && /^(?:看看|查一下)?(?:家里)?(?:电脑|硬件)?(?:状态|温度|热不热|怎么样|硬件状态)[吗呢呀？?。]*$/i.test(trimmed))) {
+  // 1. /status 或 硬件/温度查询（/work 或 /agy 模式下仅显式 /status 触发）
+  if (/^\/status(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() === 'chat' && /^(?:看看|查一下)?(?:家里)?(?:电脑|硬件)?(?:状态|温度|热不热|怎么样|硬件状态)[吗呢呀？?。]*$/i.test(trimmed))) {
     const reply = await formatRemoteHwStatus();
     await notifier.sendTelegramMessage(reply, { chatId });
     return;
@@ -6440,8 +7643,8 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     return;
   }
 
-  // 3. /screen 远程截屏（/work 模式下仅显式 /screen 触发）
-  if (/^\/screen(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() !== 'work' && /^(?:请|麻烦|帮我)?(?:看看|发张|截个?)?(?:家里电脑)?(?:屏幕|截屏|截图)(?:看看|给我)?[吧呀呢哦？?。]*$/i.test(trimmed))) {
+  // 3. /screen 远程截屏（/work 或 /agy 模式下仅显式 /screen 触发）
+  if (/^\/screen(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() === 'chat' && /^(?:请|麻烦|帮我)?(?:看看|发张|截个?)?(?:家里电脑)?(?:屏幕|截屏|截图)(?:看看|给我)?[吧呀呢哦？?。]*$/i.test(trimmed))) {
     try {
       const gate = await isDshScreenAllowed();
       if (!gate.ok) {
@@ -6470,10 +7673,21 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     return;
   }
 
-  // 4.5 /restart 远程重启家里电脑上的大肥鱼（/work 模式下仅显式 /restart 触发）
-  if (/^\/restart(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() !== 'work' && RESTART_PET_PATTERN.test(trimmed))) {
+  // 4.5 /restart 远程重启家里电脑上的大肥鱼（/work 或 /agy 模式下仅显式 /restart 触发）
+  if (/^\/restart(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() === 'chat' && RESTART_PET_PATTERN.test(trimmed))) {
     await notifier.sendTelegramMessage('收到，家里电脑上的大肥鱼这就重启，几秒后回来～', { chatId });
     setTimeout(() => restartPetApp('telegram'), 700);
+    return;
+  }
+
+  // 4.8 常驻反重力参谋模式（/agy 锁定后，普通文字直达 Google Antigravity，不依赖 DSH 连接）
+  if (getTelegramChatTarget() === 'agy') {
+    await getAgyBridge().runAndDeliver({
+      chatId,
+      prompt: trimmed,
+      notifier,
+      isLocked: true,
+    });
     return;
   }
 
@@ -6515,6 +7729,11 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     }
     const deliver = async (replyText) => {
       await notifier.sendTelegramMessage(replyText, { chatId });
+      if (targetChannel === 'chat') {
+        try {
+          recordPartnerJournal('fish', 'tg_chat', `主人在 Telegram 跟${getPetName()}聊「${trimmed.slice(0, 36)}」→ ${getPetName()}回「${String(replyText || '').slice(0, 52)}」`);
+        } catch {}
+      }
       if (targetChannel === 'chat' && notifier.config.telegram.sendVoice) {
         const voiceRes = await synthesizeBreezeOnlyAudio(replyText);
         if (voiceRes && voiceRes.audio) {
@@ -6522,21 +7741,27 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
         }
       }
     };
-    const timeoutMs = targetChannel === 'work' ? 600000 : 45000;
+    const timeoutMs = targetChannel === 'work' ? WORK_MAX_WAIT_MS : 45000;
     const timer = setTimeout(() => {
       if (!pendingTelegramChat) return;
       const p = pendingTelegramChat;
       pendingTelegramChat = null;
+      if (p.channel === 'work') stopWorkProgressMonitor();
       const partial = p.messages.length ? p.messages.join('\n\n') : p.delta.trim();
       if (partial) p.deliver(partial).catch(() => {});
       else notifier.sendTelegramMessage(
         p.channel === 'work'
-          ? `主工作区【${getWorkBindingTitle()}】仍在长时间运行中，最终结果完成后依然会自动推送给你哦～`
+          ? `主工作区【${getWorkBindingTitle()}】已运行超过 ${Math.round(WORK_MAX_WAIT_MS / 60000)} 分钟，阶梯心跳先休息一下；最终结果完成后依然会自动推送给你哦～（随时发 /work_status 查看）`
           : '等待回复超时了，待会儿再试一下吧～',
-        { chatId }
+        { chatId, replyMarkup: p.channel === 'work' ? buildWorkProgressMarkup() : undefined }
       ).catch(() => {});
     }, timeoutMs);
     pendingTelegramChat = { chatId, channel: targetChannel, messages: [], delta: '', timer, deliver };
+    if (targetChannel === 'work') {
+      const now = Date.now();
+      workTurnBuffer = { turn: null, messages: [], delta: '', startedAt: now, lastActivityAt: now, stepCount: 0, lastEventLabel: '指令已送达' };
+      startWorkProgressMonitor(chatId);
+    }
 
     const tgAcked = [];
     if (targetChannel === 'chat') {
@@ -6561,7 +7786,7 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       } catch {}
     }
     const tgRemCtx = targetChannel === 'chat'
-      ? [buildRecentReminderContext(reminderCenter, tgAcked), buildRecentScreenPeekContext(), tgDomainCtx].filter(Boolean).join('\n')
+      ? [buildRecentReminderContext(reminderCenter, tgAcked), buildRecentScreenPeekContext(), buildAgyPartnerContextForFish(), tgDomainCtx].filter(Boolean).join('\n')
       : '';
     const timeTag = formatCurrentTimeTag();
     const res = await agentTransport.send({
@@ -6573,6 +7798,10 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     if (!res || res.ok === false) {
       clearTimeout(timer);
       pendingTelegramChat = null;
+      if (targetChannel === 'work') {
+        stopWorkProgressMonitor();
+        workTurnBuffer = { turn: null, messages: [], delta: '', startedAt: 0, lastActivityAt: 0, stepCount: 0, lastEventLabel: '待命' };
+      }
       await notifier.sendTelegramMessage(
         targetChannel === 'work'
           ? `发送指令给主工作区【${getWorkBindingTitle()}】失败了（${(res && res.error) || '请确认 DSH 会话在线'}）。`
@@ -6702,10 +7931,165 @@ const reminderCenter = createReminderCenter({
 });
 
 async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier }) {
+  // 0. /agy 模式下隔离的附件处理选择（发给参谋查看 / 交给大肥鱼备份存档 / 取消）
+  if (String(data || '').startsWith('agyfile:')) {
+    cleanupExpiredAgyAttachments();
+    const afParts = String(data || '').split(':');
+    const afAct = afParts[1] || '';
+    const afToken = afParts[2] || '';
+    const entry = pendingAgyAttachments.get(afToken);
+    if (!entry || entry.chatId !== String(chatId)) {
+      await notifier.answerCallbackQuery(callbackQueryId, '该附件选择已过期或已处理 ⌛');
+      if (messageId) {
+        await notifier.editTelegramMessageText(chatId, messageId, (text || '附件处理') + '\n\n⌛ 已过期或已处理');
+      }
+      return;
+    }
+    pendingAgyAttachments.delete(afToken);
+    if (afAct === 'cancel') {
+      await notifier.answerCallbackQuery(callbackQueryId, '已取消，未存档也未发给 AI');
+      if (messageId) {
+        await notifier.editTelegramMessageText(chatId, messageId, (text || '附件处理') + '\n\n❌ 已取消丢弃（未存档也未传给 AI）');
+      }
+      return;
+    }
+    if (afAct === 'backup') {
+      await notifier.answerCallbackQuery(callbackQueryId, '📦 正在交给大肥鱼备份存档…');
+      const dl = await notifier.downloadTelegramFile(entry.fileId);
+      if (!dl || !dl.ok) {
+        await notifier.sendTelegramMessage('下载附件失败了，没备份成功：' + ((dl && dl.error) || '未知错误'), { chatId });
+        return;
+      }
+      const originalName = entry.isDoc ? entry.originalName : path.basename(dl.filePath || entry.originalName || 'photo.jpg');
+      const ext = path.extname(originalName) || path.extname(dl.filePath || '') || entry.ext;
+      if (messageId) {
+        await notifier.editTelegramMessageText(chatId, messageId, (text || '附件处理') + '\n\n📦 已交给大肥鱼执行本地/MEGA 存档');
+      }
+      await archiveTelegramAttachmentToVault({
+        chatId,
+        buffer: dl.buffer,
+        isDoc: entry.isDoc,
+        capText: entry.capText,
+        originalName,
+        ext,
+        mime: entry.mime,
+        notifier,
+      });
+      return;
+    }
+    if (afAct === 'scan') {
+      await notifier.answerCallbackQuery(callbackQueryId, '📄 正在调用视觉模型识别单据…');
+      const dl = await notifier.downloadTelegramFile(entry.fileId);
+      if (!dl || !dl.ok) {
+        await notifier.sendTelegramMessage('下载图片失败，无法识别：' + ((dl && dl.error) || '未知错误'), { chatId });
+        return;
+      }
+      const originalName = entry.isDoc ? entry.originalName : path.basename(dl.filePath || entry.originalName || 'photo.jpg');
+      const ext = path.extname(originalName) || path.extname(dl.filePath || '') || entry.ext;
+      if (messageId) {
+        await notifier.editTelegramMessageText(chatId, messageId, (text || '附件处理') + '\n\n📄 正在识别生活单据内容…');
+      }
+      await getTelegramBotExt().handleScannedImage({
+        chatId,
+        buffer: dl.buffer,
+        mime: entry.mime || 'image/jpeg',
+        caption: entry.capText,
+        notifier,
+        onArchiveBackup: async () => {
+          await archiveTelegramAttachmentToVault({ chatId, buffer: dl.buffer, isDoc: entry.isDoc, capText: entry.capText, originalName, ext, mime: entry.mime, notifier });
+        },
+      });
+      return;
+    }
+    if (afAct === 'send') {
+      await notifier.answerCallbackQuery(callbackQueryId, '🧠 正在把附件交给哈基米查看…');
+      const dl = await notifier.downloadTelegramFile(entry.fileId);
+      if (!dl || !dl.ok) {
+        await notifier.sendTelegramMessage('下载附件失败，暂时无法交给参谋查看：' + ((dl && dl.error) || '未知错误'), { chatId });
+        return;
+      }
+      const originalName = entry.isDoc ? entry.originalName : path.basename(dl.filePath || entry.originalName || 'photo.jpg');
+      const ext = path.extname(originalName) || path.extname(dl.filePath || '') || entry.ext;
+      let tmpPath = '';
+      try {
+        tmpPath = saveTempAgyAttachment(dl.buffer, originalName, ext);
+      } catch (err) {
+        await notifier.sendTelegramMessage('保存临时附件失败：' + ((err && err.message) || '未知错误'), { chatId });
+        return;
+      }
+      if (messageId) {
+        await notifier.editTelegramMessageText(chatId, messageId, (text || '附件处理') + '\n\n🧠 已转交哈基米（反重力参谋）查看分析（未写入备份箱）');
+      }
+      const kindWord = entry.isDoc ? `文件（${originalName}）` : '图片';
+      const prompt = entry.capText
+        ? `[主人通过 Telegram 发来一张/一份${kindWord}，已临时保存在本机路径：${tmpPath}，请先用 read_file 读取该文件再结合主人的附言回复]\n主人附言：${entry.capText}`
+        : `[主人通过 Telegram 发来一张/一份${kindWord}，已临时保存在本机路径：${tmpPath}，请先用 read_file 查看内容并给出你的分析或回应]`;
+      await getAgyBridge().runAndDeliver({
+        chatId,
+        prompt,
+        notifier,
+        isLocked: getTelegramChatTarget() === 'agy',
+      });
+      return;
+    }
+    await notifier.answerCallbackQuery(callbackQueryId);
+    return;
+  }
+
+  if (await getAgyBridge().handleTelegramCallback({
+    chatId,
+    callbackQueryId,
+    data,
+    notifier,
+    getTarget: getTelegramChatTarget,
+    setTarget: (nextMode) => {
+      setTelegramChatTarget(nextMode);
+      if (nextMode === 'agy') {
+        clearStrictUnlockTimer();
+        telegramReceiveScope = 'both';
+      }
+    },
+    onSwitchChat: async () => {
+      setTelegramChatTarget('chat');
+      enterChatStrictMode(chatId);
+      const voiceOn = notifier.config.telegram.sendVoice !== false;
+      await notifier.sendTelegramMessage(
+        `💬 已切回大肥鱼陪聊模式（${voiceOn ? '🔊 外部 API 语音朗读：已开启' : '🔇 仅文字'}）`,
+        { chatId, replyMarkup: buildVoiceToggleMarkup(voiceOn) }
+      );
+      await flushHeldMessages('chat', chatId);
+    },
+  })) {
+    return;
+  }
   if (await getTelegramBotExt().handleCallback({ chatId, messageId, text, callbackQueryId, data, notifier })) {
     return;
   }
   const parts = String(data || '').split(':');
+  if (parts[0] === 'work') {
+    if (parts[1] === 'status') {
+      await notifier.answerCallbackQuery(callbackQueryId, '正在刷新主工作区状态…');
+      await notifier.sendTelegramMessage(buildWorkStatusSummaryText(), {
+        chatId,
+        replyMarkup: buildWorkProgressMarkup(),
+      });
+      return;
+    }
+    if (parts[1] === 'screen') {
+      await notifier.answerCallbackQuery(callbackQueryId, '📸 正在截取电脑桌面…');
+      try {
+        const cap = await vision.captureScreen({ maxWidth: 1600, quality: 82 });
+        if (cap && cap.ok && cap.buffer) {
+          await notifier.sendTelegramPhoto(cap.buffer, `📸 主工作区【${getWorkBindingTitle()}】桌面快照`, { chatId });
+        } else {
+          await notifier.sendTelegramMessage('截屏失败了：' + ((cap && cap.error) || '未知错误'), { chatId });
+        }
+      } catch (e) {
+        await notifier.sendTelegramMessage('截屏异常：' + ((e && e.message) || '未知错误'), { chatId });
+      }
+      return;
+    }
+  }
   if (parts[0] === 'uac') {
     const uAct = parts[1];
     const uId = parts.slice(2).join(':');
@@ -7063,7 +8447,7 @@ const priceWatch = createPriceWatch({
   onAlert: (alert) => {
     log('price-watch alert kind=' + alert.kind + ' url=' + alert.url);
     emitChatTurn(alert.chatLine);
-    pushMobileNotification({
+    const payload = {
       event: 'priceWatch',
       title: alert.pushTitle,
       body: alert.pushBody,
@@ -7078,7 +8462,21 @@ const priceWatch = createPriceWatch({
           ],
         ],
       },
-    });
+    };
+    const shouldEscalate = ['restock', 'target_hit', 'price_drop', 'sold_out'].includes(String(alert.kind || ''));
+    if (shouldEscalate) {
+      dispatchWithAgyEscalation(payload, {
+        category: 'price',
+        dedupeKey: 'price:' + ((alert.item && alert.item.id) || alert.url || alert.kind),
+        title: alert.pushTitle,
+        summary: alert.pushBody,
+        details: `事件类型：${alert.kind}；商品链接：${alert.url}`,
+        severe: alert.kind === 'restock' || alert.kind === 'target_hit',
+        timeoutSec: 30,
+      });
+    } else {
+      pushMobileNotification(payload);
+    }
   },
 });
 
@@ -7145,6 +8543,11 @@ const marketWatch = createMarketWatchService({
     if (win && !win.isDestroyed()) {
       try { win.webContents.send('pet:market-update', snap); } catch {}
     }
+    try {
+      if (profitGuard) profitGuard.evaluateFromMarketSnapshot(snap);
+    } catch (e) {
+      log('profit-guard eval err: ' + ((e && e.message) || e));
+    }
   },
   onAlert: (alert) => {
     log('market alert kind=' + alert.kind + ' sym=' + alert.symbol + ' market=' + (alert.marketId || '') + ' pct=' + (alert.changePct != null ? alert.changePct.toFixed(2) : '-'));
@@ -7157,7 +8560,7 @@ const marketWatch = createMarketWatchService({
           { text: '🔄 刷新最新价', callback_data: 'mkt:refresh:' + alert.symbol },
           { text: '🔕 今日静音', callback_data: 'mkt:mute:' + alert.symbol },
         ]];
-    pushMobileNotification({
+    const payload = {
       event: 'marketAlert',
       title: alert.pushTitle,
       body: alert.pushBody,
@@ -7166,8 +8569,200 @@ const marketWatch = createMarketWatchService({
       replyMarkup: {
         inline_keyboard: tgButtons,
       },
+    };
+    if (!isSessionBell && alert.kind !== 'test') {
+      dispatchWithAgyEscalation(payload, {
+        category: 'market',
+        dedupeKey: 'market:' + (alert.symbol || alert.marketId || alert.kind),
+        title: alert.pushTitle,
+        summary: alert.pushBody,
+        details: `标的：${alert.name || alert.symbol}（${alert.symbol || ''}），异动类型：${alert.kind}，涨跌幅：${alert.changePct != null ? alert.changePct.toFixed(2) + '%' : '-'}`,
+        severe: Boolean(alert.severe),
+        timeoutSec: 30,
+      });
+    } else {
+      pushMobileNotification(payload);
+    }
+  },
+});
+
+const PORTFOLIO_FILE = path.join(USER_ACCOUNTS_DIR, 'portfolio.json');
+const portfolioTracker = createPortfolioTracker({
+  storageFile: PORTFOLIO_FILE,
+  marketWatch,
+  log,
+});
+
+// 锁盈抛售哨兵三联强警报：Telegram 强提醒卡片 + Bark 穿透静音连续响铃 + 桌面外部云端声源大肥鱼口癖语音
+async function dispatchProfitGuardSellAlert(ev) {
+  if (!ev || !ev.rule) return;
+  const rule = ev.rule;
+  log(`profit-guard SELL ALERT id=${rule.id} sym=${rule.symbol} metric=${ev.metric} floor=${ev.effectiveFloor} test=${Boolean(ev.isTest)}`);
+
+  // 1) 桌面大肥鱼外部云端声源 API 语音播报（内置大模型先润色大肥鱼口癖，绝不走系统机械音）
+  try {
+    const rawFact = ev.voiceFact || `${rule.name} 触发锁盈抛售警报，请立刻确认是否抛售！`;
+    const spoken = await polishAgyVoiceLine(rawFact);
+    emitChatTurn(spoken || rawFact);
+  } catch (e) {
+    log('profit-guard voice err: ' + ((e && e.message) || e));
+    try { emitChatTurn(ev.voiceFact || ev.title); } catch {}
+  }
+
+  // 2) Telegram 强提醒卡片 + 快捷按钮
+  const tgRows = ev.isTest
+    ? [[{ text: '🛡 查看全部哨兵', callback_data: 'grd:refresh' }]]
+    : [
+        [{ text: `✅ 我已按现价卖出（自动记账）`, callback_data: `grd:sold:${rule.id}` }],
+        [{ text: '🔴 通过 UFJ 拟单抛售（二次确认）', callback_data: `kabu:propose_sell:${rule.id}` }],
+        [
+          { text: '🔄 重新布防', callback_data: `grd:rearm:${rule.id}` },
+          { text: '🔕 今日静默', callback_data: `grd:mute:${rule.id}` },
+          { text: '🗑 移除', callback_data: `grd:del:${rule.id}` },
+        ],
+      ];
+
+  try {
+    if (mobileNotifier && mobileNotifier.telegramReady()) {
+      await mobileNotifier.sendTelegramMessage(`${ev.title}\n\n${ev.body}`, {
+        replyMarkup: { inline_keyboard: tgRows },
+      });
+    }
+  } catch (e) {
+    log('profit-guard telegram alert err: ' + ((e && e.message) || e));
+  }
+
+  // 3) Bark 穿透静音强推（urgent + barkCall 响铃提醒）
+  try {
+    if (mobileNotifier && mobileNotifier.barkConfigured()) {
+      await mobileNotifier.sendBark({
+        title: ev.title,
+        body: ev.body,
+        priority: 'urgent',
+        barkCall: !ev.isTest,
+        url: mobileNotifier.barkTapUrl(),
+      });
+    }
+  } catch (e) {
+    log('profit-guard bark alert err: ' + ((e && e.message) || e));
+  }
+
+  try {
+    recordPartnerJournal('fish', 'profit_guard', `${ev.title}｜${rule.name} 现价 ${ev.price}，触发保护线`);
+  } catch {}
+}
+
+const PROFIT_GUARD_FILE = path.join(USER_ACCOUNTS_DIR, 'profit-guards.json');
+const profitGuard = createProfitGuardService({
+  storageFile: PROFIT_GUARD_FILE,
+  marketWatch,
+  portfolioTracker,
+  log,
+  onArmed: (ev) => {
+    log(`profit-guard ARMED id=${ev.rule.id} sym=${ev.rule.symbol} metric=${ev.metric} floor=${ev.effectiveFloor}`);
+    try { emitChatTurn(ev.chatLine); } catch {}
+    pushMobileNotification({
+      event: 'marketAlert',
+      title: ev.title,
+      body: ev.body,
+      priority: 'normal',
+      barkCall: false,
+      replyMarkup: {
+        inline_keyboard: [[
+          { text: '🛡 查看全部哨兵', callback_data: 'grd:refresh' },
+          { text: '🔕 今日静默', callback_data: 'grd:mute:' + ev.rule.id },
+        ]],
+      },
+    });
+    try {
+      recordPartnerJournal('fish', 'profit_guard', `${ev.title}（已进入 30s 高戒备盯盘）`);
+    } catch {}
+  },
+  onSellAlert: (ev) => {
+    dispatchProfitGuardSellAlert(ev).catch((e) => {
+      log('profit-guard dispatch err: ' + ((e && e.message) || e));
     });
   },
+});
+
+const kabuGateway = createKabuGateway({
+  storageFile: path.join(USER_ACCOUNTS_DIR, 'kabu-gateway.json'),
+  secretDir: app.getPath('userData'),
+  log,
+});
+
+const marketRitual = createMarketRitualService({
+  storageFile: path.join(USER_ACCOUNTS_DIR, 'market-ritual.json'),
+  marketWatch,
+  portfolioTracker,
+  profitGuard,
+  kabuGateway,
+  aiService,
+  log,
+  onDeliver: async (item) => {
+    pushMobileNotification({
+      event: 'marketAlert',
+      title: item.title,
+      body: item.text,
+      priority: 'normal',
+      barkCall: false,
+      replyMarkup: item.replyMarkup,
+    });
+  },
+});
+
+function buildDesktopPortfolioGuardSnapshot(forceFresh = false) {
+  const getData = async () => {
+    const qInfo = forceFresh
+      ? await portfolioTracker.ensureLiveQuotes({ forceFresh: true })
+      : portfolioTracker.getQuotesMap();
+    const rep = portfolioTracker.computeReport({ quotesMap: qInfo.map, jpyCnyRate: qInfo.jpyCnyRate });
+    const rawRules = profitGuard.listRules();
+    const guards = rawRules.map((r) => {
+      const pos = rep.positions.find((p) => p.symbol === r.symbol && p.qty > 0) || null;
+      const quote = qInfo.map.get(r.symbol) || null;
+      const livePrice = quote && Number(quote.price) > 0 ? Number(quote.price) : r.lastPrice;
+      const curMetric = livePrice ? profitGuard._computeCurrentMetric(r, livePrice, pos) : r.lastMetric;
+      const floor = profitGuard.computeEffectiveFloor(r);
+      let progressPct = 0;
+      if (r.state === 'armed' || r.state === 'confirm' || r.state === 'triggered') {
+        progressPct = 100;
+      } else if (Number.isFinite(curMetric) && Number.isFinite(r.armValue) && r.armValue > 0) {
+        progressPct = Math.max(0, Math.min(100, (curMetric / r.armValue) * 100));
+      }
+      return {
+        id: r.id,
+        symbol: r.symbol,
+        name: r.name,
+        mode: r.mode,
+        state: r.state,
+        curText: formatGuardMetric(curMetric, r.metricType, r.currency),
+        armText: formatGuardMetric(r.armValue, r.metricType, r.currency),
+        floorText: formatGuardMetric(floor, r.metricType, r.currency),
+        progressPct: Math.round(progressPct),
+      };
+    });
+    return { positions: rep.positions, guards };
+  };
+  return getData();
+}
+
+ipcMain.handle('pet:portfolio-guards-get', async (_event, forceFresh) => {
+  return await buildDesktopPortfolioGuardSnapshot(Boolean(forceFresh));
+});
+ipcMain.handle('pet:profit-guard-add', async (_event, spec) => {
+  return profitGuard.addRule(spec || {});
+});
+ipcMain.handle('pet:profit-guard-action', async (_event, { action, id } = {}) => {
+  if (action === 'rearm') return profitGuard.rearmRule(id);
+  if (action === 'pause') return profitGuard.pauseRule(id);
+  if (action === 'del') return profitGuard.removeRule(id);
+  if (action === 'test') {
+    const ev = profitGuard.buildTestAlert(id);
+    await dispatchProfitGuardSellAlert(ev);
+    return { ok: true };
+  }
+  return { ok: false };
 });
 
 ipcMain.handle('pet:market-get', () => marketWatch.getSnapshot());
@@ -7329,6 +8924,8 @@ app.whenReady().then(async () => {
   startIdleScreenWatch();
   setTimeout(startupGreeting, 2500);
   marketWatch.start();
+  profitGuard.start();
+  marketRitual.start();
   // 启动后后台预热 LHM：等状态分页被打开时传感器已就绪，避免首次 10 秒等待
   // 按需传感：不再开机预热 LHM，平时保持 0 MB 传感开销
   // 轻量无头传感桥无需开机常驻计划任务
@@ -7349,6 +8946,43 @@ app.whenReady().then(async () => {
   reminderCenter.start();
   priceWatch.start();
   gameCalendar.start();
+  getAgyBridge().startUsageWatcher({
+    onResetAlert: async (ev) => {
+      const pctStr = ev.newPct != null ? `${ev.newPct.toFixed(ev.newPct % 1 === 0 ? 0 : 1)}%` : '100%';
+      const title = '🔋 反重力额度已满血重置！';
+      const summary = `${ev.groupLabel} · ${ev.windowLabel}已重置（当前剩余 ${pctStr}），随时可以找参谋开干啦～`;
+      try { emitChatTurn(summary); } catch {}
+      try {
+        if (mobileNotifier && mobileNotifier.telegramReady()) {
+          await mobileNotifier.sendTelegramMessage(
+            `${title}\n${summary}\n\n${ev.fullUsageText || ''}`.trim(),
+            {
+              replyMarkup: {
+                inline_keyboard: [[
+                  { text: '📊 查最新额度', callback_data: 'agy:usage' },
+                  { text: '🧠 锁定参谋对话', callback_data: 'agy:lock' },
+                ]],
+              },
+            }
+          );
+        }
+      } catch (e) {
+        log('agy reset telegram push err: ' + ((e && e.message) || e));
+      }
+      try {
+        if (mobileNotifier && mobileNotifier.barkConfigured()) {
+          await mobileNotifier.sendBark({
+            title,
+            body: summary,
+            priority: 'normal',
+            url: mobileNotifier.barkTapUrl(),
+          });
+        }
+      } catch (e) {
+        log('agy reset bark push err: ' + ((e && e.message) || e));
+      }
+    },
+  });
   mobileNotifier.syncPolling();
   // 开机按上次保存的模式激活对应单侧空闲计时器（/work 10 分钟提示解除，/chat 5 分钟静默解除）
   if (getTelegramChatTarget() === 'work') armWorkStrictLock();
@@ -7358,6 +8992,6 @@ app.whenReady().then(async () => {
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
-app.on('before-quit', () => { if (uacWatcher) { try { uacWatcher.stop(); } catch {} } reminderCenter.stop(); priceWatch.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
-app.on('will-quit', () => { reminderCenter.stop(); priceWatch.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+app.on('before-quit', () => { if (uacWatcher) { try { uacWatcher.stop(); } catch {} } stopWorkProgressMonitor(); marketRitual.stop(); profitGuard.stop(); reminderCenter.stop(); priceWatch.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+app.on('will-quit', () => { stopWorkProgressMonitor(); marketRitual.stop(); profitGuard.stop(); reminderCenter.stop(); priceWatch.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
 app.on('window-all-closed', () => { mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); app.quit(); });

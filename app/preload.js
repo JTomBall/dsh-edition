@@ -172,6 +172,9 @@ contextBridge.exposeInMainWorld('pet', {
   verifyMarketSymbol: (symbol) => ipcRenderer.invoke('pet:market-verify', symbol),
   muteMarketSymbolToday: (symbol) => ipcRenderer.invoke('pet:market-mute', symbol),
   testMarketAlert: () => ipcRenderer.invoke('pet:market-test-alert'),
+  getPortfolioAndGuards: (forceFresh) => ipcRenderer.invoke('pet:portfolio-guards-get', Boolean(forceFresh)),
+  addProfitGuardDesktop: (spec) => ipcRenderer.invoke('pet:profit-guard-add', spec),
+  actionProfitGuardDesktop: (action, id) => ipcRenderer.invoke('pet:profit-guard-action', { action, id }),
   onMarketUpdate: (cb) => {
     const fn = (_e, snap) => { try { cb(snap); } catch {} };
     ipcRenderer.on('pet:market-update', fn);

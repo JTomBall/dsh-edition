@@ -7778,10 +7778,12 @@ function formatSessionDateBucket(ts, nowMs = Date.now()) {
   return { key, label: key };
 }
 
+const archivedExpiredSessionIds = new Set();
+
 function pruneAndGroupChatSessions(list, nowMs = Date.now()) {
   const cutoff = nowMs - CHAT_SESSION_RETENTION_MS;
   const kept = [];
-  const expired = [];
+  const newlyExpired = [];
   let prunedCount = 0;
   const seen = new Set();
   for (const session of (Array.isArray(list) ? list : [])) {
@@ -7790,22 +7792,28 @@ function pruneAndGroupChatSessions(list, nowMs = Date.now()) {
     const ts = Number(session.updatedAt || session.createdAt || 0);
     if (Number.isFinite(ts) && ts > 0 && ts < cutoff) {
       prunedCount += 1;
-      expired.push(session);
+      const sid = String(session.sessionId);
+      if (!archivedExpiredSessionIds.has(sid)) {
+        archivedExpiredSessionIds.add(sid);
+        newlyExpired.push(session);
+      }
       continue;
     }
     kept.push(session);
   }
-  if (expired.length && window.pet && typeof window.pet.archiveChatSessions === 'function') {
-    window.pet.archiveChatSessions(expired)
+  if (newlyExpired.length && window.pet && typeof window.pet.archiveChatSessions === 'function') {
+    window.pet.archiveChatSessions(newlyExpired)
       .then((res) => { if (res && typeof renderChatArchiveSummary === 'function') renderChatArchiveSummary(res); })
-      .catch(() => {});
+      .catch(() => {
+        for (const s of newlyExpired) archivedExpiredSessionIds.delete(String(s.sessionId));
+      });
   }
-  // 记录 15 天周期清理时间戳
+  // 仅在新发现待归档会话时记录一次日志，避免每次状态轮询每 2~3 秒重复刷屏
   try {
     const lastPrune = Number(localStorage.getItem(CHAT_SESSION_PRUNE_KEY) || 0);
-    if (prunedCount > 0 || !lastPrune || (nowMs - lastPrune >= CHAT_SESSION_RETENTION_MS)) {
+    if (newlyExpired.length > 0 || !lastPrune || (nowMs - lastPrune >= CHAT_SESSION_RETENTION_MS)) {
       localStorage.setItem(CHAT_SESSION_PRUNE_KEY, String(nowMs));
-      if (prunedCount > 0) console.log('[pet] companion sessions 15-day cleanup pruned=' + prunedCount);
+      if (newlyExpired.length > 0) console.log('[pet] companion sessions 15-day cleanup pruned=' + newlyExpired.length);
     }
   } catch {}
   kept.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
@@ -12295,6 +12303,131 @@ function renderMarketWatchSettings(snap) {
   }
 }
 
+function renderTodayPortfolioAndGuards(data) {
+  const posHost = el('tdPortfolioList');
+  const grdHost = el('tdGuardList');
+  const card = el('tdPortfolioGuardCard');
+  if (!posHost || !grdHost || !data) return;
+  if (card && marketWatchSnap && marketWatchSnap.config) {
+    card.setAttribute('data-mkt-scheme', marketWatchSnap.config.colorScheme === 'intl' ? 'intl' : 'cn-jp');
+  }
+  const positions = Array.isArray(data.positions) ? data.positions.filter((p) => p.qty > 0) : [];
+  posHost.textContent = '';
+  if (!positions.length) {
+    const em = document.createElement('em');
+    em.style.cssText = 'font-size:11px;color:#64748b';
+    em.textContent = '暂无持仓记录（发「记录 mx225 1口59480购入10口」或 /pos_buy 即可追踪）';
+    posHost.appendChild(em);
+  } else {
+    for (const p of positions) {
+      const row = document.createElement('div');
+      row.className = 'mkt-row';
+      const left = document.createElement('div');
+      left.className = 'mkt-left';
+      const nEl = document.createElement('div');
+      nEl.className = 'mkt-name';
+      nEl.textContent = `${p.name || p.symbol} · ${p.qty}${p.unit || ''}`;
+      const sEl = document.createElement('div');
+      sEl.className = 'mkt-sub';
+      const cnyPart = p.cnyPnl != null ? ` ≈ ${p.cnyPnl >= 0 ? '+' : ''}${Math.round(p.cnyPnl)} RMB` : '';
+      sEl.textContent = `均价 ${Math.round(p.avgCost)} → 现价 ${p.livePrice != null ? Math.round(p.livePrice) : '--'}${cnyPart}`;
+      left.appendChild(nEl);
+      left.appendChild(sEl);
+
+      const right = document.createElement('div');
+      right.className = 'mkt-right';
+      const pnlEl = document.createElement('div');
+      pnlEl.className = 'mkt-price';
+      pnlEl.textContent = p.unrealizedPnl != null
+        ? `${p.unrealizedPnl >= 0 ? '+' : ''}${Math.round(p.unrealizedPnl).toLocaleString()}`
+        : '--';
+      const pctEl = document.createElement('div');
+      const pctNum = Number(p.unrealizedPct);
+      const dirCls = Number.isFinite(pctNum) ? (pctNum > 0.005 ? ' up' : (pctNum < -0.005 ? ' down' : '')) : '';
+      pctEl.className = 'mkt-pct' + dirCls;
+      pctEl.textContent = Number.isFinite(pctNum) ? `${pctNum >= 0 ? '+' : ''}${pctNum.toFixed(2)}%` : '--';
+      right.appendChild(pnlEl);
+      right.appendChild(pctEl);
+
+      row.appendChild(left);
+      row.appendChild(right);
+      posHost.appendChild(row);
+    }
+  }
+
+  const guards = Array.isArray(data.guards) ? data.guards : [];
+  grdHost.textContent = '';
+  if (!guards.length) {
+    const em = document.createElement('em');
+    em.style.cssText = 'font-size:11px;color:#64748b';
+    em.textContent = '🛡 暂无锁盈哨兵（点右上角「＋ 设哨兵」或 Telegram 发 /guard_add）';
+    grdHost.appendChild(em);
+    return;
+  }
+  const stateLabel = {
+    watching: '蹲守中',
+    armed: '已上膛',
+    confirm: '确认跌破',
+    triggered: '已报警',
+    paused: '已暂停',
+  };
+  for (const g of guards) {
+    const box = document.createElement('div');
+    box.style.cssText = 'padding:5px 0;border-bottom:1px solid rgba(148,163,184,.14)';
+    const top = document.createElement('div');
+    top.style.cssText = 'display:flex;justify-content:space-between;align-items:center;font-size:11.5px;font-weight:600;color:#0f172a';
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = `🛡 ${g.name} (${g.mode === 'trailing' ? '追踪' : '固定'})`;
+    const badge = document.createElement('span');
+    badge.className = 'pg-badge' + (g.state === 'armed' ? ' armed' : (g.state === 'triggered' || g.state === 'confirm' ? ' triggered' : ''));
+    badge.textContent = stateLabel[g.state] || g.state;
+    titleSpan.appendChild(badge);
+    const valSpan = document.createElement('span');
+    valSpan.style.cssText = 'font-size:11px;color:#475569';
+    valSpan.textContent = `${g.curText} / 激活 ${g.armText} · 保护 ${g.floorText}`;
+    top.appendChild(titleSpan);
+    top.appendChild(valSpan);
+    box.appendChild(top);
+
+    const barWrap = document.createElement('div');
+    barWrap.className = 'pg-bar-wrap';
+    const barFill = document.createElement('div');
+    barFill.className = 'pg-bar-fill' + (g.state === 'armed' ? ' armed' : (g.state === 'triggered' ? ' triggered' : ''));
+    barFill.style.width = `${Math.max(4, Math.min(100, Number(g.progressPct) || 0))}%`;
+    barWrap.appendChild(barFill);
+    box.appendChild(barWrap);
+
+    const acts = document.createElement('div');
+    acts.className = 'pg-acts';
+    const mkBtn = (label, act) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'mkt-mini-btn';
+      b.textContent = label;
+      b.addEventListener('click', async () => {
+        if (!window.pet || typeof window.pet.actionProfitGuardDesktop !== 'function') return;
+        await window.pet.actionProfitGuardDesktop(act, g.id);
+        refreshPortfolioAndGuardsUi(false);
+      });
+      return b;
+    };
+    acts.appendChild(mkBtn(g.state === 'paused' ? '▶ 恢复' : '🔄 重防', 'rearm'));
+    if (g.state !== 'paused') acts.appendChild(mkBtn('⏸ 暂停', 'pause'));
+    acts.appendChild(mkBtn('🚨 演练', 'test'));
+    acts.appendChild(mkBtn('🗑 删', 'del'));
+    box.appendChild(acts);
+    grdHost.appendChild(box);
+  }
+}
+
+async function refreshPortfolioAndGuardsUi(forceFresh = false) {
+  if (!window.pet || typeof window.pet.getPortfolioAndGuards !== 'function') return;
+  try {
+    const data = await window.pet.getPortfolioAndGuards(forceFresh);
+    if (data) renderTodayPortfolioAndGuards(data);
+  } catch {}
+}
+
 async function refreshMarketWatchUi(forceRefresh = false) {
   if (!window.pet || typeof window.pet.getMarketWatch !== 'function') return;
   try {
@@ -12474,9 +12607,52 @@ function initMarketWatchUi() {
     window.pet.onMarketUpdate((snap) => {
       renderTodayMarketCard(snap);
       renderMarketWatchSettings(snap);
+      refreshPortfolioAndGuardsUi(false);
+    });
+  }
+  const pgRefBtn = el('tdPgRefreshBtn');
+  if (pgRefBtn) pgRefBtn.addEventListener('click', () => refreshPortfolioAndGuardsUi(true));
+  const pgToggleBtn = el('tdPgAddToggleBtn');
+  const pgForm = el('tdPgQuickForm');
+  const pgModeSel = el('pgModeSelect');
+  const pgFloorIn = el('pgFloorInput');
+  if (pgToggleBtn && pgForm) {
+    pgToggleBtn.addEventListener('click', () => pgForm.classList.toggle('open'));
+  }
+  if (pgModeSel && pgFloorIn) {
+    pgModeSel.addEventListener('change', () => {
+      if (pgModeSel.value === 'trailing') {
+        pgFloorIn.placeholder = '回撤% 如 1.5';
+        if (pgFloorIn.value === '9.5') pgFloorIn.value = '1.5';
+      } else {
+        pgFloorIn.placeholder = '保护% 如 9.5';
+        if (pgFloorIn.value === '1.5') pgFloorIn.value = '9.5';
+      }
+    });
+  }
+  const pgSubBtn = el('pgSubmitBtn');
+  if (pgSubBtn) {
+    pgSubBtn.addEventListener('click', async () => {
+      if (!window.pet || typeof window.pet.addProfitGuardDesktop !== 'function') return;
+      const sym = String((el('pgSymInput') && el('pgSymInput').value) || '').trim();
+      const mode = String((pgModeSel && pgModeSel.value) || 'fixed');
+      const armVal = Number(String((el('pgArmInput') && el('pgArmInput').value) || '').replace(/%/g, '').trim());
+      const v2 = Number(String((pgFloorIn && pgFloorIn.value) || '').replace(/%/g, '').trim());
+      if (!sym || !Number.isFinite(armVal)) return;
+      const res = await window.pet.addProfitGuardDesktop({
+        symbol: sym,
+        mode,
+        metricType: 'pct',
+        armValue: armVal,
+        floorValue: mode === 'fixed' && Number.isFinite(v2) ? v2 : null,
+        trailDrop: mode === 'trailing' && Number.isFinite(v2) ? Math.abs(v2) : null,
+      });
+      if (res && res.ok && pgForm) pgForm.classList.remove('open');
+      refreshPortfolioAndGuardsUi(false);
     });
   }
   refreshMarketWatchUi(false);
+  refreshPortfolioAndGuardsUi(false);
 }
 initMarketWatchUi();
 

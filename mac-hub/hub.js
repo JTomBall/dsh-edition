@@ -46,7 +46,14 @@ function log(line) {
 // 复用 ../app/ 纯 Node.js 模块
 const { createMobileNotifier } = require(path.join(APP_DIR, 'mobile_notify'));
 const { createTelegramBotExt } = require(path.join(APP_DIR, 'telegram_bot_ext'));
+const { createAgyBridge } = require(path.join(APP_DIR, 'agy_bridge'));
+const { detectAgentHandoff, getTargetLabel, buildSwitchBackMarkup } = require(path.join(APP_DIR, 'agent_handoff'));
 const { createMarketWatchService } = require(path.join(APP_DIR, 'market_watch'));
+const { createPortfolioTracker, parsePortfolioChatIntent } = require(path.join(APP_DIR, 'portfolio_tracker'));
+const { createProfitGuardService, parseGuardChatIntent, formatMetric: formatGuardMetric } = require(path.join(APP_DIR, 'profit_guard'));
+const { createKabuGateway } = require(path.join(APP_DIR, 'kabu_gateway'));
+const { createMarketRitualService } = require(path.join(APP_DIR, 'market_ritual'));
+const docScanner = require(path.join(APP_DIR, 'doc_scanner'));
 const { createPriceWatch, parsePriceWatchChatIntent } = require(path.join(APP_DIR, 'price_watch'));
 const { createGameCalendarService } = require(path.join(APP_DIR, 'game_calendar'));
 const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, matchReminderAckReply, buildRecentReminderContext } = require(path.join(APP_DIR, 'reminder_center'));
@@ -93,6 +100,7 @@ function loadHubConfig() {
       token: String((raw.homeAssistant && raw.homeAssistant.token) || ''),
     },
     dailyBriefCronHm: String(raw.dailyBriefCronHm || ''), // e.g. "08:00"
+    telegramTarget: raw.telegramTarget === 'agy' ? 'agy' : 'chat',
   };
   if (dirty || !fs.existsSync(HUB_CONFIG_FILE)) {
     fs.writeFileSync(HUB_CONFIG_FILE, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
@@ -153,6 +161,133 @@ if (calendar.appleCaldav) calendar.appleCaldav.log = log;
 const smartHome = createSmartHomeClient({
   getConfig: () => hubConfig.homeAssistant,
   log,
+});
+
+function getHubTelegramTarget() {
+  return hubConfig.telegramTarget === 'agy' ? 'agy' : 'chat';
+}
+function setHubTelegramTarget(mode) {
+  hubConfig.telegramTarget = mode === 'agy' ? 'agy' : 'chat';
+  saveHubConfig();
+  return hubConfig.telegramTarget;
+}
+
+// 3.5 Google Antigravity 首席参谋桥接（Mac mini 常驻版，含全 8 条隐藏指令桥）
+async function handleHubAgyDirective(dir) {
+  if (!dir || !dir.type || !dir.payload) return { ok: false, summary: '指令无效' };
+  const type = String(dir.type).toUpperCase();
+  const p = dir.payload;
+  if (type === 'FISH_SAY') {
+    const raw = String(p.text || p.message || '').trim();
+    if (!raw) return { ok: false, summary: '缺少 text' };
+    await speakOnMacSpeaker(raw);
+    return { ok: true, summary: `Mac mini 音箱播报：「${raw.slice(0, 28)}」` };
+  }
+  if (type === 'FISH_REMIND') {
+    const label = String(p.label || p.title || p.text || '').trim();
+    const parsed = parseReminderText(`${p.time || ''} 提醒我 ${label}`);
+    if (!label || !parsed) return { ok: false, summary: '无法解析提醒时间' };
+    const item = reminderCenter.add({ at: parsed.at, label, repeat: p.repeat || parsed.repeat || 'none', urgent: Boolean(p.urgent), source: 'agy-directive' });
+    return item ? { ok: true, summary: `已设提醒：${formatReminderWhen(item)}「${label}」` } : { ok: false, summary: '写入提醒失败' };
+  }
+  if (type === 'FISH_CAL') {
+    const title = String(p.title || '').trim();
+    const startMs = Date.parse(String(p.start || '').replace(' ', 'T'));
+    if (!title || !Number.isFinite(startMs)) return { ok: false, summary: '缺少标题或有效开始时间' };
+    const start = new Date(startMs);
+    const endMs = p.end ? Date.parse(String(p.end).replace(' ', 'T')) : (startMs + 3600000);
+    const end = new Date(Number.isFinite(endMs) ? endMs : (startMs + 3600000));
+    let routeUrl = '';
+    if (p.origin && p.destination) {
+      const rt = routePlanner.buildRouteUrl({ provider: hubConfig.mapProvider || 'google', origin: p.origin, destination: p.destination, time: start, timeMode: p.timeMode === 'depart' ? 'depart' : 'arrive', travelMode: 'transit' });
+      if (rt && rt.ok && rt.url) routeUrl = rt.url;
+    }
+    const notes = [p.notes || '', routeUrl ? `🗺 路线：${routeUrl}` : '', '由 Mac mini 参谋写入'].filter(Boolean).join('\n');
+    if (calendar.appleCaldav && typeof calendar.appleCaldav.canWrite === 'function' && calendar.appleCaldav.canWrite()) {
+      const r = await calendar.appleCaldav.createEvent({ subject: title, start, end, notes, url: routeUrl });
+      if (r && r.ok) return { ok: true, summary: `已写入 iCloud 日历：「${title}」` };
+    }
+    return { ok: false, summary: 'iCloud 日历未配置或写入失败' };
+  }
+  if (type === 'FISH_WATCH_MARKET') {
+    const act = String(p.action || 'add').toLowerCase();
+    if (act === 'add') { const r = await marketWatch.addSymbol(p.symbol, p.name || ''); return { ok: Boolean(r && r.ok), summary: `已加入自选 ${p.symbol}` }; }
+    if (act === 'remove') { marketWatch.removeSymbol(p.symbol); return { ok: true, summary: `已移除自选 ${p.symbol}` }; }
+    if (act === 'mute') { marketWatch.muteSymbolToday(p.symbol); return { ok: true, summary: `今日静音 ${p.symbol}` }; }
+    if (act === 'unmute') { marketWatch.unmuteSymbolToday(p.symbol || 'ALL'); return { ok: true, summary: `取消静音 ${p.symbol || 'ALL'}` }; }
+  }
+  if (type === 'FISH_WATCH_PRICE') {
+    const act = String(p.action || 'add').toLowerCase();
+    if (act === 'remove') { const r = priceWatch.removeItem(p.url || p.query); return { ok: Boolean(r && r.ok), summary: '已移除商品盯梢' }; }
+    const r = await priceWatch.addItem(p.url, { targetPrice: p.targetPrice });
+    return { ok: Boolean(r && r.ok), summary: '已加入海外商品盯梢' };
+  }
+  if (type === 'FISH_PORTFOLIO') {
+    const act = String(p.action || 'buy').toLowerCase();
+    if (act === 'remove' || act === 'del') { const r = portfolioTracker.removeTrade(p.id || p.target || 'latest'); return { ok: Boolean(r && r.ok), summary: '已撤销交易记录' }; }
+    const r = portfolioTracker.recordTrade({ side: act === 'sell' ? 'sell' : 'buy', symbol: p.symbol || p.name, name: p.name || '', price: p.price, qty: p.qty, unit: p.unit || '', note: p.note || '', source: 'agy-directive' });
+    return r && r.ok ? { ok: true, summary: `已记录持仓 ${r.trade.name} ${r.trade.qty}${r.trade.unit}` } : { ok: false, summary: (r && r.error) || '持仓记录失败' };
+  }
+  if (type === 'FISH_GUARD') {
+    const act = String(p.action || 'add').toLowerCase();
+    if (act === 'remove' || act === 'del') { const r = profitGuard.removeRule(p.id || p.symbol); return { ok: Boolean(r && r.ok), summary: '已移除锁盈哨兵' }; }
+    if (act === 'pause') { const r = profitGuard.pauseRule(p.id || p.symbol); return { ok: Boolean(r && r.ok), summary: '已暂停锁盈哨兵' }; }
+    if (act === 'rearm') { const r = profitGuard.rearmRule(p.id || p.symbol); return { ok: Boolean(r && r.ok), summary: '已重新布防哨兵' }; }
+    const r = profitGuard.addRule({ symbol: p.symbol || p.query, mode: p.mode === 'trailing' ? 'trailing' : 'fixed', metricType: p.metricType || 'pct', armValue: p.armValue, floorValue: p.floorValue, trailDrop: p.trailDrop });
+    return r && r.ok ? { ok: true, summary: `已设锁盈哨兵：${r.rule.name}` } : { ok: false, summary: (r && r.error) || '设哨兵失败' };
+  }
+  if (type === 'FISH_PUSH') {
+    pushNotify({ event: 'reminder', title: String(p.title || '参谋强提醒'), body: String(p.body || p.text || ''), priority: p.urgent ? 'urgent' : 'normal', barkCall: Boolean(p.urgent) });
+    return { ok: true, summary: `已发送强提醒：「${p.title || '参谋提醒'}」` };
+  }
+  return { ok: false, summary: `不支持的指令：${type}` };
+}
+
+const agyBridge = createAgyBridge({
+  stateFile: path.join(DATA_DIR, 'agy-bridge.json'),
+  hostLabel: 'Mac mini 永续家庭中枢',
+  petName: hubConfig.petName,
+  log,
+  onDirective: async (dir) => await handleHubAgyDirective(dir),
+  getContextSnapshot: async () => {
+    const parts = [];
+    try {
+      const up = reminderCenter.listUpcoming().slice(0, 6);
+      if (up.length) parts.push('待触发提醒：\n' + up.map((r) => `- ${r.dateTimeText} ${r.label}`).join('\n'));
+    } catch {}
+    try {
+      const mBrief = marketWatch.formatBriefText();
+      if (mBrief) parts.push('自选行情：\n' + mBrief);
+    } catch {}
+    try {
+      if (portfolioTracker && portfolioTracker.listTrades(1).length) {
+        const rep = portfolioTracker.computeReport();
+        const pText = portfolioTracker.formatSummaryText(rep, { compact: true });
+        if (pText) parts.push('持仓与实时盈亏：\n' + pText);
+      }
+    } catch {}
+    try {
+      if (profitGuard && profitGuard.listRules().length) {
+        const gText = profitGuard.formatListText({ compact: true });
+        if (gText) parts.push('锁盈抛售哨兵：\n' + gText);
+      }
+    } catch {}
+    try {
+      const pBrief = priceWatch.formatBriefText();
+      if (pBrief && !/暂无/.test(pBrief)) parts.push('海外商品盯梢：\n' + pBrief);
+    } catch {}
+    try {
+      const gBrief = gameCalendar.formatBriefText();
+      if (gBrief) parts.push('二游日历：\n' + gBrief.slice(0, 400));
+    } catch {}
+    try {
+      if (smartHome.isConfigured()) {
+        const dash = await smartHome.buildDashboard();
+        if (dash && dash.text) parts.push('智能家居：\n' + dash.text.slice(0, 450));
+      }
+    } catch {}
+    return parts.join('\n\n');
+  },
 });
 
 // 4. 剪贴板跨端存储 + macOS pbcopy/pbpaste 联动
@@ -295,6 +430,13 @@ const reminderCenter = createReminderCenter({
 const marketWatch = createMarketWatchService({
   storageFile: path.join(USER_ACCOUNTS_DIR, 'market-watch.json'),
   log,
+  onUpdate: (snap) => {
+    try {
+      if (profitGuard) profitGuard.evaluateFromMarketSnapshot(snap);
+    } catch (e) {
+      log('profit-guard eval err: ' + ((e && e.message) || e));
+    }
+  },
   onAlert: (alert) => {
     const isBell = alert.kind === 'session_open' || alert.kind === 'session_close';
     const buttons = isBell
@@ -310,6 +452,99 @@ const marketWatch = createMarketWatchService({
       priority: alert.severe ? 'urgent' : 'normal',
       barkCall: false,
       replyMarkup: { inline_keyboard: buttons },
+    });
+  },
+});
+
+const portfolioTracker = createPortfolioTracker({
+  storageFile: path.join(USER_ACCOUNTS_DIR, 'portfolio.json'),
+  marketWatch,
+  log,
+});
+
+async function dispatchHubProfitGuardSellAlert(ev) {
+  if (!ev || !ev.rule) return;
+  const rule = ev.rule;
+  let spokenLine = ev.voiceFact || `${rule.name} 触发锁盈抛售警报，请立即查看！`;
+  try {
+    const polished = await aiService.complete({
+      systemPrompt: '你是家庭智能助手「大肥鱼」（活泼傲娇又贴心的小蓝鱼）。把锁盈抛售警报改写成 90 字以内自然中文口语播报，保留真实标的、价格与回报，不要 Markdown。',
+      prompt: spokenLine,
+      timeoutMs: 10000,
+      maxTokens: 180,
+      temperature: 0.65,
+    });
+    if (polished && polished.ok && polished.text && polished.text.trim()) spokenLine = polished.text.trim();
+  } catch {}
+  speakOnMacSpeaker(spokenLine).catch(() => {});
+  const tgRows = ev.isTest
+    ? [[{ text: '🛡 查看全部哨兵', callback_data: 'grd:refresh' }]]
+    : [
+        [{ text: '✅ 我已按现价卖出（自动记账）', callback_data: 'grd:sold:' + rule.id }],
+        [
+          { text: '🔄 重新布防', callback_data: 'grd:rearm:' + rule.id },
+          { text: '🔕 今日静默', callback_data: 'grd:mute:' + rule.id },
+          { text: '🗑 移除', callback_data: 'grd:del:' + rule.id },
+        ],
+      ];
+  pushNotify({
+    event: 'marketAlert',
+    title: ev.title,
+    body: ev.body,
+    priority: 'urgent',
+    barkCall: !ev.isTest,
+    replyMarkup: { inline_keyboard: tgRows },
+  });
+}
+
+const profitGuard = createProfitGuardService({
+  storageFile: path.join(USER_ACCOUNTS_DIR, 'profit-guards.json'),
+  marketWatch,
+  portfolioTracker,
+  log,
+  onArmed: (ev) => {
+    speakOnMacSpeaker(ev.chatLine).catch(() => {});
+    pushNotify({
+      event: 'marketAlert',
+      title: ev.title,
+      body: ev.body,
+      priority: 'normal',
+      barkCall: false,
+      replyMarkup: {
+        inline_keyboard: [[
+          { text: '🛡 查看全部哨兵', callback_data: 'grd:refresh' },
+          { text: '🔕 今日静默', callback_data: 'grd:mute:' + ev.rule.id },
+        ]],
+      },
+    });
+  },
+  onSellAlert: (ev) => {
+    dispatchHubProfitGuardSellAlert(ev).catch((e) => log('hub profit-guard alert err: ' + ((e && e.message) || e)));
+  },
+});
+
+const kabuGateway = createKabuGateway({
+  storageFile: path.join(USER_ACCOUNTS_DIR, 'kabu-gateway.json'),
+  secretDir: DATA_DIR,
+  log,
+});
+
+const marketRitual = createMarketRitualService({
+  storageFile: path.join(USER_ACCOUNTS_DIR, 'market-ritual.json'),
+  marketWatch,
+  portfolioTracker,
+  profitGuard,
+  kabuGateway,
+  aiService,
+  log,
+  onDeliver: async (item) => {
+    pushNotify({
+      event: 'marketAlert',
+      title: item.title,
+      body: item.text,
+      priority: 'normal',
+      barkCall: false,
+      replyMarkup: item.replyMarkup,
     });
   },
 });
@@ -371,6 +606,12 @@ const gameCalendar = createGameCalendarService({
 const chatHistory = [];
 const telegramBotExt = createTelegramBotExt({
   marketWatch,
+  portfolioTracker,
+  profitGuard,
+  kabuGateway,
+  marketRitual,
+  docScanner,
+  dispatchProfitGuardTest: async (ev) => { await dispatchHubProfitGuardSellAlert(ev); },
   getGameCalendar: () => gameCalendar,
   calendar,
   reminderCenter,
@@ -387,7 +628,7 @@ const telegramBotExt = createTelegramBotExt({
     hubConfig.mapProvider = routePlanner.normalizeProviderId(id);
     saveHubConfig();
   },
-  getTelegramChatTarget: () => 'chat',
+  getTelegramChatTarget: getHubTelegramTarget,
   powerActions: MAC_POWER_ACTIONS,
   executePowerAction: executeMacPowerAction,
   extraBriefSection: async () => {
@@ -468,7 +709,7 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
   const trimmed = String(text || '').trim();
   const capText = String(caption || '').trim();
 
-  // 附件自动备份
+  // 附件自动备份 / 单据识别（附言带识别意图直接识别，普通图片备份后附一键识别按钮）
   if (photo || document) {
     const isDoc = Boolean(document);
     const dl = await notifier.downloadTelegramFile(isDoc ? document.file_id : photo.file_id);
@@ -477,6 +718,11 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
       return;
     }
     const originalName = isDoc ? String(document.file_name || '') : path.basename(dl.filePath || 'photo.jpg');
+    const mime = isDoc ? String(document.mime_type || '') : 'image/jpeg';
+    if (!isDoc && capText && /(?:识别|扫描|单据|入日历|写日历|粗大|不在票|快递单|账单|预约单|换机|通知单|\/scan)/i.test(capText)) {
+      await telegramBotExt.handleScannedImage({ chatId, buffer: dl.buffer, mime, caption: capText, notifier });
+      return;
+    }
     const rec = backupVault.saveBuffer({
       buffer: dl.buffer,
       kind: isDoc ? 'file' : 'photo',
@@ -484,7 +730,7 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
       caption: capText,
       originalName,
       ext: path.extname(originalName) || (isDoc ? '.bin' : '.jpg'),
-      mime: isDoc ? String(document.mime_type || '') : 'image/jpeg',
+      mime,
     });
     let megaLine = '';
     if (megaBackup.isConfigured()) {
@@ -495,6 +741,16 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
       }
     }
     await notifier.sendTelegramMessage(`✅ 已安全备份到 Mac mini 保险箱！\n• 文件：${rec.fileName}（${rec.sizeText}）${megaLine}`, { chatId });
+    if (!isDoc) {
+      const scanTok = telegramBotExt.registerPendingScanBuffer({ chatId, buffer: dl.buffer, mime, caption: capText });
+      if (scanTok) {
+        await notifier.sendTelegramMessage('💡 如是生活单据/通知单/不在票，可点下方一键识别入日历：', {
+          chatId,
+          silent: true,
+          replyMarkup: { inline_keyboard: [[{ text: '📄 识别单据入日历/提醒', callback_data: 'scan:run:' + scanTok }]] },
+        });
+      }
+    }
     return;
   }
 
@@ -527,6 +783,47 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
     } catch (err) {
       await notifier.sendTelegramMessage('发送唤醒包失败：' + ((err && err.message) || err), { chatId });
     }
+    return;
+  }
+
+  // 喊错人自动交接（支持 大肥鱼 <-> 哈基米）
+  if (!/^\//.test(trimmed)) {
+    const handoff = detectAgentHandoff(trimmed, getHubTelegramTarget(), hubConfig.petName);
+    if (handoff && (handoff.toTarget === 'chat' || handoff.toTarget === 'agy')) {
+      const fromLabel = getTargetLabel(handoff.fromTarget, hubConfig.petName);
+      const toLabel = getTargetLabel(handoff.toTarget, hubConfig.petName);
+      setHubTelegramTarget(handoff.toTarget);
+      const switchBackMarkup = buildSwitchBackMarkup(handoff.fromTarget, hubConfig.petName);
+      if (handoff.switchOnly) {
+        await notifier.sendTelegramMessage(`🔀 已自动从 ${fromLabel} 交接给 ${toLabel}～`, { chatId, replyMarkup: switchBackMarkup });
+        return;
+      }
+      await notifier.sendTelegramMessage(
+        `🔀 检测到你在喊「${handoff.calledAlias}」，已自动从 ${fromLabel} 交接给 ${toLabel} 并转达～`,
+        { chatId, silent: true, replyMarkup: switchBackMarkup }
+      );
+      await handleTelegramCommand({ chatId, text: handoff.forwardedText, caption: '', photo: null, document: null, voice: null, notifier });
+      return;
+    }
+  }
+
+  // /agy（含 /agy_* 下级分支补全）与 /consult 反重力首席参谋（Mac mini 永续常驻）
+  if (/^\/(?:agy(?:_[a-z]+)?|consult)(?:@\w+)?(?:\s|$)/i.test(trimmed)) {
+    const handled = await agyBridge.handleTelegramCommand({
+      chatId,
+      text: trimmed,
+      notifier,
+      getTarget: getHubTelegramTarget,
+      setTarget: setHubTelegramTarget,
+    });
+    if (handled) return;
+  }
+
+  // /chat 切回大肥鱼陪聊模式
+  if (/^\/chat(@\w+)?$/i.test(trimmed)) {
+    setHubTelegramTarget('chat');
+    const on = notifier.config.telegram.sendVoice !== false;
+    await notifier.sendTelegramMessage(`💬 已切回 Mac mini 大肥鱼陪聊模式（${on ? '🔊 外部语音：已开启' : '🔇 仅文字'}，随时发 /agy 切回反重力参谋）`, { chatId });
     return;
   }
 
@@ -672,7 +969,7 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
     }
   }
 
-  if (/^https?:\/\//i.test(trimmed)) {
+  if (getHubTelegramTarget() === 'chat' && /^https?:\/\//i.test(trimmed)) {
     const pwIntent = parsePriceWatchChatIntent(trimmed);
     if (pwIntent && pwIntent.action === 'add' && pwIntent.url) {
       const res = await priceWatch.addItem({ url: pwIntent.url, targetPrice: pwIntent.targetPrice });
@@ -694,7 +991,9 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
     return;
   }
 
-  const parsedRem = parseReminderText(trimmed, Date.now(), hubConfig.petName);
+  const parsedRem = (getHubTelegramTarget() === 'chat' || /^\/remind\b/i.test(trimmed))
+    ? parseReminderText(trimmed, Date.now(), hubConfig.petName)
+    : null;
   if (parsedRem) {
     const item = reminderCenter.add({ ...parsedRem, source: 'telegram-hub' });
     if (item) {
@@ -738,8 +1037,16 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
   }
 
   // 统一扩展指令（/brief /market /game /today /cal /route /weather /search /sleep /shutdown /notify /logs /voice条）
-  if (await telegramBotExt.handleCommand({ chatId, text: trimmed, voice, notifier })) {
-    return;
+  try {
+    if (await telegramBotExt.handleCommand({ chatId, text: trimmed, voice, notifier })) {
+      return;
+    }
+  } catch (extErr) {
+    log('telegramBotExt.handleCommand error: ' + ((extErr && extErr.stack) || (extErr && extErr.message) || extErr));
+    if (/^\//.test(trimmed)) {
+      await notifier.sendTelegramMessage('扩展指令执行出错：' + ((extErr && extErr.message) || 'unknown'), { chatId });
+      return;
+    }
   }
 
   // /voice 开关
@@ -754,7 +1061,45 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
     return;
   }
 
-  // 普通自然语言陪聊（内置提醒口语确认 + 全域智能上下文 + 外部声源语音）
+  // 常驻反重力首席参谋模式：普通文字直达 Mac mini 上的 Antigravity
+  if (getHubTelegramTarget() === 'agy') {
+    await agyBridge.runAndDeliver({
+      chatId,
+      prompt: trimmed,
+      notifier,
+      isLocked: true,
+    });
+    return;
+  }
+
+  // 普通自然语言陪聊（内置口语持仓/锁盈哨兵 + 提醒确认 + 全域智能上下文 + 外部声源语音）
+  const pfIntent = parsePortfolioChatIntent(trimmed);
+  if (pfIntent) {
+    if (pfIntent.action === 'summary') {
+      const qInfo = await portfolioTracker.ensureLiveQuotes({ forceFresh: true, symbolFilter: pfIntent.query });
+      const rep = portfolioTracker.computeReport({ quotesMap: qInfo.map, jpyCnyRate: qInfo.jpyCnyRate, symbolFilter: pfIntent.query });
+      await notifier.sendTelegramMessage('💰 持仓与实时收益：\n\n' + portfolioTracker.formatSummaryText(rep), { chatId });
+      return;
+    }
+    if (pfIntent.action === 'trade') {
+      const rec = portfolioTracker.recordTrade({ side: pfIntent.side, symbol: pfIntent.query, price: pfIntent.price, qty: pfIntent.qty, unit: pfIntent.unit, at: pfIntent.at, source: 'hub-chat' });
+      await notifier.sendTelegramMessage(rec.ok ? `✅ 已记录：${rec.trade.name} ${rec.trade.qty}${rec.trade.unit} @ ${rec.trade.price}` : `⚠️ ${rec.error}`, { chatId });
+      return;
+    }
+  }
+  const grdIntent = parseGuardChatIntent(trimmed);
+  if (grdIntent) {
+    if (grdIntent.action === 'list') { await notifier.sendTelegramMessage('🛡 当前锁盈哨兵：\n\n' + profitGuard.formatListText(), { chatId }); return; }
+    if (grdIntent.action === 'add') {
+      const r = profitGuard.addRule(grdIntent);
+      await notifier.sendTelegramMessage(r.ok ? `🛡 已开启 ${r.rule.name} 锁盈哨兵（激活 ${formatGuardMetric(r.rule.armValue, r.rule.metricType, r.rule.currency)}）` : `⚠️ ${r.error}`, { chatId });
+      return;
+    }
+    if (grdIntent.action === 'remove') { const r = profitGuard.removeRule(grdIntent.query); await notifier.sendTelegramMessage(r.ok ? `🗑 已移除 ${r.removed.name} 哨兵` : `⚠️ ${r.error}`, { chatId }); return; }
+    if (grdIntent.action === 'pause') { const r = profitGuard.pauseRule(grdIntent.query); await notifier.sendTelegramMessage(r.ok ? `⏸ 已暂停 ${r.rule.name} 哨兵` : `⚠️ ${r.error}`, { chatId }); return; }
+    if (grdIntent.action === 'rearm') { const r = profitGuard.rearmRule(grdIntent.query); await notifier.sendTelegramMessage(r.ok ? `🔄 已重防 ${r.rule.name} 哨兵` : `⚠️ ${r.error}`, { chatId }); return; }
+  }
+
   try {
     const pendingRems = reminderCenter.listPendingAck();
     const ack = matchReminderAckReply(trimmed, pendingRems, hubConfig.petName);
@@ -776,6 +1121,20 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
 }
 
 async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier }) {
+  if (await agyBridge.handleTelegramCallback({
+    chatId,
+    callbackQueryId,
+    data,
+    notifier,
+    getTarget: getHubTelegramTarget,
+    setTarget: setHubTelegramTarget,
+    onSwitchChat: async () => {
+      setHubTelegramTarget('chat');
+      await notifier.sendTelegramMessage('💬 已切回 Mac mini 大肥鱼陪聊模式～', { chatId });
+    },
+  })) {
+    return;
+  }
   if (await telegramBotExt.handleCallback({ chatId, messageId, text, callbackQueryId, data, notifier })) return;
   const parts = String(data || '').split(':');
 
@@ -915,6 +1274,21 @@ function startHubHttpServer() {
         if (body.speakLocal === true) speakOnMacSpeaker(answer).catch(() => {});
         return send(200, { ok: true, text: answer });
       }
+      if (u.pathname === '/api/agy' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const q = String(body.text || '').trim();
+        if (!q) return send(400, { ok: false, error: 'empty-text' });
+        const res = await agyBridge.ask(q, {
+          forceNew: body.forceNew === true,
+          includeContext: body.includeContext === true,
+        });
+        if (res.ok && body.speakLocal === true) speakOnMacSpeaker(res.text).catch(() => {});
+        return send(res.ok ? 200 : 500, res);
+      }
+      if (u.pathname === '/api/agy/usage' && req.method === 'GET') {
+        const uRes = await agyBridge.fetchUsage();
+        return send(uRes.ok ? 200 : 500, { ...uRes, text: agyBridge.formatUsageText(uRes) });
+      }
       if (u.pathname === '/api/home' && req.method === 'GET') {
         return send(200, { ok: true, ...(await smartHome.buildDashboard()) });
       }
@@ -937,13 +1311,38 @@ function boot() {
     onTelegramCallback: handleTelegramCallback,
   });
   mobileNotifier.customCommands = [
-    { command: 'brief', description: '今日综合简报（天气/日程/行情/二游/商品/家居）' },
+    { command: 'agy', description: '反重力首席参谋（无参常驻，/agy_help 看全部分支）' },
+    { command: 'consult', description: '带全屋实时情报请反重力参谋会诊' },
+    { command: 'agy_status', description: '参谋状态面板（CLI/模式/20分阶梯守护/额度）' },
+    { command: 'agy_mode', description: '切换参谋权限模式（首席参谋/实战编辑/全权委托）' },
+    { command: 'agy_usage', description: '查看反重力剩余额度与重置倒计时（0消耗）' },
+    { command: 'agy_new', description: '清空上下文，新开一段参谋话题' },
+    { command: 'agy_stop', description: '中断当前正在执行的反重力任务' },
+    { command: 'agy_help', description: '查看 /agy 全部下级指令与隐藏指令桥说明' },
+    { command: 'chat', description: '切回 Mac mini 大肥鱼陪聊模式' },
+    { command: 'brief', description: '今日综合简报（天气/日程/行情/持仓/哨兵/二游/家居）' },
     { command: 'wol', description: '局域网一键远程开机家里 ASUS 台式机' },
     { command: 'home', description: '智能家居状态与开关（小米 Hub / HA）' },
     { command: 'ac', description: '调节老式空调（/ac 制热 24 或 /ac 关）' },
     { command: 'clean', description: '控制小米扫地机器人（/clean start|pause|dock|locate）' },
     { command: 'clip', description: '跨端同步剪贴板（/clip 内容 或无参读取）' },
     { command: 'market', description: '自选行情、单股查询与增删（/market NVDA）' },
+    { command: 'pos', description: '持仓与实时收益面板（支持 /pos_buy /pos_sell /pos_history）' },
+    { command: 'pos_buy', description: '记录买入持仓（/pos_buy MX225 59480 10）' },
+    { command: 'pos_sell', description: '记录卖出持仓（/pos_sell MX225 65000 5）' },
+    { command: 'pos_history', description: '查看交易流水与一键撤销' },
+    { command: 'guard', description: '锁盈抛售哨兵面板（支持 /guard_add /guard_trail /guard_test）' },
+    { command: 'guard_add', description: '固定门槛锁盈（/guard_add MX225 10% 9.5%）' },
+    { command: 'guard_trail', description: '移动追踪止盈（/guard_trail MX225 8% 1.5%）' },
+    { command: 'guard_test', description: '演练三联抛售警报（Telegram+Bark+音箱语音）' },
+    { command: 'kabu', description: 'UFJ kabuステーション 网关状态与风控笼子' },
+    { command: 'kabu_sync', description: '同步 UFJ 真实持仓、买力与委托' },
+    { command: 'kabu_sim', description: '联调 UFJ 验证环境 (18081)' },
+    { command: 'kabu_stop', description: 'UFJ 网关一键紧急熔断' },
+    { command: 'ritual', description: '盘前 08:45 / 收盘 15:40 每日战报状态' },
+    { command: 'ritual_pre', description: '立即演练盘前作战简报' },
+    { command: 'ritual_post', description: '立即演练收盘盈亏复盘卡' },
+    { command: 'scan', description: '日本生活单据拍照一键识别入日历/提醒' },
     { command: 'price', description: '海外商品盯梢（/price add 链接）' },
     { command: 'game', description: '二游更新日历与维护倒计时' },
     { command: 'today', description: '今日日程与待办提醒' },
@@ -968,10 +1367,11 @@ function boot() {
   ];
   mobileNotifier.helpTextBuilder = () => (
     '🍎 大肥鱼 Mac mini 永续家庭助手在线！\n'
+    + '🧠 首席参谋：/agy [问题|new|mode|cwd|status|stop] 直连反重力；/consult 带实时情报会诊；/chat 切回陪聊\n'
     + '⚡ 台式机 & 剪贴板：/wol 唤醒台式机；/clip [文字] 读写跨端剪贴板\n'
     + '🏠 智能家居：/home 控制面板与开关；/ac [制热/制冷 温度|关] 调空调；/clean [start|pause|dock|locate] 扫地机\n'
     + '📋 简报与信息：/brief 综合简报；/weather [城市]；/search 关键词\n'
-    + '📊 行情与商品：/market [代码|add|del|unmute]；/price [add 链接|refresh|del]\n'
+    + '📊 行情与持仓：/market [代码|add|del|unmute]；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_test] 锁盈抛售哨兵；/price [add 链接|refresh|del]\n'
     + '📅 日程与出行：/today /cal [add 日期时间 标题]；/route 起点 到 终点 [时间/几点前到]；/game 二游日历\n'
     + '⏰ 提醒与备份：/remind /reminders；发图/文件自动备份，/backups /find /backup\n'
     + '🛠 运维：/status 查状态；/say 音箱播报；/notify 切推送；/logs 查日志；/update 热更新；/restart 重启'
@@ -979,8 +1379,46 @@ function boot() {
 
   reminderCenter.start();
   marketWatch.start();
+  profitGuard.start();
+  marketRitual.start();
   priceWatch.start();
   gameCalendar.start();
+  agyBridge.startUsageWatcher({
+    onResetAlert: async (ev) => {
+      const pctStr = ev.newPct != null ? `${ev.newPct.toFixed(ev.newPct % 1 === 0 ? 0 : 1)}%` : '100%';
+      const title = '🔋 反重力额度已满血重置！';
+      const summary = `${ev.groupLabel} · ${ev.windowLabel}已重置（当前剩余 ${pctStr}），随时可以找 Mac mini 参谋开干啦～`;
+      try {
+        if (mobileNotifier && mobileNotifier.telegramReady()) {
+          await mobileNotifier.sendTelegramMessage(
+            `${title}\n${summary}\n\n${ev.fullUsageText || ''}`.trim(),
+            {
+              replyMarkup: {
+                inline_keyboard: [[
+                  { text: '📊 查最新额度', callback_data: 'agy:usage' },
+                  { text: '🧠 锁定参谋对话', callback_data: 'agy:lock' },
+                ]],
+              },
+            }
+          );
+        }
+      } catch (e) {
+        log('agy reset telegram push err: ' + ((e && e.message) || e));
+      }
+      try {
+        if (mobileNotifier && mobileNotifier.barkConfigured()) {
+          await mobileNotifier.sendBark({
+            title,
+            body: summary,
+            priority: 'normal',
+            url: mobileNotifier.barkTapUrl(),
+          });
+        }
+      } catch (e) {
+        log('agy reset bark push err: ' + ((e && e.message) || e));
+      }
+    },
+  });
   if (mobileNotifier.telegramConfigured()) {
     mobileNotifier.setCommands().catch(() => {});
     mobileNotifier.startPolling();
@@ -1012,6 +1450,7 @@ function boot() {
     try { marketWatch.stop(); } catch {}
     try { priceWatch.stop(); } catch {}
     try { gameCalendar.stop(); } catch {}
+    try { agyBridge.stopUsageWatcher(); } catch {}
     process.exit(0);
   };
   process.on('SIGINT', shutdown);

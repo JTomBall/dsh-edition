@@ -156,6 +156,68 @@ function writeJsonSafe(file, data) {
   }
 }
 
+function escapeTelegramHtml(raw) {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+/**
+ * 轻量安全的 Markdown -> Telegram HTML 转换器：
+ *  - 代码块 ```...``` -> <pre><code>...</code></pre>
+ *  - 行内代码 `...` -> <code>...</code>
+ *  - 本地 file:// 链接 [name](file:///...) -> 干净的 <code>name</code>（不再在手机屏幕裸露长路径）
+ *  - 网页链接 [label](https://...) -> <a href="...">label</a>
+ *  - 标题 ### 标题 -> <b>标题</b>
+ *  - 加粗 **内容** -> <b>内容</b>
+ * 仅在检测到常见 Markdown 语法时启用 HTML 模式，避免影响普通纯文本；若 Telegram 返回解析错会自动回退纯文本。
+ */
+function formatTelegramHtml(rawText) {
+  const src = String(rawText || '');
+  if (!src) return { text: '', parseMode: '' };
+  const hasMd = /(```|`[^`\n]+`|\*\*[^*\n]+\*\*|^#{1,4}\s+|\[[^\]\n]+\]\((?:https?|file):\/\/[^)\n]+\))/m.test(src);
+  if (!hasMd) return { text: src, parseMode: '' };
+
+  const tokens = [];
+  const stash = (html) => {
+    const idx = tokens.length;
+    tokens.push(html);
+    return `\u0000TGTOK${idx}\u0000`;
+  };
+
+  let s = src;
+  // 1. 提取 fenced code blocks
+  s = s.replace(/```(?:[a-zA-Z0-9_+-]+)?\r?\n([\s\S]*?)```/g, (_m, body) => {
+    return stash(`<pre><code>${escapeTelegramHtml(String(body || '').replace(/\n$/, ''))}</code></pre>`);
+  });
+  // 2. 提取行内 code（避免内部符号被误转）
+  s = s.replace(/`([^`\r\n]+)`/g, (_m, body) => {
+    return stash(`<code>${escapeTelegramHtml(body)}</code>`);
+  });
+  // 3. 本地 file:// 链接折叠为清爽文件名
+  s = s.replace(/\[([^\]\r\n]+)\]\(file:\/\/\/[^)\r\n]+\)/gi, (_m, label) => {
+    return stash(`<code>${escapeTelegramHtml(label)}</code>`);
+  });
+  // 4. 网页链接转为可点击 <a>
+  s = s.replace(/\[([^\]\r\n]+)\]\((https?:\/\/[^)\s\r\n]+)\)/gi, (_m, label, url) => {
+    const safeUrl = escapeTelegramHtml(url).replace(/"/g, '&quot;');
+    return stash(`<a href="${safeUrl}">${escapeTelegramHtml(label)}</a>`);
+  });
+
+  // 5. 转义剩余普通文本的 HTML 特殊字符
+  s = escapeTelegramHtml(s);
+
+  // 6. 标题行 ### 标题 -> <b>标题</b>
+  s = s.replace(/^(#{1,4})\s+(.+)$/gm, (_m, _h, title) => `<b>${title.trim()}</b>`);
+  // 7. 粗体 **text** -> <b>text</b>（不跨行，避免孤立星号误伤）
+  s = s.replace(/\*\*([^*\r\n]+?)\*\*/g, '<b>$1</b>');
+
+  // 8. 还原占位符
+  s = s.replace(/\u0000TGTOK(\d+)\u0000/g, (_m, i) => tokens[Number(i)] || '');
+  return { text: s, parseMode: 'HTML' };
+}
+
 class MobileNotifier {
   constructor(options = {}) {
     this.configFile = str(options.configFile);
@@ -413,16 +475,23 @@ class MobileNotifier {
       }
     }
     let lastRes = { ok: false };
+    const useHtml = options.parseMode !== 'plain' && options.rawText !== true;
     for (let idx = 0; idx < chunks.length; idx++) {
-      const payload = {
-        chat_id: chatId,
-        text: chunks[idx],
-        disable_notification: options.silent === true,
-      };
-      if (idx === chunks.length - 1 && options.replyMarkup && typeof options.replyMarkup === 'object') {
-        payload.reply_markup = options.replyMarkup;
-      }
-      try {
+      const rawChunk = chunks[idx];
+      const formatted = useHtml ? formatTelegramHtml(rawChunk) : { text: rawChunk, parseMode: '' };
+      const sendOnce = async (chunkText, parseMode) => {
+        const payload = {
+          chat_id: chatId,
+          text: chunkText,
+          disable_notification: options.silent === true,
+        };
+        if (parseMode) {
+          payload.parse_mode = parseMode;
+          if (options.disablePreview !== false) payload.disable_web_page_preview = true;
+        }
+        if (idx === chunks.length - 1 && options.replyMarkup && typeof options.replyMarkup === 'object') {
+          payload.reply_markup = options.replyMarkup;
+        }
         const res = await fetch(this.tgApiUrl('sendMessage'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json; charset=utf-8' },
@@ -430,6 +499,15 @@ class MobileNotifier {
           signal: AbortSignal.timeout(12000),
         });
         const json = await res.json().catch(() => ({}));
+        return { res, json };
+      };
+      try {
+        let { res, json } = await sendOnce(formatted.text, formatted.parseMode);
+        // 若 HTML 标签解析异常，自动无感降级纯文本重发，绝不丢消息
+        if ((!res.ok || !json.ok) && formatted.parseMode) {
+          this.log('notify telegram HTML fallback to plain: ' + ((json && json.description) || res.status));
+          ({ res, json } = await sendOnce(rawChunk, ''));
+        }
         if (!res.ok || !json.ok) {
           const msg = 'Telegram HTTP ' + res.status + (json.description ? ' ' + json.description : '');
           this.lastError = msg;
@@ -446,6 +524,22 @@ class MobileNotifier {
       }
     }
     return lastRes;
+  }
+
+  async sendChatAction(action = 'typing', chatId = '') {
+    const cid = str(chatId) || this.config.telegram.chatId;
+    if (!this.telegramConfigured() || !cid) return { ok: false };
+    try {
+      const res = await fetch(this.tgApiUrl('sendChatAction'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({ chat_id: cid, action: str(action, 'typing') }),
+        signal: AbortSignal.timeout(6000),
+      });
+      return { ok: res.ok };
+    } catch {
+      return { ok: false };
+    }
   }
 
   async answerCallbackQuery(callbackQueryId, text = '') {
@@ -685,6 +779,22 @@ class MobileNotifier {
         : [
             { command: 'brief', description: '今日综合简报（天气/日程/行情/二游/商品）' },
             { command: 'market', description: '自选行情、单股查询与增删（/market NVDA）' },
+            { command: 'pos', description: '持仓与实时收益面板（支持 /pos_buy /pos_sell /pos_history）' },
+            { command: 'pos_buy', description: '记录买入持仓（/pos_buy MX225 59480 10）' },
+            { command: 'pos_sell', description: '记录卖出持仓（/pos_sell MX225 65000 5）' },
+            { command: 'pos_history', description: '查看交易流水与一键撤销' },
+            { command: 'guard', description: '锁盈抛售哨兵面板（支持 /guard_add /guard_trail /guard_test）' },
+            { command: 'guard_add', description: '固定门槛锁盈（/guard_add MX225 10% 9.5%）' },
+            { command: 'guard_trail', description: '移动追踪止盈（/guard_trail MX225 8% 1.5%）' },
+            { command: 'guard_test', description: '演练三联抛售警报（Telegram+Bark+语音）' },
+            { command: 'kabu', description: 'UFJ kabuステーション 网关状态与风控笼子' },
+            { command: 'kabu_sync', description: '同步 UFJ 真实持仓、买力与委托' },
+            { command: 'kabu_sim', description: '联调 UFJ 验证环境 (18081，零资金风险)' },
+            { command: 'kabu_stop', description: 'UFJ 网关一键紧急熔断（冻结并撤挂单）' },
+            { command: 'ritual', description: '盘前 08:45 / 收盘 15:40 每日战报状态' },
+            { command: 'ritual_pre', description: '立即演练一份盘前作战简报' },
+            { command: 'ritual_post', description: '立即演练一份收盘盈亏复盘卡' },
+            { command: 'scan', description: '日本生活单据拍照一键识别入日历/提醒' },
             { command: 'price', description: '海外商品盯梢列表与添加（/price add 链接）' },
             { command: 'game', description: '二游更新日历与维护倒计时' },
             { command: 'today', description: '查看今日日程与待办提醒' },
@@ -704,7 +814,20 @@ class MobileNotifier {
             { command: 'uac', description: '查询当前 UAC 授权弹窗状态' },
             { command: 'notify', description: '远程开关推送/仅离席模式（/notify on|off|away）' },
             { command: 'logs', description: '查看最近运行日志（已脱敏）' },
-            { command: 'work', description: '切到主工作区（严格单侧，空闲10分钟解除并补推）' },
+            { command: 'agy', description: '反重力首席参谋（无参常驻对话，/agy help 看下级指令）' },
+            { command: 'consult', description: '带大肥鱼实时情报请反重力参谋会诊' },
+            { command: 'agy_status', description: '参谋状态面板（CLI/模式/指令桥/异动唤醒/额度）' },
+            { command: 'agy_mode', description: '切换参谋权限模式（首席参谋/实战编辑/全权委托）' },
+            { command: 'agy_usage', description: '查看反重力剩余额度与重置倒计时（0 消耗）' },
+            { command: 'agy_alert', description: '开关反重力额度重置自动提醒（/agy_alert on|off）' },
+            { command: 'agy_escalate', description: '开关或调冷却：大肥鱼异动反向唤醒快评' },
+            { command: 'agy_new', description: '清空上下文，开启一段全新反重力参谋话题' },
+            { command: 'agy_cwd', description: '查看或切换反重力工作区目录（/agy_cwd 路径）' },
+            { command: 'agy_model', description: '查看或指定反重力模型（/agy_model 模型名|default）' },
+            { command: 'agy_stop', description: '中断当前正在执行的反重力任务' },
+            { command: 'agy_help', description: '查看 /agy 全部下级指令与隐藏指令桥说明' },
+            { command: 'work', description: '切到主工作区（20分钟阶梯心跳守护，空闲10分自动解除）' },
+            { command: 'work_status', description: '查看 DS 主工作区当前进度、步数与活跃状态' },
             { command: 'chat', description: '切回陪聊（严格单侧，5分钟无输入静默解除并补推）' },
             { command: 'voice', description: '开关 /chat 外部语音朗读（/voice on|off）' },
             { command: 'target', description: '查看当前收发模式与单侧锁定状态' },
@@ -901,13 +1024,14 @@ class MobileNotifier {
         ? this.helpTextBuilder()
         : ('大肥鱼远程助手在线！\n'
           + '📋 简报与信息：/brief 综合简报；/weather [城市] 天气预报；/search 关键词 联网速查\n'
-          + '📊 行情与商品：/market [代码|add|del|unmute] 查/管行情；/price [add 链接|refresh|del] 海外商品盯梢\n'
-          + '📅 日程与出行：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/game 二游日历\n'
+          + '📊 行情与持仓：/market [代码|add|del|unmute] 查/管行情；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_test] 锁盈哨兵；/kabu [/kabu_sync /kabu_sim /kabu_stop] UFJ 交易网关；/ritual [/ritual_pre /ritual_post] 盘前收盘战报；/price [add 链接|refresh|del] 海外商品盯梢\n'
+          + '📅 日程与单据：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/scan 发单据照片一键识别入日历与提醒；/game 二游日历\n'
           + '⏰ 提醒同步：/remind 18:30 买牛奶 或直接发「明天下午3点提醒我开会」；/reminders 查看/取消\n'
           + '📦 备份保险箱：发图片/文件自动备份到电脑；/backup 文本；/backups 列表；/find 关键词 找回\n'
           + '🖥 电脑与排错：/status 温度硬件；/fan 65 调风扇；/screen 截屏；/uac 查授权；/notify 切推送；/logs 查日志；/say 说话\n'
           + '⚡ 电源管理：/lock 锁屏；/sleep 睡眠；/restart 重启桌宠；/reboot 重启；/shutdown 关机；/logoff 注销（高危操作需20秒内确认）\n'
-          + '💬 会话模式：/work 主工作区；/chat 陪聊（支持天气/日程/路线/二游/联网智能上下文与原声语音）；/voice 开关语音；/target 查状态');
+          + '🧠 首席参谋：/agy [问题|help|status|mode|usage|alert|escalate|brief|new|cwd|model|stop]（亦支持 /agy_status 等快捷斜杠）；/consult 带实时情报会诊\n'
+          + '💬 会话模式：/agy 反重力参谋、/work 主工作区（/work_status 查进度，均带20分钟阶梯心跳守护）；/chat 陪聊（智能上下文+原声语音）；喊「大肥鱼/哈基米/主工作区」自动交接切换；/voice 开关语音；/target 查状态');
       await this.sendTelegramMessage(helpText, { chatId });
       return;
     }
