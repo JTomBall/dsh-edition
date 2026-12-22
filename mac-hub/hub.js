@@ -48,6 +48,7 @@ const { createMobileNotifier } = require(path.join(APP_DIR, 'mobile_notify'));
 const { createTelegramBotExt } = require(path.join(APP_DIR, 'telegram_bot_ext'));
 const { createAgyBridge } = require(path.join(APP_DIR, 'agy_bridge'));
 const { detectAgentHandoff, getTargetLabel, buildSwitchBackMarkup } = require(path.join(APP_DIR, 'agent_handoff'));
+const careGuide = require(path.join(APP_DIR, 'care_guide'));
 const { createMarketWatchService } = require(path.join(APP_DIR, 'market_watch'));
 const { createPortfolioTracker, parsePortfolioChatIntent } = require(path.join(APP_DIR, 'portfolio_tracker'));
 const { createProfitGuardService, parseGuardChatIntent, formatMetric: formatGuardMetric } = require(path.join(APP_DIR, 'profit_guard'));
@@ -232,28 +233,14 @@ const jpLifeGuard = createJpLifeGuard({
   },
 });
 
-// 安防与体感主动巡检（水浸漏水毫秒断洗衣机电源 + CO2 超标原声提醒）
-const safetyAlertCooldown = { leak: 0, co2: 0 };
+// 室内体感与 Tapo 插座主动巡检（CO2 超标原声提醒 + 洗衣机/台式机自动化）
+const safetyAlertCooldown = { co2: 0 };
 function startSafetyComfortWatcher() {
   const timer = setInterval(async () => {
     if (!smartHome.isConfigured()) return;
     try {
       const res = await smartHome.runSafetyAndComfortAudit();
       const now = Date.now();
-      if (res.leaks && res.leaks.length && (now - safetyAlertCooldown.leak > 5 * 60 * 1000)) {
-        safetyAlertCooldown.leak = now;
-        const first = res.leaks[0];
-        const cutNote = first.autoCutWasher ? '已自动切断洗衣机 Tapo 插座电源！' : '请立刻检查水源！';
-        const msg = `紧急漏水警报！${first.name} 检测到浸水，${cutNote}`;
-        speakOnMacSpeaker(msg).catch(() => {});
-        pushNotify({
-          event: 'hardwareAlert',
-          title: '🚨 家里检测到漏水！',
-          body: msg,
-          priority: 'urgent',
-          barkCall: true,
-        });
-      }
       const hr = new Date().getHours();
       if (hr >= 8 && hr <= 23 && res.highCo2 && res.highCo2.length && (now - safetyAlertCooldown.co2 > 2 * 3600 * 1000)) {
         safetyAlertCooldown.co2 = now;
@@ -292,6 +279,20 @@ function startSafetyComfortWatcher() {
           barkCall: false,
           replyMarkup: { inline_keyboard: [[{ text: '⚡ 看4路插座功耗', callback_data: 'ha:jp:power' }]] },
         });
+      }
+      // 米家电动牙刷刷牙结束 → 按早晚时段 + 室内湿度自动播报皮肤/头发护理步骤
+      const tbRes = await smartHome.checkToothbrushFinished(now).catch(() => ({ triggered: false }));
+      if (tbRes && tbRes.triggered) {
+        const speech = careGuide.buildToothbrushTriggerSpeech(tbRes.period, { humidity: tbRes.humidity });
+        speakOnMacSpeaker(speech).catch(() => {});
+        const cardText = tbRes.period === 'morning'
+          ? careGuide.formatMorningRoutine({ humidity: tbRes.humidity })
+          : careGuide.formatEveningRoutine({ humidity: tbRes.humidity });
+        if (mobileNotifier && mobileNotifier.telegramReady()) {
+          mobileNotifier.sendTelegramMessage(`🪥 检测到刷牙完成！\n\n${cardText}`, {
+            replyMarkup: { inline_keyboard: careGuide.getCareButtons() },
+          }).catch(() => {});
+        }
       }
     } catch {}
   }, 60 * 1000);
@@ -1137,17 +1138,10 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
     return;
   }
 
-  // /ns2（含 /ns2_wake）Nintendo Switch 2 BLE 远程唤醒与底座功耗感知
-  if (/^\/ns2(?:_(wake|status))?(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
-    const m = trimmed.match(/^\/ns2(?:_(wake|status))?(@\w+)?(?:\s+([\s\S]+))?$/i);
-    const sub = String((m && m[1]) || '').toLowerCase();
-    const arg = String((m && m[3]) || '').trim();
-    const act = sub || arg || 'status';
-    const r = await smartHome.controlNs2(act);
-    await notifier.sendTelegramMessage(r.ok ? r.text : `⚠️ ${r.error}`, {
-      chatId,
-      replyMarkup: r.buttons ? { inline_keyboard: r.buttons } : undefined,
-    });
+  // /ns2 Nintendo Switch 2 底座功耗状态感知
+  if (/^\/ns2(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const r = await smartHome.controlNs2();
+    await notifier.sendTelegramMessage(r.ok ? r.text : `⚠️ ${r.error}`, { chatId });
     return;
   }
 
@@ -1441,12 +1435,6 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       await notifier.sendTelegramMessage(r.ok ? r.text : `⚠️ ${r.error}`, { chatId });
       return;
     }
-    if (parts[1] === 'ns2') {
-      const r = await smartHome.controlNs2(parts[2] || 'wake');
-      await notifier.answerCallbackQuery(callbackQueryId, r.ok ? '🕹️ 已发送唤醒' : '执行失败');
-      await notifier.sendTelegramMessage(r.ok ? r.text : `⚠️ ${r.error}`, { chatId });
-      return;
-    }
     if (parts[1] === 'printer') {
       if (parts[2] === 'clean') {
         const r = await printerCtrl.printNozzleMaintenancePage();
@@ -1647,8 +1635,7 @@ function boot() {
     { command: 'xbox', description: 'Xbox Series X 状态与游戏模式（支持 /xbox_on /xbox_off）' },
     { command: 'xbox_on', description: '远程唤醒 Xbox Series X 并联动切 HDMI' },
     { command: 'xbox_off', description: '远程关闭 Xbox Series X 进入睡眠' },
-    { command: 'ns2', description: 'Nintendo Switch 2 状态与底座功耗检测' },
-    { command: 'ns2_wake', description: '通过 ESP32 BLE 隔空唤醒 Nintendo Switch 2' },
+    { command: 'ns2', description: 'Nintendo Switch 2 底座功耗状态检测' },
     { command: 'print', description: 'Epson EW-056A 远程打印与墨盒面板（/print 文字）' },
     { command: 'print_ink', description: '查看 EW-056A 黑/青/品红/黄四色墨盒余量' },
     { command: 'print_clean', description: '立即打印 4 色喷墨防堵头养护页' },
@@ -1676,6 +1663,10 @@ function boot() {
     { command: 'ritual_pre', description: '立即演练盘前作战简报' },
     { command: 'ritual_post', description: '立即演练收盘盈亏复盘卡' },
     { command: 'scan', description: '日本生活单据拍照一键识别入日历/提醒' },
+    { command: 'care', description: '每日护肤/护发/造型手册（自动匹配早晚）' },
+    { command: 'care_am', description: '早上出门 3 步（VC100防晒/路线A·B/SHIRO）' },
+    { command: 'care_pm', description: '晚上洗完澡 5 步（CeraVe圆罐/绿瓶/Y-LINE）' },
+    { command: 'care_bottles', description: '6款瓶身外观速认 + CeraVe 防拿错对照' },
     { command: 'price', description: '海外商品盯梢（/price add 链接）' },
     { command: 'game', description: '二游更新日历与维护倒计时' },
     { command: 'today', description: '今日日程与待办提醒' },
@@ -1702,11 +1693,11 @@ function boot() {
     '🍎 大肥鱼 Mac mini 永续家庭助手在线！\n'
     + '🧠 首席参谋：/agy [问题|new|mode|cwd|status|stop] 直连反重力；/consult 带实时情报会诊；/chat 切回陪聊\n'
     + '⚡ 台式机 & 剪贴板：/wol 唤醒台式机；/clip [文字] 读写跨端剪贴板\n'
-    + '🏠 智能家居与主机：/home 面板；/ac 调空调；/clean 扫地机；/xbox [/xbox_on /xbox_off]；/ns2 [/ns2_wake]；/print [/print_ink /print_clean] 远程打印与墨盒；/power 4路Tapo电费\n'
+    + '🏠 智能家居与主机：/home 面板；/ac 调空调；/clean 扫地机；/xbox [/xbox_on /xbox_off]；/ns2 底座功耗；/print [/print_ink /print_clean] 远程打印与墨盒；/power 4路Tapo电费\n'
     + '🇯🇵 日本生活守护：/quake [/quake_test] 地震速报全屋避险；/train [/train_watch] 关东电车延误守门；/rain 15分钟雨云雷达（联动洗衣机晾衣/烘干）\n'
     + '📋 简报与信息：/brief 综合简报；/weather [城市]；/search 关键词\n'
     + '📊 行情与持仓：/market [代码|add|del|unmute]；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_test] 锁盈抛售哨兵；/price [add 链接|refresh|del]\n'
-    + '📅 日程与出行：/today /cal [add 日期时间 标题]；/route 起点 到 终点 [时间/几点前到]；/game 二游日历\n'
+    + '📅 日程与护理：/today /cal [add 日期时间 标题]；/route 起点 到 终点 [时间/几点前到]；/care [/care_am /care_pm /care_bottles] 护肤护发手册；/game 二游日历\n'
     + '⏰ 提醒与备份：/remind /reminders；发图/文件自动备份，/backups /find /backup\n'
     + '🛠 运维：/status 查状态；/say 音箱播报；/notify 切推送；/logs 查日志；/update 热更新；/restart 重启'
   );

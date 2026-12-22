@@ -795,6 +795,10 @@ class MobileNotifier {
             { command: 'ritual_pre', description: '立即演练一份盘前作战简报' },
             { command: 'ritual_post', description: '立即演练一份收盘盈亏复盘卡' },
             { command: 'scan', description: '日本生活单据拍照一键识别入日历/提醒' },
+            { command: 'care', description: '每日护肤/护发/造型手册（自动匹配早晚）' },
+            { command: 'care_am', description: '早上出门 3 步（VC100防晒/路线A·B/SHIRO）' },
+            { command: 'care_pm', description: '晚上洗完澡 5 步（CeraVe圆罐/绿瓶/Y-LINE）' },
+            { command: 'care_bottles', description: '6款瓶身外观速认 + CeraVe 防拿错对照' },
             { command: 'price', description: '海外商品盯梢列表与添加（/price add 链接）' },
             { command: 'game', description: '二游更新日历与维护倒计时' },
             { command: 'today', description: '查看今日日程与待办提醒' },
@@ -1025,7 +1029,7 @@ class MobileNotifier {
         : ('大肥鱼远程助手在线！\n'
           + '📋 简报与信息：/brief 综合简报；/weather [城市] 天气预报；/search 关键词 联网速查\n'
           + '📊 行情与持仓：/market [代码|add|del|unmute] 查/管行情；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_test] 锁盈哨兵；/kabu [/kabu_sync /kabu_sim /kabu_stop] UFJ 交易网关；/ritual [/ritual_pre /ritual_post] 盘前收盘战报；/price [add 链接|refresh|del] 海外商品盯梢\n'
-          + '📅 日程与单据：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/scan 发单据照片一键识别入日历与提醒；/game 二游日历\n'
+          + '📅 日程与单据：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/scan 发单据照片一键识别入日历与提醒；/care [/care_am /care_pm /care_bottles] 护肤护发手册；/game 二游日历\n'
           + '⏰ 提醒同步：/remind 18:30 买牛奶 或直接发「明天下午3点提醒我开会」；/reminders 查看/取消\n'
           + '📦 备份保险箱：发图片/文件自动备份到电脑；/backup 文本；/backups 列表；/find 关键词 找回\n'
           + '🖥 电脑与排错：/status 温度硬件；/fan 65 调风扇；/screen 截屏；/uac 查授权；/notify 切推送；/logs 查日志；/say 说话\n'

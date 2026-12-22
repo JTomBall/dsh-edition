@@ -340,30 +340,13 @@ function createSmartHomeClient(options = {}) {
   }
 
   /**
-   * 远程唤醒与状态感知 Nintendo Switch 2 (NS2)：
-   *   - 唤醒：通过 ESP32 (switch2-waker / ESPHome) 暴露的 button/switch 实体发送 BLE 唤醒包
-   *   - 状态：通过底座 Tapo P110M 计量插座功率（>= 8W 判定底座游玩中）
+   * 感知 Nintendo Switch 2 (NS2) 状态：
+   *   - 通过书房底座 Tapo P110M 计量插座功率（>= 8W 判定底座游玩中）
    */
-  async function controlNs2(action = 'status') {
+  async function controlNs2() {
     if (!resolveConn().configured) return { ok: false, error: '尚未配置 Home Assistant' };
     const states = await getStates();
-    const wakeEnt = states.find((s) => /^(button|switch|script)\./.test(s.entity_id) && /(switch2|ns2).*(wake|power|on)|wake.*(switch2|ns2)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || '')));
     const powerEnt = states.find((s) => /^sensor\./.test(s.entity_id) && /(switch2|ns2)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || '')) && /(power|watt|功率)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.device_class) || '')));
-    const hdmiScript = states.find((s) => /^script\./.test(s.entity_id) && /(switch2|ns2).*hdmi|hdmi.*(switch2|ns2)/i.test(s.entity_id));
-
-    const act = String(action || 'status').toLowerCase();
-    if (act === 'wake' || act === 'on' || act === '开') {
-      if (!wakeEnt) {
-        return { ok: false, error: '尚未检测到 NS2 的 ESP32 BLE 唤醒器实体（刷完 switch2-waker 接入 HA 后即可一键隔空唤醒 NS2）' };
-      }
-      const dom = wakeEnt.entity_id.split('.')[0];
-      await callService(dom, dom === 'button' ? 'press' : 'turn_on', { entity_id: wakeEnt.entity_id });
-      if (hdmiScript) { try { await callService('script', 'turn_on', { entity_id: hdmiScript.entity_id }); } catch {} }
-      return {
-        ok: true,
-        text: `🕹️ 已通过 ESP32 向 Nintendo Switch 2 发送 BLE 唤醒包！${hdmiScript ? '（并已联动切换 HDMI 输入源）' : ''}`,
-      };
-    }
 
     const watt = powerEnt ? Number(powerEnt.state) : NaN;
     const playing = Number.isFinite(watt) && watt >= 8;
@@ -372,8 +355,7 @@ function createSmartHomeClient(options = {}) {
       : '⚪ 未绑定底座计量插座';
     return {
       ok: true,
-      text: `🕹️ Nintendo Switch 2 状态：\n• 底座状态：${statusLine}\n• BLE 唤醒器：${wakeEnt ? '✅ 已就绪' : '⚪ 待接入 ESP32 (switch2-waker)'}`,
-      buttons: wakeEnt ? [[{ text: '⚡ BLE 隔空唤醒 NS2', callback_data: 'ha:ns2:wake' }]] : undefined,
+      text: `🕹️ Nintendo Switch 2 状态：\n• 底座状态：${statusLine}`,
     };
   }
 
@@ -398,35 +380,14 @@ function createSmartHomeClient(options = {}) {
   }
 
   /**
-   * 安防与体感主动巡检：水浸漏水自动断洗衣机电源 + CO2 超标提醒
+   * 室内空气体感主动巡检：CO2 超标提醒（>= 1050 ppm）
    */
   async function runSafetyAndComfortAudit() {
-    if (!resolveConn().configured) return { leaks: [], highCo2: [] };
+    if (!resolveConn().configured) return { highCo2: [] };
     const states = await getStates();
-    const leaks = [];
     const highCo2 = [];
 
-    // 1. 小米水浸卫士 2 检测
-    const leakSensors = states.filter((s) => /^binary_sensor\./.test(s.entity_id) && (
-      (s.attributes && s.attributes.device_class === 'moisture')
-      || /water|leak|moisture|浸水|漏水|水浸/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || ''))
-    ));
-    for (const ls of leakSensors) {
-      if (String(ls.state).toLowerCase() === 'on') {
-        const name = (ls.attributes && ls.attributes.friendly_name) || ls.entity_id;
-        let autoCutWasher = false;
-        const washerPlug = states.find((s) => /^switch\./.test(s.entity_id) && /(washer|laundry|washing|洗衣机|洗濯機|tapo_p110)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || '')));
-        if (washerPlug && String(washerPlug.state).toLowerCase() === 'on') {
-          try {
-            await callService('switch', 'turn_off', { entity_id: washerPlug.entity_id });
-            autoCutWasher = true;
-          } catch {}
-        }
-        leaks.push({ entityId: ls.entity_id, name, autoCutWasher });
-      }
-    }
-
-    // 2. SwitchBot CO2 传感器检测 (>= 1050 ppm)
+    // SwitchBot CO2 传感器检测 (>= 1050 ppm)
     const co2Sensors = states.filter((s) => /^sensor\./.test(s.entity_id) && (
       (s.attributes && s.attributes.device_class === 'carbon_dioxide')
       || /co2|二氧化碳/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || ''))
@@ -442,7 +403,7 @@ function createSmartHomeClient(options = {}) {
       }
     }
 
-    return { leaks, highCo2 };
+    return { highCo2 };
   }
 
   /**
@@ -559,6 +520,57 @@ function createSmartHomeClient(options = {}) {
     return { washerDone, idlePcNight };
   }
 
+  /**
+   * 监测米家电动牙刷刷牙结束（通过小爱音箱 Play 增强版蓝牙 Mesh 网关上报至 HA）
+   * - 首次轮询仅建立基线避免重启误报
+   * - 检测到刷牙刚结束（状态回到 idle/off 或 last_brushing_time 更新）且距上次播报 >= 2 小时触发
+   * - 同步读取全屋米家温湿度计平均湿度，供护理提醒动态补充保湿建议
+   */
+  const toothbrushTrack = { initialized: false, wasBrushing: false, lastStamp: '', lastTriggerAt: 0 };
+
+  async function checkToothbrushFinished(nowMs = Date.now()) {
+    if (!resolveConn().configured) return { triggered: false };
+    const states = await getStates();
+    const tbEnts = states.filter((s) => /(toothbrush|牙刷|歯ブラシ)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || '')));
+    if (!tbEnts.length) return { triggered: false };
+
+    const humVals = states
+      .filter((s) => /^sensor\./.test(s.entity_id) && s.attributes && s.attributes.device_class === 'humidity')
+      .map((s) => Number(s.state))
+      .filter((n) => Number.isFinite(n) && n > 5 && n <= 100);
+    const avgHumidity = humVals.length ? (humVals.reduce((a, b) => a + b, 0) / humVals.length) : null;
+
+    const activeEnt = tbEnts.find((s) => /(brushing|working|running|on|刷牙中)/i.test(String(s.state || '')));
+    const stampEnt = tbEnts.find((s) => /(last_brush|brush_time|brushing_end|score|event|刷牙)/i.test(s.entity_id) && s.state && !['unknown', 'unavailable', 'none'].includes(String(s.state).toLowerCase()));
+    const curStamp = stampEnt ? `${stampEnt.entity_id}:${stampEnt.state}:${stampEnt.last_changed || ''}` : '';
+
+    if (!toothbrushTrack.initialized) {
+      toothbrushTrack.initialized = true;
+      toothbrushTrack.wasBrushing = Boolean(activeEnt);
+      toothbrushTrack.lastStamp = curStamp;
+      return { triggered: false };
+    }
+
+    let finished = false;
+    if (activeEnt) {
+      toothbrushTrack.wasBrushing = true;
+    } else if (toothbrushTrack.wasBrushing) {
+      toothbrushTrack.wasBrushing = false;
+      finished = true;
+    }
+    if (curStamp && curStamp !== toothbrushTrack.lastStamp) {
+      toothbrushTrack.lastStamp = curStamp;
+      if (!activeEnt) finished = true;
+    }
+
+    if (!finished) return { triggered: false };
+    if (nowMs - toothbrushTrack.lastTriggerAt < 2 * 3600 * 1000) return { triggered: false };
+    toothbrushTrack.lastTriggerAt = nowMs;
+    const hr = new Date(nowMs).getHours();
+    const period = (hr >= 5 && hr < 15) ? 'morning' : 'evening';
+    return { triggered: true, period, humidity: avgHumidity };
+  }
+
   return {
     isConfigured: () => resolveConn().configured,
     getStates,
@@ -573,6 +585,7 @@ function createSmartHomeClient(options = {}) {
     triggerEmergencyLightsOn,
     buildPowerCostReport,
     checkTapoAutomations,
+    checkToothbrushFinished,
     buildDashboard,
     buildChatContext,
   };

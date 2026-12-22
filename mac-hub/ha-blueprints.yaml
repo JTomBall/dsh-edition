@@ -52,44 +52,20 @@ template:
 #         text: "主人～衣服已经洗烘好啦，趁热拿出来抖一抖不会皱哦！"
 
 # -----------------------------------------------------------------------------
-# 3. 小米水浸卫士 2 漏水 → 毫秒切断洗衣机 Tapo 插座电源 + 大肥鱼强警报
-# -----------------------------------------------------------------------------
-# - alias: "洗衣机漏水紧急断电与强警报"
-#   trigger:
-#     - platform: state
-#       entity_id: binary_sensor.xiaomi_water_leak_washer
-#       to: "on"
-#   action:
-#     - service: switch.turn_off
-#       target:
-#         entity_id: switch.tapo_p110m_washer
-#     - service: rest_command.fishpet_say
-#       data:
-#         text: "紧急警报！洗衣机下方检测到漏水，我已经立刻帮你切断洗衣机电源了，快去看看！"
-
-# -----------------------------------------------------------------------------
-# 4. Xbox Series X / NS2 游戏模式快捷脚本（开机 + SwitchBot 切 HDMI + 调灯）
+# 3. Xbox Series X 游戏模式快捷脚本（开机 + SwitchBot 切电视 HDMI + 调灯）
 # -----------------------------------------------------------------------------
 # script:
 #   xbox_hdmi_switch:
-#     alias: "切换显示器 HDMI 到 Xbox"
+#     alias: "切换电视 HDMI 到 Xbox"
 #     sequence:
 #       - service: remote.send_command
 #         target:
 #           entity_id: remote.switchbot_hub_mini
 #         data:
 #           command: "hdmi_port_2"
-#   ns2_hdmi_switch:
-#     alias: "切换显示器 HDMI 到 NS2"
-#     sequence:
-#       - service: remote.send_command
-#         target:
-#           entity_id: remote.switchbot_hub_mini
-#         data:
-#           command: "hdmi_port_3"
 
 # -----------------------------------------------------------------------------
-# 5. 小爱音箱（带网关）桥接大肥鱼大脑 · MiGPT Docker Compose 模板
+# 4. 小爱音箱 Play 增强版桥接大肥鱼大脑 · MiGPT Docker Compose 模板
 #    保存为 ~/migpt/docker-compose.yml，填入小爱 DID 与大肥鱼 /api/ask 地址即可：
 # -----------------------------------------------------------------------------
 # services:
@@ -105,7 +81,7 @@ template:
 # #   把回复接口指向 http://host.docker.internal:18790/api/ask（走 Mac mini 大肥鱼中枢！）
 
 # -----------------------------------------------------------------------------
-# 6. Home Assistant 调用 Mac mini 大肥鱼原声播报 REST Command（放入 configuration.yaml）
+# 5. Home Assistant 调用 Mac mini 大肥鱼原声播报 REST Command（放入 configuration.yaml）
 # -----------------------------------------------------------------------------
 # rest_command:
 #   fishpet_say:
@@ -115,3 +91,22 @@ template:
 #       Authorization: "Bearer YOUR_HUB_API_TOKEN"
 #       Content-Type: "application/json"
 #     payload: '{"text": "{{ text }}"}'
+
+# -----------------------------------------------------------------------------
+# 6. 米家电动牙刷刷牙结束 → 自动触发大肥鱼早/晚皮肤头发护理提醒（参考蓝图）
+#    注：mac-hub/hub.js 已内置每分钟自动监听 HA 牙刷实体并按早晚+实时湿度播报，
+#        如希望 0 秒级实时触发，可在 HA automations.yaml 补充以下规则：
+# -----------------------------------------------------------------------------
+# - alias: "米家电动牙刷刷完触发护肤护发播报"
+#   trigger:
+#     - platform: state
+#       entity_id: sensor.xiaomi_toothbrush_last_brushing
+#   action:
+#     - service: rest_command.fishpet_say
+#       data:
+#         text: >
+#           {% if now().hour >= 5 and now().hour < 15 %}
+#             早间刷牙完成！城野医生橙白瓶摇匀涂完记得叠防晒，抓发用棕瓶海盐配粉瓶发尾，顺滑用Y-LINE配粉瓶，最后喷白瓶SHIRO出门哦！
+#           {% else %}
+#             晚间刷牙完成！洗完澡三分钟内涂白底蓝标圆罐CeraVe，VC100摇匀两三泵，头皮点涂绿瓶，吹发前Y-LINE摇十次抹发尾，今晚不叠粉瓶发油！
+#           {% endif %}

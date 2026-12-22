@@ -19,6 +19,7 @@
 
 const fs = require('fs');
 const crypto = require('crypto');
+const careGuide = (() => { try { return require('./care_guide'); } catch { return null; } })();
 
 const GAME_CAL_QUERY_RE = /(?:蔚蓝档案|ブルーアーカイブ|ブルアカ|blue\s*archive|原神|崩铁|星铁|星穹铁道|绝区零|鸣潮|崩坏3|崩3|明日方舟|终末地|少前2|重返未来|1999|nikke|妮姬|星布谷地|异环|蓝色星原|旅谣|二游|游戏日历).*(?:维护|更新|停服|开服|卡池|版本|活动|前瞻|总力战|大决战|合同火力|深渊|日历|メンテ|アプデ|ガチャ)|(?:维护|更新|停服|开服|卡池|前瞻|总力战|大决战|メンテ).*(?:蔚蓝档案|ブルーアーカイブ|ブルアカ|blue\s*archive|原神|崩铁|星铁|绝区零|鸣潮|崩坏3|方舟|终末地|少前2|1999|nikke|二游|日服|亚服|国服)/i;
 
@@ -485,13 +486,34 @@ function createTelegramBotExt(deps = {}) {
 
     let trimmed = String(text || '').trim();
     if (!trimmed) return false;
-    // 0.5 统一兼容 Telegram 菜单下级分支补全指令（/pos_buy -> /pos buy、/guard_add -> /guard add、/kabu_sync -> /kabu sync 等）
-    const subCmdAlias = trimmed.match(/^\/(pos|guard|market|kabu|ritual)_([a-z]+)(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    // 0.5 统一兼容 Telegram 菜单下级分支补全指令（/pos_buy -> /pos buy、/guard_add -> /guard add、/kabu_sync -> /kabu sync、/care_am -> /care am 等）
+    const subCmdAlias = trimmed.match(/^\/(pos|guard|market|kabu|ritual|care)_([a-z]+)(?:@\w+)?(?:\s+([\s\S]+))?$/i);
     if (subCmdAlias) {
       const rootCmd = subCmdAlias[1].toLowerCase();
       const subCmd = subCmdAlias[2].toLowerCase();
       const rest = String(subCmdAlias[3] || '').trim();
       trimmed = rest ? `/${rootCmd} ${subCmd} ${rest}` : `/${rootCmd} ${subCmd}`;
+    }
+
+    // 0.6 /care 每日洗护、护肤与造型手册（/care · /care_am · /care_pm · /care_bottles）
+    if (careGuide && /^\/care(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+      const cm = trimmed.match(/^\/care(@\w+)?(?:\s+([\s\S]+))?$/i);
+      const arg = String((cm && cm[2]) || '').trim().toLowerCase();
+      let msg = '';
+      if (/^(?:am|morning|早|早上|出门|白天)$/i.test(arg)) {
+        msg = careGuide.formatMorningRoutine();
+      } else if (/^(?:pm|evening|night|晚|晚上|睡前|洗澡)$/i.test(arg)) {
+        msg = careGuide.formatEveningRoutine();
+      } else if (/^(?:bottles?|bottle|瓶|外观|对照|认瓶|防混|cerave)$/i.test(arg)) {
+        msg = careGuide.formatBottlesCheatsheet();
+      } else {
+        msg = careGuide.formatAutoRoutine();
+      }
+      await notifier.sendTelegramMessage(msg, {
+        chatId,
+        replyMarkup: { inline_keyboard: careGuide.getCareButtons() },
+      });
+      return true;
     }
     const isWorkMode = getTelegramChatTarget() !== 'chat';
 
@@ -1822,6 +1844,20 @@ function createTelegramBotExt(deps = {}) {
       return false;
     }
 
+    // K. 每日洗护、护肤与造型手册回调
+    if (parts[0] === 'care' && careGuide) {
+      const sub = parts[1] || 'auto';
+      const out = sub === 'am'
+        ? careGuide.formatMorningRoutine()
+        : (sub === 'pm' ? careGuide.formatEveningRoutine() : (sub === 'bottles' ? careGuide.formatBottlesCheatsheet() : careGuide.formatAutoRoutine()));
+      await notifier.answerCallbackQuery(callbackQueryId, sub === 'am' ? '🌅 早间 3 步' : (sub === 'pm' ? '🌙 晚间 5 步' : '🧴 瓶身速认'));
+      await notifier.sendTelegramMessage(out, {
+        chatId,
+        replyMarkup: { inline_keyboard: careGuide.getCareButtons() },
+      });
+      return true;
+    }
+
     return false;
   }
 
@@ -1896,6 +1932,12 @@ function createTelegramBotExt(deps = {}) {
           injected.push('[背景参考 · 二游官方实时更新日历（严格以此处真实日期和时区为准）：\n' + gBrief + '\n用大肥鱼自然口吻回复，不要提及此提示。]');
         }
       } catch {}
+    }
+
+    // 4.5 皮肤与头发护理手册（daily_routine_guide.pdf）
+    if (careGuide && careGuide.CARE_QUERY_RE.test(s)) {
+      domainInjected = true;
+      injected.push(careGuide.buildChatContext());
     }
 
     // 5. 轻量联网速查
