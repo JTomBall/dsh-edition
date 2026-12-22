@@ -69,6 +69,7 @@ const aiService = require(path.join(APP_DIR, 'ai_service'));
 const wol = require('./wol');
 const { createSmartHomeClient } = require('./smart_home');
 const { createPrinterController } = require('./printer');
+const { createJpLifeGuard } = require('./jp_life_guard');
 
 function readJsonSafe(file, fallback = {}) {
   try {
@@ -192,6 +193,45 @@ const printerCtrl = createPrinterController({
   },
 });
 
+async function handleQuakeEmergency(ev) {
+  if (!ev) return;
+  if (ev.isEew && !ev.isTest) {
+    // 真实紧急地震速报：毫秒拉满全屋应急照明
+    smartHome.triggerEmergencyLightsOn().catch(() => {});
+  }
+  speakOnMacSpeaker(ev.voiceText || ev.title).catch(() => {});
+  pushNotify({
+    event: 'hardwareAlert',
+    title: ev.title,
+    body: ev.body,
+    priority: 'urgent',
+    barkCall: !ev.isTest,
+    replyMarkup: { inline_keyboard: [[{ text: '🌏 查看最新地震实况', callback_data: 'ha:jp:quake' }]] },
+  });
+}
+
+const jpLifeGuard = createJpLifeGuard({
+  storageFile: path.join(USER_ACCOUNTS_DIR, 'jp-life-guard.json'),
+  log,
+  onQuakeAlert: (ev) => { handleQuakeEmergency(ev).catch(() => {}); },
+  onTrainDelayAlert: (ev) => {
+    speakOnMacSpeaker(ev.voiceText || ev.title).catch(() => {});
+    pushNotify({
+      event: 'reminder',
+      title: ev.title,
+      body: ev.body,
+      priority: 'urgent',
+      barkCall: false,
+      replyMarkup: {
+        inline_keyboard: [[
+          { text: '🚃 查关东全部延误', callback_data: 'ha:jp:train' },
+          { text: '🌧️ 看15分雨云雷达', callback_data: 'ha:jp:rain' },
+        ]],
+      },
+    });
+  },
+});
+
 // 安防与体感主动巡检（水浸漏水毫秒断洗衣机电源 + CO2 超标原声提醒）
 const safetyAlertCooldown = { leak: 0, co2: 0 };
 function startSafetyComfortWatcher() {
@@ -226,6 +266,31 @@ function startSafetyComfortWatcher() {
           body: msg,
           priority: 'normal',
           barkCall: false,
+        });
+      }
+      // 4 路 Tapo P110M 联动：洗衣机洗完自动查 4 小时雨云雷达决定晾阳台还是烘干 + 半夜台式机空转省电提醒
+      const tapoRes = await smartHome.checkTapoAutomations(now);
+      if (tapoRes.washerDone) {
+        const rainAdvice = await jpLifeGuard.getLaundryAdvice();
+        const msg = `衣服洗烘完成啦！${rainAdvice}`;
+        speakOnMacSpeaker(msg).catch(() => {});
+        pushNotify({
+          event: 'reminder',
+          title: '🧺 洗衣机完成 · 雨云晾衣建议',
+          body: msg,
+          priority: 'normal',
+          barkCall: false,
+          replyMarkup: { inline_keyboard: [[{ text: '🌧️ 看详细雨云雷达', callback_data: 'ha:jp:rain' }, { text: '⚡ 4路插座电费', callback_data: 'ha:jp:power' }]] },
+        });
+      }
+      if (tapoRes.idlePcNight) {
+        pushNotify({
+          event: 'reminder',
+          title: '⚡ 台式机半夜空转省电提醒',
+          body: 'ASUS 台式机已半夜空转超过 1 小时啦，如果不用了可以顺手让它睡眠省点日本电费哦～',
+          priority: 'quiet',
+          barkCall: false,
+          replyMarkup: { inline_keyboard: [[{ text: '⚡ 看4路插座功耗', callback_data: 'ha:jp:power' }]] },
         });
       }
     } catch {}
@@ -962,6 +1027,79 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
     return;
   }
 
+  // /quake（含 /quake_test）日本地震速报实况与全屋避险演练
+  if (/^\/quake(?:_(test))?(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const m = trimmed.match(/^\/quake(?:_(test))?(@\w+)?(?:\s+([\s\S]+))?$/i);
+    const sub = String((m && m[1]) || '').toLowerCase();
+    const arg = String((m && m[3]) || '').trim().toLowerCase();
+    if (sub === 'test' || arg === 'test') {
+      await handleQuakeEmergency(jpLifeGuard.buildTestQuakeAlert());
+      return;
+    }
+    try {
+      const txt = await jpLifeGuard.fetchRecentQuakes(4);
+      await notifier.sendTelegramMessage(txt, {
+        chatId,
+        replyMarkup: { inline_keyboard: [[{ text: '🚨 演练地震避险播报', callback_data: 'ha:jp:quake_test' }, { text: '🚃 查关东电车', callback_data: 'ha:jp:train' }]] },
+      });
+    } catch (e) {
+      await notifier.sendTelegramMessage('查询日本地震实况失败：' + ((e && e.message) || e), { chatId });
+    }
+    return;
+  }
+
+  // /train（含 /train_watch）东京/关东电车延误守门员
+  if (/^\/train(?:_(watch))?(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const m = trimmed.match(/^\/train(?:_(watch))?(@\w+)?(?:\s+([\s\S]+))?$/i);
+    const sub = String((m && m[1]) || '').toLowerCase();
+    const arg = String((m && m[3]) || '').trim();
+    if (sub === 'watch' || /^watch\s+/i.test(arg)) {
+      const lineQ = sub === 'watch' ? arg : arg.replace(/^watch\s+/i, '').trim();
+      const r = jpLifeGuard.toggleWatchLine(lineQ);
+      await notifier.sendTelegramMessage(
+        r.ok
+          ? `🚃 已${r.action === 'added' ? '新增' : '移除'}重点关注线路「${r.line}」\n当前关注：${r.watchLines.join('、') || '无'}`
+          : `⚠️ ${r.error}`,
+        { chatId }
+      );
+      return;
+    }
+    try {
+      const txt = await jpLifeGuard.formatTrainStatusText();
+      await notifier.sendTelegramMessage(txt, {
+        chatId,
+        replyMarkup: { inline_keyboard: [[{ text: '🔄 刷新电车状态', callback_data: 'ha:jp:train' }, { text: '🌧️ 看15分雨云', callback_data: 'ha:jp:rain' }]] },
+      });
+    } catch (e) {
+      await notifier.sendTelegramMessage('拉取关东电车状态失败：' + ((e && e.message) || e), { chatId });
+    }
+    return;
+  }
+
+  // /rain 15 分钟级雨云雷达 & 晾衣/带伞决策
+  if (/^\/rain(@\w+)?(?:\s+[\s\S]*)?$/i.test(trimmed)) {
+    try {
+      const txt = await jpLifeGuard.formatRainRadarText();
+      await notifier.sendTelegramMessage(txt, {
+        chatId,
+        replyMarkup: { inline_keyboard: [[{ text: '🔄 刷新雨云雷达', callback_data: 'ha:jp:rain' }, { text: '🚃 查关东电车', callback_data: 'ha:jp:train' }]] },
+      });
+    } catch (e) {
+      await notifier.sendTelegramMessage('拉取雨云雷达失败：' + ((e && e.message) || e), { chatId });
+    }
+    return;
+  }
+
+  // /power 4 路 Tapo P110M 功耗与日本电费看板
+  if (/^\/power(@\w+)?(?:\s+[\s\S]*)?$/i.test(trimmed)) {
+    const r = await smartHome.buildPowerCostReport(31);
+    await notifier.sendTelegramMessage(r.text, {
+      chatId,
+      replyMarkup: { inline_keyboard: [[{ text: '🔄 刷新4路功耗', callback_data: 'ha:jp:power' }, { text: '🏠 智能家居面板', callback_data: 'ha:refresh' }]] },
+    });
+    return;
+  }
+
   // /print（含 /print_ink /print_clean）Epson EW-056A 远程打印与墨盒监控
   if (/^\/print(?:_(ink|clean))?(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
     const m = trimmed.match(/^\/print(?:_(ink|clean))?(@\w+)?(?:\s+([\s\S]+))?$/i);
@@ -1268,6 +1406,35 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
   const parts = String(data || '').split(':');
 
   if (parts[0] === 'ha') {
+    if (parts[1] === 'jp') {
+      const act = parts[2] || '';
+      if (act === 'quake') {
+        await notifier.answerCallbackQuery(callbackQueryId, '🌏 正在拉取日本最新地震…');
+        await notifier.sendTelegramMessage(await jpLifeGuard.fetchRecentQuakes(4), { chatId });
+        return;
+      }
+      if (act === 'quake_test') {
+        await notifier.answerCallbackQuery(callbackQueryId, '🚨 正在演练地震避险播报…');
+        await handleQuakeEmergency(jpLifeGuard.buildTestQuakeAlert());
+        return;
+      }
+      if (act === 'train') {
+        await notifier.answerCallbackQuery(callbackQueryId, '🚃 正在刷新关东电车状态…');
+        await notifier.sendTelegramMessage(await jpLifeGuard.formatTrainStatusText(), { chatId });
+        return;
+      }
+      if (act === 'rain') {
+        await notifier.answerCallbackQuery(callbackQueryId, '🌧️ 正在刷新 15 分钟雨云雷达…');
+        await notifier.sendTelegramMessage(await jpLifeGuard.formatRainRadarText(), { chatId });
+        return;
+      }
+      if (act === 'power') {
+        await notifier.answerCallbackQuery(callbackQueryId, '⚡ 正在读取 4 路 Tapo 功耗…');
+        const r = await smartHome.buildPowerCostReport(31);
+        await notifier.sendTelegramMessage(r.text, { chatId });
+        return;
+      }
+    }
     if (parts[1] === 'xbox') {
       const r = await smartHome.controlXbox(parts[2] || 'status');
       await notifier.answerCallbackQuery(callbackQueryId, r.ok ? '🎮 已执行' : '执行失败');
@@ -1485,6 +1652,12 @@ function boot() {
     { command: 'print', description: 'Epson EW-056A 远程打印与墨盒面板（/print 文字）' },
     { command: 'print_ink', description: '查看 EW-056A 黑/青/品红/黄四色墨盒余量' },
     { command: 'print_clean', description: '立即打印 4 色喷墨防堵头养护页' },
+    { command: 'quake', description: '日本实时地震情报与全屋避险守护状态' },
+    { command: 'quake_test', description: '安全演练一次地震速报全屋避险播报' },
+    { command: 'train', description: '关东电车实时延误守门员（Yahoo!路線情報）' },
+    { command: 'train_watch', description: '增删重点关注电车线路（/train_watch 北総線）' },
+    { command: 'rain', description: '15分钟级雨云雷达（晾衣/烘干与出门带伞决策）' },
+    { command: 'power', description: '4路 Tapo 插座实时功耗与电费（洗衣机/PC/Xbox/NS2）' },
     { command: 'clip', description: '跨端同步剪贴板（/clip 内容 或无参读取）' },
     { command: 'market', description: '自选行情、单股查询与增删（/market NVDA）' },
     { command: 'pos', description: '持仓与实时收益面板（支持 /pos_buy /pos_sell /pos_history）' },
@@ -1529,7 +1702,8 @@ function boot() {
     '🍎 大肥鱼 Mac mini 永续家庭助手在线！\n'
     + '🧠 首席参谋：/agy [问题|new|mode|cwd|status|stop] 直连反重力；/consult 带实时情报会诊；/chat 切回陪聊\n'
     + '⚡ 台式机 & 剪贴板：/wol 唤醒台式机；/clip [文字] 读写跨端剪贴板\n'
-    + '🏠 智能家居与主机：/home 面板；/ac 调空调；/clean 扫地机；/xbox [/xbox_on /xbox_off] 控制 Xbox；/ns2 [/ns2_wake] 唤醒 NS2；/print [/print_ink /print_clean] 远程打印与墨盒监控\n'
+    + '🏠 智能家居与主机：/home 面板；/ac 调空调；/clean 扫地机；/xbox [/xbox_on /xbox_off]；/ns2 [/ns2_wake]；/print [/print_ink /print_clean] 远程打印与墨盒；/power 4路Tapo电费\n'
+    + '🇯🇵 日本生活守护：/quake [/quake_test] 地震速报全屋避险；/train [/train_watch] 关东电车延误守门；/rain 15分钟雨云雷达（联动洗衣机晾衣/烘干）\n'
     + '📋 简报与信息：/brief 综合简报；/weather [城市]；/search 关键词\n'
     + '📊 行情与持仓：/market [代码|add|del|unmute]；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_test] 锁盈抛售哨兵；/price [add 链接|refresh|del]\n'
     + '📅 日程与出行：/today /cal [add 日期时间 标题]；/route 起点 到 终点 [时间/几点前到]；/game 二游日历\n'
@@ -1544,6 +1718,7 @@ function boot() {
   priceWatch.start();
   gameCalendar.start();
   printerCtrl.start();
+  jpLifeGuard.start();
   startSafetyComfortWatcher();
   agyBridge.startUsageWatcher({
     onResetAlert: async (ev) => {

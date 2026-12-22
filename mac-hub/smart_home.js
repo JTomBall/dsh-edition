@@ -445,6 +445,120 @@ function createSmartHomeClient(options = {}) {
     return { leaks, highCo2 };
   }
 
+  /**
+   * 地震速报应急全屋开灯：把 HA 内全部可调灯光实体瞬间拉满 100% 亮度
+   */
+  async function triggerEmergencyLightsOn() {
+    if (!resolveConn().configured) return { ok: false, count: 0 };
+    const states = await getStates();
+    const lights = states.filter((s) => /^light\./.test(s.entity_id));
+    let turnedOn = 0;
+    for (const l of lights) {
+      try {
+        await callService('light', 'turn_on', { entity_id: l.entity_id, brightness_pct: 100 });
+        turnedOn += 1;
+      } catch {}
+    }
+    return { ok: true, count: turnedOn };
+  }
+
+  /**
+   * 4 路 Tapo P110M 计量插座实时功耗 & 东京电力电费报表（洗衣机 / ASUS 台式机 / Xbox / NS2）
+   */
+  const washerTrack = { running: false, belowSince: 0 };
+  const idlePcTrack = { idleSince: 0, lastAlertDay: '' };
+
+  async function buildPowerCostReport(yenPerKwh = 31) {
+    if (!resolveConn().configured) {
+      return {
+        ok: true,
+        text: '⚡ 4 路 Tapo P110M 功耗电费看板\n• 尚未接入 Home Assistant（Mac mini 到货配好 Tapo 集成后自动展示：洗衣机 / ASUS 台式机 / Xbox Series X / NS2 实时功率与预估电费！）',
+      };
+    }
+    const states = await getStates();
+    const powerSensors = states.filter((s) => /^sensor\./.test(s.entity_id) && (
+      (s.attributes && s.attributes.device_class === 'power')
+      || /(tapo|p110|power|watt|功率|消费电力)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || ''))
+    ) && /W|瓦/i.test(String((s.attributes && s.attributes.unit_of_measurement) || '')));
+
+    const energySensors = states.filter((s) => /^sensor\./.test(s.entity_id) && (
+      (s.attributes && s.attributes.device_class === 'energy')
+      || /(today_energy|daily_energy|电量)/i.test(s.entity_id)
+    ) && /kWh/i.test(String((s.attributes && s.attributes.unit_of_measurement) || '')));
+
+    const lines = [`⚡ 4 路 Tapo 计量插座实时功耗与电费（按 ¥${yenPerKwh}/kWh）`];
+    let totalW = 0;
+    let totalTodayKwh = 0;
+    if (!powerSensors.length) {
+      lines.push('• 暂未发现 Tapo 功率传感器（请在 HA 接入 TP-Link Tapo 并分别命名为 洗衣机 / 台式机 / Xbox / NS2）');
+    } else {
+      for (const ps of powerSensors.slice(0, 8)) {
+        const w = Number(ps.state);
+        if (!Number.isFinite(w)) continue;
+        totalW += w;
+        const fname = (ps.attributes && ps.attributes.friendly_name) || ps.entity_id;
+        const baseKey = ps.entity_id.replace(/_(current_consumption|power|watt).*$/i, '');
+        const matchE = energySensors.find((e) => e.entity_id.startsWith(baseKey));
+        const kwh = matchE ? Number(matchE.state) : NaN;
+        if (Number.isFinite(kwh)) totalTodayKwh += kwh;
+        const statusTag = w >= 15 ? '🔥 运行中' : (w >= 4 ? '🟡 待机/充电' : '💤 休眠');
+        const costPart = Number.isFinite(kwh) ? ` ｜ 今日 ${kwh.toFixed(2)}kWh (≈¥${Math.round(kwh * yenPerKwh)})` : '';
+        lines.push(`• ${fname}：${w.toFixed(1)}W ${statusTag}${costPart}`);
+      }
+      lines.push('━━━━━━━━━━━━━━');
+      lines.push(`• 合计实时功率：${totalW.toFixed(1)}W${totalTodayKwh > 0 ? ` ｜ 今日合计 ${totalTodayKwh.toFixed(2)}kWh（约 ¥${Math.round(totalTodayKwh * yenPerKwh)}）` : ''}`);
+    }
+    return { ok: true, text: lines.join('\n'), totalW, totalTodayKwh };
+  }
+
+  /**
+   * 监测洗衣机洗烘结束（Tapo P110M 功耗从 >15W 降至 <5W 满 3 分钟）& 台式机半夜空转提醒
+   */
+  async function checkTapoAutomations(nowMs = Date.now()) {
+    if (!resolveConn().configured) return { washerDone: false, idlePcNight: false };
+    const states = await getStates();
+    let washerDone = false;
+    let idlePcNight = false;
+
+    const washerP = states.find((s) => /^sensor\./.test(s.entity_id) && /(washer|washing|laundry|洗衣机|洗濯機)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || '')) && /W/i.test(String((s.attributes && s.attributes.unit_of_measurement) || '')));
+    if (washerP) {
+      const w = Number(washerP.state);
+      if (Number.isFinite(w)) {
+        if (w >= 15) {
+          washerTrack.running = true;
+          washerTrack.belowSince = 0;
+        } else if (washerTrack.running && w <= 5) {
+          if (!washerTrack.belowSince) washerTrack.belowSince = nowMs;
+          else if (nowMs - washerTrack.belowSince >= 3 * 60 * 1000) {
+            washerTrack.running = false;
+            washerTrack.belowSince = 0;
+            washerDone = true;
+          }
+        }
+      }
+    }
+
+    const pcP = states.find((s) => /^sensor\./.test(s.entity_id) && /(asus|desktop|pc|台式机)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || '')) && /W/i.test(String((s.attributes && s.attributes.unit_of_measurement) || '')));
+    const hr = new Date(nowMs).getHours();
+    const dayKey = new Date(nowMs).toISOString().slice(0, 10);
+    if (pcP && hr >= 1 && hr <= 6) {
+      const w = Number(pcP.state);
+      if (Number.isFinite(w) && w >= 25 && w <= 95) {
+        if (!idlePcTrack.idleSince) idlePcTrack.idleSince = nowMs;
+        else if (nowMs - idlePcTrack.idleSince >= 60 * 60 * 1000 && idlePcTrack.lastAlertDay !== dayKey) {
+          idlePcTrack.lastAlertDay = dayKey;
+          idlePcNight = true;
+        }
+      } else {
+        idlePcTrack.idleSince = 0;
+      }
+    } else {
+      idlePcTrack.idleSince = 0;
+    }
+
+    return { washerDone, idlePcNight };
+  }
+
   return {
     isConfigured: () => resolveConn().configured,
     getStates,
@@ -456,6 +570,9 @@ function createSmartHomeClient(options = {}) {
     controlNs2,
     readPrinterInkFromHa,
     runSafetyAndComfortAudit,
+    triggerEmergencyLightsOn,
+    buildPowerCostReport,
+    checkTapoAutomations,
     buildDashboard,
     buildChatContext,
   };
