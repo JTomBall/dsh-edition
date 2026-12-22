@@ -110,3 +110,32 @@ template:
 #           {% else %}
 #             晚间刷牙完成！洗完澡三分钟内涂白底蓝标圆罐CeraVe，VC100摇匀两三泵，头皮点涂绿瓶，吹发前Y-LINE摇十次抹发尾，今晚不叠粉瓶发油！
 #           {% endif %}
+
+# -----------------------------------------------------------------------------
+# 7. 401 室「吹头发 40A 护闸模式」一键 REST Command + 洗漱间 NFC 贴纸触发模板
+#    说明：
+#      - Telegram 发 /hair 或直接说「我要吹头发」、Siri/小爱说「我要吹头发」、
+#        或手机碰一下洗漱间吹风机旁的 NFC 贴纸，均可 1 秒触发：
+#        1) 自动暂停客厅空调（立即腾出 ~12A），10 分钟后（或 /hair_done）自动恢复原温度；
+#        2) 核查 TCL 洗衣机功耗（烘干/甩干中绝不硬断电，直接红灯提醒先暂停洗衣机）；
+#        3) 汇总台式机 + 小米 IH 电饭煲负载并给出 40A 安全放行结论 + 外部声源播报。
+#    放入 configuration.yaml：
+# -----------------------------------------------------------------------------
+# rest_command:
+#   fishpet_hair_guard:
+#     url: "http://host.docker.internal:18790/api/hair"
+#     method: POST
+#     headers:
+#       Authorization: "Bearer YOUR_HUB_API_TOKEN"
+#       Content-Type: "application/json"
+#     payload: '{"action": "{{ action | default(\"start\") }}", "durationMin": 10, "speakLocal": true}'
+#
+# # 放入 automations.yaml（洗漱间 SwitchBot NFC 贴纸扫描触发）：
+# - alias: "洗漱间NFC触发吹头发护闸模式"
+#   trigger:
+#     - platform: tag
+#       tag_id: "YOUR_NFC_TAG_ID"
+#   action:
+#     - service: rest_command.fishpet_hair_guard
+#       data:
+#         action: "start"

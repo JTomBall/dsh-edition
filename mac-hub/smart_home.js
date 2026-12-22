@@ -473,38 +473,47 @@ function createSmartHomeClient(options = {}) {
   }
 
   /**
-   * 监测洗衣机洗烘结束（Tapo P110M 功耗从 >15W 降至 <5W 满 3 分钟）& 台式机半夜空转提醒
+   * 监测洗衣机洗烘结束（Tapo P110M 功耗从 >15W 降至 <5W 满 3 分钟）、台式机半夜空转提醒
+   * 以及 401 室 40A（4,000W）高负载预警（洗衣机烘干 >=680W + 台式机高载 >=400W + 空调开启）
    */
+  const overloadTrack = { lastAlertAt: 0 };
+
+  function classifyWasherStage(w) {
+    if (!Number.isFinite(w) || w < 5) return { stage: 'idle', label: '待机/关闭', danger: false };
+    if (w >= 680) return { stage: 'drying', label: '烘干中（~800W）', danger: true };
+    if (w >= 400) return { stage: 'spin_or_hot', label: '脱水/温水洗（~550-650W）', danger: true };
+    return { stage: 'washing', label: '普通洗涤中（~90W）', danger: false };
+  }
+
   async function checkTapoAutomations(nowMs = Date.now()) {
-    if (!resolveConn().configured) return { washerDone: false, idlePcNight: false };
+    if (!resolveConn().configured) return { washerDone: false, idlePcNight: false, overloadWarning: null };
     const states = await getStates();
     let washerDone = false;
     let idlePcNight = false;
+    let overloadWarning = null;
 
     const washerP = states.find((s) => /^sensor\./.test(s.entity_id) && /(washer|washing|laundry|洗衣机|洗濯機)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || '')) && /W/i.test(String((s.attributes && s.attributes.unit_of_measurement) || '')));
-    if (washerP) {
-      const w = Number(washerP.state);
-      if (Number.isFinite(w)) {
-        if (w >= 15) {
-          washerTrack.running = true;
+    const washerW = washerP ? Number(washerP.state) : NaN;
+    if (washerP && Number.isFinite(washerW)) {
+      if (washerW >= 15) {
+        washerTrack.running = true;
+        washerTrack.belowSince = 0;
+      } else if (washerTrack.running && washerW <= 5) {
+        if (!washerTrack.belowSince) washerTrack.belowSince = nowMs;
+        else if (nowMs - washerTrack.belowSince >= 3 * 60 * 1000) {
+          washerTrack.running = false;
           washerTrack.belowSince = 0;
-        } else if (washerTrack.running && w <= 5) {
-          if (!washerTrack.belowSince) washerTrack.belowSince = nowMs;
-          else if (nowMs - washerTrack.belowSince >= 3 * 60 * 1000) {
-            washerTrack.running = false;
-            washerTrack.belowSince = 0;
-            washerDone = true;
-          }
+          washerDone = true;
         }
       }
     }
 
     const pcP = states.find((s) => /^sensor\./.test(s.entity_id) && /(asus|desktop|pc|台式机)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || '')) && /W/i.test(String((s.attributes && s.attributes.unit_of_measurement) || '')));
+    const pcW = pcP ? Number(pcP.state) : NaN;
     const hr = new Date(nowMs).getHours();
     const dayKey = new Date(nowMs).toISOString().slice(0, 10);
     if (pcP && hr >= 1 && hr <= 6) {
-      const w = Number(pcP.state);
-      if (Number.isFinite(w) && w >= 25 && w <= 95) {
+      if (Number.isFinite(pcW) && pcW >= 25 && pcW <= 95) {
         if (!idlePcTrack.idleSince) idlePcTrack.idleSince = nowMs;
         else if (nowMs - idlePcTrack.idleSince >= 60 * 60 * 1000 && idlePcTrack.lastAlertDay !== dayKey) {
           idlePcTrack.lastAlertDay = dayKey;
@@ -517,7 +526,239 @@ function createSmartHomeClient(options = {}) {
       idlePcTrack.idleSince = 0;
     }
 
-    return { washerDone, idlePcNight };
+    // 40A 总闸防跳闸预警：洗衣机烘干(>=680W) + 台式机高载(>=400W) + 空调运行中
+    const activeClimates = states.filter((s) => domainOf(s.entity_id) === 'climate' && !['off', 'unavailable', 'unknown', 'fan_only'].includes(String(s.state || '').toLowerCase()));
+    if (Number.isFinite(washerW) && washerW >= 680 && Number.isFinite(pcW) && pcW >= 400 && activeClimates.length > 0) {
+      if (nowMs - overloadTrack.lastAlertAt >= 45 * 60 * 1000) {
+        overloadTrack.lastAlertAt = nowMs;
+        const estW = Math.round(washerW + pcW + 1200 + 200);
+        overloadWarning = {
+          washerW: Math.round(washerW),
+          pcW: Math.round(pcW),
+          estAmp: Number((estW / 100).toFixed(1)),
+          climates: activeClimates.map((c) => friendlyName(c)),
+        };
+      }
+    }
+
+    return { washerDone, idlePcNight, overloadWarning };
+  }
+
+  /**
+   * 401 室「吹头发护闸模式（/hair）」：
+   * - 针对国行徕芬（~1600W，经 3000W 变压器在 100V 侧约吃 17A）保护日本 100V/40A 总闸与 20A 分路：
+   *   1. 自动暂停当前开启的空调（立即腾出 ~10-12A），并记录原模式与原设定温度；
+   *   2. 严禁强断洗衣机/台式机电源，改为实时读取 Tapo 功耗与小米 IH 电饭煲状态做分路/总闸安全核验；
+   *   3. 倒计时结束（默认 10 分钟）或手动 /hair_done 自动恢复空调原状态。
+   */
+  const hairGuard = {
+    active: false,
+    startedAt: 0,
+    expiresAt: 0,
+    durationMin: 10,
+    pausedClimates: [],
+    timer: null,
+  };
+
+  function getHairGuardStatus() {
+    const now = Date.now();
+    const remainSec = hairGuard.active ? Math.max(0, Math.round((hairGuard.expiresAt - now) / 1000)) : 0;
+    return {
+      active: hairGuard.active,
+      startedAt: hairGuard.startedAt,
+      expiresAt: hairGuard.expiresAt,
+      remainMin: Math.ceil(remainSec / 60),
+      remainSec,
+      pausedClimates: hairGuard.pausedClimates.map((c) => ({ ...c })),
+    };
+  }
+
+  async function restoreHairDryerGuard(opts = {}) {
+    const reason = String(opts.reason || 'manual');
+    if (hairGuard.timer) {
+      clearTimeout(hairGuard.timer);
+      hairGuard.timer = null;
+    }
+    const saved = hairGuard.pausedClimates.slice();
+    const wasActive = hairGuard.active;
+    hairGuard.active = false;
+    hairGuard.startedAt = 0;
+    hairGuard.expiresAt = 0;
+    hairGuard.pausedClimates = [];
+
+    if (!wasActive && !saved.length) {
+      return {
+        ok: true,
+        restored: [],
+        text: '💨 当前没有正在运行的吹发护闸任务哦～',
+        speech: '当前没有正在运行的吹头发护闸模式哦。',
+      };
+    }
+
+    const restored = [];
+    const failed = [];
+    if (resolveConn().configured) {
+      for (const c of saved) {
+        try {
+          if (c.prevMode && c.prevMode !== 'off') {
+            await callService('climate', 'set_hvac_mode', { entity_id: c.entity_id, hvac_mode: c.prevMode });
+          } else {
+            await callService('climate', 'turn_on', { entity_id: c.entity_id });
+          }
+          if (Number.isFinite(c.prevTemp)) {
+            await callService('climate', 'set_temperature', { entity_id: c.entity_id, temperature: c.prevTemp });
+          }
+          restored.push(`${c.name}（${c.prevMode || '恢复'}${Number.isFinite(c.prevTemp) ? ` ${c.prevTemp}°C` : ''}）`);
+        } catch (e) {
+          failed.push(`${c.name}（${(e && e.message) || '恢复失败'}）`);
+        }
+      }
+    }
+
+    const reasonTag = reason === 'timeout' ? '⏱️ 护闸倒计时结束，' : '✅ 吹完头发啦！';
+    const detail = restored.length
+      ? `已自动恢复空调：${restored.join('、')}`
+      : (saved.length ? '（未连接 HA，未能自动恢复空调）' : '本次未暂停空调，无需恢复');
+    const failLine = failed.length ? `\n⚠️ 恢复异常：${failed.join('、')}` : '';
+    return {
+      ok: true,
+      restored,
+      failed,
+      text: `${reasonTag}${detail}${failLine}`,
+      speech: restored.length
+        ? `吹头发护闸结束啦，已经帮你自动恢复${saved.map((x) => x.name).join('和')}原来的温度啦。`
+        : '吹头发护闸模式已结束。',
+    };
+  }
+
+  async function startHairDryerGuard(opts = {}) {
+    const durationMin = Math.max(3, Math.min(30, Math.round(Number(opts.durationMin) || 10)));
+    const onAutoRestore = typeof opts.onAutoRestore === 'function' ? opts.onAutoRestore : null;
+
+    if (!resolveConn().configured) {
+      return {
+        ok: true,
+        configured: false,
+        safeToBlow: true,
+        text: [
+          '💨 吹头发护闸模式（401室 40A 防跳闸）',
+          '• Home Assistant 尚未配置，Mac mini 到货接入 HA 后将自动执行：',
+          '  1) 暂停客厅空调腾出 ~12A，10 分钟后自动恢复原温度',
+          '  2) 核查 TCL 洗衣机功耗（烘干/甩干中立即红灯拦截，绝不硬断电）',
+          '  3) 汇总台式机 + 小米 IH 电饭煲负载，给出 40A 安全放行结论',
+        ].join('\n'),
+        speech: '吹头发护闸模式已就绪，等接入家庭中枢后就能自动暂关空调并核查洗衣机负载啦。',
+      };
+    }
+
+    const states = await getStates();
+
+    // 1. 核查洗衣机（TCL TW-DVK10A：洗涤 ~90W / 脱水 ~550W / 温水 ~650W / 烘干 ~800W）
+    const washerP = states.find((s) => /^sensor\./.test(s.entity_id) && /(washer|washing|laundry|洗衣机|洗濯機)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || '')) && /W/i.test(String((s.attributes && s.attributes.unit_of_measurement) || '')));
+    const washerW = washerP && Number.isFinite(Number(washerP.state)) ? Number(washerP.state) : 0;
+    const washerInfo = classifyWasherStage(washerW);
+
+    // 2. 核查台式机 Tapo 实时功耗
+    const pcP = states.find((s) => /^sensor\./.test(s.entity_id) && /(asus|desktop|pc|台式机)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || '')) && /W/i.test(String((s.attributes && s.attributes.unit_of_measurement) || '')));
+    const pcW = pcP && Number.isFinite(Number(pcP.state)) ? Number(pcP.state) : 0;
+
+    // 3. 核查小米 IH 电饭煲 3L（1,130W 猛火煮饭中）
+    const cookerEnt = states.find((s) => /(rice_?cooker|cooker|炊飯|电饭煲)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || '')));
+    const cookerState = cookerEnt ? String(cookerEnt.state || '').toLowerCase() : '';
+    const riceCooking = Boolean(cookerEnt && /(cooking|working|running|boil|heating|煮饭|炊飯)/i.test(cookerState) && !/warm|idle|off|standby|保温|待机/i.test(cookerState));
+    const cookerW = riceCooking ? 1130 : 0;
+
+    // 4. 暂停当前运行中的空调（保留原模式与温度，重复调用不覆盖原始快照）
+    const climates = states.filter((s) => domainOf(s.entity_id) === 'climate');
+    const newlyPaused = [];
+    for (const c of climates) {
+      const st = String(c.state || '').toLowerCase();
+      if (['off', 'unavailable', 'unknown', 'fan_only'].includes(st)) continue;
+      const alreadySaved = hairGuard.pausedClimates.some((x) => x.entity_id === c.entity_id);
+      const a = c.attributes || {};
+      const snap = {
+        entity_id: c.entity_id,
+        name: friendlyName(c),
+        prevMode: st,
+        prevTemp: Number.isFinite(Number(a.temperature)) ? Number(a.temperature) : null,
+      };
+      try {
+        await callService('climate', 'turn_off', { entity_id: c.entity_id });
+        if (!alreadySaved) hairGuard.pausedClimates.push(snap);
+        newlyPaused.push(`${snap.name}（原 ${snap.prevMode}${snap.prevTemp != null ? ` ${snap.prevTemp}°C` : ''}）`);
+      } catch (e) {
+        log(`hairGuard pause climate err (${c.entity_id}): ${(e && e.message) || e}`);
+      }
+    }
+
+    // 5. 启动/续期自动恢复倒计时
+    const now = Date.now();
+    hairGuard.active = true;
+    hairGuard.startedAt = hairGuard.startedAt || now;
+    hairGuard.durationMin = durationMin;
+    hairGuard.expiresAt = now + durationMin * 60 * 1000;
+    if (hairGuard.timer) clearTimeout(hairGuard.timer);
+    hairGuard.timer = setTimeout(async () => {
+      try {
+        const res = await restoreHairDryerGuard({ reason: 'timeout' });
+        if (onAutoRestore) await onAutoRestore(res);
+      } catch (e) {
+        log('hairGuard auto-restore err: ' + ((e && e.message) || e));
+      }
+    }, durationMin * 60 * 1000);
+    if (hairGuard.timer.unref) hairGuard.timer.unref();
+
+    // 6. 汇总 100V / 40A（4,000W）估算电流（含国行徕芬经 3000W 变压器约 1,700W + 冰箱/常驻 200W）
+    const laifenW = 1700;
+    const baseIdleW = 200;
+    const totalW = Math.round(baseIdleW + washerW + pcW + cookerW + laifenW);
+    const estAmp = Number((totalW / 100).toFixed(1));
+
+    let verdict = '';
+    let speech = '';
+    let safeToBlow = true;
+    if (washerInfo.danger) {
+      safeToBlow = false;
+      verdict = `🚨 暂缓开吹风机！洗衣机当前「${washerInfo.label}」（${Math.round(washerW)}W），洗漱间 20A 分路易跳闸！请先手动按洗衣机暂停再吹（切勿硬断插座电源）。`;
+      speech = `注意哦，洗衣机正在${washerInfo.stage === 'drying' ? '烘干' : '高功率运转'}，先去按一下洗衣机暂停再开吹风机，别直接断电哦。`;
+    } else if (estAmp >= 36) {
+      safeToBlow = false;
+      verdict = `⚠️ 总负载逼近上限（预计 ${estAmp}A / 40A）！吹发这几分钟请勿同时开微波炉/烤箱/小太阳。`;
+      speech = `已经帮你暂停空调啦，但现在全屋负载还是偏高，吹头发这几分钟千万别开微波炉或小太阳哦。`;
+    } else {
+      safeToBlow = true;
+      verdict = `✅ 绿灯放行！预计全屋总负载约 **${estAmp}A / 40A**，放心开徕芬吹头发吧～`;
+      speech = newlyPaused.length
+        ? `已经帮你把客厅空调暂时关掉腾出十二安啦，洗衣机没在烘干，总负载约${Math.round(estAmp)}安，放心吹头发吧，${durationMin}分钟后自动恢复空调。`
+        : `核查完毕，洗衣机没在烘干，总负载约${Math.round(estAmp)}安，放心吹头发吧。`;
+    }
+
+    const acLine = newlyPaused.length
+      ? `• ❄️ 空调护闸：已暂停 ${newlyPaused.join('、')}（腾出 ~12A，${durationMin} 分钟后自动恢复）`
+      : (hairGuard.pausedClimates.length
+        ? `• ❄️ 空调护闸：保持暂停中（${durationMin} 分钟后自动恢复）`
+        : '• ❄️ 空调状态：当前未开启制热/制冷，无需暂停');
+    const lines = [
+      `💨 401 室吹头发护闸模式已启动（倒计时 ${durationMin} 分钟）`,
+      verdict,
+      '━━━━━━━━━━━━━━',
+      acLine,
+      `• 🧺 TCL 洗衣机：${washerP ? `${Math.round(washerW)}W（${washerInfo.label}）` : '未读取到传感器'}`,
+      `• 🖥️ ASUS 台式机：${pcP ? `${Math.round(pcW)}W` : '未读取到传感器'}`,
+      `• 🍚 小米 IH 电饭煲：${cookerEnt ? (riceCooking ? '🔥 猛火煮饭中（~1130W）' : `安全（${cookerEnt.state}）`) : '未接入/空闲'}`,
+      `• 💨 徕芬吹风机估算：~${laifenW}W（经 3000W 变压器）｜合计约 ${estAmp}A / 40A`,
+    ];
+
+    return {
+      ok: true,
+      configured: true,
+      safeToBlow,
+      estAmp,
+      totalW,
+      pausedClimates: hairGuard.pausedClimates.map((c) => ({ ...c })),
+      text: lines.join('\n'),
+      speech,
+    };
   }
 
   /**
@@ -586,6 +827,9 @@ function createSmartHomeClient(options = {}) {
     buildPowerCostReport,
     checkTapoAutomations,
     checkToothbrushFinished,
+    startHairDryerGuard,
+    restoreHairDryerGuard,
+    getHairGuardStatus,
     buildDashboard,
     buildChatContext,
   };

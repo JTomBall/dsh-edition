@@ -280,6 +280,19 @@ function startSafetyComfortWatcher() {
           replyMarkup: { inline_keyboard: [[{ text: '⚡ 看4路插座功耗', callback_data: 'ha:jp:power' }]] },
         });
       }
+      if (tapoRes.overloadWarning) {
+        const ow = tapoRes.overloadWarning;
+        const msg = `⚡ 401室 40A 总负载提醒：洗衣机烘干（${ow.washerW}W）+ 台式机高载（${ow.pcW}W）+ 空调运行中，全屋负载约 ${ow.estAmp}A！此时请别同时开徕芬吹风机、微波炉或小太阳哦～`;
+        speakOnMacSpeaker(`提醒一下，现在洗衣机正在烘干，台式机和空调也都开着，全屋负载约${Math.round(ow.estAmp)}安，先别同时开吹风机和微波炉哦。`).catch(() => {});
+        pushNotify({
+          event: 'reminder',
+          title: '⚡ 401室 40A 负载防跳闸提醒',
+          body: msg,
+          priority: 'normal',
+          barkCall: false,
+          replyMarkup: { inline_keyboard: [[{ text: '💨 开启吹发护闸', callback_data: 'ha:hair:start' }, { text: '⚡ 刷新4路功耗', callback_data: 'ha:jp:power' }]] },
+        });
+      }
       // 米家电动牙刷刷牙结束 → 按早晚时段 + 室内湿度自动播报皮肤/头发护理步骤
       const tbRes = await smartHome.checkToothbrushFinished(now).catch(() => ({ triggered: false }));
       if (tbRes && tbRes.triggered) {
@@ -840,6 +853,80 @@ async function runCompanionChat(rawText, source = 'telegram') {
   return reply;
 }
 
+function buildHairGuardButtons(active) {
+  if (active) {
+    return [
+      [{ text: '✅ 吹完了·恢复空调', callback_data: 'ha:hair:done' }, { text: '⏱ 再延 5 分钟', callback_data: 'ha:hair:extend' }],
+      [{ text: '💆‍♂️ 晚间护发步骤', callback_data: 'care:pm' }, { text: '⚡ 查4路功耗', callback_data: 'ha:jp:power' }],
+    ];
+  }
+  return [
+    [{ text: '💨 启动吹发护闸(10分)', callback_data: 'ha:hair:start' }, { text: '⚡ 查4路功耗', callback_data: 'ha:jp:power' }],
+    [{ text: '💆‍♂️ 晚间护发步骤', callback_data: 'care:pm' }, { text: '🏠 智能家居面板', callback_data: 'ha:refresh' }],
+  ];
+}
+
+async function executeHairGuard(action = 'start', opts = {}) {
+  const act = String(action || 'start').toLowerCase();
+  const chatId = opts.chatId || '';
+  const notifier = opts.notifier || mobileNotifier;
+  const speakLocal = opts.speakLocal !== false;
+
+  const sendCard = async (txt, active) => {
+    const markup = { inline_keyboard: buildHairGuardButtons(active) };
+    if (notifier && chatId) {
+      await notifier.sendTelegramMessage(txt, { chatId, replyMarkup: markup });
+    } else if (notifier && typeof notifier.telegramReady === 'function' && notifier.telegramReady()) {
+      await notifier.sendTelegramMessage(txt, { replyMarkup: markup });
+    }
+  };
+
+  if (act === 'status') {
+    const st = smartHome.getHairGuardStatus();
+    const txt = st.active
+      ? `💨 吹头发护闸模式运行中：\n• 剩余倒计时：约 ${st.remainMin} 分钟（${st.remainSec}s）\n• 已暂停空调：${st.pausedClimates.length ? st.pausedClimates.map((c) => c.name).join('、') : '无'}`
+      : '💨 当前未开启吹发护闸模式。发 /hair 或说「我要吹头发」即可启动 40A 护闸！';
+    await sendCard(txt, st.active);
+    return { ok: true, ...st, text: txt };
+  }
+
+  if (act === 'done' || act === 'stop' || act === 'off') {
+    const res = await smartHome.restoreHairDryerGuard({ reason: 'manual' });
+    if (speakLocal && res.speech) speakOnMacSpeaker(res.speech).catch(() => {});
+    await sendCard(res.text, false);
+    return res;
+  }
+
+  const durMin = act === 'extend'
+    ? Math.max(5, (smartHome.getHairGuardStatus().remainMin || 0) + (Number(opts.durationMin) || 5))
+    : (Number(opts.durationMin) || 10);
+  const res = await smartHome.startHairDryerGuard({
+    durationMin: durMin,
+    onAutoRestore: async (autoRes) => {
+      if (autoRes && autoRes.speech) speakOnMacSpeaker(autoRes.speech).catch(() => {});
+      if (mobileNotifier && mobileNotifier.telegramReady()) {
+        await mobileNotifier.sendTelegramMessage(autoRes.text, {
+          replyMarkup: { inline_keyboard: buildHairGuardButtons(false) },
+        }).catch(() => {});
+      }
+    },
+  });
+  const hr = new Date().getHours();
+  const isEvening = hr >= 17 || hr < 5;
+  const careHint = (isEvening && res.safeToBlow)
+    ? '\n\n💡 护发提示：吹发前先把 Y-LINE 摇 10 次抹在发尾再吹哦（今晚不叠粉瓶发油）～'
+    : '';
+  const fullText = res.text + careHint;
+  if (speakLocal && res.speech) {
+    const fullSpeech = (isEvening && res.safeToBlow)
+      ? `${res.speech}吹之前记得先把Y-LINE摇十次抹在发尾哦。`
+      : res.speech;
+    speakOnMacSpeaker(fullSpeech).catch(() => {});
+  }
+  await sendCard(fullText, Boolean(res.configured));
+  return { ...res, text: fullText };
+}
+
 // 8. Telegram 指令与回调总路由
 async function handleTelegramCommand({ chatId, text, caption, photo, document, voice, notifier }) {
   const trimmed = String(text || '').trim();
@@ -1096,9 +1183,42 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
     const r = await smartHome.buildPowerCostReport(31);
     await notifier.sendTelegramMessage(r.text, {
       chatId,
-      replyMarkup: { inline_keyboard: [[{ text: '🔄 刷新4路功耗', callback_data: 'ha:jp:power' }, { text: '🏠 智能家居面板', callback_data: 'ha:refresh' }]] },
+      replyMarkup: {
+        inline_keyboard: [
+          [{ text: '🔄 刷新4路功耗', callback_data: 'ha:jp:power' }, { text: '💨 吹发护闸', callback_data: 'ha:hair:start' }],
+          [{ text: '🏠 智能家居面板', callback_data: 'ha:refresh' }],
+        ],
+      },
     });
     return;
+  }
+
+  // /hair（含 /hair_done /hair_status）401 室吹头发 40A 护闸模式
+  if (/^\/hair(?:_(done|status|extend))?(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const m = trimmed.match(/^\/hair(?:_(done|status|extend))?(@\w+)?(?:\s+([\s\S]+))?$/i);
+    const sub = String((m && m[1]) || '').toLowerCase();
+    const arg = String((m && m[3]) || '').trim();
+    let act = sub || 'start';
+    let durMin = 10;
+    if (!sub && /^(?:done|off|stop|end|恢复|结束|完了)$/i.test(arg)) act = 'done';
+    else if (!sub && /^(?:status|状态|查看)$/i.test(arg)) act = 'status';
+    else if (/^\d{1,2}$/.test(arg)) durMin = Number(arg);
+    await executeHairGuard(act, { durationMin: durMin, speakLocal: true, chatId, notifier });
+    return;
+  }
+
+  // 口语触发吹头发护闸模式 / 吹完恢复空调（Telegram 陪聊态生效）
+  if (getHubTelegramTarget() === 'chat' && !trimmed.startsWith('/')) {
+    if (/(?:我要|准备|打算|去|开始|马上)?(?:吹|烘干|烘一下|吹干)(?:个|一下)?头发|开吹风机|吹发护闸/i.test(trimmed)) {
+      const minM = trimmed.match(/(\d{1,2})\s*(?:分钟|分)/);
+      await executeHairGuard('start', { durationMin: minM ? Number(minM[1]) : 10, speakLocal: true, chatId, notifier });
+      return;
+    }
+    const hgSt = smartHome.getHairGuardStatus();
+    if (/(?:头发)?(?:吹|烘)完(?:了|啦)?|关吹风机|(?:吹完|护闸)恢复空调/i.test(trimmed) && (hgSt.active || /头发|吹风机|护闸/.test(trimmed))) {
+      await executeHairGuard('done', { speakLocal: true, chatId, notifier });
+      return;
+    }
   }
 
   // /print（含 /print_ink /print_clean）Epson EW-056A 远程打印与墨盒监控
@@ -1425,9 +1545,23 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       if (act === 'power') {
         await notifier.answerCallbackQuery(callbackQueryId, '⚡ 正在读取 4 路 Tapo 功耗…');
         const r = await smartHome.buildPowerCostReport(31);
-        await notifier.sendTelegramMessage(r.text, { chatId });
+        await notifier.sendTelegramMessage(r.text, {
+          chatId,
+          replyMarkup: {
+            inline_keyboard: [
+              [{ text: '🔄 刷新4路功耗', callback_data: 'ha:jp:power' }, { text: '💨 吹发护闸', callback_data: 'ha:hair:start' }],
+              [{ text: '🏠 智能家居面板', callback_data: 'ha:refresh' }],
+            ],
+          },
+        });
         return;
       }
+    }
+    if (parts[1] === 'hair') {
+      const hAct = parts[2] || 'start';
+      await notifier.answerCallbackQuery(callbackQueryId, hAct === 'done' ? '❄️ 正在恢复空调…' : '💨 正在执行吹发护闸…');
+      await executeHairGuard(hAct, { durationMin: hAct === 'extend' ? 5 : 10, speakLocal: true, chatId, notifier });
+      return;
     }
     if (parts[1] === 'xbox') {
       const r = await smartHome.controlXbox(parts[2] || 'status');
@@ -1577,9 +1711,25 @@ function startHubHttpServer() {
         const body = await readJsonBody(req);
         const q = String(body.text || '').trim();
         if (!q) return send(400, { ok: false, error: 'empty-text' });
+        if (/(?:我要|准备|打算|去|开始|马上)?(?:吹|烘干|烘一下|吹干)(?:个|一下)?头发|开吹风机|吹发护闸/i.test(q)) {
+          const minM = q.match(/(\d{1,2})\s*(?:分钟|分)/);
+          const hRes = await executeHairGuard('start', { durationMin: minM ? Number(minM[1]) : 10, speakLocal: body.speakLocal !== false });
+          return send(200, { ok: true, action: 'hair_guard_start', text: hRes.speech || hRes.text, detail: hRes.text });
+        }
+        if (/(?:头发)?(?:吹|烘)完(?:了|啦)?|关吹风机|(?:吹完|护闸)恢复空调/i.test(q)) {
+          const hRes = await executeHairGuard('done', { speakLocal: body.speakLocal !== false });
+          return send(200, { ok: true, action: 'hair_guard_done', text: hRes.speech || hRes.text, detail: hRes.text });
+        }
         const answer = await runCompanionChat(q, body.source || 'Siri');
         if (body.speakLocal === true) speakOnMacSpeaker(answer).catch(() => {});
         return send(200, { ok: true, text: answer });
+      }
+      if (u.pathname === '/api/hair' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const act = String(body.action || 'start').toLowerCase();
+        const durMin = Number(body.durationMin) || 10;
+        const hRes = await executeHairGuard(act, { durationMin: durMin, speakLocal: body.speakLocal !== false });
+        return send(200, { ok: true, ...hRes });
       }
       if (u.pathname === '/api/agy' && req.method === 'POST') {
         const body = await readJsonBody(req);
@@ -1645,6 +1795,9 @@ function boot() {
     { command: 'train_watch', description: '增删重点关注电车线路（/train_watch 北総線）' },
     { command: 'rain', description: '15分钟级雨云雷达（晾衣/烘干与出门带伞决策）' },
     { command: 'power', description: '4路 Tapo 插座实时功耗与电费（洗衣机/PC/Xbox/NS2）' },
+    { command: 'hair', description: '吹头发护闸模式（暂关空调腾12A+查洗衣机/电饭煲负载）' },
+    { command: 'hair_done', description: '吹完头发：立即恢复被暂停的空调' },
+    { command: 'hair_status', description: '查看当前吹发护闸倒计时与状态' },
     { command: 'clip', description: '跨端同步剪贴板（/clip 内容 或无参读取）' },
     { command: 'market', description: '自选行情、单股查询与增删（/market NVDA）' },
     { command: 'pos', description: '持仓与实时收益面板（支持 /pos_buy /pos_sell /pos_history）' },
@@ -1693,7 +1846,7 @@ function boot() {
     '🍎 大肥鱼 Mac mini 永续家庭助手在线！\n'
     + '🧠 首席参谋：/agy [问题|new|mode|cwd|status|stop] 直连反重力；/consult 带实时情报会诊；/chat 切回陪聊\n'
     + '⚡ 台式机 & 剪贴板：/wol 唤醒台式机；/clip [文字] 读写跨端剪贴板\n'
-    + '🏠 智能家居与主机：/home 面板；/ac 调空调；/clean 扫地机；/xbox [/xbox_on /xbox_off]；/ns2 底座功耗；/print [/print_ink /print_clean] 远程打印与墨盒；/power 4路Tapo电费\n'
+    + '🏠 智能家居与主机：/home 面板；/ac 调空调；/hair [/hair_done /hair_status] 吹头发40A护闸；/clean 扫地机；/xbox [/xbox_on /xbox_off]；/ns2 底座功耗；/print [/print_ink /print_clean] 远程打印与墨盒；/power 4路Tapo电费\n'
     + '🇯🇵 日本生活守护：/quake [/quake_test] 地震速报全屋避险；/train [/train_watch] 关东电车延误守门；/rain 15分钟雨云雷达（联动洗衣机晾衣/烘干）\n'
     + '📋 简报与信息：/brief 综合简报；/weather [城市]；/search 关键词\n'
     + '📊 行情与持仓：/market [代码|add|del|unmute]；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_test] 锁盈抛售哨兵；/price [add 链接|refresh|del]\n'
