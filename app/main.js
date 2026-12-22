@@ -1492,6 +1492,25 @@ function stopProactivePresenceHeartbeat() {
   proactivePresenceInFlight = false;
 }
 
+let autoStartManager = null;
+function getAutoStartManager() {
+  if (!autoStartManager) {
+    try {
+      const { createAutoStartManager } = require('./autostart_task');
+      autoStartManager = createAutoStartManager({
+        app,
+        taskName: 'FishPet-Fu-AutoStart',
+        companionTasks: ['FishPet-DSH'],
+        log,
+      });
+    } catch (e) {
+      log('autostart_task load failed: ' + ((e && e.message) || e));
+      autoStartManager = null;
+    }
+  }
+  return autoStartManager;
+}
+
 function startupItemIdentity() {
   return {
     path: process.execPath,
@@ -1501,6 +1520,8 @@ function startupItemIdentity() {
 
 function getAutoStartEnabled() {
   try {
+    const mgr = getAutoStartManager();
+    if (mgr) return !!mgr.getEnabled();
     const identity = startupItemIdentity();
     return !!app.getLoginItemSettings(identity).openAtLogin;
   } catch (e) {
@@ -2317,6 +2338,12 @@ ipcMain.on('pet:set-model-size', (_e, size) => {
 ipcMain.handle('pet:get-auto-start', () => getAutoStartEnabled());
 ipcMain.handle('pet:set-auto-start', (_e, enabled) => {
   const next = !!enabled;
+  const mgr = getAutoStartManager();
+  if (mgr) {
+    const actual = mgr.setEnabled(next);
+    log('auto-start ' + next + ' actual=' + actual);
+    return actual;
+  }
   const identity = startupItemIdentity();
   app.setLoginItemSettings({ ...identity, openAtLogin: next });
   const actual = getAutoStartEnabled();
@@ -7201,6 +7228,14 @@ function installSystemProxyFetch() {
 
 app.whenReady().then(async () => {
   log('ready');
+  setTimeout(() => {
+    try {
+      const mgr = getAutoStartManager();
+      if (mgr) mgr.migrateOnBoot();
+    } catch (e) {
+      log('autostart-task boot migrate err: ' + ((e && e.message) || e));
+    }
+  }, 4500);
   installSystemProxyFetch();
   applyDeepSeekConfig();
   applyAppleCaldavConfig();
