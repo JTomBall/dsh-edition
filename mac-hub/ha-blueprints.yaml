@@ -1,0 +1,117 @@
+# =============================================================================
+# 大肥鱼 Mac mini 永续家庭中枢 · Home Assistant 开箱自动化蓝图合集
+# -----------------------------------------------------------------------------
+# 用法：Mac mini 到货装好 OrbStack + Home Assistant 后，按需复制对应片段进
+#       automations.yaml / configuration.yaml / docker-compose.yml 即可立刻生效！
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 1. Epson EW-056A 墨盒防休眠失忆模板（解决深度省电时 IPP 短暂 unavailable）
+#    放入 configuration.yaml：
+# -----------------------------------------------------------------------------
+template:
+  - trigger:
+      - platform: state
+        entity_id:
+          - sensor.ew_056a_series_black_ink
+          - sensor.ew_056a_series_cyan_ink
+          - sensor.ew_056a_series_magenta_ink
+          - sensor.ew_056a_series_yellow_ink
+    condition:
+      - condition: template
+        value_template: "{{ trigger.to_state.state not in ['unavailable', 'unknown', 'none'] }}"
+    sensor:
+      - name: "EW-056A 黑色墨盒(持久化)"
+        unique_id: ew056a_black_ink_cached
+        unit_of_measurement: "%"
+        state: >
+          {% set v = states('sensor.ew_056a_series_black_ink') %}
+          {{ v if v not in ['unavailable','unknown'] else this.state }}
+
+# -----------------------------------------------------------------------------
+# 2. 洗衣机 Tapo P110M 功率监控（TCL TW-DVK10A 洗/烘完毕自动大肥鱼原声播报）
+#    放入 automations.yaml（替换成你的真实实名与 Mac mini IP）：
+# -----------------------------------------------------------------------------
+# - alias: "洗衣机洗烘完成大肥鱼播报"
+#   trigger:
+#     - platform: numeric_state
+#       entity_id: sensor.tapo_p110m_current_consumption
+#       below: 5
+#       for:
+#         minutes: 3
+#   condition:
+#     - condition: state
+#       entity_id: input_boolean.washer_running
+#       state: "on"
+#   action:
+#     - service: input_boolean.turn_off
+#       target:
+#         entity_id: input_boolean.washer_running
+#     - service: rest_command.fishpet_say
+#       data:
+#         text: "主人～衣服已经洗烘好啦，趁热拿出来抖一抖不会皱哦！"
+
+# -----------------------------------------------------------------------------
+# 3. 小米水浸卫士 2 漏水 → 毫秒切断洗衣机 Tapo 插座电源 + 大肥鱼强警报
+# -----------------------------------------------------------------------------
+# - alias: "洗衣机漏水紧急断电与强警报"
+#   trigger:
+#     - platform: state
+#       entity_id: binary_sensor.xiaomi_water_leak_washer
+#       to: "on"
+#   action:
+#     - service: switch.turn_off
+#       target:
+#         entity_id: switch.tapo_p110m_washer
+#     - service: rest_command.fishpet_say
+#       data:
+#         text: "紧急警报！洗衣机下方检测到漏水，我已经立刻帮你切断洗衣机电源了，快去看看！"
+
+# -----------------------------------------------------------------------------
+# 4. Xbox Series X / NS2 游戏模式快捷脚本（开机 + SwitchBot 切 HDMI + 调灯）
+# -----------------------------------------------------------------------------
+# script:
+#   xbox_hdmi_switch:
+#     alias: "切换显示器 HDMI 到 Xbox"
+#     sequence:
+#       - service: remote.send_command
+#         target:
+#           entity_id: remote.switchbot_hub_mini
+#         data:
+#           command: "hdmi_port_2"
+#   ns2_hdmi_switch:
+#     alias: "切换显示器 HDMI 到 NS2"
+#     sequence:
+#       - service: remote.send_command
+#         target:
+#           entity_id: remote.switchbot_hub_mini
+#         data:
+#           command: "hdmi_port_3"
+
+# -----------------------------------------------------------------------------
+# 5. 小爱音箱（带网关）桥接大肥鱼大脑 · MiGPT Docker Compose 模板
+#    保存为 ~/migpt/docker-compose.yml，填入小爱 DID 与大肥鱼 /api/ask 地址即可：
+# -----------------------------------------------------------------------------
+# services:
+#   migpt:
+#     image: idootop/mi-gpt:latest
+#     restart: unless-stopped
+#     env_file:
+#       - .env
+#     volumes:
+#       - ./.migpt.js:/app/.migpt.js:ro
+# # .migpt.js 关键配置：
+# #   speaker: { did: "你的小爱音箱名称", callAIKeywords: ["问大肥鱼", "找大肥鱼", "问哈基米"] }
+# #   把回复接口指向 http://host.docker.internal:18790/api/ask（走 Mac mini 大肥鱼中枢！）
+
+# -----------------------------------------------------------------------------
+# 6. Home Assistant 调用 Mac mini 大肥鱼原声播报 REST Command（放入 configuration.yaml）
+# -----------------------------------------------------------------------------
+# rest_command:
+#   fishpet_say:
+#     url: "http://host.docker.internal:18790/api/say"
+#     method: POST
+#     headers:
+#       Authorization: "Bearer YOUR_HUB_API_TOKEN"
+#       Content-Type: "application/json"
+#     payload: '{"text": "{{ text }}"}'

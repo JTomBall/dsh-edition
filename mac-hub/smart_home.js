@@ -293,6 +293,158 @@ function createSmartHomeClient(options = {}) {
     }
   }
 
+  /**
+   * 远程控制 Xbox Series X（通过 HA 原生 Xbox 集成：remote.xbox* + media_player.xbox*）
+   */
+  async function controlXbox(action = 'status', gameId = '') {
+    if (!resolveConn().configured) return { ok: false, error: '尚未配置 Home Assistant，等 Mac mini 上线后接入 Xbox 集成即可使用' };
+    const states = await getStates();
+    const remoteEnt = states.find((s) => /^remote\./.test(s.entity_id) && /xbox/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || '')));
+    const mediaEnt = states.find((s) => /^media_player\./.test(s.entity_id) && /xbox/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || '')));
+    if (!remoteEnt && !mediaEnt) {
+      return { ok: false, error: '尚未在 Home Assistant 中发现 Xbox Series X 实体（请在 HA 设置 → 集成添加官方 Xbox 并设主机为睡眠模式）' };
+    }
+    const act = String(action || 'status').toLowerCase();
+    const targetRemote = remoteEnt ? remoteEnt.entity_id : '';
+    const targetMedia = mediaEnt ? mediaEnt.entity_id : '';
+    const hdmiScript = states.find((s) => /^script\./.test(s.entity_id) && /xbox.*hdmi|hdmi.*xbox|game.*xbox/i.test(s.entity_id));
+
+    if (act === 'on' || act === 'wake' || act === '开') {
+      if (targetRemote) await callService('remote', 'turn_on', { entity_id: targetRemote });
+      else await callService('media_player', 'turn_on', { entity_id: targetMedia });
+      if (hdmiScript) { try { await callService('script', 'turn_on', { entity_id: hdmiScript.entity_id }); } catch {} }
+      return {
+        ok: true,
+        text: `🎮 已远程唤醒 Xbox Series X！${hdmiScript ? '（并已联动 SwitchBot 切换显示器 HDMI 输入源）' : ''}`,
+      };
+    }
+    if (act === 'off' || act === 'sleep' || act === '关') {
+      if (targetRemote) await callService('remote', 'turn_off', { entity_id: targetRemote });
+      else await callService('media_player', 'turn_off', { entity_id: targetMedia });
+      return { ok: true, text: '🎮 已远程关闭 Xbox Series X（进入睡眠待机）。' };
+    }
+    if (act === 'launch' && gameId && targetMedia) {
+      await callService('media_player', 'play_media', { entity_id: targetMedia, media_content_id: gameId, media_content_type: 'app' });
+      return { ok: true, text: `🎮 已向 Xbox Series X 发送启动指令：${gameId}` };
+    }
+    const stText = mediaEnt ? mediaEnt.state : (remoteEnt ? remoteEnt.state : 'unknown');
+    const appTitle = mediaEnt && mediaEnt.attributes && (mediaEnt.attributes.media_title || mediaEnt.attributes.app_name || '');
+    return {
+      ok: true,
+      text: `🎮 Xbox Series X 状态：${stText}${appTitle ? `\n• 当前运行：${appTitle}` : ''}\n• 快捷指令：/xbox_on 开机 ｜ /xbox_off 关机`,
+      buttons: [[
+        { text: '🟢 远程开机', callback_data: 'ha:xbox:on' },
+        { text: '🔴 远程关机', callback_data: 'ha:xbox:off' },
+      ]],
+    };
+  }
+
+  /**
+   * 远程唤醒与状态感知 Nintendo Switch 2 (NS2)：
+   *   - 唤醒：通过 ESP32 (switch2-waker / ESPHome) 暴露的 button/switch 实体发送 BLE 唤醒包
+   *   - 状态：通过底座 Tapo P110M 计量插座功率（>= 8W 判定底座游玩中）
+   */
+  async function controlNs2(action = 'status') {
+    if (!resolveConn().configured) return { ok: false, error: '尚未配置 Home Assistant' };
+    const states = await getStates();
+    const wakeEnt = states.find((s) => /^(button|switch|script)\./.test(s.entity_id) && /(switch2|ns2).*(wake|power|on)|wake.*(switch2|ns2)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || '')));
+    const powerEnt = states.find((s) => /^sensor\./.test(s.entity_id) && /(switch2|ns2)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || '')) && /(power|watt|功率)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.device_class) || '')));
+    const hdmiScript = states.find((s) => /^script\./.test(s.entity_id) && /(switch2|ns2).*hdmi|hdmi.*(switch2|ns2)/i.test(s.entity_id));
+
+    const act = String(action || 'status').toLowerCase();
+    if (act === 'wake' || act === 'on' || act === '开') {
+      if (!wakeEnt) {
+        return { ok: false, error: '尚未检测到 NS2 的 ESP32 BLE 唤醒器实体（刷完 switch2-waker 接入 HA 后即可一键隔空唤醒 NS2）' };
+      }
+      const dom = wakeEnt.entity_id.split('.')[0];
+      await callService(dom, dom === 'button' ? 'press' : 'turn_on', { entity_id: wakeEnt.entity_id });
+      if (hdmiScript) { try { await callService('script', 'turn_on', { entity_id: hdmiScript.entity_id }); } catch {} }
+      return {
+        ok: true,
+        text: `🕹️ 已通过 ESP32 向 Nintendo Switch 2 发送 BLE 唤醒包！${hdmiScript ? '（并已联动切换 HDMI 输入源）' : ''}`,
+      };
+    }
+
+    const watt = powerEnt ? Number(powerEnt.state) : NaN;
+    const playing = Number.isFinite(watt) && watt >= 8;
+    const statusLine = Number.isFinite(watt)
+      ? `${playing ? '🔥 底座游玩中' : '💤 休眠/待机中'}（插座功耗 ${watt.toFixed(1)}W）`
+      : '⚪ 未绑定底座计量插座';
+    return {
+      ok: true,
+      text: `🕹️ Nintendo Switch 2 状态：\n• 底座状态：${statusLine}\n• BLE 唤醒器：${wakeEnt ? '✅ 已就绪' : '⚪ 待接入 ESP32 (switch2-waker)'}`,
+      buttons: wakeEnt ? [[{ text: '⚡ BLE 隔空唤醒 NS2', callback_data: 'ha:ns2:wake' }]] : undefined,
+    };
+  }
+
+  /**
+   * 读取 Home Assistant 原生 IPP 集成暴露的 Epson EW-056A 打印机状态与四色墨盒余量
+   */
+  async function readPrinterInkFromHa() {
+    if (!resolveConn().configured) return { ok: false, error: 'ha-not-configured' };
+    const states = await getStates();
+    const printerEnt = states.find((s) => /^sensor\./.test(s.entity_id) && /(epson|ew_?056)/i.test(s.entity_id) && !/ink|cyan|magenta|yellow|black/i.test(s.entity_id));
+    const inkEnts = states.filter((s) => /^sensor\./.test(s.entity_id) && /(epson|ew_?056|printer)/i.test(s.entity_id) && /(ink|black|cyan|magenta|yellow|墨|インク)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || '')));
+    const inks = inkEnts.map((e) => ({
+      key: e.entity_id,
+      name: (e.attributes && e.attributes.friendly_name) || e.entity_id.replace(/^sensor\./, ''),
+      level: Number(e.state),
+    })).filter((x) => Number.isFinite(x.level));
+    return {
+      ok: true,
+      status: printerEnt ? String(printerEnt.state || 'unknown') : (inks.length ? 'online' : 'not-found'),
+      inks,
+    };
+  }
+
+  /**
+   * 安防与体感主动巡检：水浸漏水自动断洗衣机电源 + CO2 超标提醒
+   */
+  async function runSafetyAndComfortAudit() {
+    if (!resolveConn().configured) return { leaks: [], highCo2: [] };
+    const states = await getStates();
+    const leaks = [];
+    const highCo2 = [];
+
+    // 1. 小米水浸卫士 2 检测
+    const leakSensors = states.filter((s) => /^binary_sensor\./.test(s.entity_id) && (
+      (s.attributes && s.attributes.device_class === 'moisture')
+      || /water|leak|moisture|浸水|漏水|水浸/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || ''))
+    ));
+    for (const ls of leakSensors) {
+      if (String(ls.state).toLowerCase() === 'on') {
+        const name = (ls.attributes && ls.attributes.friendly_name) || ls.entity_id;
+        let autoCutWasher = false;
+        const washerPlug = states.find((s) => /^switch\./.test(s.entity_id) && /(washer|laundry|washing|洗衣机|洗濯機|tapo_p110)/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || '')));
+        if (washerPlug && String(washerPlug.state).toLowerCase() === 'on') {
+          try {
+            await callService('switch', 'turn_off', { entity_id: washerPlug.entity_id });
+            autoCutWasher = true;
+          } catch {}
+        }
+        leaks.push({ entityId: ls.entity_id, name, autoCutWasher });
+      }
+    }
+
+    // 2. SwitchBot CO2 传感器检测 (>= 1050 ppm)
+    const co2Sensors = states.filter((s) => /^sensor\./.test(s.entity_id) && (
+      (s.attributes && s.attributes.device_class === 'carbon_dioxide')
+      || /co2|二氧化碳/i.test(s.entity_id + ' ' + ((s.attributes && s.attributes.friendly_name) || ''))
+    ));
+    for (const cs of co2Sensors) {
+      const ppm = Number(cs.state);
+      if (Number.isFinite(ppm) && ppm >= 1050) {
+        highCo2.push({
+          entityId: cs.entity_id,
+          name: (cs.attributes && cs.attributes.friendly_name) || '室内',
+          ppm: Math.round(ppm),
+        });
+      }
+    }
+
+    return { leaks, highCo2 };
+  }
+
   return {
     isConfigured: () => resolveConn().configured,
     getStates,
@@ -300,6 +452,10 @@ function createSmartHomeClient(options = {}) {
     toggleOrSet,
     controlClimate,
     controlVacuum,
+    controlXbox,
+    controlNs2,
+    readPrinterInkFromHa,
+    runSafetyAndComfortAudit,
     buildDashboard,
     buildChatContext,
   };

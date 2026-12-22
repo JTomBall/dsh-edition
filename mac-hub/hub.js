@@ -68,6 +68,7 @@ const aiService = require(path.join(APP_DIR, 'ai_service'));
 
 const wol = require('./wol');
 const { createSmartHomeClient } = require('./smart_home');
+const { createPrinterController } = require('./printer');
 
 function readJsonSafe(file, fallback = {}) {
   try {
@@ -162,6 +163,75 @@ const smartHome = createSmartHomeClient({
   getConfig: () => hubConfig.homeAssistant,
   log,
 });
+
+const printerCtrl = createPrinterController({
+  storageFile: path.join(USER_ACCOUNTS_DIR, 'printer-state.json'),
+  smartHome,
+  getPrinterName: () => hubConfig.printerName || '',
+  log,
+  onLowInkAlert: ({ summary }) => {
+    const msg = `打印机墨盒余量偏低啦（${summary}），记得趁还没断墨顺手补个货哦～`;
+    speakOnMacSpeaker(msg).catch(() => {});
+    pushNotify({
+      event: 'reminder',
+      title: '🖨️ Epson EW-056A 低墨盒提醒',
+      body: msg,
+      priority: 'normal',
+      barkCall: false,
+      replyMarkup: { inline_keyboard: [[{ text: '🖨️ 查看四色墨盒', callback_data: 'ha:printer:ink' }]] },
+    });
+  },
+  onMaintenanceDone: (res) => {
+    pushNotify({
+      event: 'reminder',
+      title: '🖨️ 喷墨防堵头自动养护完成',
+      body: `超过 10 天未打印，已自动在 ${res.printer} 打印一张 4 色防堵头养护卡～`,
+      priority: 'quiet',
+      barkCall: false,
+    });
+  },
+});
+
+// 安防与体感主动巡检（水浸漏水毫秒断洗衣机电源 + CO2 超标原声提醒）
+const safetyAlertCooldown = { leak: 0, co2: 0 };
+function startSafetyComfortWatcher() {
+  const timer = setInterval(async () => {
+    if (!smartHome.isConfigured()) return;
+    try {
+      const res = await smartHome.runSafetyAndComfortAudit();
+      const now = Date.now();
+      if (res.leaks && res.leaks.length && (now - safetyAlertCooldown.leak > 5 * 60 * 1000)) {
+        safetyAlertCooldown.leak = now;
+        const first = res.leaks[0];
+        const cutNote = first.autoCutWasher ? '已自动切断洗衣机 Tapo 插座电源！' : '请立刻检查水源！';
+        const msg = `紧急漏水警报！${first.name} 检测到浸水，${cutNote}`;
+        speakOnMacSpeaker(msg).catch(() => {});
+        pushNotify({
+          event: 'hardwareAlert',
+          title: '🚨 家里检测到漏水！',
+          body: msg,
+          priority: 'urgent',
+          barkCall: true,
+        });
+      }
+      const hr = new Date().getHours();
+      if (hr >= 8 && hr <= 23 && res.highCo2 && res.highCo2.length && (now - safetyAlertCooldown.co2 > 2 * 3600 * 1000)) {
+        safetyAlertCooldown.co2 = now;
+        const c = res.highCo2[0];
+        const msg = `${c.name}二氧化碳已经飙到 ${c.ppm} ppm 啦，快开窗透两分钟气，不然要犯困哦～`;
+        speakOnMacSpeaker(msg).catch(() => {});
+        pushNotify({
+          event: 'reminder',
+          title: `🌬️ 室内 CO2 偏高（${c.ppm} ppm）`,
+          body: msg,
+          priority: 'normal',
+          barkCall: false,
+        });
+      }
+    } catch {}
+  }, 60 * 1000);
+  if (timer && typeof timer.unref === 'function') timer.unref();
+}
 
 function getHubTelegramTarget() {
   return hubConfig.telegramTarget === 'agy' ? 'agy' : 'chat';
@@ -723,6 +793,14 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
       await telegramBotExt.handleScannedImage({ chatId, buffer: dl.buffer, mime, caption: capText, notifier });
       return;
     }
+    if (capText && /(?:打印|印一下|打出来|\/print)/i.test(capText)) {
+      const pRes = await printerCtrl.printBuffer(dl.buffer, path.extname(originalName) || (isDoc ? '.pdf' : '.jpg'), { title: originalName });
+      await notifier.sendTelegramMessage(
+        pRes.ok ? `🖨️ 已送到 ${pRes.printer} 开始打印「${originalName}」啦！（${pRes.jobInfo || '已入队列'}）` : `⚠️ 远程打印失败：${pRes.error}`,
+        { chatId }
+      );
+      return;
+    }
     const rec = backupVault.saveBuffer({
       buffer: dl.buffer,
       kind: isDoc ? 'file' : 'photo',
@@ -881,6 +959,57 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
     } catch (err) {
       await notifier.sendTelegramMessage('调节空调失败：' + ((err && err.message) || err), { chatId });
     }
+    return;
+  }
+
+  // /print（含 /print_ink /print_clean）Epson EW-056A 远程打印与墨盒监控
+  if (/^\/print(?:_(ink|clean))?(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const m = trimmed.match(/^\/print(?:_(ink|clean))?(@\w+)?(?:\s+([\s\S]+))?$/i);
+    const sub = String((m && m[1]) || '').toLowerCase();
+    const arg = String((m && m[3]) || '').trim();
+    const kb = [[
+      { text: '🖨️ 刷新墨盒余量', callback_data: 'ha:printer:ink' },
+      { text: '🧹 4色防堵头养护', callback_data: 'ha:printer:clean' },
+    ]];
+    if (sub === 'clean' || /^clean|养护|洗头$/i.test(arg)) {
+      const r = await printerCtrl.printNozzleMaintenancePage();
+      await notifier.sendTelegramMessage(r.ok ? `🧹 已下发 4 色防堵头养护单到 ${r.printer}！` : `⚠️ ${r.error}`, { chatId });
+      return;
+    }
+    if (sub === 'ink' || !arg || /^ink|status|墨盒$/i.test(arg)) {
+      await notifier.sendTelegramMessage(await printerCtrl.formatStatusText(), { chatId, replyMarkup: { inline_keyboard: kb } });
+      return;
+    }
+    const r = await printerCtrl.printTextNote(arg, '大肥鱼远程打印');
+    await notifier.sendTelegramMessage(r.ok ? `🖨️ 已发送文本到 ${r.printer} 打印啦！` : `⚠️ ${r.error}`, { chatId });
+    return;
+  }
+
+  // /xbox（含 /xbox_on /xbox_off）Xbox Series X 远程控制
+  if (/^\/xbox(?:_(on|off|status))?(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const m = trimmed.match(/^\/xbox(?:_(on|off|status))?(@\w+)?(?:\s+([\s\S]+))?$/i);
+    const sub = String((m && m[1]) || '').toLowerCase();
+    const arg = String((m && m[3]) || '').trim();
+    const act = sub || arg || 'status';
+    const r = await smartHome.controlXbox(act);
+    await notifier.sendTelegramMessage(r.ok ? r.text : `⚠️ ${r.error}`, {
+      chatId,
+      replyMarkup: r.buttons ? { inline_keyboard: r.buttons } : undefined,
+    });
+    return;
+  }
+
+  // /ns2（含 /ns2_wake）Nintendo Switch 2 BLE 远程唤醒与底座功耗感知
+  if (/^\/ns2(?:_(wake|status))?(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const m = trimmed.match(/^\/ns2(?:_(wake|status))?(@\w+)?(?:\s+([\s\S]+))?$/i);
+    const sub = String((m && m[1]) || '').toLowerCase();
+    const arg = String((m && m[3]) || '').trim();
+    const act = sub || arg || 'status';
+    const r = await smartHome.controlNs2(act);
+    await notifier.sendTelegramMessage(r.ok ? r.text : `⚠️ ${r.error}`, {
+      chatId,
+      replyMarkup: r.buttons ? { inline_keyboard: r.buttons } : undefined,
+    });
     return;
   }
 
@@ -1139,6 +1268,29 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
   const parts = String(data || '').split(':');
 
   if (parts[0] === 'ha') {
+    if (parts[1] === 'xbox') {
+      const r = await smartHome.controlXbox(parts[2] || 'status');
+      await notifier.answerCallbackQuery(callbackQueryId, r.ok ? '🎮 已执行' : '执行失败');
+      await notifier.sendTelegramMessage(r.ok ? r.text : `⚠️ ${r.error}`, { chatId });
+      return;
+    }
+    if (parts[1] === 'ns2') {
+      const r = await smartHome.controlNs2(parts[2] || 'wake');
+      await notifier.answerCallbackQuery(callbackQueryId, r.ok ? '🕹️ 已发送唤醒' : '执行失败');
+      await notifier.sendTelegramMessage(r.ok ? r.text : `⚠️ ${r.error}`, { chatId });
+      return;
+    }
+    if (parts[1] === 'printer') {
+      if (parts[2] === 'clean') {
+        const r = await printerCtrl.printNozzleMaintenancePage();
+        await notifier.answerCallbackQuery(callbackQueryId, r.ok ? '🧹 已发养护单' : '打印失败');
+        await notifier.sendTelegramMessage(r.ok ? `🧹 已向 ${r.printer} 发送 4 色防堵头养护页！` : `⚠️ ${r.error}`, { chatId });
+        return;
+      }
+      await notifier.answerCallbackQuery(callbackQueryId, '🖨️ 正在读取四色墨盒…');
+      await notifier.sendTelegramMessage(await printerCtrl.formatStatusText(), { chatId });
+      return;
+    }
     if (parts[1] === 'refresh') {
       await notifier.answerCallbackQuery(callbackQueryId, '正在刷新家居状态…');
       const dash = await smartHome.buildDashboard();
@@ -1325,6 +1477,14 @@ function boot() {
     { command: 'home', description: '智能家居状态与开关（小米 Hub / HA）' },
     { command: 'ac', description: '调节老式空调（/ac 制热 24 或 /ac 关）' },
     { command: 'clean', description: '控制小米扫地机器人（/clean start|pause|dock|locate）' },
+    { command: 'xbox', description: 'Xbox Series X 状态与游戏模式（支持 /xbox_on /xbox_off）' },
+    { command: 'xbox_on', description: '远程唤醒 Xbox Series X 并联动切 HDMI' },
+    { command: 'xbox_off', description: '远程关闭 Xbox Series X 进入睡眠' },
+    { command: 'ns2', description: 'Nintendo Switch 2 状态与底座功耗检测' },
+    { command: 'ns2_wake', description: '通过 ESP32 BLE 隔空唤醒 Nintendo Switch 2' },
+    { command: 'print', description: 'Epson EW-056A 远程打印与墨盒面板（/print 文字）' },
+    { command: 'print_ink', description: '查看 EW-056A 黑/青/品红/黄四色墨盒余量' },
+    { command: 'print_clean', description: '立即打印 4 色喷墨防堵头养护页' },
     { command: 'clip', description: '跨端同步剪贴板（/clip 内容 或无参读取）' },
     { command: 'market', description: '自选行情、单股查询与增删（/market NVDA）' },
     { command: 'pos', description: '持仓与实时收益面板（支持 /pos_buy /pos_sell /pos_history）' },
@@ -1369,7 +1529,7 @@ function boot() {
     '🍎 大肥鱼 Mac mini 永续家庭助手在线！\n'
     + '🧠 首席参谋：/agy [问题|new|mode|cwd|status|stop] 直连反重力；/consult 带实时情报会诊；/chat 切回陪聊\n'
     + '⚡ 台式机 & 剪贴板：/wol 唤醒台式机；/clip [文字] 读写跨端剪贴板\n'
-    + '🏠 智能家居：/home 控制面板与开关；/ac [制热/制冷 温度|关] 调空调；/clean [start|pause|dock|locate] 扫地机\n'
+    + '🏠 智能家居与主机：/home 面板；/ac 调空调；/clean 扫地机；/xbox [/xbox_on /xbox_off] 控制 Xbox；/ns2 [/ns2_wake] 唤醒 NS2；/print [/print_ink /print_clean] 远程打印与墨盒监控\n'
     + '📋 简报与信息：/brief 综合简报；/weather [城市]；/search 关键词\n'
     + '📊 行情与持仓：/market [代码|add|del|unmute]；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_test] 锁盈抛售哨兵；/price [add 链接|refresh|del]\n'
     + '📅 日程与出行：/today /cal [add 日期时间 标题]；/route 起点 到 终点 [时间/几点前到]；/game 二游日历\n'
@@ -1383,6 +1543,8 @@ function boot() {
   marketRitual.start();
   priceWatch.start();
   gameCalendar.start();
+  printerCtrl.start();
+  startSafetyComfortWatcher();
   agyBridge.startUsageWatcher({
     onResetAlert: async (ev) => {
       const pctStr = ev.newPct != null ? `${ev.newPct.toFixed(ev.newPct % 1 === 0 ? 0 : 1)}%` : '100%';
