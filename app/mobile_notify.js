@@ -156,6 +156,29 @@ function writeJsonSafe(file, data) {
   }
 }
 
+function escapeTelegramHtml(raw) {
+  return String(raw || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function formatTelegramHtml(rawText) {
+  const src = String(rawText || '');
+  if (!src) return { text: '', parseMode: '' };
+  const hasMd = /(```|`[^`\n]+`|\*\*[^*\n]+\*\*|^#{1,4}\s+|\[[^\]\n]+\]\((?:https?|file):\/\/[^)\n]+\))/m.test(src);
+  if (!hasMd) return { text: src, parseMode: '' };
+  const tokens = [];
+  const stash = (html) => { const i = tokens.length; tokens.push(html); return `\u0000TGTOK${i}\u0000`; };
+  let s = src
+    .replace(/```(?:[a-zA-Z0-9_+-]+)?\r?\n([\s\S]*?)```/g, (_m, b) => stash(`<pre><code>${escapeTelegramHtml(String(b || '').replace(/\n$/, ''))}</code></pre>`))
+    .replace(/`([^`\r\n]+)`/g, (_m, b) => stash(`<code>${escapeTelegramHtml(b)}</code>`))
+    .replace(/\[([^\]\r\n]+)\]\(file:\/\/\/[^)\r\n]+\)/gi, (_m, l) => stash(`<code>${escapeTelegramHtml(l)}</code>`))
+    .replace(/\[([^\]\r\n]+)\]\((https?:\/\/[^)\s\r\n]+)\)/gi, (_m, l, u) => stash(`<a href="${escapeTelegramHtml(u).replace(/"/g, '&quot;')}">${escapeTelegramHtml(l)}</a>`));
+  s = escapeTelegramHtml(s)
+    .replace(/^(#{1,4})\s+(.+)$/gm, (_m, _h, t) => `<b>${t.trim()}</b>`)
+    .replace(/\*\*([^*\r\n]+?)\*\*/g, '<b>$1</b>')
+    .replace(/\u0000TGTOK(\d+)\u0000/g, (_m, i) => tokens[Number(i)] || '');
+  return { text: s, parseMode: 'HTML' };
+}
+
 class MobileNotifier {
   constructor(options = {}) {
     this.configFile = str(options.configFile);
@@ -413,16 +436,23 @@ class MobileNotifier {
       }
     }
     let lastRes = { ok: false };
+    const useHtml = options.parseMode !== 'plain' && options.rawText !== true;
     for (let idx = 0; idx < chunks.length; idx++) {
-      const payload = {
-        chat_id: chatId,
-        text: chunks[idx],
-        disable_notification: options.silent === true,
-      };
-      if (idx === chunks.length - 1 && options.replyMarkup && typeof options.replyMarkup === 'object') {
-        payload.reply_markup = options.replyMarkup;
-      }
-      try {
+      const rawChunk = chunks[idx];
+      const formatted = useHtml ? formatTelegramHtml(rawChunk) : { text: rawChunk, parseMode: '' };
+      const sendOnce = async (chunkText, parseMode) => {
+        const payload = {
+          chat_id: chatId,
+          text: chunkText,
+          disable_notification: options.silent === true,
+        };
+        if (parseMode) {
+          payload.parse_mode = parseMode;
+          if (options.disablePreview !== false) payload.disable_web_page_preview = true;
+        }
+        if (idx === chunks.length - 1 && options.replyMarkup && typeof options.replyMarkup === 'object') {
+          payload.reply_markup = options.replyMarkup;
+        }
         const res = await fetch(this.tgApiUrl('sendMessage'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json; charset=utf-8' },
@@ -430,6 +460,14 @@ class MobileNotifier {
           signal: AbortSignal.timeout(12000),
         });
         const json = await res.json().catch(() => ({}));
+        return { res, json };
+      };
+      try {
+        let { res, json } = await sendOnce(formatted.text, formatted.parseMode);
+        if ((!res.ok || !json.ok) && formatted.parseMode) {
+          this.log('notify telegram HTML fallback to plain: ' + ((json && json.description) || res.status));
+          ({ res, json } = await sendOnce(rawChunk, ''));
+        }
         if (!res.ok || !json.ok) {
           const msg = 'Telegram HTTP ' + res.status + (json.description ? ' ' + json.description : '');
           this.lastError = msg;
@@ -689,6 +727,7 @@ class MobileNotifier {
             { command: 'today', description: '查看今日日程与待办提醒' },
             { command: 'cal', description: '查看近7天日程或新建（/cal add 明天 14:30 标题）' },
             { command: 'route', description: '出行路线规划（默认Google Maps，支持到达反推）' },
+            { command: 'scan', description: '生活单据拍照一键识别入日历/提醒' },
             { command: 'weather', description: '实时天气与未来3天预报（/weather 城市）' },
             { command: 'search', description: '联网实时速查（/search 关键词）' },
             { command: 'reminders', description: '查看或取消待触发提醒' },
@@ -703,7 +742,8 @@ class MobileNotifier {
             { command: 'uac', description: '查询当前 UAC 授权弹窗状态' },
             { command: 'notify', description: '远程开关推送/仅离席模式（/notify on|off|away）' },
             { command: 'logs', description: '查看最近运行日志（已脱敏）' },
-            { command: 'work', description: '切到主工作区（严格单侧，空闲10分钟解除并补推）' },
+            { command: 'work', description: '切到主工作区（20分钟阶梯心跳守护，空闲10分自动解除）' },
+            { command: 'work_status', description: '查看 DS 主工作区当前进度、步数与活跃状态' },
             { command: 'chat', description: '切回陪聊（严格单侧，5分钟无输入静默解除并补推）' },
             { command: 'voice', description: '开关 /chat 外部语音朗读（/voice on|off）' },
             { command: 'target', description: '查看当前收发模式与单侧锁定状态' },

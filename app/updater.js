@@ -419,10 +419,17 @@ function launchViaScheduledTask(taskName, scriptPath, scriptArgs) {
     vbsPath = '';
   }
   const tr = vbsPath ? 'wscript.exe "' + vbsPath + '"' : command;
-  execFileSync('schtasks', [
-    '/create', '/tn', taskName, '/tr', tr,
-    '/sc', 'once', '/st', '00:00', '/f',
-  ], { stdio: 'ignore', windowsHide: true });
+  try {
+    execFileSync('schtasks', [
+      '/create', '/tn', taskName, '/tr', tr,
+      '/sc', 'once', '/st', '00:00', '/rl', 'highest', '/f',
+    ], { stdio: 'ignore', windowsHide: true });
+  } catch (_elevErr) {
+    execFileSync('schtasks', [
+      '/create', '/tn', taskName, '/tr', tr,
+      '/sc', 'once', '/st', '00:00', '/f',
+    ], { stdio: 'ignore', windowsHide: true });
+  }
   execFileSync('schtasks', ['/run', '/tn', taskName], {
     stdio: 'ignore', windowsHide: true,
   });

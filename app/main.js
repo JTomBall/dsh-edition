@@ -43,6 +43,7 @@ const routePlanner = require('./route_planner');
 const { createVoiceTts } = require('./voice_tts');
 const { createMobileNotifier } = require('./mobile_notify');
 const { createTelegramBotExt } = require('./telegram_bot_ext');
+const docScanner = require('./doc_scanner');
 const { createPriceWatch, parsePriceWatchChatIntent } = require('./price_watch');
 const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, reminderQueryReply, matchReminderAckReply, buildRecentReminderContext } = require('./reminder_center');
 const { createGameCalendarService } = require('./game_calendar');
@@ -5087,10 +5088,19 @@ function restartPetApp(reason = 'manual') {
 
     let launched = false;
     try {
-      cp.execFileSync('schtasks', [
-        '/create', '/tn', taskName, '/tr', 'wscript.exe //B //Nologo "' + vbsPath + '"',
-        '/sc', 'once', '/st', '00:00', '/f',
-      ], { stdio: 'ignore', windowsHide: true });
+      // 若当前大肥鱼已具备管理员权限，则保留 /rl highest 创建重启计划任务，避免自重启时被降权再弹一次冗余 UAC；
+      // 若当前非管理员，/rl highest 会正常失败并自动回退普通计划任务（不绕过系统 UAC）。
+      try {
+        cp.execFileSync('schtasks', [
+          '/create', '/tn', taskName, '/tr', 'wscript.exe //B //Nologo "' + vbsPath + '"',
+          '/sc', 'once', '/st', '00:00', '/rl', 'highest', '/f',
+        ], { stdio: 'ignore', windowsHide: true });
+      } catch (_elevErr) {
+        cp.execFileSync('schtasks', [
+          '/create', '/tn', taskName, '/tr', 'wscript.exe //B //Nologo "' + vbsPath + '"',
+          '/sc', 'once', '/st', '00:00', '/f',
+        ], { stdio: 'ignore', windowsHide: true });
+      }
       cp.execFileSync('schtasks', ['/run', '/tn', taskName], {
         stdio: 'ignore', windowsHide: true,
       });
@@ -5152,6 +5162,7 @@ function getTelegramBotExt() {
   if (!_telegramBotExt) {
     _telegramBotExt = createTelegramBotExt({
       marketWatch: null,
+      docScanner,
       getGameCalendar: () => gameCalendar,
       calendar,
       reminderCenter,
@@ -5392,8 +5403,112 @@ function buildVoiceToggleMarkup(enabled) {
 
 // 2026-12-07：主工作区（work 绑定会话）实时最终结果捕获 → 允许接收 work 时自动推 Telegram 完整最终结果 + Bark 简短引导直跳 Telegram
 let workSessionMeta = { sessionId: '', title: '' };
-let workTurnBuffer = { turn: null, messages: [], delta: '', startedAt: 0 };
+let workTurnBuffer = { turn: null, messages: [], delta: '', startedAt: 0, lastActivityAt: 0, stepCount: 0, lastEventLabel: '待命' };
 let lastWorkDelivered = { key: '', at: 0 };
+const WORK_HEARTBEAT_STEPS_SEC = [30, 45, 60, 90, 120, 180];
+const WORK_MAX_WAIT_MS = 20 * 60 * 1000;
+let workProgressMonitor = null;
+
+function formatWorkElapsed(ms) {
+  const sec = Math.max(1, Math.round(ms / 1000));
+  if (sec < 60) return `${sec}秒`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s > 0 ? `${m}分${s}秒` : `${m}分钟`;
+}
+
+function buildWorkProgressMarkup() {
+  return {
+    inline_keyboard: [[
+      { text: '📊 查主工作区进度', callback_data: 'work:status' },
+      { text: '📸 截屏看电脑', callback_data: 'work:screen' },
+    ]],
+  };
+}
+
+function buildWorkStatusSummaryText() {
+  const title = getWorkBindingTitle();
+  const running = Boolean(workTurnBuffer.startedAt > 0 || workProgressMonitor);
+  const now = Date.now();
+  const lines = [
+    `📋 DSH 主工作区状态 · 【${title}】`,
+    `• 连接流：${agentStreams.work ? '🟢 SSE 实时流在线' : '⚪ 未建立'}`,
+    `• 当前通道：${formatReceiveScopeStatus()}`,
+  ];
+  if (running) {
+    const startTs = workTurnBuffer.startedAt || (workProgressMonitor && workProgressMonitor.startedAt) || now;
+    const actTs = workTurnBuffer.lastActivityAt || startTs;
+    const idleSec = Math.max(0, Math.round((now - actTs) / 1000));
+    lines.push(`• 运行状态：🏃 执行中（已用 ${formatWorkElapsed(now - startTs)}）`);
+    lines.push(`• 活跃度：已收 ${workTurnBuffer.stepCount || 0} 步事件 · 最近阶段：${workTurnBuffer.lastEventLabel || '执行中'} · ${idleSec <= 30 ? '持续活跃中' : `距上次输出 ${idleSec}s`}`);
+    lines.push('• 守护策略：递增阶梯静默心跳（30s→+45s→+60s→+90s→+120s→每3分），追踪上限 20 分钟');
+  } else {
+    lines.push('• 运行状态：🟢 空闲待命中');
+  }
+  return lines.join('\n');
+}
+
+function stopWorkProgressMonitor() {
+  if (!workProgressMonitor) return;
+  if (workProgressMonitor.heartbeatTimer) clearTimeout(workProgressMonitor.heartbeatTimer);
+  if (workProgressMonitor.watchdogTimer) clearInterval(workProgressMonitor.watchdogTimer);
+  workProgressMonitor = null;
+}
+
+function startWorkProgressMonitor(chatId = '') {
+  stopWorkProgressMonitor();
+  const targetChatId = String(chatId || lastStrictChatId || '').trim();
+  const now = Date.now();
+  const mon = { chatId: targetChatId, startedAt: workTurnBuffer.startedAt || now, heartbeatTimer: null, watchdogTimer: null, stepIdx: 0, idleWarnStage: 0 };
+  workProgressMonitor = mon;
+  const scheduleNext = () => {
+    if (workProgressMonitor !== mon) return;
+    const delaySec = WORK_HEARTBEAT_STEPS_SEC[Math.min(mon.stepIdx, WORK_HEARTBEAT_STEPS_SEC.length - 1)];
+    mon.stepIdx += 1;
+    mon.heartbeatTimer = setTimeout(() => {
+      mon.heartbeatTimer = null;
+      if (workProgressMonitor !== mon) return;
+      if (mobileNotifier && mobileNotifier.telegramReady() && (canTelegramReceiveChannel('work') || (pendingTelegramChat && pendingTelegramChat.channel === 'work'))) {
+        const curNow = Date.now();
+        const elapsedStr = formatWorkElapsed(curNow - mon.startedAt);
+        const actTs = workTurnBuffer.lastActivityAt || mon.startedAt;
+        const idleSec = Math.max(0, Math.round((curNow - actTs) / 1000));
+        const aliveHint = idleSec <= 30 ? '持续活跃中' : `距上次输出 ${idleSec}s`;
+        const stepPart = workTurnBuffer.stepCount > 0 ? ` · 已推进 ${workTurnBuffer.stepCount} 步（${workTurnBuffer.lastEventLabel || '执行中'}）` : ` · ${workTurnBuffer.lastEventLabel || '执行中'}`;
+        touchWorkStrictActivity(mon.chatId);
+        mobileNotifier.sendTelegramMessage(
+          `📋 主工作区【${getWorkBindingTitle()}】仍在执行（已用 ${elapsedStr}${stepPart} · ${aliveHint}）`,
+          { ...(mon.chatId ? { chatId: mon.chatId } : {}), silent: true, replyMarkup: buildWorkProgressMarkup() }
+        ).catch(() => {});
+      }
+      scheduleNext();
+    }, delaySec * 1000);
+    if (mon.heartbeatTimer && typeof mon.heartbeatTimer.unref === 'function') mon.heartbeatTimer.unref();
+  };
+  scheduleNext();
+  mon.watchdogTimer = setInterval(() => {
+    if (workProgressMonitor !== mon) return;
+    const idleSec = (Date.now() - (workTurnBuffer.lastActivityAt || mon.startedAt)) / 1000;
+    if (idleSec >= 360 && mon.idleWarnStage < 2) {
+      mon.idleWarnStage = 2;
+      if (mobileNotifier && mobileNotifier.telegramReady()) {
+        mobileNotifier.sendTelegramMessage(
+          `⏳ 主工作区【${getWorkBindingTitle()}】已连续 6 分钟无新输出，可能在等桌面确认；可点下方截屏查看电脑画面。`,
+          { ...(mon.chatId ? { chatId: mon.chatId } : {}), silent: true, replyMarkup: buildWorkProgressMarkup() }
+        ).catch(() => {});
+      }
+    } else if (idleSec >= 180 && mon.idleWarnStage < 1) {
+      mon.idleWarnStage = 1;
+      if (mobileNotifier && mobileNotifier.telegramReady()) {
+        mobileNotifier.sendTelegramMessage(
+          `⏳ 主工作区【${getWorkBindingTitle()}】已静默 3 分钟，可能正在深度思考或等待审批，点下方可查进度或截屏～`,
+          { ...(mon.chatId ? { chatId: mon.chatId } : {}), silent: true, replyMarkup: buildWorkProgressMarkup() }
+        ).catch(() => {});
+      }
+    }
+  }, 15000);
+  if (mon.watchdogTimer && typeof mon.watchdogTimer.unref === 'function') mon.watchdogTimer.unref();
+}
 let chatTurnPassiveBuffer = { turn: null, messages: [], delta: '' };
 let lastChatPassiveDelivered = { key: '', at: 0 };
 
@@ -5470,19 +5585,38 @@ function captureWorkTurnFrame(frame) {
   const data = frame.data && typeof frame.data === 'object' ? frame.data : {};
 
   if (type === 'turn/start') {
-    workTurnBuffer = { turn: Number(data.turn) || null, messages: [], delta: '', startedAt: Date.now() };
+    const now = Date.now();
+    workTurnBuffer = { turn: Number(data.turn) || null, messages: [], delta: '', startedAt: now, lastActivityAt: now, stepCount: 1, lastEventLabel: '启动任务' };
+    if (canTelegramReceiveChannel('work') || (pendingTelegramChat && pendingTelegramChat.channel === 'work')) {
+      const cid = (pendingTelegramChat && pendingTelegramChat.channel === 'work' && pendingTelegramChat.chatId) || lastStrictChatId || '';
+      startWorkProgressMonitor(cid);
+    }
     return;
+  }
+  if (workTurnBuffer.startedAt > 0 || workProgressMonitor) {
+    workTurnBuffer.lastActivityAt = Date.now();
+    if (workProgressMonitor) workProgressMonitor.idleWarnStage = 0;
   }
   if (type === 'assistant/message' && typeof data.text === 'string' && data.text.trim()) {
     const clean = stripDsmlArtifacts(data.text);
-    if (clean) workTurnBuffer.messages.push(clean);
+    if (clean) {
+      workTurnBuffer.messages.push(clean);
+      workTurnBuffer.stepCount = (workTurnBuffer.stepCount || 0) + 1;
+      workTurnBuffer.lastEventLabel = '阶段回复';
+    }
     return;
   }
   if (type === 'assistant/delta' && typeof data.delta === 'string') {
     workTurnBuffer.delta += data.delta;
+    workTurnBuffer.lastEventLabel = '生成文本';
     return;
   }
+  if (type && type !== 'turn/end' && type !== 'turn/error') {
+    workTurnBuffer.stepCount = (workTurnBuffer.stepCount || 0) + 1;
+    workTurnBuffer.lastEventLabel = /tool|exec|cmd/i.test(type) ? '工具执行' : (/approv|perm/i.test(type) ? '等待审批' : type.slice(0, 20));
+  }
   if (type === 'turn/end' || type === 'turn/error') {
+    stopWorkProgressMonitor();
     const reasonKind = String(
       (data.reason && typeof data.reason === 'object' ? data.reason.kind : data.reason)
       || (type === 'turn/error' ? 'error' : 'completed')
@@ -5495,7 +5629,7 @@ function captureWorkTurnFrame(frame) {
       finalText = String(data.error || data.message || (data.reason && data.reason.message) || '').trim();
     }
     const turnNum = Number(data.turn) || workTurnBuffer.turn || 0;
-    workTurnBuffer = { turn: null, messages: [], delta: '', startedAt: 0 };
+    workTurnBuffer = { turn: null, messages: [], delta: '', startedAt: 0, lastActivityAt: 0, stepCount: 0, lastEventLabel: '待命' };
 
     const hadPendingWork = Boolean(pendingTelegramChat && pendingTelegramChat.channel === 'work');
     let chatIdOverride = '';
@@ -5682,6 +5816,11 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     try {
       const originalName = isDoc ? String(document.file_name || '') : path.basename(dl.filePath || 'photo.jpg');
       const ext = path.extname(originalName) || path.extname(dl.filePath || '') || (isDoc ? '.bin' : '.jpg');
+      const mime = isDoc ? String(document.mime_type || '') : 'image/jpeg';
+      if (!isDoc && capText && /(?:识别|扫描|单据|入日历|写日历|粗大|不在票|快递单|账单|预约单|换机|通知单|\/scan)/i.test(capText)) {
+        await getTelegramBotExt().handleScannedImage({ chatId, buffer: dl.buffer, mime, caption: capText, notifier });
+        return;
+      }
       const rec = backupVault.saveBuffer({
         buffer: dl.buffer,
         kind: isDoc ? 'file' : 'photo',
@@ -5689,7 +5828,7 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
         caption: capText,
         originalName,
         ext,
-        mime: isDoc ? String(document.mime_type || '') : 'image/jpeg',
+        mime,
       });
       let megaLine = '';
       if (megaBackup.isConfigured()) {
@@ -5722,6 +5861,16 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
           },
         }
       );
+      if (!isDoc) {
+        const scanTok = getTelegramBotExt().registerPendingScanBuffer({ chatId, buffer: dl.buffer, mime, caption: capText });
+        if (scanTok) {
+          await notifier.sendTelegramMessage('💡 如果这张是生活单据/预约通知/不在票，可点下方一键提取日期番号入日历：', {
+            chatId,
+            silent: true,
+            replyMarkup: { inline_keyboard: [[{ text: '📄 识别单据入日历/提醒', callback_data: 'scan:run:' + scanTok }]] },
+          });
+        }
+      }
       emitChatTurn('收到你在手机发来的「' + rec.label + '」，已经安全存进电脑备份箱啦～');
     } catch (error) {
       await notifier.sendTelegramMessage('本地写入备份失败：' + ((error && error.message) || '未知错误'), { chatId });
@@ -5791,6 +5940,16 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
           },
         }
       );
+      if (!isDoc) {
+        const scanTok = getTelegramBotExt().registerPendingScanBuffer({ chatId, buffer: dl.buffer, mime, caption: capText });
+        if (scanTok) {
+          await notifier.sendTelegramMessage('💡 如果这张是生活单据/预约通知/不在票，可点下方一键提取日期番号入日历：', {
+            chatId,
+            silent: true,
+            replyMarkup: { inline_keyboard: [[{ text: '📄 识别单据入日历/提醒', callback_data: 'scan:run:' + scanTok }]] },
+          });
+        }
+      }
       return;
     }
   }
@@ -5985,8 +6144,12 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       return;
     }
   }
-  // 0. /work、/chat 与 /target 双向模式切换（严格单侧接收；仅 /work 满 10 分钟空闲自动解除）
+  // 0. /work（含 /work_status 分支）、/chat 与 /target 双向模式切换
   {
+    if (/^\/work_status(@\w+)?$/i.test(trimmed) || /^\/work(@\w+)?\s+status$/i.test(trimmed)) {
+      await notifier.sendTelegramMessage(buildWorkStatusSummaryText(), { chatId, replyMarkup: buildWorkProgressMarkup() });
+      return;
+    }
     const workCmd = trimmed.match(/^\/work(@\w+)?(?:\s+([\s\S]+))?$/i);
     if (workCmd) {
       setTelegramChatTarget('work');
@@ -6219,21 +6382,27 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
         }
       }
     };
-    const timeoutMs = targetChannel === 'work' ? 600000 : 45000;
+    const timeoutMs = targetChannel === 'work' ? WORK_MAX_WAIT_MS : 45000;
     const timer = setTimeout(() => {
       if (!pendingTelegramChat) return;
       const p = pendingTelegramChat;
       pendingTelegramChat = null;
+      if (p.channel === 'work') stopWorkProgressMonitor();
       const partial = p.messages.length ? p.messages.join('\n\n') : p.delta.trim();
       if (partial) p.deliver(partial).catch(() => {});
       else notifier.sendTelegramMessage(
         p.channel === 'work'
-          ? `主工作区【${getWorkBindingTitle()}】仍在长时间运行中，最终结果完成后依然会自动推送给你哦～`
+          ? `主工作区【${getWorkBindingTitle()}】已运行超过 20 分钟，阶梯心跳先休息一下；完成后仍会自动推送结果～（/work_status 查进度）`
           : '等待回复超时了，待会儿再试一下吧～',
-        { chatId }
+        { chatId, replyMarkup: p.channel === 'work' ? buildWorkProgressMarkup() : undefined }
       ).catch(() => {});
     }, timeoutMs);
     pendingTelegramChat = { chatId, channel: targetChannel, messages: [], delta: '', timer, deliver };
+    if (targetChannel === 'work') {
+      const now = Date.now();
+      workTurnBuffer = { turn: null, messages: [], delta: '', startedAt: now, lastActivityAt: now, stepCount: 0, lastEventLabel: '指令已送达' };
+      startWorkProgressMonitor(chatId);
+    }
 
     const tgAcked = [];
     if (targetChannel === 'chat') {
@@ -6403,6 +6572,23 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
     return;
   }
   const parts = String(data || '').split(':');
+  if (parts[0] === 'work') {
+    if (parts[1] === 'status') {
+      await notifier.answerCallbackQuery(callbackQueryId, '正在刷新主工作区状态…');
+      await notifier.sendTelegramMessage(buildWorkStatusSummaryText(), { chatId, replyMarkup: buildWorkProgressMarkup() });
+      return;
+    }
+    if (parts[1] === 'screen') {
+      await notifier.answerCallbackQuery(callbackQueryId, '📸 正在截屏查看桌面…');
+      try {
+        const frame = await captureDisplayForAgent({ maxWidth: 1280, maxHeight: 800, quality: 78 });
+        await notifier.sendTelegramPhoto(frame.data, `📸 主工作区【${getWorkBindingTitle()}】桌面快照`, { chatId });
+      } catch (err) {
+        await notifier.sendTelegramMessage('截屏失败：' + ((err && err.message) || 'unknown'), { chatId });
+      }
+      return;
+    }
+  }
   if (parts[0] === 'uac') {
     const uAct = parts[1];
     const uId = parts.slice(2).join(':');
@@ -7095,6 +7281,6 @@ app.whenReady().then(async () => {
   log('whenReady fatal: ' + ((err && err.stack) || err));
 });
 
-app.on('before-quit', () => { if (uacWatcher) { try { uacWatcher.stop(); } catch {} } reminderCenter.stop(); priceWatch.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
-app.on('will-quit', () => { reminderCenter.stop(); priceWatch.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+app.on('before-quit', () => { if (uacWatcher) { try { uacWatcher.stop(); } catch {} } stopWorkProgressMonitor(); reminderCenter.stop(); priceWatch.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
+app.on('will-quit', () => { stopWorkProgressMonitor(); reminderCenter.stop(); priceWatch.stop(); megaBackup.dispose(); mobileNotifier.dispose(); destroyTray(); globalShortcut.unregisterAll(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); });
 app.on('window-all-closed', () => { mobileNotifier.dispose(); destroyTray(); updater.dispose(); stopDshAutoSetup(); shutdownAgent(); app.quit(); });

@@ -7775,10 +7775,12 @@ function formatSessionDateBucket(ts, nowMs = Date.now()) {
   return { key, label: key };
 }
 
+const archivedExpiredSessionIds = new Set();
+
 function pruneAndGroupChatSessions(list, nowMs = Date.now()) {
   const cutoff = nowMs - CHAT_SESSION_RETENTION_MS;
   const kept = [];
-  const expired = [];
+  const newlyExpired = [];
   let prunedCount = 0;
   const seen = new Set();
   for (const session of (Array.isArray(list) ? list : [])) {
@@ -7787,22 +7789,28 @@ function pruneAndGroupChatSessions(list, nowMs = Date.now()) {
     const ts = Number(session.updatedAt || session.createdAt || 0);
     if (Number.isFinite(ts) && ts > 0 && ts < cutoff) {
       prunedCount += 1;
-      expired.push(session);
+      const sid = String(session.sessionId);
+      if (!archivedExpiredSessionIds.has(sid)) {
+        archivedExpiredSessionIds.add(sid);
+        newlyExpired.push(session);
+      }
       continue;
     }
     kept.push(session);
   }
-  if (expired.length && window.pet && typeof window.pet.archiveChatSessions === 'function') {
-    window.pet.archiveChatSessions(expired)
+  if (newlyExpired.length && window.pet && typeof window.pet.archiveChatSessions === 'function') {
+    window.pet.archiveChatSessions(newlyExpired)
       .then((res) => { if (res && typeof renderChatArchiveSummary === 'function') renderChatArchiveSummary(res); })
-      .catch(() => {});
+      .catch(() => {
+        for (const s of newlyExpired) archivedExpiredSessionIds.delete(String(s.sessionId));
+      });
   }
-  // 记录 15 天周期清理时间戳
+  // 仅在新发现待归档会话时记录一次日志，避免每次轮询重复刷屏
   try {
     const lastPrune = Number(localStorage.getItem(CHAT_SESSION_PRUNE_KEY) || 0);
-    if (prunedCount > 0 || !lastPrune || (nowMs - lastPrune >= CHAT_SESSION_RETENTION_MS)) {
+    if (newlyExpired.length > 0 || !lastPrune || (nowMs - lastPrune >= CHAT_SESSION_RETENTION_MS)) {
       localStorage.setItem(CHAT_SESSION_PRUNE_KEY, String(nowMs));
-      if (prunedCount > 0) console.log('[pet] companion sessions 15-day cleanup pruned=' + prunedCount);
+      if (newlyExpired.length > 0) console.log('[pet] companion sessions 15-day cleanup pruned=' + newlyExpired.length);
     }
   } catch {}
   kept.sort((a, b) => (Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)));
