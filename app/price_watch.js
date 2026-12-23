@@ -103,13 +103,14 @@ function parseNumericPrice(raw) {
 
 function detectCurrency(raw, host = '') {
   const s = String(raw || '').toUpperCase();
-  if (/\bUSD\b|US\s*\$|\$/.test(s) && !/CAD|AUD|HKD|NT\$|S\$/.test(s)) return 'USD';
-  if (/\bJPY\b|¥|￥|円/.test(s)) return 'JPY';
-  if (/\bEUR\b|€/.test(s)) return 'EUR';
+  if (/\bJPY\b|JP\s*[¥￥]|[¥￥]|円/.test(s)) return 'JPY';
+  if (/\bCAD\b|C\s*\$|CA\s*\$/.test(s)) return 'CAD';
+  if (/\bAUD\b|AU\s*\$|A\s*\$/.test(s)) return 'AUD';
+  if (/\bHKD\b|HK\s*\$/.test(s)) return 'HKD';
   if (/\bGBP\b|£/.test(s)) return 'GBP';
-  if (/\bCAD\b|C\$/.test(s)) return 'CAD';
-  if (/\bAUD\b|AU\s*\$/.test(s)) return 'AUD';
+  if (/\bEUR\b|€/.test(s)) return 'EUR';
   if (/\bCNY\b|\bRMB\b/.test(s)) return 'CNY';
+  if (/\bUSD\b|US\s*\$|\$/.test(s)) return 'USD';
   if (/\.co\.jp$|\.jp$/i.test(host)) return 'JPY';
   if (/\.co\.uk$/i.test(host)) return 'GBP';
   if (/\.de$|\.fr$|\.it$|\.es$/i.test(host)) return 'EUR';
@@ -263,22 +264,24 @@ function parseHtmlLayer1(html, url, site) {
   // Site-specific refinements
   if (site.id === 'ebay') {
     title = title.replace(/\s*\|\s*eBay\s*$/i, '').trim();
-    if (/This listing has ended|Bidding has ended|The listing you(?:'|&#39;)re looking for has ended|This listing was ended by the seller|This item is out of stock/i.test(s)) {
+    const hasBuyCue = /binBtn_btn|atcBtn_btn|x-bin-action|x-atc-action/i.test(s);
+    const qm = s.match(/(\d+)\s+available|Last one/i);
+    if (qm) qtyNote = /last one/i.test(qm[0]) ? '仅剩 1 件' : ('剩余 ' + qm[1] + ' 件');
+    const hasPositiveStock = hasBuyCue || Boolean(qtyNote);
+    if (!hasPositiveStock && /This listing has ended|Bidding has ended|The listing you(?:'|&#39;)re looking for has ended|This listing was ended by the seller|This item is out of stock/i.test(s)) {
       availability = /out of stock/i.test(s) ? 'out_of_stock' : 'ended';
-    } else if (/binBtn_btn|atcBtn_btn|Buy It Now|Add to cart/i.test(s) && availability === 'unknown') {
+    } else if (hasPositiveStock && availability !== 'in_stock') {
       availability = 'in_stock';
     }
     if (price == null) {
       const mPrice = s.match(/class="x-price-primary"[^>]*>[\s\S]{0,300}?<span[^>]*>([^<]+)<\/span>/i)
-        || s.match(/"convertedFromValue"\s*:\s*([\d.]+)/i)
-        || s.match(/"price"\s*:\s*\{\s*"value"\s*:\s*"?([\d.]+)"?\s*,\s*"currency"\s*:\s*"([A-Z]{3})"/i);
+        || s.match(/"price"\s*:\s*\{\s*"value"\s*:\s*"?([\d.]+)"?\s*,\s*"currency"\s*:\s*"([A-Z]{3})"/i)
+        || s.match(/"convertedFromValue"\s*:\s*([\d.]+)/i);
       if (mPrice) {
         price = parseNumericPrice(mPrice[1]);
         currency = mPrice[2] || detectCurrency(mPrice[1], site.host);
       }
     }
-    const qm = s.match(/(\d+)\s+available|Last one/i);
-    if (qm) qtyNote = /last one/i.test(qm[0]) ? '仅剩 1 件' : ('剩余 ' + qm[1] + ' 件');
   } else if (site.id === 'amazon') {
     const tAmz = s.match(/id="productTitle"[^>]*>([\s\S]*?)<\/span>/i);
     if (tAmz) title = decodeHtmlEntities(tAmz[1]);
@@ -358,16 +361,22 @@ const LAYER2_EXTRACT_JS = `(() => {
   };
   if (host.includes('ebay.')) {
     out.title = getText('h1.x-item-title__mainTitle') || out.h1 || out.title;
-    pushPrice(getText('.x-price-primary'));
-    pushPrice(getText('[data-testid="x-price-primary"]'));
+    // Prefer exact primary price span, skipping converted/approx currency hints
+    const primaryEl = document.querySelector('.x-price-primary .ux-textspans, [data-testid="x-price-primary"] .ux-textspans, .x-price-primary, [data-testid="x-price-primary"]');
+    const primaryTxt = primaryEl ? (primaryEl.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+    if (primaryTxt && !/approx|約|およそ/i.test(primaryTxt)) pushPrice(primaryTxt);
+    const approxEl = document.querySelector('.x-price-approx__price');
+    const approxTxt = approxEl ? (approxEl.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+    if (approxTxt) out.approxPriceText = approxTxt;
+    if (primaryTxt) pushPrice(primaryTxt);
+    // Only inspect dedicated item status banner (avoid generic .ux-message__title false hits)
     out.statusText = [
       getText('.d-statusmessage'),
       getText('[data-testid="d-statusmessage"]'),
-      getText('.ux-message__title'),
       getText('.x-quantity__availability'),
     ].filter(Boolean).join(' | ');
     out.qtyText = getText('.x-quantity__availability');
-    out.hasBuyButton = Boolean(document.querySelector('#binBtn_btn_1, #atcBtn_btn_1, [data-testid="x-bin-action"], [data-testid="x-atc-action"]'));
+    out.hasBuyButton = Boolean(document.querySelector('#binBtn_btn_1, #atcBtn_btn_1, [data-testid="x-bin-action"], [data-testid="x-atc-action"], a[href*="bin"], button[data-testid*="bin"]'));
   } else if (host.includes('amazon.')) {
     out.title = getText('#productTitle') || out.h1 || out.title;
     pushPrice(getText('#corePriceDisplay_desktop_feature_div .a-price .a-offscreen'));
@@ -424,19 +433,20 @@ function interpretLayer2Result(dom, site) {
   }
 
   const st = String(dom.statusText || '');
-  if (/This listing has ended|Bidding has ended|ended by the seller|このオークションは終了|販売終了/i.test(st)) {
-    availability = 'ended';
-  } else if (/out of stock|Currently unavailable|現在在庫切れ|一時的に在庫切れ|売り切れました|SOLD OUT|在庫なし/i.test(st)) {
-    availability = 'out_of_stock';
-  } else if (availability === 'unknown' && dom.hasBuyButton) {
-    availability = 'in_stock';
-  } else if (availability === 'unknown' && st) {
-    availability = normalizeAvailability(st);
-  }
-
   const qm = String(dom.qtyText || st).match(/(\d+)\s+available|Last one|Only\s+(\d+)\s+left|残り(\d+)点/i);
   if (qm) {
     qtyNote = /last one/i.test(qm[0]) ? '仅剩 1 件' : ('剩余 ' + (qm[1] || qm[2] || qm[3]) + ' 件');
+  }
+
+  const hasPositiveStock = Boolean(dom.hasBuyButton || qtyNote);
+  if (!hasPositiveStock && /This listing has ended|Bidding has ended|ended by the seller|このオークションは終了|販売終了/i.test(st)) {
+    availability = 'ended';
+  } else if (!hasPositiveStock && /out of stock|Currently unavailable|現在在庫切れ|一時的に在庫切れ|売り切れました|SOLD OUT|在庫なし/i.test(st)) {
+    availability = 'out_of_stock';
+  } else if (hasPositiveStock) {
+    availability = 'in_stock';
+  } else if (availability === 'unknown' && st) {
+    availability = normalizeAvailability(st);
   }
 
   if (price != null && !currency) currency = detectCurrency('', site.host);
@@ -554,55 +564,74 @@ function createPriceWatch(options = {}) {
     return next;
   }
 
-  async function fetchProductSnapshot(url) {
+  async function fetchProductSnapshot(url, itemHint = null) {
     const site = detectSite(url);
     if (site.id === 'invalid') return { ok: false, error: 'INVALID_URL', message: '链接格式无效' };
     if (site.blockedDomestic) {
       return { ok: false, error: 'DOMESTIC_UNSUPPORTED', message: '当前商品盯梢仅支持海外站点（eBay / Amazon / Mercari / 雅虎拍卖 / 乐天 / 独立站等），暂不支持淘宝/京东。' };
     }
 
-    // Layer 1: lightweight HTTP fetch (via Chromium net.fetch when inside Electron)
+    // Layer 1: lightweight HTTP fetch (skip temporarily if site consistently returns 403 and Layer 2 is enabled)
     let r1 = { ok: false, reason: 'fetch_skipped', layer: 1 };
     let httpStatus = 0;
-    try {
-      const res = await fetch(url, {
-        redirect: 'follow',
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': site.host.endsWith('.jp') ? 'ja-JP,ja;q=0.9,en;q=0.8' : 'en-US,en;q=0.9,ja;q=0.8',
-        },
-        signal: AbortSignal.timeout(15000),
-      });
-      httpStatus = res.status;
-      if (res.status === 404 || res.status === 410) {
-        return {
-          ok: true,
-          blocked: false,
-          layer: 1,
-          site,
-          title: '',
-          price: null,
-          currency: detectCurrency('', site.host),
-          availability: 'ended',
-          qtyNote: '页面已不存在 (HTTP ' + res.status + ')',
-        };
+    const nowMs = Date.now();
+    const skipL1 = Boolean(
+      itemHint
+      && state.config.useLayer2 !== false
+      && BrowserWindow
+      && Number(itemHint.layer1SkipUntil) > nowMs
+    );
+    if (!skipL1) {
+      try {
+        const res = await fetch(url, {
+          redirect: 'follow',
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': site.host.endsWith('.jp') ? 'ja-JP,ja;q=0.9,en;q=0.8' : 'en-US,en;q=0.9,ja;q=0.8',
+          },
+          signal: AbortSignal.timeout(15000),
+        });
+        httpStatus = res.status;
+        if (res.status === 404 || res.status === 410) {
+          return {
+            ok: true,
+            blocked: false,
+            hardEnded: true,
+            layer: 1,
+            site,
+            title: '',
+            price: null,
+            currency: detectCurrency('', site.host),
+            availability: 'ended',
+            qtyNote: '页面已不存在 (HTTP ' + res.status + ')',
+          };
+        }
+        const html = await decodeResponseHtml(res, site.host);
+        if (res.status >= 200 && res.status < 400) {
+          r1 = parseHtmlLayer1(html, res.url || url, site);
+          if (itemHint) { itemHint.layer1Fail403 = 0; itemHint.layer1SkipUntil = 0; }
+        } else {
+          r1 = { ok: false, blocked: CAPTCHA_RE.test(html), reason: 'http_' + res.status, layer: 1 };
+          if (itemHint && res.status === 403) {
+            itemHint.layer1Fail403 = (Number(itemHint.layer1Fail403) || 0) + 1;
+            if (itemHint.layer1Fail403 >= 2) {
+              itemHint.layer1SkipUntil = nowMs + 2 * 3600 * 1000;
+            }
+          }
+        }
+      } catch (e) {
+        r1 = { ok: false, reason: (e && e.message) || 'fetch_err', layer: 1 };
       }
-      const html = await decodeResponseHtml(res, site.host);
-      if (res.status >= 200 && res.status < 400) {
-        r1 = parseHtmlLayer1(html, res.url || url, site);
-      } else {
-        r1 = { ok: false, blocked: CAPTCHA_RE.test(html), reason: 'http_' + res.status, layer: 1 };
-      }
-    } catch (e) {
-      r1 = { ok: false, reason: (e && e.message) || 'fetch_err', layer: 1 };
+    } else {
+      r1 = { ok: false, reason: 'layer1_cooldown_403', layer: 1 };
     }
 
     if (r1.ok) return { ...r1, site };
 
     // Layer 2 fallback (only if enabled, BrowserWindow available, and Layer 1 wasn't a hard CAPTCHA page)
     if (state.config.useLayer2 !== false && BrowserWindow && !r1.blocked) {
-      log('price-watch layer1 incomplete (' + (r1.reason || httpStatus) + '), trying layer2 for ' + url);
+      if (!skipL1) log('price-watch layer1 incomplete (' + (r1.reason || httpStatus) + '), trying layer2 for ' + url);
       const r2 = await fetchLayer2(url, site);
       if (r2.ok || r2.blocked) return { ...r2, site };
       return { ok: false, blocked: false, layer: 2, site, reason: r2.reason || r1.reason };
@@ -610,18 +639,38 @@ function createPriceWatch(options = {}) {
     return { ...r1, site };
   }
 
+  const fastRecheckTimers = new Map();
+  function scheduleFastRecheck(itemId, delayMs = 60000) {
+    if (!itemId || fastRecheckTimers.has(itemId)) return;
+    const t = setTimeout(async () => {
+      fastRecheckTimers.delete(itemId);
+      try {
+        await checkOne(itemId, { emitAlerts: true, force: true });
+      } catch (e) {
+        log('price-watch fast recheck err: ' + ((e && e.message) || e));
+      }
+    }, Math.max(5000, Number(delayMs) || 60000));
+    if (t.unref) t.unref();
+    fastRecheckTimers.set(itemId, t);
+  }
+
   function evaluateAndEmitAlerts(item, snap, emitAlerts) {
+    const now = Date.now();
     const prevAv = item.availability;
     const prevPrice = item.lastPrice;
+    const prevCurrency = String(item.currency || '').toUpperCase();
     const nextAv = snap.blocked ? 'blocked' : (snap.availability || 'unknown');
     const nextPrice = snap.price;
+    const nextCurrency = String(snap.currency || prevCurrency || '').toUpperCase();
 
     if (snap.blocked) {
       item.consecutiveBlocked = (Number(item.consecutiveBlocked) || 0) + 1;
-      item.lastError = '遇到站点人机验证/访问限制';
-      item.lastCheckedAt = Date.now();
+      const backoffMins = item.consecutiveBlocked === 1 ? 30
+        : (item.consecutiveBlocked === 2 ? 60 : (item.consecutiveBlocked === 3 ? 120 : 240));
+      item.nextRetryAfter = now + backoffMins * 60 * 1000;
+      item.lastError = `遇到站点人机验证/访问限制（已自动退避 ${backoffMins} 分钟）`;
+      item.lastCheckedAt = now;
       item.lastLayer = snap.layer || 1;
-      const now = Date.now();
       if (emitAlerts && item.consecutiveBlocked >= 2 && (!item.lastBlockedAlertAt || now - item.lastBlockedAlertAt > 6 * 3600 * 1000)) {
         item.lastBlockedAlertAt = now;
         onAlert({
@@ -629,39 +678,78 @@ function createPriceWatch(options = {}) {
           severe: false,
           item: { ...item },
           url: item.url,
-          chatLine: `【商品盯梢提醒】${item.title || item.siteLabel} 连续遇到站点人机验证，暂时无法自动读取，已降频等待，你可以点链接自己看一眼～`,
+          chatLine: `【商品盯梢提醒】${item.title || item.siteLabel} 连续遇到站点人机验证，已自动降频（${backoffMins} 分钟后再试），不会误报售罄～`,
           pushTitle: `🛡 商品盯梢需确认 · ${item.siteLabel}`,
-          pushBody: `${item.title || item.url}\n连续遇到人机验证，已自动降频等待，不会误报售罄。`,
+          pushBody: `${item.title || item.url}\n连续遇到人机验证，已自动降频退避 ${backoffMins} 分钟，不会误报售罄。`,
         });
       }
       return;
     }
 
     item.consecutiveBlocked = 0;
+    item.nextRetryAfter = 0;
     item.lastError = '';
-    item.lastCheckedAt = Date.now();
+    item.lastCheckedAt = now;
     item.lastLayer = snap.layer || 1;
     if (snap.title && (!item.title || item.title === item.url || (item.title.includes('\uFFFD') && !snap.title.includes('\uFFFD')))) item.title = snap.title;
-    if (snap.currency) item.currency = snap.currency;
     if (snap.qtyNote !== undefined) item.qtyNote = snap.qtyNote || '';
+
+    // Cross-currency protection: never compare raw prices across different currencies (e.g. JPY 46,056 vs USD 284.95)
+    const currencyChanged = Boolean(prevCurrency && nextCurrency && prevCurrency !== nextCurrency && prevPrice != null && nextPrice != null);
+    if (currencyChanged) {
+      log(`price-watch currency drift guarded for ${item.url}: ${prevCurrency} ${prevPrice} -> ${nextCurrency} ${nextPrice} (baseline recalibrated, no false alert)`);
+      item.currency = nextCurrency;
+      item.lastPrice = nextPrice;
+      const ratio = nextPrice > 0 ? (prevPrice / nextPrice) : 1;
+      if (item.initialPrice == null || ratio >= 4 || ratio <= 0.25) {
+        item.initialPrice = nextPrice;
+      }
+      item.pendingPriceAnomaly = null;
+    } else if (nextCurrency) {
+      item.currency = nextCurrency;
+    }
 
     const alerts = [];
     const name = item.title || item.siteLabel || item.url;
     const priceStr = formatPriceText(nextPrice != null ? nextPrice : item.lastPrice, item.currency);
 
-    // 1. Sold out / Ended alert
-    if (prevAv === 'in_stock' && (nextAv === 'out_of_stock' || nextAv === 'ended')) {
-      alerts.push({
-        kind: 'sold_out',
-        severe: true,
-        chatLine: `⚠️【商品售罄提醒】你盯着的「${name}」刚刚变成【${availabilityLabel(nextAv)}】了！（最后价 ${priceStr}）`,
-        pushTitle: `🚨 商品被买走/售罄 · ${item.siteLabel}`,
-        pushBody: `${name}\n状态：有货 → ${availabilityLabel(nextAv)}\n价格：${priceStr}`,
-      });
+    // 1. Sold out / Ended alert with 2-poll debounce (unless hard HTTP 404/410)
+    const wantsSoldOut = prevAv === 'in_stock' && (nextAv === 'out_of_stock' || nextAv === 'ended');
+    let committedAv = nextAv;
+    if (wantsSoldOut && emitAlerts && !snap.hardEnded) {
+      item.pendingSoldOutCount = (Number(item.pendingSoldOutCount) || 0) + 1;
+      if (item.pendingSoldOutCount < 2) {
+        log(`price-watch sold_out debounce 1/2 for ${item.url} (${nextAv}), scheduling 60s recheck`);
+        committedAv = prevAv; // hold in_stock until 2nd confirmation
+        scheduleFastRecheck(item.id, 60000);
+      } else {
+        item.pendingSoldOutCount = 0;
+        alerts.push({
+          kind: 'sold_out',
+          severe: true,
+          chatLine: `⚠️【商品售罄提醒】你盯着的「${name}」连续 2 次确认已变成【${availabilityLabel(nextAv)}】了！（最后价 ${priceStr}）`,
+          pushTitle: `🚨 商品被买走/售罄 · ${item.siteLabel}`,
+          pushBody: `${name}\n状态：有货 → ${availabilityLabel(nextAv)}\n价格：${priceStr}`,
+        });
+      }
+    } else if (wantsSoldOut && (snap.hardEnded || !emitAlerts)) {
+      item.pendingSoldOutCount = 0;
+      if (emitAlerts) {
+        alerts.push({
+          kind: 'sold_out',
+          severe: true,
+          chatLine: `⚠️【商品售罄提醒】你盯着的「${name}」页面已下架（${availabilityLabel(nextAv)}）！（最后价 ${priceStr}）`,
+          pushTitle: `🚨 商品被买走/售罄 · ${item.siteLabel}`,
+          pushBody: `${name}\n状态：有货 → ${availabilityLabel(nextAv)}\n价格：${priceStr}`,
+        });
+      }
+    } else if (nextAv === 'in_stock') {
+      item.pendingSoldOutCount = 0;
     }
 
     // 2. Restock alert
-    if ((prevAv === 'out_of_stock' || prevAv === 'ended') && nextAv === 'in_stock') {
+    if ((prevAv === 'out_of_stock' || prevAv === 'ended') && committedAv === 'in_stock') {
+      item.pendingSoldOutCount = 0;
       alerts.push({
         kind: 'restock',
         severe: true,
@@ -671,45 +759,71 @@ function createPriceWatch(options = {}) {
       });
     }
 
-    // 3. Target price / Price change alert
-    if (nextPrice != null) {
+    // 3. Target price / Price change alert (skip when currency just changed; debounce extreme single-poll glitches >=60% drop or >=150% jump)
+    if (nextPrice != null && !currencyChanged) {
       if (item.initialPrice == null) item.initialPrice = nextPrice;
-      const target = Number(item.targetPrice);
-      if (emitAlerts && Number.isFinite(target) && target > 0 && nextPrice <= target && !item.targetNotifiedAt) {
-        item.targetNotifiedAt = Date.now();
-        alerts.push({
-          kind: 'target_hit',
-          severe: true,
-          chatLine: `🎯【目标价达成】「${name}」降到 ${priceStr} 了（目标 ≤ ${formatPriceText(target, item.currency)}）！快去下单～`,
-          pushTitle: `🎯 达到目标价 · ${priceStr}`,
-          pushBody: `${name}\n当前价：${priceStr}（目标 ≤ ${formatPriceText(target, item.currency)}）\n状态：${availabilityLabel(nextAv !== 'unknown' ? nextAv : prevAv)}`,
-        });
-      } else if (emitAlerts && prevPrice != null && prevPrice > 0 && nextPrice !== prevPrice) {
-        const pct = ((nextPrice - prevPrice) / prevPrice) * 100;
-        const dropTh = Math.max(0.1, Number(state.config.minDropPct) || 1.0);
-        const riseTh = Math.max(0.1, Number(state.config.minRisePct) || 2.0);
-        if (pct <= -dropTh) {
-          alerts.push({
-            kind: 'price_drop',
-            severe: Math.abs(pct) >= 10,
-            chatLine: `📉【商品降价】「${name}」从 ${formatPriceText(prevPrice, item.currency)} 降到 ${priceStr}（${pct.toFixed(1)}%）！`,
-            pushTitle: `📉 降价 ${pct.toFixed(1)}% · ${priceStr}`,
-            pushBody: `${name}\n${formatPriceText(prevPrice, item.currency)} → ${priceStr}\n状态：${availabilityLabel(nextAv !== 'unknown' ? nextAv : prevAv)}`,
-          });
-        } else if (pct >= riseTh) {
-          alerts.push({
-            kind: 'price_rise',
-            severe: false,
-            chatLine: `📈【商品涨价】「${name}」从 ${formatPriceText(prevPrice, item.currency)} 涨到 ${priceStr}（+${pct.toFixed(1)}%）`,
-            pushTitle: `📈 涨价 +${pct.toFixed(1)}% · ${priceStr}`,
-            pushBody: `${name}\n${formatPriceText(prevPrice, item.currency)} → ${priceStr}\n状态：${availabilityLabel(nextAv !== 'unknown' ? nextAv : prevAv)}`,
-          });
+      const pct = (prevPrice != null && prevPrice > 0) ? (((nextPrice - prevPrice) / prevPrice) * 100) : 0;
+      const isExtremeGlitch = Boolean(emitAlerts && prevPrice != null && prevPrice > 0 && (pct <= -60 || pct >= 150));
+      let commitPrice = true;
+
+      if (isExtremeGlitch) {
+        const pending = item.pendingPriceAnomaly;
+        const confirmed = Boolean(
+          pending
+          && pending.currency === item.currency
+          && pending.price > 0
+          && Math.abs(nextPrice - pending.price) / pending.price <= 0.15
+        );
+        if (!confirmed) {
+          log(`price-watch extreme price glitch guarded (${prevPrice} -> ${nextPrice}, ${pct.toFixed(1)}%), waiting for 2nd confirm`);
+          item.pendingPriceAnomaly = { price: nextPrice, currency: item.currency, at: now };
+          commitPrice = false;
+          scheduleFastRecheck(item.id, 60000);
+        } else {
+          item.pendingPriceAnomaly = null;
         }
+      } else {
+        item.pendingPriceAnomaly = null;
       }
-      item.lastPrice = nextPrice;
+
+      if (commitPrice) {
+        const target = Number(item.targetPrice);
+        const targetCurrencyOk = !item.targetCurrency || item.targetCurrency === item.currency;
+        if (emitAlerts && targetCurrencyOk && Number.isFinite(target) && target > 0 && nextPrice <= target && !item.targetNotifiedAt) {
+          item.targetNotifiedAt = now;
+          alerts.push({
+            kind: 'target_hit',
+            severe: true,
+            chatLine: `🎯【目标价达成】「${name}」降到 ${priceStr} 了（目标 ≤ ${formatPriceText(target, item.currency)}）！快去下单～`,
+            pushTitle: `🎯 达到目标价 · ${priceStr}`,
+            pushBody: `${name}\n当前价：${priceStr}（目标 ≤ ${formatPriceText(target, item.currency)}）\n状态：${availabilityLabel(committedAv !== 'unknown' ? committedAv : prevAv)}`,
+          });
+        } else if (emitAlerts && prevPrice != null && prevPrice > 0 && nextPrice !== prevPrice) {
+          const dropTh = Math.max(0.1, Number(state.config.minDropPct) || 1.0);
+          const riseTh = Math.max(0.1, Number(state.config.minRisePct) || 2.0);
+          if (pct <= -dropTh) {
+            alerts.push({
+              kind: 'price_drop',
+              severe: Math.abs(pct) >= 10,
+              chatLine: `📉【商品降价】「${name}」从 ${formatPriceText(prevPrice, item.currency)} 降到 ${priceStr}（${pct.toFixed(1)}%）！`,
+              pushTitle: `📉 降价 ${pct.toFixed(1)}% · ${priceStr}`,
+              pushBody: `${name}\n${formatPriceText(prevPrice, item.currency)} → ${priceStr}\n状态：${availabilityLabel(committedAv !== 'unknown' ? committedAv : prevAv)}`,
+            });
+          } else if (pct >= riseTh) {
+            alerts.push({
+              kind: 'price_rise',
+              severe: false,
+              chatLine: `📈【商品涨价】「${name}」从 ${formatPriceText(prevPrice, item.currency)} 涨到 ${priceStr}（+${pct.toFixed(1)}%）`,
+              pushTitle: `📈 涨价 +${pct.toFixed(1)}% · ${priceStr}`,
+              pushBody: `${name}\n${formatPriceText(prevPrice, item.currency)} → ${priceStr}\n状态：${availabilityLabel(committedAv !== 'unknown' ? committedAv : prevAv)}`,
+            });
+          }
+        }
+        item.lastPrice = nextPrice;
+      }
     }
 
-    if (nextAv !== 'unknown') item.availability = nextAv;
+    if (committedAv !== 'unknown') item.availability = committedAv;
 
     if (emitAlerts) {
       for (const a of alerts) {
@@ -749,6 +863,7 @@ function createPriceWatch(options = {}) {
       initialPrice: null,
       lastPrice: null,
       targetPrice: (targetPrice != null && Number(targetPrice) > 0) ? Number(targetPrice) : null,
+      targetCurrency: (targetPrice != null && Number(targetPrice) > 0) ? detectCurrency('', site.host) : '',
       targetNotifiedAt: 0,
       availability: 'unknown',
       qtyNote: '',
@@ -841,10 +956,14 @@ function createPriceWatch(options = {}) {
     return getSnapshot();
   }
 
-  async function checkOne(id, { emitAlerts = true } = {}) {
+  async function checkOne(id, { emitAlerts = true, force = false } = {}) {
     const item = state.items.find((x) => x.id === id);
     if (!item) return { ok: false, error: 'NOT_FOUND' };
-    const snap = await fetchProductSnapshot(item.url);
+    if (force) {
+      item.nextRetryAfter = 0;
+      item.layer1SkipUntil = 0;
+    }
+    const snap = await fetchProductSnapshot(item.url, item);
     if (snap.ok || snap.blocked) {
       evaluateAndEmitAlerts(item, snap, emitAlerts);
     } else {
@@ -856,14 +975,15 @@ function createPriceWatch(options = {}) {
     return { ok: snap.ok, blocked: Boolean(snap.blocked), item: { ...item }, snapshot: getSnapshot() };
   }
 
-  async function refreshAll({ emitAlerts = true } = {}) {
+  async function refreshAll({ emitAlerts = true, force = false } = {}) {
     if (refreshing) return getSnapshot();
-    const active = state.items.filter((x) => x.enabled !== false);
+    const now = Date.now();
+    const active = state.items.filter((x) => x.enabled !== false && (force || !x.nextRetryAfter || now >= Number(x.nextRetryAfter)));
     if (!active.length) return getSnapshot();
     refreshing = true;
     try {
       for (let i = 0; i < active.length; i++) {
-        await checkOne(active[i].id, { emitAlerts });
+        await checkOne(active[i].id, { emitAlerts, force });
         if (i < active.length - 1) {
           await new Promise((r) => setTimeout(r, 1500 + Math.floor(Math.random() * 1500)));
         }
@@ -893,6 +1013,8 @@ function createPriceWatch(options = {}) {
 
   function stop() {
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    for (const t of fastRecheckTimers.values()) clearTimeout(t);
+    fastRecheckTimers.clear();
   }
 
   function formatItemSummary(item) {
@@ -935,6 +1057,7 @@ function createPriceWatch(options = {}) {
     formatBriefText,
     detectSite,
     normalizeUrl,
+    _evaluateForTest: evaluateAndEmitAlerts,
   };
 }
 
@@ -1002,8 +1125,10 @@ module.exports = {
   createPriceWatch,
   parsePriceWatchChatIntent,
   detectSite,
+  detectCurrency,
   normalizeUrl,
   parseHtmlLayer1,
+  interpretLayer2Result,
   formatPriceText,
   availabilityLabel,
 };
