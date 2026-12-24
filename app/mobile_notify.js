@@ -728,6 +728,14 @@ class MobileNotifier {
             { command: 'cal', description: '查看近7天日程或新建（/cal add 明天 14:30 标题）' },
             { command: 'route', description: '出行路线规划（默认Google Maps，支持到达反推）' },
             { command: 'scan', description: '生活单据拍照一键识别入日历/提醒' },
+            { command: 'mail', description: 'Gmail 多账号管家状态（支持 /mail_clean /mail_setup）' },
+            { command: 'mail_clean', description: '巡检 Gmail 抓快递并预览安全分类归档' },
+            { command: 'mail_setup', description: '绑定多个 Gmail 16 位应用专用密码（IMAP 安全归档）' },
+            { command: 'pkg', description: '在途快递追踪卡片（支持 /pkg_list /pkg_add /pkg_refresh /pkg_done）' },
+            { command: 'pkg_list', description: '查询已拉取快递详单（含发出方与邮件货物摘要）' },
+            { command: 'pkg_add', description: '手动录入快递单号（已自动抓过会触发语音吐槽防重）' },
+            { command: 'pkg_refresh', description: '刷新黑猫/佐川/日本郵便最新物流节点' },
+            { command: 'pkg_done', description: '标记快递已签收完成（/pkg_done 1）' },
             { command: 'weather', description: '实时天气与未来3天预报（/weather 城市）' },
             { command: 'search', description: '联网实时速查（/search 关键词）' },
             { command: 'reminders', description: '查看或取消待触发提醒' },
@@ -941,6 +949,7 @@ class MobileNotifier {
         : ('大肥鱼远程助手在线！\n'
           + '📋 简报与信息：/brief 综合简报；/weather [城市] 天气预报；/search 关键词 联网速查\n'
           + '🛍 商品盯梢：/price [add 链接|refresh|del] 海外商品盯梢\n'
+          + '📦 邮箱与快递：/mail [/mail_clean /mail_setup] 多 Gmail 安全分类归档与自动抓单；/pkg [/pkg_list 含发出方与货物摘要 /pkg_add 单号 /pkg_refresh /pkg_done] 双路快递追踪（重复录入语音吐槽）＋ 发置き配照片识图定位\n'
           + '📅 日程与出行：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/game 二游日历\n'
           + '⏰ 提醒同步：/remind 18:30 买牛奶 或直接发「明天下午3点提醒我开会」；/reminders 查看/取消\n'
           + '📦 备份保险箱：发图片/文件自动备份到电脑；/backup 文本；/backups 列表；/find 关键词 找回\n'

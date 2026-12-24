@@ -192,6 +192,27 @@ contextBridge.exposeInMainWorld('pet', {
     ipcRenderer.on('pet:price-watch-update', fn);
     return () => { ipcRenderer.removeListener('pet:price-watch-update', fn); };
   },
+  getMailParcel: () => ipcRenderer.invoke('pet:mail-parcel-get'),
+  saveMailParcelConfig: (patch) => ipcRenderer.invoke('pet:mail-parcel-save-config', patch),
+  addGmailAccount: (payload) => ipcRenderer.invoke('pet:mail-parcel-add-account', payload),
+  removeGmailAccount: (query) => ipcRenderer.invoke('pet:mail-parcel-remove-account', query),
+  testGmailConnection: (query) => ipcRenderer.invoke('pet:mail-parcel-test', query || ''),
+  scanGmailInbox: (opts) => ipcRenderer.invoke('pet:mail-parcel-scan', opts),
+  executeMailArchive: (planId) => ipcRenderer.invoke('pet:mail-parcel-archive', planId),
+  cancelMailArchive: (planId) => ipcRenderer.invoke('pet:mail-parcel-cancel-plan', planId),
+  getMailPlanSnapshot: (planId) => ipcRenderer.invoke('pet:mail-parcel-plan-snapshot', planId),
+  getParcelEmailSnapshot: (id) => ipcRenderer.invoke('pet:parcel-email-snapshot', id),
+  addParcel: (payload) => ipcRenderer.invoke('pet:parcel-add', payload),
+  refreshParcel: (id) => ipcRenderer.invoke('pet:parcel-refresh', id),
+  markParcelDone: (payload) => ipcRenderer.invoke('pet:parcel-done', payload),
+  removeParcel: (id) => ipcRenderer.invoke('pet:parcel-remove', id),
+  locateDeliveryPhoto: (payload) => ipcRenderer.invoke('pet:parcel-photo-locate', payload),
+  syncParcelToCalendar: (id) => ipcRenderer.invoke('pet:parcel-to-cal', id),
+  onMailParcelUpdate: (cb) => {
+    const fn = (_e, snap) => { try { cb(snap); } catch {} };
+    ipcRenderer.on('pet:mail-parcel-update', fn);
+    return () => { ipcRenderer.removeListener('pet:mail-parcel-update', fn); };
+  },
   openGameCalendarWindow: () => ipcRenderer.invoke('pet:game-cal-open'),
   closeGameCalendarWindow: () => ipcRenderer.send('pet:game-cal-close'),
   getGameCalendar: () => ipcRenderer.invoke('pet:game-cal-get'),

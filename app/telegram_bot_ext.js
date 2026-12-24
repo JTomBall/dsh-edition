@@ -181,6 +181,7 @@ function createTelegramBotExt(deps = {}) {
     kabuGateway = null,
     marketRitual = null,
     docScanner = null,
+    mailParcel = null,
     dispatchProfitGuardTest = null,
     getGameCalendar = null,
     calendar = null,
@@ -239,6 +240,39 @@ function createTelegramBotExt(deps = {}) {
       expiresAt: Date.now() + 10 * 60 * 1000,
     });
     return token;
+  }
+
+  async function handleDeliveryPhotoMessage({ chatId, buffer, mime = 'image/jpeg', caption = '', notifier }) {
+    if (!mailParcel) {
+      await notifier.sendTelegramMessage('当前未启用快递追踪与识图定位模块。', { chatId });
+      return;
+    }
+    await notifier.sendTelegramMessage('📸 正在用视觉模型分析快递员拍的置き配照片，推测放置位置…', { chatId, silent: true });
+    const res = await mailParcel.locateDeliveryPhoto({
+      buffer,
+      mime,
+      caption,
+      emitVoice: true,
+    });
+    if (!res || !res.ok) {
+      await notifier.sendTelegramMessage(`⚠️ 照片定位识别失败：${(res && res.error) || '请确认图片清晰'}`, { chatId });
+      return;
+    }
+    const matchedLine = res.matched
+      ? `\n📦 已自动关联更新到快递卡片：${res.matched.itemName}（${res.matched.trackingNo}）`
+      : '\n（当前无待关联包裹，已给出独立定位结论）';
+    await notifier.sendTelegramMessage(
+      `📸 置き配照片定位结果：\n${res.locLine}${matchedLine}`,
+      {
+        chatId,
+        replyMarkup: {
+          inline_keyboard: [[
+            { text: '📦 查看在途快递', callback_data: 'pkg:list' },
+            { text: '✉️ 整理 Gmail', callback_data: 'mp:clean' },
+          ]],
+        },
+      }
+    );
   }
 
   async function handleScannedImage({ chatId, buffer, mime = 'image/jpeg', caption = '', notifier, onArchiveBackup = null }) {
@@ -960,6 +994,278 @@ function createTelegramBotExt(deps = {}) {
         { chatId }
       );
       return true;
+    }
+
+    // 1.95 /mail & /pkg Gmail 整理归档 + 快递双路追踪（含去重语音吐槽与置き配识图定位）
+    if (mailParcel) {
+      const mSetup = trimmed.match(/^\/mail[_ ]?setup(@\w+)?(?:\s+([\s\S]+))?$/i);
+      if (mSetup) {
+        const rawArg = String(mSetup[2] || '').trim();
+        const snap = mailParcel.getSnapshot();
+        const accts = (snap.config && snap.config.gmailAccounts) || [];
+        if (!rawArg) {
+          const boundBlock = accts.length
+            ? ('\n\n📬 当前已绑定邮箱（支持同时绑多个，重复执行 /mail_setup 会新增而不会覆盖旧号）：\n'
+              + accts.map((a, i) => `${i + 1}. ${a.alias}：${a.email}（${a.maskedPassword}）`).join('\n')
+              + '\n移除账号：/mail_setup del <序号或邮箱>')
+            : '';
+          await notifier.sendTelegramMessage(
+            '🔐 绑定多个 Gmail 应用专用密码（IMAP 安全归档，¥0 免费、永不过期、绝不删信/发信）：\n\n'
+            + '1️⃣ 分别登录你的每个 Google 账号 → 安全性 → 两步验证 → 应用专用密码（App passwords）\n'
+            + '2️⃣ 各自新建一个名为「FishPet」的 16 位应用专用密码\n'
+            + '3️⃣ 按以下格式逐个发给我（末尾可加自定义别名如「主号/购物号」）：\n'
+            + '/mail_setup 邮箱1@gmail.com abcd efgh ijkl mnop 主号\n'
+            + '/mail_setup 邮箱2@gmail.com qrst uvwx yzab cdef 副号\n'
+            + '（绑定完建议顺手删掉聊天里那条含密码的消息）' + boundBlock,
+            { chatId }
+          );
+          return true;
+        }
+        const delM = rawArg.match(/^(?:del|rm|remove|删除|移除)\s+(.+)$/i);
+        if (delM) {
+          const r = mailParcel.removeGmailAccount(delM[1].trim());
+          await notifier.sendTelegramMessage(
+            r.ok ? `🗑 已解绑邮箱：${r.removed.alias}（${r.removed.email}），剩余 ${r.remaining} 个已绑定邮箱。` : `⚠️ ${r.error}`,
+            { chatId }
+          );
+          return true;
+        }
+        const toks = rawArg.split(/\s+/).filter(Boolean);
+        const email = toks[0] || '';
+        // Collect 16-char app password tokens (4×4 groups or single 16-char token), optional trailing alias
+        let appPw = '';
+        let alias = '';
+        let idx = 1;
+        while (idx < toks.length && appPw.length < 16 && /^[a-zA-Z0-9]{4,16}$/.test(toks[idx])) {
+          appPw += toks[idx];
+          idx++;
+        }
+        if (idx < toks.length) alias = toks.slice(idx).join(' ').trim();
+        if (!/@/.test(email) || appPw.length < 12) {
+          await notifier.sendTelegramMessage('⚠️ 格式不对哦～示范：\n/mail_setup yourname@gmail.com abcd efgh ijkl mnop 主号', { chatId });
+          return true;
+        }
+        const addRes = mailParcel.addOrUpdateGmailAccount({ email, appPassword: appPw, alias });
+        if (!addRes || !addRes.ok) {
+          await notifier.sendTelegramMessage('⚠️ 保存失败：' + ((addRes && addRes.error) || ''), { chatId });
+          return true;
+        }
+        await notifier.sendTelegramMessage(`🔐 已${addRes.updated ? '更新' : '新增'}邮箱（当前共 ${addRes.total} 个），正在测试连接…`, { chatId, silent: true });
+        const testRes = await mailParcel.testGmailConnection(email);
+        if (testRes && testRes.ok) {
+          await notifier.sendTelegramMessage(
+            `✅ Gmail 连接成功！（${testRes.alias || ''} ${testRes.email}，近 7 天收件箱共 ${testRes.recentCount} 封｜当前共绑定 ${addRes.total} 个邮箱）\n`
+            + `💡 安全建议：顺手把上面含密码的那条聊天记录删掉即可。\n`
+            + (addRes.total === 1 ? '还有第 2 个谷歌邮箱的话，直接再发一次 /mail_setup 邮箱2@gmail.com 密码 就能同时绑定！' : '两个邮箱都就位啦！点下方一次性巡检抓快递 & 预览分类归档！'),
+            {
+              chatId,
+              replyMarkup: {
+                inline_keyboard: [[
+                  { text: '🧹 巡检全部邮箱 & 预览归档', callback_data: 'mp:clean' },
+                  { text: '📦 查看在途快递', callback_data: 'pkg:list' },
+                ]],
+              },
+            }
+          );
+        } else {
+          await notifier.sendTelegramMessage(`⚠️ ${email} 连接测试失败：${(testRes && testRes.error) || '请确认该邮箱已开两步验证且用的是 16 位应用专用密码'}`, { chatId });
+        }
+        return true;
+      }
+
+      const mMail = trimmed.match(/^\/mail(?:_(clean|scan))?(@\w+)?(?:\s+([\s\S]+))?$/i);
+      if (mMail) {
+        const sub = String(mMail[1] || mMail[3] || '').trim();
+        const subLow = sub.toLowerCase();
+        if (mMail[1] || /^(?:clean|scan|整理|归档)/i.test(subLow)) {
+          if (!mailParcel.isGmailConfigured()) {
+            await notifier.sendTelegramMessage('✉️ 还没绑定 Gmail 应用专用密码哦～先发 /mail_setup 查看多账号 3 步绑定教程！', { chatId });
+            return true;
+          }
+          const targetArg = mMail[1] ? String(mMail[3] || '').trim() : sub.replace(/^(?:clean|scan|整理|归档)\s*/i, '').trim();
+          await notifier.sendTelegramMessage(
+            targetArg ? `✉️ 正在巡检指定邮箱（${targetArg}）并生成归档预览…` : '✉️ 正在同时巡检全部已绑定 Gmail 收件箱、跨账号抓快递并生成归档预览…',
+            { chatId, silent: true }
+          );
+          const r = await mailParcel.scanGmailInbox({ targetEmail: targetArg, days: 10, maxMessages: 20, createArchivePlan: true, emitAlerts: true });
+          const rows = [];
+          if (r && r.ok && r.planId) {
+            rows.push([
+              { text: '📋 邮件快照', callback_data: 'mp:snap:' + r.planId },
+              { text: '✅ 确认一键归档', callback_data: 'mp:exec:' + r.planId },
+              { text: '❌ 取消', callback_data: 'mp:cancel:' + r.planId },
+            ]);
+          }
+          rows.push([{ text: '📦 查看在途快递', callback_data: 'pkg:list' }]);
+          await notifier.sendTelegramMessage(mailParcel.formatArchivePreviewText(r), {
+            chatId,
+            replyMarkup: { inline_keyboard: rows },
+          });
+          return true;
+        }
+        const snap = mailParcel.getSnapshot();
+        const cfg = snap.config || {};
+        const accts = Array.isArray(cfg.gmailAccounts) ? cfg.gmailAccounts : [];
+        const statusTxt = accts.length
+          ? `✉️ Gmail 多账号管家：✅ 已绑定 ${accts.length} 个邮箱（每 ${cfg.mailIntervalMinutes} 分钟静默巡检）\n`
+            + accts.map((a, i) => `  ${i + 1}. ${a.alias}：${a.email}（${a.maskedPassword}）${a.lastError ? ' ⚠️' + a.lastError : ''}`).join('\n')
+            + `\n• 当前在途快递：${snap.activeCount} 件\n`
+          : '✉️ Gmail 邮箱管家：尚未绑定（支持同时绑定多个 Gmail，发 /mail_setup 查看教程）\n';
+        await notifier.sendTelegramMessage(
+          statusTxt + '\n快捷指令：/mail_clean [序号或全部] · /mail_setup（添加/移除邮箱）· /pkg（快递卡片）',
+          {
+            chatId,
+            replyMarkup: {
+              inline_keyboard: [[
+                { text: '🧹 巡检全部 & 预览归档', callback_data: 'mp:clean' },
+                { text: '📦 在途快递卡片', callback_data: 'pkg:list' },
+              ]],
+            },
+          }
+        );
+        return true;
+      }
+
+      const mPkg = trimmed.match(/^\/pkg(?:_(list|add|refresh|done|del))?(@\w+)?(?:\s+([\s\S]+))?$/i);
+      if (mPkg) {
+        const subCmd = String(mPkg[1] || '').toLowerCase();
+        const arg = String(mPkg[3] || '').trim();
+        const sub = subCmd || (arg.split(/\s+/)[0] || '').toLowerCase();
+
+        if (subCmd === 'list' || (!subCmd && /^(?:list|all|全部|已拉取|明细)$/i.test(sub))) {
+          const includeDone = /all|全部|历史/i.test(arg);
+          await mailParcel.hydrateParcelSummaries();
+          const snap = mailParcel.getSnapshot();
+          const shown = includeDone ? (snap.parcels || []) : (snap.parcels || []).filter((p) => !p.done);
+          const rows = [[
+            { text: '🔄 刷新全部物流', callback_data: 'pkg:refresh:ALL' },
+            { text: '✉️ 从 Gmail 抓新单', callback_data: 'mp:clean' },
+          ]];
+          shown.slice(0, 5).forEach((p, idx) => {
+            const rBtns = [
+              { text: `🔄 #${idx + 1}`, callback_data: 'pkg:refresh:' + p.id },
+              { text: `✅ 签收 #${idx + 1}`, callback_data: 'pkg:done:' + p.id },
+            ];
+            if (p.gmailUid || p.gmailSnippet || p.gmailSubject) {
+              rBtns.push({ text: `📄 快照 #${idx + 1}`, callback_data: 'pkg:mail:' + p.id });
+            }
+            rows.push(rBtns);
+          });
+          await notifier.sendTelegramMessage(
+            `📦 已拉取快递详单（共 ${shown.length} 件 · 含发出方与邮件货物摘要）：\n\n`
+            + mailParcel.formatParcelsBriefText({ includeDone })
+            + '\n\n💡 发 /pkg_list all 可含已签收历史 ｜ 点下方按钮看原邮件快照或刷物流',
+            { chatId, replyMarkup: { inline_keyboard: rows } }
+          );
+          return true;
+        }
+
+        if (subCmd === 'add' || (!subCmd && /^add$/i.test(sub))) {
+          const rest = subCmd === 'add' ? arg : arg.replace(/^add\s*/i, '').trim();
+          if (!rest) {
+            await notifier.sendTelegramMessage(
+              '📦 手动录入快递追踪（若 Gmail 早就自动抓过，会智能合并并触发大肥鱼语音吐槽哦～）：\n'
+              + '示范（点按可复制修改）：\n'
+              + '/pkg_add 412345678901 爱丽思小循环扇\n'
+              + '/pkg_add 1234-5678-9012 佐川 浴室角架\n'
+              + '📸 也可以直接把快递员发的置き配照片发给我（附言写「放哪了」或点图片下方定位按钮），自动看图告诉你放门口还是邮箱！',
+              { chatId }
+            );
+            return true;
+          }
+          const mNo = rest.match(/([A-Za-z]{0,2}\d[\d\-‐‑]{7,16}\d[A-Za-z]{0,2})/);
+          if (!mNo) {
+            await notifier.sendTelegramMessage('⚠️ 没识别出有效快递单号～示范：/pkg_add 412345678901 商品名', { chatId });
+            return true;
+          }
+          const no = mNo[1];
+          const note = rest.replace(no, '').trim();
+          const res = await mailParcel.addParcel({ trackingNo: no, itemName: note, source: 'manual', emitVoice: true });
+          if (!res || !res.ok) {
+            await notifier.sendTelegramMessage('⚠️ 录入失败：' + ((res && res.error) || '无效单号'), { chatId });
+            return true;
+          }
+          if (res.duplicate) {
+            await notifier.sendTelegramMessage(
+              `💡 已自动去重（不建重复卡片，并已触发大肥鱼语音提示）：\n${res.duplicateVoice}\n\n${mailParcel.formatParcelLine(res.parcel)}`,
+              {
+                chatId,
+                replyMarkup: {
+                  inline_keyboard: [[
+                    { text: '🔄 立即刷物流', callback_data: 'pkg:refresh:' + res.parcel.id },
+                    { text: '✅ 标已签收', callback_data: 'pkg:done:' + res.parcel.id },
+                  ]],
+                },
+              }
+            );
+            return true;
+          }
+          await notifier.sendTelegramMessage(
+            `✅ 已手动加入快递追踪卡片：\n${mailParcel.formatParcelLine(res.parcel)}`,
+            {
+              chatId,
+              replyMarkup: {
+                inline_keyboard: [
+                  [{ text: '🔗 打开官网查单', url: res.parcel.trackUrl }],
+                  [
+                    { text: '🔄 刷新物流', callback_data: 'pkg:refresh:' + res.parcel.id },
+                    { text: '✅ 标已签收', callback_data: 'pkg:done:' + res.parcel.id },
+                  ],
+                ],
+              },
+            }
+          );
+          return true;
+        }
+
+        if (subCmd === 'refresh' || (!subCmd && /^(?:refresh|刷新)$/i.test(sub))) {
+          await notifier.sendTelegramMessage('📦 正在查询黑猫/佐川/日本郵便最新物流节点，稍等几秒…', { chatId, silent: true });
+          await mailParcel.refreshAllParcels({ emitAlerts: false });
+          await notifier.sendTelegramMessage('📦 在途快递最新状态：\n' + mailParcel.formatParcelsBriefText(), {
+            chatId,
+            replyMarkup: { inline_keyboard: [[{ text: '🔄 再次刷新', callback_data: 'pkg:refresh:ALL' }, { text: '✉️ 扫 Gmail 抓新单', callback_data: 'mp:clean' }]] },
+          });
+          return true;
+        }
+
+        if (subCmd === 'done' || (!subCmd && /^(?:done|签收)$/i.test(sub))) {
+          const target = subCmd === 'done' ? (arg || '1') : (arg.replace(/^(?:done|签收)\s*/i, '').trim() || '1');
+          const r = mailParcel.markParcelDone(target, true);
+          await notifier.sendTelegramMessage(
+            r.ok ? `✅ 已标记签收完成：${r.parcel.itemName}（${r.parcel.trackingNo}）` : '⚠️ 未找到对应快递，可先发 /pkg 查看序号。',
+            { chatId }
+          );
+          return true;
+        }
+
+        await mailParcel.hydrateParcelSummaries();
+        const snap = mailParcel.getSnapshot();
+        const active = (snap.parcels || []).filter((p) => !p.done);
+        const rows = [];
+        rows.push([
+          { text: '🔄 刷新全部物流', callback_data: 'pkg:refresh:ALL' },
+          { text: '✉️ 从 Gmail 抓单', callback_data: 'mp:clean' },
+        ]);
+        active.slice(0, 5).forEach((p, idx) => {
+          const rBtns = [
+            { text: `🔄 #${idx + 1}`, callback_data: 'pkg:refresh:' + p.id },
+            { text: `✅ 签收 #${idx + 1}`, callback_data: 'pkg:done:' + p.id },
+          ];
+          if (p.gmailUid || p.gmailSnippet || p.gmailSubject) {
+            rBtns.push({ text: '📄 邮件快照', callback_data: 'pkg:mail:' + p.id });
+          }
+          if (p.etaDate && !p.calendarSynced) {
+            rBtns.push({ text: '📅日历', callback_data: 'pkg:cal:' + p.id });
+          }
+          rows.push(rBtns);
+        });
+        await notifier.sendTelegramMessage(
+          `📦 在途快递追踪卡片（共 ${active.length} 件）：\n\n` + mailParcel.formatParcelsBriefText()
+          + '\n\n用法：/pkg_list（查已拉取详单）· /pkg_add <单号> [商品名] · /pkg_refresh · /pkg_done <序号>',
+          { chatId, replyMarkup: { inline_keyboard: rows } }
+        );
+        return true;
+      }
     }
 
     // 2. /brief 今日综合简报
@@ -1730,6 +2036,158 @@ function createTelegramBotExt(deps = {}) {
       return false;
     }
 
+    // K. Gmail 归档 & 快递追踪回调 (mp:* / pkg:*)
+    if (parts[0] === 'mp' && mailParcel) {
+      const mAct = parts[1];
+      const mArg = parts.slice(2).join(':');
+      if (mAct === 'clean' || mAct === 'scan') {
+        await notifier.answerCallbackQuery(callbackQueryId, '✉️ 正在巡检 Gmail 并生成归档预览…');
+        const r = await mailParcel.scanGmailInbox({ days: 10, maxMessages: 25, createArchivePlan: true, emitAlerts: true });
+        const rows = [];
+        if (r && r.ok && r.planId) {
+          rows.push([
+            { text: '📋 邮件快照', callback_data: 'mp:snap:' + r.planId },
+            { text: '✅ 确认一键归档', callback_data: 'mp:exec:' + r.planId },
+            { text: '❌ 取消', callback_data: 'mp:cancel:' + r.planId },
+          ]);
+        }
+        rows.push([{ text: '📦 查看在途快递', callback_data: 'pkg:list' }]);
+        await notifier.sendTelegramMessage(mailParcel.formatArchivePreviewText(r), {
+          chatId,
+          replyMarkup: { inline_keyboard: rows },
+        });
+        return true;
+      }
+      if (mAct === 'snap' && mArg) {
+        await notifier.answerCallbackQuery(callbackQueryId, '📋 正在展开待整理邮件快照…');
+        const sr = mailParcel.getArchivePlanSnapshot(mArg);
+        await notifier.sendTelegramMessage(
+          sr && sr.ok ? sr.text : ('⚠️ ' + ((sr && sr.error) || '快照已过期')),
+          {
+            chatId,
+            replyMarkup: sr && sr.ok ? {
+              inline_keyboard: [[
+                { text: '✅ 确认一键归档', callback_data: 'mp:exec:' + mArg },
+                { text: '❌ 取消', callback_data: 'mp:cancel:' + mArg },
+              ]],
+            } : undefined,
+          }
+        );
+        return true;
+      }
+      if (mAct === 'exec' && mArg) {
+        await notifier.answerCallbackQuery(callbackQueryId, '🗂 正在分类归档移动邮件…');
+        const r = await mailParcel.executeArchivePlan(mArg);
+        if (r && r.ok) {
+          const msg = `✅ Gmail 归档完成（共整理 ${r.totalMoved} 封，绝未删除任何邮件）：\n` + (r.details || []).join('\n');
+          if (messageId) await notifier.editTelegramMessageText(chatId, messageId, msg);
+          else await notifier.sendTelegramMessage(msg, { chatId });
+        } else {
+          await notifier.sendTelegramMessage('⚠️ 执行归档失败：' + ((r && r.error) || '预览已过期'), { chatId });
+        }
+        return true;
+      }
+      if (mAct === 'cancel' && mArg) {
+        mailParcel.cancelArchivePlan(mArg);
+        await notifier.answerCallbackQuery(callbackQueryId, '已取消归档，邮件保持原样');
+        if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || 'Gmail 归档预览') + '\n\n❌ 已取消，收件箱保持原样。');
+        return true;
+      }
+      return false;
+    }
+
+    if (parts[0] === 'pkg' && mailParcel) {
+      const pAct = parts[1];
+      const pArg = parts.slice(2).join(':');
+      if (pAct === 'list') {
+        await notifier.answerCallbackQuery(callbackQueryId);
+        const snap = mailParcel.getSnapshot();
+        const active = (snap.parcels || []).filter((p) => !p.done);
+        const rows = [[{ text: '🔄 全部刷物流', callback_data: 'pkg:refresh:ALL' }, { text: '✉️ 扫 Gmail', callback_data: 'mp:clean' }]];
+        active.slice(0, 5).forEach((p, idx) => {
+          const rb = [{ text: `🔄 #${idx + 1}`, callback_data: 'pkg:refresh:' + p.id }, { text: `✅ 签收 #${idx + 1}`, callback_data: 'pkg:done:' + p.id }];
+          if (p.gmailUid || p.gmailSnippet || p.gmailSubject) rb.push({ text: '📄 邮件快照', callback_data: 'pkg:mail:' + p.id });
+          rows.push(rb);
+        });
+        await notifier.sendTelegramMessage('📦 在途快递追踪：\n' + mailParcel.formatParcelsBriefText(), {
+          chatId,
+          replyMarkup: { inline_keyboard: rows },
+        });
+        return true;
+      }
+      if (pAct === 'mail' && pArg) {
+        await notifier.answerCallbackQuery(callbackQueryId, '📄 正在读取原邮件快照…');
+        const sr = await mailParcel.getParcelEmailSnapshot(pArg);
+        await notifier.sendTelegramMessage(
+          sr && sr.ok ? sr.text : ('⚠️ ' + ((sr && sr.error) || '暂无关联邮件快照')),
+          { chatId }
+        );
+        return true;
+      }
+      if (pAct === 'refresh') {
+        await notifier.answerCallbackQuery(callbackQueryId, '📦 正在刷新最新物流…');
+        if (pArg && pArg !== 'ALL') {
+          const r = await mailParcel.refreshParcel(pArg, { emitAlerts: false });
+          const txt = (r && r.ok) ? ('📦 最新物流：\n' + mailParcel.formatParcelLine(r.parcel)) : ('⚠️ 刷新提示：' + ((r && r.reason) || '暂不支持自动查单，请点官网查看'));
+          await notifier.sendTelegramMessage(txt, { chatId });
+        } else {
+          await mailParcel.refreshAllParcels({ emitAlerts: false });
+          await notifier.sendTelegramMessage('📦 全部在途快递最新状态：\n' + mailParcel.formatParcelsBriefText(), { chatId });
+        }
+        return true;
+      }
+      if (pAct === 'done' && pArg) {
+        const r = mailParcel.markParcelDone(pArg, true);
+        await notifier.answerCallbackQuery(callbackQueryId, r.ok ? '✅ 已标记签收' : '未找到该快递');
+        if (r.ok) await notifier.sendTelegramMessage(`✅ 已标记签收完成：${r.parcel.itemName}（${r.parcel.trackingNo}）`, { chatId });
+        return true;
+      }
+      if (pAct === 'cal' && pArg && calendar) {
+        const p = mailParcel.findParcelByQuery(pArg);
+        if (!p || !p.etaDate) {
+          await notifier.answerCallbackQuery(callbackQueryId, '该快递暂无预计送达日期');
+          return true;
+        }
+        const hmM = String(p.etaWindow || '').match(/(\d{1,2})\s*[:：時]?/);
+        const hh = hmM ? Math.min(22, Math.max(7, Number(hmM[1]))) : 9;
+        const start = new Date(`${p.etaDate}T${String(hh).padStart(2, '0')}:00:00`);
+        const end = new Date(start.getTime() + 2 * 3600 * 1000);
+        const cRes = await calendar.addEvent({
+          title: `📦 收快递：${p.itemName}`,
+          start,
+          end,
+          notes: `快递：${p.carrier}\n单号：${p.trackingNo}\n预计时段：${p.etaWindow || '全天'}`,
+        });
+        if (cRes && cRes.ok) {
+          p.calendarSynced = true;
+          mailParcel.saveConfig({});
+          await notifier.answerCallbackQuery(callbackQueryId, '📅 已写入 iCloud 日历');
+          await notifier.sendTelegramMessage(`📅 已写入日历：${p.etaDate} ${String(hh).padStart(2, '0')}:00「📦 收快递：${p.itemName}」`, { chatId });
+        } else {
+          await notifier.answerCallbackQuery(callbackQueryId, '写入日历失败');
+        }
+        return true;
+      }
+      if (pAct === 'photo' && pArg) {
+        const bufEntry = pendingScanBuffers.get(pArg);
+        pendingScanBuffers.delete(pArg);
+        if (!bufEntry) {
+          await notifier.answerCallbackQuery(callbackQueryId, '图片缓存已过期，请重发图片');
+          return true;
+        }
+        await notifier.answerCallbackQuery(callbackQueryId, '📸 正在看图推测放置位置…');
+        await handleDeliveryPhotoMessage({
+          chatId,
+          buffer: bufEntry.buffer,
+          mime: bufEntry.mime,
+          caption: bufEntry.caption,
+          notifier,
+        });
+        return true;
+      }
+      return false;
+    }
+
     // J. 日本生活单据拍照识别回调
     if (parts[0] === 'scan' && docScanner) {
       const sAct = parts[1];
@@ -1918,6 +2376,7 @@ function createTelegramBotExt(deps = {}) {
     buildMergedScheduleText,
     registerPendingScanBuffer,
     handleScannedImage,
+    handleDeliveryPhotoMessage,
   };
 }
 
