@@ -56,6 +56,7 @@ const { createProfitGuardService, parseGuardChatIntent, formatMetric: formatGuar
 const { createKabuGateway } = require('./kabu_gateway');
 const { createMarketRitualService } = require('./market_ritual');
 const docScanner = require('./doc_scanner');
+const { createMailParcelManager, parseMailParcelChatIntent } = require('./mail_parcel_manager');
 const { createUpdater } = require('./updater');
 const { ensureDshSetup, publicDshStatus } = require('./dsh_setup');
 const weather = require('./weather');
@@ -4825,6 +4826,58 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
         return localAck();
       }
     }
+    // -1.2 Gmail 邮箱整理归档 + 快递追踪双路自然口语入口
+    const mpIntent = parseMailParcelChatIntent(trimmedText);
+    if (mpIntent && typeof mailParcel !== 'undefined' && mailParcel) {
+      if (mpIntent.domain === 'parcel' && (mpIntent.action === 'list' || mpIntent.action === 'list_detailed')) {
+        (async () => {
+          await mailParcel.hydrateParcelSummaries();
+          emitChatTurn('📦 已拉取快递详单（含发出方与邮件货物摘要）：\n\n' + mailParcel.formatParcelsBriefText());
+        })().catch(() => emitChatTurn('📦 当前在途快递：\n' + mailParcel.formatParcelsBriefText()));
+        return localAck();
+      }
+      if (mpIntent.domain === 'parcel' && mpIntent.action === 'refresh') {
+        emitChatTurn('📦 正在刷新全部在途快递的最新物流节点，稍等几秒…');
+        (async () => {
+          await mailParcel.refreshAllParcels({ emitAlerts: false });
+          emitChatTurn('📦 快递最新状态：\n' + mailParcel.formatParcelsBriefText());
+        })().catch((e) => emitChatTurn('刷新快递失败：' + ((e && e.message) || '网络异常')));
+        return localAck();
+      }
+      if (mpIntent.domain === 'parcel' && mpIntent.action === 'add') {
+        (async () => {
+          const r = await mailParcel.addParcel({
+            trackingNo: mpIntent.trackingNo,
+            carrier: mpIntent.carrier,
+            itemName: mpIntent.itemName,
+            source: 'manual',
+            emitVoice: true,
+          });
+          if (!r || !r.ok) {
+            emitChatTurn('⚠️ 录入快递失败：' + ((r && r.error) || '请检查单号'));
+            return;
+          }
+          if (r.duplicate) {
+            // 重复录入已通过 onAlert 触发大肥鱼口癖语音吐槽，此处补充文字回执即可
+            return;
+          }
+          emitChatTurn('✅ 已手动加入快递追踪卡片：\n' + mailParcel.formatParcelLine(r.parcel));
+        })().catch((e) => emitChatTurn('录入快递出错：' + ((e && e.message) || '异常')));
+        return localAck();
+      }
+      if (mpIntent.domain === 'mail') {
+        if (!mailParcel.isGmailConfigured()) {
+          emitChatTurn('✉️ 还没配置 Gmail 应用专用密码哦～请在右上角设置面板的「快递追踪 × Gmail 管家」里填一下邮箱和 16 位应用专用密码，或发 /mail_setup <邮箱> <密码>！');
+          return localAck();
+        }
+        emitChatTurn('✉️ 正在连接 Gmail 巡检近 10 天邮件并自动抓快递单号，稍等几秒…');
+        (async () => {
+          const r = await mailParcel.scanGmailInbox({ days: 10, maxMessages: 25, createArchivePlan: true, emitAlerts: true });
+          emitChatTurn(mailParcel.formatArchivePreviewText(r));
+        })().catch((e) => emitChatTurn('Gmail 巡检失败：' + ((e && e.message) || '连接异常')));
+        return localAck();
+      }
+    }
     // -1. 系统电源指令（关机/重启/注销/锁屏，二次确认）
     if (handlePowerIntent(trimmedText)) {
       return localAck();
@@ -5539,7 +5592,7 @@ function restartPetApp(reason = 'manual') {
     return false;
   }
 
-  try { if (typeof reminderCenter !== 'undefined' && reminderCenter) reminderCenter.stop(); priceWatch.stop(); gameCalendar.stop(); closeGameCalendarWindow(); } catch (e) {}
+  try { if (typeof reminderCenter !== 'undefined' && reminderCenter) reminderCenter.stop(); priceWatch.stop(); if (typeof mailParcel !== 'undefined' && mailParcel) mailParcel.stop(); gameCalendar.stop(); closeGameCalendarWindow(); } catch (e) {}
   try { if (_agyBridge) _agyBridge.stopUsageWatcher(); } catch (e) {}
   try { if (typeof megaBackup !== 'undefined' && megaBackup) megaBackup.dispose(); } catch (e) {}
   try { if (typeof mobileNotifier !== 'undefined' && mobileNotifier) mobileNotifier.dispose(); } catch (e) {}
@@ -5584,6 +5637,7 @@ function getTelegramBotExt() {
       kabuGateway,
       marketRitual,
       docScanner,
+      mailParcel,
       dispatchProfitGuardTest: async (ev) => { await dispatchProfitGuardSellAlert(ev); },
       getGameCalendar: () => gameCalendar,
       calendar,
@@ -5935,6 +5989,44 @@ async function handleAgyDirective(dir) {
     return { ok: false, summary: `未知商品盯梢动作：${action}` };
   }
 
+  // 5.5 快递追踪与 Gmail 整理参谋隐藏指令 (FISH_PKG / FISH_MAIL)
+  if (type === 'FISH_PKG') {
+    const action = String(p.action || 'add').toLowerCase();
+    if (action === 'add') {
+      const r = await mailParcel.addParcel({
+        trackingNo: p.trackingNo || p.number || '',
+        carrier: p.carrier || '',
+        itemName: p.itemName || p.name || '',
+        etaDate: p.etaDate || '',
+        etaWindow: p.etaWindow || '',
+        source: 'manual',
+        emitVoice: true,
+      });
+      if (!r || !r.ok) return { ok: false, summary: `录入快递失败：${(r && r.error) || '无效单号'}` };
+      return {
+        ok: true,
+        summary: r.duplicate
+          ? `该单号已在快递卡片中（已合并并语音提醒）：${r.parcel.itemName}（${r.parcel.trackingNo}）`
+          : `已加入快递追踪：${r.parcel.itemName}（${r.parcel.carrierLabel} ${r.parcel.trackingNo}）`,
+      };
+    }
+    if (action === 'done') {
+      const r = mailParcel.markParcelDone(p.id || p.trackingNo || p.query || '1', true);
+      return r.ok ? { ok: true, summary: `已标记快递签收：${r.parcel.itemName}` } : { ok: false, summary: r.error || '未找到快递' };
+    }
+    if (action === 'refresh') {
+      await mailParcel.refreshAllParcels({ emitAlerts: false });
+      return { ok: true, summary: '已刷新全部在途快递状态' };
+    }
+    return { ok: false, summary: `未知快递动作：${action}` };
+  }
+  if (type === 'FISH_MAIL') {
+    const r = await mailParcel.scanGmailInbox({ days: 10, maxMessages: 25, createArchivePlan: true, emitAlerts: false });
+    return r && r.ok
+      ? { ok: true, summary: `已巡检 Gmail 近 10 天 ${r.scanned} 封邮件（新抓快递 ${r.newParcels.length} 件，待归档 ${(r.planItems || []).length} 封）` }
+      : { ok: false, summary: `Gmail 巡检失败：${(r && r.error) || '未配置'}` };
+  }
+
   // 6. 持仓买卖记录与收益管理
   if (type === 'FISH_PORTFOLIO') {
     const action = String(p.action || 'buy').toLowerCase();
@@ -6124,6 +6216,11 @@ function getAgyBridge() {
         try {
           const pBrief = priceWatch && priceWatch.formatBriefText ? priceWatch.formatBriefText() : '';
           if (pBrief && !/暂无/.test(pBrief)) parts.push('海外商品盯梢：\n' + pBrief);
+        } catch {}
+        try {
+          if (mailParcel && mailParcel.getSnapshot().activeCount > 0) {
+            parts.push('在途快递追踪：\n' + mailParcel.formatParcelsBriefText());
+          }
         } catch {}
         try {
           const gBrief = gameCalendar && gameCalendar.formatBriefText ? gameCalendar.formatBriefText() : '';
@@ -6932,6 +7029,17 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     }
     const originalName = isDoc ? String(document.file_name || '') : path.basename(dl.filePath || 'photo.jpg');
     const ext = path.extname(originalName) || path.extname(dl.filePath || '') || (isDoc ? '.bin' : '.jpg');
+    // 若用户发图时附言要求识别快递置き配放置位置（门口/邮箱/快递柜等），直接执行视觉定位
+    if (!isDoc && capText && /(?:置き配|放哪|门口|邮箱|郵便受け|快递柜|宅配ボックス|定位|快递照)/i.test(capText)) {
+      await getTelegramBotExt().handleDeliveryPhotoMessage({
+        chatId,
+        buffer: dl.buffer,
+        mime,
+        caption: capText,
+        notifier,
+      });
+      return;
+    }
     // 若用户发图时附言明确要求识别单据/入日历（如「识别」「扫描」「粗大」「不在票」「入日历」「账单」），直接执行拍照识别
     if (!isDoc && capText && /(?:识别|扫描|单据|入日历|写日历|粗大|不在票|快递单|账单|预约单|换机|通知单|\/scan)/i.test(capText)) {
       await getTelegramBotExt().handleScannedImage({
@@ -6964,11 +7072,14 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
         caption: capText,
       });
       if (scanTok) {
-        await notifier.sendTelegramMessage('💡 如果这张是日本生活单据/预约通知/不在票，可点下方一键提取日期番号入日历（仅点击后才调用视觉识别）：', {
+        await notifier.sendTelegramMessage('💡 如果这张是日本生活单据/不在票，或快递员拍的置き配照片，可点下方一键视觉识别：', {
           chatId,
           silent: true,
           replyMarkup: {
-            inline_keyboard: [[{ text: '📄 识别单据入日历/提醒', callback_data: 'scan:run:' + scanTok }]],
+            inline_keyboard: [[
+              { text: '📄 识别单据入日历', callback_data: 'scan:run:' + scanTok },
+              { text: '📦 识别快递放哪了', callback_data: 'pkg:photo:' + scanTok },
+            ]],
           },
         });
       }
@@ -8522,6 +8633,120 @@ ipcMain.handle('pet:price-watch-open-url', async (_e, rawUrl) => {
   return { ok: true };
 });
 
+const mailParcel = createMailParcelManager({
+  dataFile: path.join(USER_ACCOUNTS_DIR, 'mail-parcel.json'),
+  photoDir: path.join(USER_ACCOUNTS_DIR, 'parcel-photos'),
+  aiService,
+  log,
+  onUpdate: (snap) => {
+    if (win && !win.isDestroyed()) {
+      try { win.webContents.send('pet:mail-parcel-update', snap); } catch {}
+    }
+  },
+  onAlert: async (alert) => {
+    try {
+      log('mail-parcel alert kind=' + (alert.kind || 'info'));
+      if (alert.speak && alert.voiceRaw) {
+        const spoken = await polishAgyVoiceLine(alert.voiceRaw);
+        emitChatTurn(spoken);
+      }
+      if (alert.pushTitle && alert.pushBody) {
+        const pId = alert.parcel && alert.parcel.id ? alert.parcel.id : '';
+        const rows = [];
+        if (pId) {
+          const r1 = [
+            { text: '🔄 刷物流', callback_data: 'pkg:refresh:' + pId },
+            { text: '✅ 标已签收', callback_data: 'pkg:done:' + pId },
+          ];
+          if (alert.parcel && (alert.parcel.gmailUid || alert.parcel.gmailSnippet)) {
+            r1.push({ text: '📄 邮件快照', callback_data: 'pkg:mail:' + pId });
+          }
+          rows.push(r1);
+          if (alert.parcel && alert.parcel.etaDate && !alert.parcel.calendarSynced) {
+            rows.push([{ text: '📅 写入 iCloud 日历', callback_data: 'pkg:cal:' + pId }]);
+          }
+        }
+        rows.push([{ text: '📦 全部快递', callback_data: 'pkg:list' }, { text: '✉️ 整理邮箱', callback_data: 'mp:clean' }]);
+        if (alert.photoPath && fs.existsSync(alert.photoPath) && typeof mobileNotifier !== 'undefined' && mobileNotifier) {
+          try {
+            const buf = fs.readFileSync(alert.photoPath);
+            await mobileNotifier.sendTelegramPhoto(buf, `${alert.pushTitle}\n${alert.pushBody}`, {
+              replyMarkup: { inline_keyboard: rows },
+            });
+            return;
+          } catch {}
+        }
+        pushMobileNotification({
+          event: 'mailParcel',
+          title: alert.pushTitle,
+          body: alert.pushBody,
+          priority: alert.kind === 'parcel_delivered' ? 'urgent' : 'normal',
+          barkCall: false,
+          replyMarkup: { inline_keyboard: rows },
+        });
+      }
+    } catch (e) {
+      log('mail-parcel onAlert err: ' + ((e && e.message) || e));
+    }
+  },
+});
+
+ipcMain.handle('pet:mail-parcel-get', () => mailParcel.getSnapshot());
+ipcMain.handle('pet:mail-parcel-save-config', (_e, patch) => mailParcel.saveConfig(patch || {}));
+ipcMain.handle('pet:mail-parcel-add-account', (_e, payload) => mailParcel.addOrUpdateGmailAccount(payload || {}));
+ipcMain.handle('pet:mail-parcel-remove-account', (_e, query) => mailParcel.removeGmailAccount(query));
+ipcMain.handle('pet:mail-parcel-test', async (_e, query) => await mailParcel.testGmailConnection(query || ''));
+ipcMain.handle('pet:mail-parcel-scan', async (_e, opts) => await mailParcel.scanGmailInbox(opts || { days: 10, maxMessages: 25, createArchivePlan: true, emitAlerts: true }));
+ipcMain.handle('pet:mail-parcel-archive', async (_e, planId) => await mailParcel.executeArchivePlan(planId));
+ipcMain.handle('pet:mail-parcel-cancel-plan', (_e, planId) => mailParcel.cancelArchivePlan(planId));
+ipcMain.handle('pet:mail-parcel-plan-snapshot', (_e, planId) => mailParcel.getArchivePlanSnapshot(planId));
+ipcMain.handle('pet:parcel-email-snapshot', async (_e, id) => await mailParcel.getParcelEmailSnapshot(id));
+ipcMain.handle('pet:parcel-add', async (_e, payload) => await mailParcel.addParcel({ ...(payload || {}), source: 'manual', emitVoice: true }));
+ipcMain.handle('pet:parcel-refresh', async (_e, id) => id ? await mailParcel.refreshParcel(id, { emitAlerts: false }) : await mailParcel.refreshAllParcels({ emitAlerts: false }));
+ipcMain.handle('pet:parcel-done', (_e, payload) => {
+  const p = payload && typeof payload === 'object' ? payload : { id: payload, done: true };
+  return mailParcel.markParcelDone(p.id, p.done !== false);
+});
+ipcMain.handle('pet:parcel-remove', (_e, id) => mailParcel.removeParcel(id));
+ipcMain.handle('pet:parcel-photo-locate', async (_e, payload) => {
+  try {
+    const p = payload && typeof payload === 'object' ? payload : {};
+    const b64 = String(p.base64 || '').replace(/^data:[^;]+;base64,/, '');
+    if (!b64) return { ok: false, error: '未收到图片数据' };
+    const buf = Buffer.from(b64, 'base64');
+    return await mailParcel.locateDeliveryPhoto({
+      buffer: buf,
+      mime: p.mime || 'image/jpeg',
+      parcelQuery: p.parcelId || '',
+      caption: p.caption || '',
+      emitVoice: true,
+    });
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || '照片识别失败' };
+  }
+});
+ipcMain.handle('pet:parcel-to-cal', async (_e, id) => {
+  const parcel = mailParcel.findParcelByQuery(id);
+  if (!parcel) return { ok: false, error: '未找到该快递' };
+  if (!parcel.etaDate) return { ok: false, error: '该快递暂无预计送达日期' };
+  const hmM = String(parcel.etaWindow || '').match(/(\d{1,2})\s*[:：時]?/);
+  const hh = hmM ? Math.min(22, Math.max(7, Number(hmM[1]))) : 9;
+  const start = new Date(`${parcel.etaDate}T${String(hh).padStart(2, '0')}:00:00`);
+  if (!Number.isFinite(start.getTime())) return { ok: false, error: '日期格式无法解析' };
+  const end = new Date(start.getTime() + 2 * 3600 * 1000);
+  const res = await calendar.addEvent({
+    title: `📦 收快递：${parcel.itemName}`,
+    start,
+    end,
+    notes: `快递：${parcel.carrier}\n单号：${parcel.trackingNo}\n预计时段：${parcel.etaWindow || '全天'}\n由大肥鱼快递追踪卡片自动写入`,
+  });
+  if (res && res.ok) {
+    parcel.calendarSynced = true;
+    mailParcel.saveConfig({});
+  }
+  return res || { ok: false, error: '写入日历失败' };
+});
+
 ipcMain.handle('pet:game-cal-open', () => openGameCalendarWindow());
 ipcMain.on('pet:game-cal-close', () => closeGameCalendarWindow());
 ipcMain.handle('pet:game-cal-get', () => gameCalendar.getSnapshot());
@@ -8980,6 +9205,7 @@ app.whenReady().then(async () => {
   startDismissWatch();
   reminderCenter.start();
   priceWatch.start();
+  mailParcel.start();
   gameCalendar.start();
   getAgyBridge().startUsageWatcher({
     onResetAlert: async (ev) => {

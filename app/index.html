@@ -5738,6 +5738,64 @@
         </div>
       </section>
 
+      <section class="settings-section" id="mailParcelSection">
+        <div class="settings-section-title">📦 快递追踪 × ✉️ Gmail 整理归档（自用）</div>
+        <div class="settings-field">
+          <div class="settings-field-head"><b>手动录入快递 / 识别置き配照片</b><span>自动去重 + 语音吐槽</span></div>
+          <div style="display:flex;gap:6px;align-items:center;margin-top:4px">
+            <input id="pkgTrackInput" type="text" placeholder="快递单号（如 4123-4567-8901）" style="flex:1.2;min-width:0;padding:5px 8px;border:1px solid rgba(158,137,169,.38);border-radius:8px;background:rgba(255,255,255,.86);color:#3a2f46;font-size:11.5px;outline:none" />
+            <select id="pkgCarrierSelect" style="padding:4px 6px;border:1px solid rgba(158,137,169,.38);border-radius:7px;background:rgba(255,255,255,.88);color:#3a2f46;font-size:11px">
+              <option value="auto">自动识别</option>
+              <option value="yamato">黑猫ヤマト</option>
+              <option value="sagawa">佐川急便</option>
+              <option value="japanpost">日本郵便</option>
+              <option value="amazon">Amazon配送</option>
+              <option value="other">其他</option>
+            </select>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;margin-top:5px">
+            <input id="pkgNameInput" type="text" placeholder="商品名备注（可选，如 爱丽思小循环扇）" style="flex:1;min-width:0;padding:5px 8px;border:1px solid rgba(158,137,169,.38);border-radius:8px;background:rgba(255,255,255,.86);color:#3a2f46;font-size:11.5px;outline:none" />
+            <button id="pkgAddBtn" type="button" class="fan-preset">加入追踪</button>
+            <button id="pkgRefreshBtn" type="button" class="fan-preset">刷新</button>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;margin-top:6px">
+            <input id="pkgPhotoInput" type="file" accept="image/*" hidden />
+            <button id="pkgPhotoBtn" type="button" class="fan-preset" style="flex:1">📸 上传置き配派送照片 · AI 推测放置位置</button>
+          </div>
+          <div id="pkgStatusHint" style="font-size:11px;color:#6f5f7a;margin-top:5px"></div>
+          <div id="pkgItemList" style="display:flex;flex-direction:column;gap:6px;margin-top:6px"></div>
+        </div>
+
+        <div class="settings-field" style="margin-top:8px">
+          <div class="settings-field-head"><b>Gmail 多账号绑定（IMAP 安全归档）</b><span id="mpGmailState">未配置</span></div>
+          <div id="mpAccountList" style="display:flex;flex-direction:column;gap:5px;margin-top:5px"></div>
+          <div style="display:flex;gap:5px;margin-top:5px">
+            <input id="mpAliasInput" type="text" placeholder="别名（如 主号/购物号）" style="width:36%;box-sizing:border-box;padding:5px 8px;border:1px solid rgba(158,137,169,.38);border-radius:8px;background:rgba(255,255,255,.86);color:#3a2f46;font-size:11.5px;outline:none" />
+            <input id="mpEmailInput" type="email" placeholder="Gmail 地址（支持添加多个）" style="flex:1;min-width:0;box-sizing:border-box;padding:5px 8px;border:1px solid rgba(158,137,169,.38);border-radius:8px;background:rgba(255,255,255,.86);color:#3a2f46;font-size:11.5px;outline:none" />
+          </div>
+          <input id="mpAppPwInput" type="password" placeholder="该邮箱对应的 16 位 Google 应用专用密码（保存后仅显示掩码）" style="width:100%;box-sizing:border-box;padding:5px 8px;border:1px solid rgba(158,137,169,.38);border-radius:8px;background:rgba(255,255,255,.86);color:#3a2f46;font-size:11.5px;outline:none;margin-top:5px" />
+          <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:6px">
+            <button id="mpSaveBtn" type="button" class="fan-preset">＋ 添加/更新邮箱</button>
+            <button id="mpTestBtn" type="button" class="fan-preset">测试全部连接</button>
+            <button id="mpScanBtn" type="button" class="fan-preset">✉️ 巡检全部 &amp; 预览归档</button>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px">
+            <span style="font-size:11px;color:#5b4a67">自动入库 / 重复录入吐槽 / 到货识图 语音播报</span>
+            <button id="mpVoiceSwitch" class="switch" type="button" role="switch" aria-checked="true" aria-label="开启快递语音播报"></button>
+          </div>
+          <div id="mpMailHint" style="font-size:11px;color:#6f5f7a;margin-top:5px;white-space:pre-line"></div>
+          <div id="mpPlanBox" hidden style="margin-top:6px;padding:7px 9px;border-radius:9px;background:rgba(239,246,255,.92);border:1px solid rgba(59,130,246,.32)">
+            <div id="mpPlanText" style="font-size:11px;color:#1e3a8a;white-space:pre-line"></div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+              <button id="mpPlanSnapBtn" type="button" class="fan-preset">📋 邮件快照</button>
+              <button id="mpConfirmArchiveBtn" type="button" class="fan-preset">✅ 确认一键归档</button>
+              <button id="mpCancelArchiveBtn" type="button" class="fan-preset">❌ 取消</button>
+            </div>
+            <div id="mpPlanSnapBox" hidden style="margin-top:6px;padding:6px 8px;border-radius:7px;background:rgba(255,255,255,.92);border:1px solid rgba(59,130,246,.22);font-size:10.5px;color:#334155;white-space:pre-line;max-height:180px;overflow-y:auto"></div>
+          </div>
+        </div>
+      </section>
+
       <div class="settings-exit-row">
         <button id="fQuit" class="danger" type="button" title="退出桌宠">退出桌宠</button>
       </div>

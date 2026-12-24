@@ -12987,3 +12987,326 @@ function applyPetNameUi(rawName) {
     });
   }
 })();
+
+(function initMailParcelUi() {
+  const trackInp = document.getElementById('pkgTrackInput');
+  const carrierSel = document.getElementById('pkgCarrierSelect');
+  const nameInp = document.getElementById('pkgNameInput');
+  const addBtn = document.getElementById('pkgAddBtn');
+  const refreshBtn = document.getElementById('pkgRefreshBtn');
+  const photoInp = document.getElementById('pkgPhotoInput');
+  const photoBtn = document.getElementById('pkgPhotoBtn');
+  const pkgHint = document.getElementById('pkgStatusHint');
+  const pkgList = document.getElementById('pkgItemList');
+
+  const aliasInp = document.getElementById('mpAliasInput');
+  const emailInp = document.getElementById('mpEmailInput');
+  const appPwInp = document.getElementById('mpAppPwInput');
+  const acctListEl = document.getElementById('mpAccountList');
+  const saveBtn = document.getElementById('mpSaveBtn');
+  const testBtn = document.getElementById('mpTestBtn');
+  const scanBtn = document.getElementById('mpScanBtn');
+  const voiceSw = document.getElementById('mpVoiceSwitch');
+  const gmailStateEl = document.getElementById('mpGmailState');
+  const mailHint = document.getElementById('mpMailHint');
+  const planBox = document.getElementById('mpPlanBox');
+  const planText = document.getElementById('mpPlanText');
+  const planSnapBtn = document.getElementById('mpPlanSnapBtn');
+  const planSnapBox = document.getElementById('mpPlanSnapBox');
+  const confirmArchiveBtn = document.getElementById('mpConfirmArchiveBtn');
+  const cancelArchiveBtn = document.getElementById('mpCancelArchiveBtn');
+
+  if (!pkgList || !window.pet || typeof window.pet.getMailParcel !== 'function') return;
+
+  let activePlanId = '';
+
+  function renderSnap(snap) {
+    if (!snap || typeof snap !== 'object') return;
+    const cfg = snap.config || {};
+    const accts = Array.isArray(cfg.gmailAccounts) ? cfg.gmailAccounts : [];
+    if (gmailStateEl) {
+      gmailStateEl.textContent = accts.length
+        ? `✅ 已绑定 ${accts.length} 个邮箱`
+        : '未配置';
+    }
+    if (acctListEl) {
+      acctListEl.innerHTML = '';
+      for (const a of accts) {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 7px;border-radius:7px;background:rgba(255,255,255,.8);border:1px solid rgba(158,137,169,.25);font-size:11px;color:#3a2f46';
+        const info = document.createElement('div');
+        info.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1';
+        info.textContent = `📧 ${a.alias || '邮箱'} · ${a.email}（${a.maskedPassword || '****'}）`;
+        const btns = document.createElement('div');
+        btns.style.cssText = 'display:flex;gap:4px';
+        const mkB = (lbl, fn) => {
+          const b = document.createElement('button');
+          b.type = 'button'; b.className = 'fan-preset'; b.style.cssText = 'padding:1px 6px;font-size:10px';
+          b.textContent = lbl; b.addEventListener('click', fn); return b;
+        };
+        btns.appendChild(mkB('测试', async () => {
+          if (mailHint) mailHint.textContent = `正在测试 ${a.email}…`;
+          const r = await window.pet.testGmailConnection(a.email);
+          if (mailHint) mailHint.textContent = (r && r.ok) ? `✅ ${a.email} 连接成功（近7天 ${r.recentCount} 封）` : `⚠️ ${a.email} 失败：${(r && r.error) || ''}`;
+        }));
+        btns.appendChild(mkB('移除', async () => {
+          await window.pet.removeGmailAccount(a.email);
+          renderSnap(await window.pet.getMailParcel());
+        }));
+        row.appendChild(info);
+        row.appendChild(btns);
+        acctListEl.appendChild(row);
+      }
+    }
+    if (voiceSw) {
+      const on = cfg.voiceOnNewAuto !== false || cfg.voiceOnDuplicate !== false || cfg.voiceOnDelivery !== false;
+      voiceSw.setAttribute('aria-checked', on ? 'true' : 'false');
+    }
+
+    const parcels = Array.isArray(snap.parcels) ? snap.parcels : [];
+    pkgList.innerHTML = '';
+    if (!parcels.length) {
+      const empty = document.createElement('div');
+      empty.style.cssText = 'font-size:11px;color:#8a7b96;padding:4px 0';
+      empty.textContent = '暂无在途快递。可手动输入单号，或配置 Gmail 自动抓发货邮件～';
+      pkgList.appendChild(empty);
+      return;
+    }
+
+    for (const p of parcels) {
+      const card = document.createElement('div');
+      card.style.cssText = 'padding:7px 9px;border-radius:9px;background:' + (p.done ? 'rgba(241,245,249,.7)' : 'rgba(255,255,255,.84)') + ';border:1px solid rgba(158,137,169,.28);display:flex;flex-direction:column;gap:3px';
+
+      const top = document.createElement('div');
+      top.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px';
+      const title = document.createElement('div');
+      title.style.cssText = 'font-size:11.5px;font-weight:600;color:#3a2f46;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1';
+      title.textContent = (p.source === 'gmail_auto' ? '✉️ ' : '✍️ ') + (p.itemName || p.trackingNo);
+      const badge = document.createElement('span');
+      const stBg = p.done || p.status === 'delivered' ? '#dcfce7' : p.status === 'out_for_delivery' ? '#fef3c7' : p.status === 'exception' ? '#fee2e2' : '#e0e7ff';
+      const stFg = p.done || p.status === 'delivered' ? '#166534' : p.status === 'out_for_delivery' ? '#92400e' : p.status === 'exception' ? '#991b1b' : '#3730a3';
+      badge.style.cssText = 'font-size:10px;font-weight:600;padding:1px 6px;border-radius:999px;white-space:nowrap;background:' + stBg + ';color:' + stFg;
+      badge.textContent = p.done ? '已签收' : (p.statusLabel || '待更新');
+      top.appendChild(title);
+      top.appendChild(badge);
+      card.appendChild(top);
+
+      const meta = document.createElement('div');
+      meta.style.cssText = 'font-size:10.8px;color:#5b4a67';
+      meta.textContent = '发出方：' + (p.senderName || '未标注') + ' ｜ ' + (p.carrierLabel || p.carrier) + ' · ' + p.trackingNo + (p.etaDate ? ' ｜ 预计 ' + p.etaDate + (p.etaWindow ? ' ' + p.etaWindow : '') : '');
+      card.appendChild(meta);
+
+      if (p.cargoSummary) {
+        const cargoEl = document.createElement('div');
+        cargoEl.style.cssText = 'font-size:10.8px;color:#1e293b;background:rgba(241,245,249,.85);padding:3px 6px;border-radius:6px';
+        cargoEl.textContent = '📦 货物摘要：' + p.cargoSummary;
+        card.appendChild(cargoEl);
+      }
+
+      if (p.statusText) {
+        const stLine = document.createElement('div');
+        stLine.style.cssText = 'font-size:10.8px;color:#475569';
+        stLine.textContent = '物流：' + p.statusText;
+        card.appendChild(stLine);
+      }
+      if (p.dropLocation) {
+        const locLine = document.createElement('div');
+        locLine.style.cssText = 'font-size:10.8px;color:#1d4ed8;font-weight:600';
+        locLine.textContent = p.dropLocation;
+        card.appendChild(locLine);
+      }
+
+      const acts = document.createElement('div');
+      acts.style.cssText = 'display:flex;gap:5px;flex-wrap:wrap;margin-top:2px';
+      const mkBtn = (label, fn) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'fan-preset'; b.style.cssText = 'padding:2px 7px;font-size:10.5px';
+        b.textContent = label; b.addEventListener('click', fn); return b;
+      };
+      acts.appendChild(mkBtn('查官网', () => window.pet.openPriceWatchUrl(p.trackUrl)));
+      if (p.gmailUid || p.gmailSnippet || p.gmailSubject) {
+        const snapDiv = document.createElement('div');
+        snapDiv.hidden = true;
+        snapDiv.style.cssText = 'margin-top:4px;padding:5px 7px;border-radius:7px;background:#f8fafc;border:1px solid #cbd5e1;font-size:10.5px;color:#334155;white-space:pre-line;max-height:150px;overflow-y:auto';
+        acts.appendChild(mkBtn('📄邮件快照', async () => {
+          if (!snapDiv.hidden) { snapDiv.hidden = true; return; }
+          snapDiv.hidden = false;
+          snapDiv.textContent = '正在读取原邮件快照…';
+          const sr = await window.pet.getParcelEmailSnapshot(p.id);
+          snapDiv.textContent = (sr && sr.ok) ? sr.text : ('⚠️ ' + ((sr && sr.error) || '暂无邮件快照'));
+        }));
+        card.appendChild(acts);
+        card.appendChild(snapDiv);
+      } else {
+        card.appendChild(acts);
+      }
+      if (!p.done) {
+        acts.appendChild(mkBtn('刷新', async () => {
+          if (pkgHint) pkgHint.textContent = '正在查 ' + p.trackingNo + '…';
+          const r = await window.pet.refreshParcel(p.id);
+          if (pkgHint) pkgHint.textContent = (r && r.ok) ? ('最新：' + r.parcel.statusText) : ('提示：' + ((r && r.reason) || '暂无法自动抓取，可点查官网'));
+          renderSnap(await window.pet.getMailParcel());
+        }));
+        if (p.etaDate && !p.calendarSynced) {
+          acts.appendChild(mkBtn('📅写日历', async () => {
+            const r = await window.pet.syncParcelToCalendar(p.id);
+            if (pkgHint) pkgHint.textContent = (r && r.ok) ? '✅ 已写入 iCloud 日历！' : ('写日历失败：' + ((r && r.error) || '未知'));
+            renderSnap(await window.pet.getMailParcel());
+          }));
+        }
+        acts.appendChild(mkBtn('✅签收', async () => {
+          await window.pet.markParcelDone({ id: p.id, done: true });
+          renderSnap(await window.pet.getMailParcel());
+        }));
+      }
+      acts.appendChild(mkBtn('删除', async () => {
+        await window.pet.removeParcel(p.id);
+        renderSnap(await window.pet.getMailParcel());
+      }));
+      pkgList.appendChild(card);
+    }
+  }
+
+  window.pet.getMailParcel().then(renderSnap).catch(() => {});
+  if (typeof window.pet.onMailParcelUpdate === 'function') window.pet.onMailParcelUpdate(renderSnap);
+
+  if (addBtn && trackInp) addBtn.addEventListener('click', async () => {
+    const no = (trackInp.value || '').trim();
+    if (!no) { if (pkgHint) pkgHint.textContent = '请先输入快递单号'; return; }
+    if (pkgHint) pkgHint.textContent = '正在核验单号并查询物流…';
+    const r = await window.pet.addParcel({
+      trackingNo: no,
+      carrier: carrierSel ? carrierSel.value : 'auto',
+      itemName: nameInp ? nameInp.value.trim() : '',
+    });
+    if (!r || !r.ok) {
+      if (pkgHint) pkgHint.textContent = '⚠️ ' + ((r && r.error) || '录入失败');
+      return;
+    }
+    trackInp.value = '';
+    if (nameInp) nameInp.value = '';
+    if (pkgHint) {
+      pkgHint.textContent = r.duplicate
+        ? ('💡 该单号已存在（已自动去重合并并触发语音提醒）')
+        : ('✅ 已加入追踪：' + r.parcel.carrierLabel + ' ' + r.parcel.trackingNo);
+    }
+    renderSnap(await window.pet.getMailParcel());
+  });
+
+  if (refreshBtn) refreshBtn.addEventListener('click', async () => {
+    if (pkgHint) pkgHint.textContent = '正在刷新全部在途快递…';
+    const r = await window.pet.refreshParcel('');
+    if (pkgHint) pkgHint.textContent = '刷新完成（共 ' + ((r && r.count) || 0) + ' 件在途）';
+    renderSnap(await window.pet.getMailParcel());
+  });
+
+  if (photoBtn && photoInp) {
+    photoBtn.addEventListener('click', () => photoInp.click());
+    photoInp.addEventListener('change', async () => {
+      const f = photoInp.files && photoInp.files[0];
+      if (!f) return;
+      if (pkgHint) pkgHint.textContent = '📸 正在调用视觉模型分析快递放置位置…';
+      const reader = new FileReader();
+      reader.onload = async () => {
+        const res = await window.pet.locateDeliveryPhoto({
+          base64: String(reader.result || ''),
+          mime: f.type || 'image/jpeg',
+        });
+        if (res && res.ok) {
+          if (pkgHint) pkgHint.textContent = res.locLine;
+          renderSnap(await window.pet.getMailParcel());
+        } else {
+          if (pkgHint) pkgHint.textContent = '⚠️ 识图失败：' + ((res && res.error) || '请重试');
+        }
+        photoInp.value = '';
+      };
+      reader.readAsDataURL(f);
+    });
+  }
+
+  if (saveBtn) saveBtn.addEventListener('click', async () => {
+    const em = emailInp ? emailInp.value.trim() : '';
+    const pw = appPwInp ? appPwInp.value.trim() : '';
+    const al = aliasInp ? aliasInp.value.trim() : '';
+    if (!em) { if (mailHint) mailHint.textContent = '请填写 Gmail 邮箱地址'; return; }
+    const res = await window.pet.addGmailAccount({ email: em, appPassword: pw, alias: al });
+    if (!res || !res.ok) {
+      if (mailHint) mailHint.textContent = '⚠️ ' + ((res && res.error) || '保存失败');
+      return;
+    }
+    if (aliasInp) aliasInp.value = '';
+    if (emailInp) emailInp.value = '';
+    if (appPwInp) appPwInp.value = '';
+    if (mailHint) mailHint.textContent = `✅ 已${res.updated ? '更新' : '添加'} ${res.account.email}（当前共绑定 ${res.total} 个邮箱，密码已掩码保护）`;
+    renderSnap(await window.pet.getMailParcel());
+  });
+
+  if (testBtn) testBtn.addEventListener('click', async () => {
+    if (mailHint) mailHint.textContent = '正在测试全部已绑定 Gmail 连接…';
+    const r = await window.pet.testGmailConnection('');
+    if (r && Array.isArray(r.results)) {
+      if (mailHint) mailHint.textContent = r.results.map((x) => x.ok ? `✅ ${x.alias || x.email}（近7天 ${x.recentCount} 封）` : `⚠️ ${x.email}：${x.error}`).join('\n');
+    } else if (mailHint) {
+      mailHint.textContent = (r && r.ok) ? `✅ 连接成功（近7天 ${r.recentCount} 封）` : `⚠️ 连接失败：${(r && r.error) || ''}`;
+    }
+  });
+
+  if (scanBtn) scanBtn.addEventListener('click', async () => {
+    if (mailHint) mailHint.textContent = '✉️ 正在巡检 Gmail、提取快递单号与生成归档预览…';
+    const r = await window.pet.scanGmailInbox({ days: 10, maxMessages: 25, createArchivePlan: true, emitAlerts: true });
+    if (!r || !r.ok) {
+      if (mailHint) mailHint.textContent = '⚠️ ' + ((r && r.error) || '巡检失败');
+      return;
+    }
+    if (mailHint) mailHint.textContent = `已扫描 ${r.scanned} 封邮件，新抓快递 ${(r.newParcels || []).length} 件`;
+    if (r.planId && planBox && planText) {
+      activePlanId = r.planId;
+      const byLbl = {};
+      for (const it of (r.planItems || [])) {
+        const k = it.label || '⭐ 留收件箱加星';
+        byLbl[k] = (byLbl[k] || 0) + 1;
+      }
+      planText.textContent = '🗂 建议归档预览（安全移动，绝不删除）：\n' + Object.entries(byLbl).map(([k, v]) => `• ${k}：${v} 封`).join('\n');
+      planBox.hidden = false;
+    } else if (planBox) {
+      planBox.hidden = true;
+    }
+    renderSnap(await window.pet.getMailParcel());
+  });
+
+  if (planSnapBtn && planSnapBox) planSnapBtn.addEventListener('click', async () => {
+    if (!activePlanId) return;
+    if (!planSnapBox.hidden) { planSnapBox.hidden = true; return; }
+    const sr = await window.pet.getMailPlanSnapshot(activePlanId);
+    planSnapBox.textContent = (sr && sr.ok) ? sr.text : ('⚠️ ' + ((sr && sr.error) || '暂无快照'));
+    planSnapBox.hidden = false;
+  });
+
+  if (confirmArchiveBtn) confirmArchiveBtn.addEventListener('click', async () => {
+    if (!activePlanId) return;
+    if (mailHint) mailHint.textContent = '正在执行分类归档移动…';
+    const r = await window.pet.executeMailArchive(activePlanId);
+    activePlanId = '';
+    if (planBox) planBox.hidden = true;
+    if (planSnapBox) planSnapBox.hidden = true;
+    if (mailHint) mailHint.textContent = (r && r.ok) ? ('✅ 归档完成！\n' + (r.details || []).join('\n')) : ('⚠️ 归档失败：' + ((r && r.error) || ''));
+  });
+
+  if (cancelArchiveBtn) cancelArchiveBtn.addEventListener('click', async () => {
+    if (activePlanId) await window.pet.cancelMailArchive(activePlanId);
+    activePlanId = '';
+    if (planBox) planBox.hidden = true;
+    if (planSnapBox) planSnapBox.hidden = true;
+    if (mailHint) mailHint.textContent = '已取消本次归档预览，邮件保持原样。';
+  });
+
+  if (voiceSw) voiceSw.addEventListener('click', async () => {
+    const next = voiceSw.getAttribute('aria-checked') !== 'true';
+    const snap = await window.pet.saveMailParcelConfig({
+      voiceOnNewAuto: next,
+      voiceOnDuplicate: next,
+      voiceOnDelivery: next,
+    });
+    renderSnap(snap);
+  });
+})();

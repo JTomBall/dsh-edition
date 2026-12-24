@@ -55,6 +55,7 @@ const { createProfitGuardService, parseGuardChatIntent, formatMetric: formatGuar
 const { createKabuGateway } = require(path.join(APP_DIR, 'kabu_gateway'));
 const { createMarketRitualService } = require(path.join(APP_DIR, 'market_ritual'));
 const docScanner = require(path.join(APP_DIR, 'doc_scanner'));
+const { createMailParcelManager } = require(path.join(APP_DIR, 'mail_parcel_manager'));
 const { createPriceWatch, parsePriceWatchChatIntent } = require(path.join(APP_DIR, 'price_watch'));
 const { createGameCalendarService } = require(path.join(APP_DIR, 'game_calendar'));
 const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, matchReminderAckReply, buildRecentReminderContext } = require(path.join(APP_DIR, 'reminder_center'));
@@ -752,6 +753,49 @@ const gameCalendar = createGameCalendarService({
 });
 
 // 7. 扩展 Telegram 指令引擎 + 对话记忆
+const mailParcel = createMailParcelManager({
+  dataFile: path.join(DATA_DIR, 'mail-parcel.json'),
+  photoDir: path.join(DATA_DIR, 'parcel-photos'),
+  aiService,
+  log,
+  onAlert: async (alert) => {
+    try {
+      if (alert.speak && alert.voiceRaw) {
+        speakOnMacSpeaker(alert.voiceRaw).catch(() => {});
+      }
+      if (alert.pushTitle && alert.pushBody) {
+        const pId = alert.parcel && alert.parcel.id ? alert.parcel.id : '';
+        const rows = [];
+        if (pId) {
+          rows.push([
+            { text: '🔄 刷物流', callback_data: 'pkg:refresh:' + pId },
+            { text: '✅ 标已签收', callback_data: 'pkg:done:' + pId },
+          ]);
+        }
+        rows.push([{ text: '📦 全部快递', callback_data: 'pkg:list' }, { text: '✉️ 整理邮箱', callback_data: 'mp:clean' }]);
+        if (alert.photoPath && fs.existsSync(alert.photoPath)) {
+          try {
+            await mobileNotifier.sendTelegramPhoto(fs.readFileSync(alert.photoPath), `${alert.pushTitle}\n${alert.pushBody}`, {
+              replyMarkup: { inline_keyboard: rows },
+            });
+            return;
+          } catch {}
+        }
+        await pushAll({
+          title: alert.pushTitle,
+          body: alert.pushBody,
+          priority: alert.kind === 'parcel_delivered' ? 'urgent' : 'normal',
+          barkCall: false,
+          replyMarkup: { inline_keyboard: rows },
+        });
+      }
+    } catch (e) {
+      log('hub mail-parcel alert err: ' + ((e && e.message) || e));
+    }
+  },
+});
+mailParcel.start();
+
 const chatHistory = [];
 const telegramBotExt = createTelegramBotExt({
   marketWatch,
@@ -760,6 +804,7 @@ const telegramBotExt = createTelegramBotExt({
   kabuGateway,
   marketRitual,
   docScanner,
+  mailParcel,
   dispatchProfitGuardTest: async (ev) => { await dispatchHubProfitGuardSellAlert(ev); },
   getGameCalendar: () => gameCalendar,
   calendar,
@@ -942,6 +987,10 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
     }
     const originalName = isDoc ? String(document.file_name || '') : path.basename(dl.filePath || 'photo.jpg');
     const mime = isDoc ? String(document.mime_type || '') : 'image/jpeg';
+    if (!isDoc && capText && /(?:置き配|放哪|门口|邮箱|郵便受け|快递柜|宅配ボックス|定位|快递照)/i.test(capText)) {
+      await telegramBotExt.handleDeliveryPhotoMessage({ chatId, buffer: dl.buffer, mime, caption: capText, notifier });
+      return;
+    }
     if (!isDoc && capText && /(?:识别|扫描|单据|入日历|写日历|粗大|不在票|快递单|账单|预约单|换机|通知单|\/scan)/i.test(capText)) {
       await telegramBotExt.handleScannedImage({ chatId, buffer: dl.buffer, mime, caption: capText, notifier });
       return;
@@ -1816,6 +1865,14 @@ function boot() {
     { command: 'ritual_pre', description: '立即演练盘前作战简报' },
     { command: 'ritual_post', description: '立即演练收盘盈亏复盘卡' },
     { command: 'scan', description: '日本生活单据拍照一键识别入日历/提醒' },
+    { command: 'mail', description: 'Gmail 邮箱管家状态（支持 /mail_clean /mail_setup）' },
+    { command: 'mail_clean', description: '巡检 Gmail 抓快递并预览安全分类归档' },
+    { command: 'mail_setup', description: '配置 Gmail 16 位应用专用密码（IMAP 安全归档）' },
+    { command: 'pkg', description: '在途快递追踪卡片（支持 /pkg_list /pkg_add /pkg_refresh /pkg_done）' },
+    { command: 'pkg_list', description: '查询已拉取快递详单（含发出方与邮件货物摘要）' },
+    { command: 'pkg_add', description: '手动录入快递单号（已自动抓过触发语音吐槽防重）' },
+    { command: 'pkg_refresh', description: '刷新黑猫/佐川/日本郵便最新物流节点' },
+    { command: 'pkg_done', description: '标记快递已签收完成（/pkg_done 1）' },
     { command: 'care', description: '每日护肤/护发/造型手册（自动匹配早晚）' },
     { command: 'care_am', description: '早上出门 3 步（VC100防晒/路线A·B/SHIRO）' },
     { command: 'care_pm', description: '晚上洗完澡 5 步（CeraVe圆罐/绿瓶/Y-LINE）' },
