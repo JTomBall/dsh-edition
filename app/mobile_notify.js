@@ -234,6 +234,7 @@ class MobileNotifier {
     this.onConfigSaved = typeof options.onConfigSaved === 'function'
       ? options.onConfigSaved
       : null;
+    this._mediaGroups = new Map();
 
     this.config = normalizeConfig(readJsonSafe(this.configFile));
     this.pollingActive = false;
@@ -1009,9 +1010,10 @@ class MobileNotifier {
     const photos = Array.isArray(msg.photo) && msg.photo.length ? msg.photo : null;
     const document = msg.document && msg.document.file_id ? msg.document : null;
     const voice = (msg.voice && msg.voice.file_id) ? msg.voice : ((msg.audio && msg.audio.file_id) ? msg.audio : null);
+    const mediaGroupId = msg.media_group_id ? String(msg.media_group_id) : '';
     if (!text && !photos && !document && !voice) return;
     // 2026-12-07：诊断日志——记录收到的 Telegram 消息
-    this.log('telegram recv chatId=' + chatId + ' text=' + (text || caption || (voice ? '[voice]' : '')).slice(0, 60));
+    this.log('telegram recv chatId=' + chatId + (mediaGroupId ? (' group=' + mediaGroupId) : '') + ' text=' + (text || caption || (voice ? '[voice]' : '')).slice(0, 60));
 
     // 自动首次绑定（绑定后锁定只接受你本人的 chatId，拒绝陌生人）
     if (!this.config.telegram.chatId) {
@@ -1050,13 +1052,62 @@ class MobileNotifier {
     }
 
     if (this.onTelegramCommand) {
+      const bestPhoto = photos ? photos[photos.length - 1] : null;
+      const singleAttachment = (bestPhoto || document) ? {
+        isDoc: Boolean(document),
+        photo: bestPhoto,
+        document,
+        fileId: document ? document.file_id : bestPhoto.file_id,
+        rawName: document ? String(document.file_name || 'document.bin') : 'photo.jpg',
+        mime: document ? String(document.mime_type || 'application/octet-stream') : 'image/jpeg',
+        fileSize: document ? Number(document.file_size || 0) : Number(bestPhoto.file_size || 0),
+        caption,
+      } : null;
+
+      // 组团相册发图（相同 media_group_id）防抖聚合 1.6s，只派发一次，让用户仅需确认一次
+      if (mediaGroupId && singleAttachment) {
+        const gKey = chatId + ':' + mediaGroupId;
+        let grp = this._mediaGroups.get(gKey);
+        if (!grp) {
+          grp = { chatId, mediaGroupId, items: [], captions: [], timer: null };
+          this._mediaGroups.set(gKey, grp);
+        }
+        grp.items.push(singleAttachment);
+        if (caption) grp.captions.push(caption);
+        if (grp.timer) clearTimeout(grp.timer);
+        grp.timer = setTimeout(async () => {
+          this._mediaGroups.delete(gKey);
+          const mergedCaption = grp.captions.join('\n').trim();
+          const first = grp.items[0];
+          try {
+            await this.onTelegramCommand({
+              chatId: grp.chatId,
+              text: '',
+              caption: mergedCaption,
+              photo: first && first.photo ? first.photo : null,
+              document: first && first.document ? first.document : null,
+              attachments: grp.items,
+              mediaGroupId: grp.mediaGroupId,
+              voice: null,
+              notifier: this,
+            });
+          } catch (error) {
+            this.log('notify telegram media-group handler error: ' + ((error && error.message) || 'unknown'));
+            await this.sendTelegramMessage('处理组团图片时卡了一下：' + ((error && error.message) || '未知错误'), { chatId: grp.chatId });
+          }
+        }, 1600);
+        return;
+      }
+
       try {
         await this.onTelegramCommand({
           chatId,
           text,
           caption,
-          photo: photos ? photos[photos.length - 1] : null,
+          photo: bestPhoto,
           document,
+          attachments: singleAttachment ? [singleAttachment] : null,
+          mediaGroupId: '',
           voice,
           notifier: this,
         });

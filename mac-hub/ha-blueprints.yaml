@@ -139,3 +139,91 @@ template:
 #     - service: rest_command.fishpet_hair_guard
 #       data:
 #         action: "start"
+
+# -----------------------------------------------------------------------------
+# 8. 401 室浴室洗完澡全自动吹干防红霉菌（SB プラグミニ #1 + 防水温湿度計 #2 + 脱衣室夜灯2）
+#    ⚠️ 安全要求：机械旋钮小循环扇(PCF-MKM15N)与 SB #1 插座一律放在脱衣室干区对准敞开的浴室门！
+# -----------------------------------------------------------------------------
+# - alias: "浴室洗完澡自动开启循环扇吹干地面"
+#   trigger:
+#     - platform: numeric_state
+#       entity_id: sensor.switchbot_bath_humidity
+#       above: 82
+#     - platform: state
+#       entity_id: binary_sensor.xiaomi_nightlight_dressing_motion
+#       to: "off"
+#       for:
+#         minutes: 3
+#   condition:
+#     - condition: numeric_state
+#       entity_id: sensor.switchbot_bath_humidity
+#       above: 82
+#     - condition: state
+#       entity_id: binary_sensor.xiaomi_nightlight_dressing_motion
+#       state: "off"
+#       for:
+#         minutes: 3
+#   action:
+#     - service: switch.turn_on
+#       target:
+#         entity_id: switch.switchbot_plug_mini_1_bath_fan
+#
+# - alias: "浴室湿度达标或吹满2小时自动关闭循环扇"
+#   trigger:
+#     - platform: numeric_state
+#       entity_id: sensor.switchbot_bath_humidity
+#       below: 62
+#     - platform: state
+#       entity_id: switch.switchbot_plug_mini_1_bath_fan
+#       to: "on"
+#       for:
+#         hours: 2
+#   action:
+#     - service: switch.turn_off
+#       target:
+#         entity_id: switch.switchbot_plug_mini_1_bath_fan
+
+# -----------------------------------------------------------------------------
+# 9. 卧室床沿下沿 SwitchBot 人感 Pro #2 脚落地起夜（防翻身误亮大灯）+ 早起唤醒
+#    安装要点：吸在床架下沿离地 20–35cm 斜朝下扫过道，完全避开床面！
+# -----------------------------------------------------------------------------
+# - alias: "深夜脚落地自动开卧室常夜灯（回床2分钟熄灭）"
+#   trigger:
+#     - platform: state
+#       entity_id: binary_sensor.switchbot_presence_bedside
+#       to: "on"
+#   condition:
+#     - condition: time
+#       after: "23:30:00"
+#       before: "06:30:00"
+#   action:
+#     - service: remote.send_command
+#       target:
+#         entity_id: remote.bedroom_hub
+#       data:
+#         command: "night_light"
+#     - wait_for_trigger:
+#         - platform: state
+#           entity_id: binary_sensor.switchbot_presence_bedside
+#           to: "off"
+#           for:
+#             minutes: 2
+#       timeout: "00:15:00"
+#     - service: remote.send_command
+#       target:
+#         entity_id: remote.bedroom_hub
+#       data:
+#         command: "light_off"
+
+# -----------------------------------------------------------------------------
+# 10. 床头 3-in-1 充电座（iPhone 快捷指令触发）晚安/早安模式 + 台式机远程休眠/关机 REST Command
+#     放入 configuration.yaml：
+# -----------------------------------------------------------------------------
+# rest_command:
+#   fishpet_pc_power:
+#     url: "http://host.docker.internal:18790/api/pc/power"
+#     method: POST
+#     headers:
+#       Authorization: "Bearer YOUR_HUB_API_TOKEN"
+#       Content-Type: "application/json"
+#     payload: '{"action": "{{ action | default(\"sleep\") }}"}'  # sleep | shutdown | reboot | lock

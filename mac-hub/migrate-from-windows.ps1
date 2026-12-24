@@ -15,16 +15,26 @@ if (-not (Test-Path $srcRoot)) {
 if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
 New-Item -ItemType Directory -Path (Join-Path $OutDir 'user-accounts') -Force | Out-Null
 
-# 复制根配置（通知、语音、提醒）
-foreach ($fn in @('pet-notify.json', 'pet-voice.json', 'pet-reminders.json')) {
+# 复制根配置（通知、语音、提醒、视觉与日常日志）
+foreach ($fn in @('pet-notify.json', 'pet-voice.json', 'pet-reminders.json', 'vision.json', 'partner-journal.json')) {
   $p = Join-Path $srcRoot $fn
   if (Test-Path $p) { Copy-Item $p (Join-Path $OutDir $fn) -Force }
 }
 
-# 复制用户账户与自选/盯梢/日历配置
+# 复制用户账户与自选/持仓/哨兵/盯梢/邮箱快递/日历配置
 $uaSrc = Join-Path $srcRoot 'user-accounts'
 if (Test-Path $uaSrc) {
-  foreach ($fn in @('market-watch.json', 'price-watch.json', 'game-calendar-config.json', 'apple-ics.json', 'mega-vault.json')) {
+  foreach ($fn in @(
+    'market-watch.json',
+    'portfolio.json',
+    'profit-guards.json',
+    'market-ritual.json',
+    'price-watch.json',
+    'mail-parcel.json',
+    'game-calendar-config.json',
+    'apple-ics.json',
+    'mega-vault.json'
+  )) {
     $p = Join-Path $uaSrc $fn
     if (Test-Path $p) { Copy-Item $p (Join-Path $OutDir "user-accounts\$fn") -Force }
   }

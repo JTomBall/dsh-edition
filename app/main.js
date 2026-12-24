@@ -4279,15 +4279,155 @@ function handleReminderManage(text) {
   return true;
 }
 
-// ---------- 系统电源指令：关机 / 重启 / 注销 / 锁屏（2026-12-07） ----------
-// 聊天里需二次确认（30 秒内回「确认」）；Telegram 用明确斜杠命令直接执行。
+// ---------- 系统电源指令：关机 / 睡眠 / 重启 / 注销 / 锁屏 ----------
+// 聊天里需二次确认（30 秒内回「确认」）；Telegram 与 Mac mini 局域网中枢可直接调用。
 const POWER_ACTIONS = {
   shutdown: { label: '关机', cmd: ['/s', '/t', '8'], tip: '8 秒后关机' },
   reboot: { label: '重启', cmd: ['/r', '/t', '8'], tip: '8 秒后重启' },
   logoff: { label: '注销', cmd: ['/l'], tip: '马上注销' },
-  sleep: { label: '睡眠', cmd: null, tip: '马上进入睡眠' },
+  sleep: { label: '休眠/睡眠', cmd: null, tip: '马上进入休眠睡眠' },
   lock: { label: '锁屏', cmd: null, tip: '马上锁屏' },
 };
+
+function deriveLanPowerToken() {
+  try {
+    const cfg = mobileNotifier && mobileNotifier.config && mobileNotifier.config.telegram;
+    const botTok = String((cfg && cfg.botToken) || '').trim();
+    if (!botTok) return '';
+    return require('crypto').createHash('sha256').update('fishpet-lan-power:' + botTok).digest('hex');
+  } catch {
+    return '';
+  }
+}
+
+let lanPowerServer = null;
+const pcNetStats = {
+  lastRx: 0,
+  lastTx: 0,
+  lastAt: 0,
+  samples: [], // last 3 samples of { downKBps, upKBps, at }
+  timer: null,
+};
+
+function pollPcNetAdapterStatsOnce() {
+  return new Promise((resolve) => {
+    execFile(
+      'powershell.exe',
+      [
+        '-NoProfile', '-WindowStyle', 'Hidden', '-Command',
+        "$s = Get-NetAdapterStatistics -ErrorAction SilentlyContinue | Measure-Object -Property ReceivedBytes,SentBytes -Sum; '{0},{1}' -f [int64]($s | Where-Object Property -eq 'ReceivedBytes').Sum, [int64]($s | Where-Object Property -eq 'SentBytes').Sum",
+      ],
+      { windowsHide: true, timeout: 4000 },
+      (err, stdout) => {
+        if (err) return resolve(null);
+        const parts = String(stdout || '').trim().split(',');
+        const rx = Number(parts[0]);
+        const tx = Number(parts[1]);
+        if (!Number.isFinite(rx) || !Number.isFinite(tx)) return resolve(null);
+        const now = Date.now();
+        if (pcNetStats.lastAt > 0 && now > pcNetStats.lastAt) {
+          const dtSec = Math.max(0.5, (now - pcNetStats.lastAt) / 1000);
+          const downKBps = rx >= pcNetStats.lastRx ? (rx - pcNetStats.lastRx) / 1024 / dtSec : 0;
+          const upKBps = tx >= pcNetStats.lastTx ? (tx - pcNetStats.lastTx) / 1024 / dtSec : 0;
+          pcNetStats.samples.push({ downKBps, upKBps, at: now });
+          if (pcNetStats.samples.length > 3) pcNetStats.samples.shift();
+        }
+        pcNetStats.lastRx = rx;
+        pcNetStats.lastTx = tx;
+        pcNetStats.lastAt = now;
+        resolve(getPcNetworkActivitySnapshot());
+      }
+    );
+  });
+}
+
+function getPcNetworkActivitySnapshot() {
+  const recent = pcNetStats.samples.filter((s) => Date.now() - s.at < 90 * 1000);
+  if (!recent.length) {
+    return { ready: false, downKBps: 0, upKBps: 0, totalKBps: 0, busyDownloading: false };
+  }
+  const downKBps = recent.reduce((a, b) => a + b.downKBps, 0) / recent.length;
+  const upKBps = recent.reduce((a, b) => a + b.upKBps, 0) / recent.length;
+  const totalKBps = downKBps + upKBps;
+  // 判定为“正在下载/传输”：平均下行 >= 300 KB/s 或 上行 >= 200 KB/s
+  const busyDownloading = downKBps >= 300 || upKBps >= 200;
+  return {
+    ready: true,
+    downKBps: Number(downKBps.toFixed(1)),
+    upKBps: Number(upKBps.toFixed(1)),
+    totalKBps: Number(totalKBps.toFixed(1)),
+    busyDownloading,
+    sampleCount: recent.length,
+  };
+}
+
+function startLanPowerBridge() {
+  if (lanPowerServer) return;
+  try {
+    if (!pcNetStats.timer) {
+      pollPcNetAdapterStatsOnce().catch(() => {});
+      pcNetStats.timer = setInterval(() => { pollPcNetAdapterStatsOnce().catch(() => {}); }, 15000);
+      if (pcNetStats.timer.unref) pcNetStats.timer.unref();
+    }
+    const httpMod = require('http');
+    const port = Number(process.env.FISHPET_LAN_POWER_PORT) || 18791;
+    lanPowerServer = httpMod.createServer(async (req, res) => {
+      const send = (code, obj) => {
+        res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(obj));
+      };
+      if (req.url === '/api/pc/health' && req.method === 'GET') {
+        return send(200, { ok: true, host: os.hostname(), platform: process.platform });
+      }
+      if (req.url === '/api/pc/activity' && req.method === 'GET') {
+        const expected = deriveLanPowerToken();
+        const auth = String(req.headers.authorization || '');
+        if (!expected || auth !== 'Bearer ' + expected) {
+          return send(401, { ok: false, error: 'unauthorized' });
+        }
+        if (!pcNetStats.samples.length) {
+          await pollPcNetAdapterStatsOnce();
+          await new Promise((r) => setTimeout(r, 1200));
+          await pollPcNetAdapterStatsOnce();
+        }
+        return send(200, { ok: true, host: os.hostname(), ...getPcNetworkActivitySnapshot() });
+      }
+      if (req.url === '/api/pc/power' && req.method === 'POST') {
+        const expected = deriveLanPowerToken();
+        const auth = String(req.headers.authorization || '');
+        if (!expected || auth !== 'Bearer ' + expected) {
+          return send(401, { ok: false, error: 'unauthorized' });
+        }
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            const act = String(body.action || '').toLowerCase();
+            if (!['sleep', 'shutdown', 'reboot', 'lock'].includes(act)) {
+              return send(400, { ok: false, error: 'invalid-action' });
+            }
+            const def = POWER_ACTIONS[act];
+            send(200, { ok: true, action: act, tip: def.tip });
+            setTimeout(() => { try { executePowerAction(act); } catch {} }, 600);
+          } catch (err) {
+            send(400, { ok: false, error: (err && err.message) || 'bad-json' });
+          }
+        });
+        return;
+      }
+      send(404, { ok: false, error: 'not-found' });
+    });
+    lanPowerServer.on('error', (err) => {
+      log('lan power bridge err: ' + ((err && err.message) || err));
+    });
+    lanPowerServer.listen(port, '0.0.0.0', () => {
+      log('lan power bridge listening on 0.0.0.0:' + port);
+    });
+  } catch (err) {
+    log('lan power bridge init err: ' + ((err && err.message) || err));
+  }
+}
 let pendingPowerAction = null;
 let pendingPowerAt = 0;
 
@@ -6961,7 +7101,7 @@ async function archiveTelegramAttachmentToVault({ chatId, buffer, isDoc, capText
   }
 }
 
-async function handleTelegramRemoteCommand({ chatId, text, caption, photo, document, voice, notifier, _handoffDepth = 0 }) {
+async function handleTelegramRemoteCommand({ chatId, text, caption, photo, document, attachments, voice, notifier, _handoffDepth = 0 }) {
   let trimmed = String(text || '').trim();
   if (chatId) lastStrictChatId = String(chatId);
   // 任意 Telegram 输入均刷新当前单侧模式的空闲倒计时（/chat 5 分钟无输入静默解除；/work 10 分钟空闲解除）
@@ -6974,50 +7114,109 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     if (await getTelegramBotExt().handleCommand({ chatId, text: '', voice, notifier })) return;
   }
 
-  // A. 收到图片或文件：
+  // A. 收到图片或文件（支持 Telegram 组团多图 media_group_id 合并为一次确认与一次转发）：
   //    - 处于 /agy（反重力参谋）对话模式时：严格隔离自动备份与云端上传，先询问用户要给参谋查看还是交给大肥鱼存档
   //    - 其他模式（/chat、/work）：保持原有本机安全备份回路（绝不传给外部 AI/视觉模型）
-  if (photo || document) {
-    const isDoc = Boolean(document);
-    const fileId = isDoc ? document.file_id : photo.file_id;
-    const rawName = isDoc ? String(document.file_name || 'document.bin') : 'photo.jpg';
-    const mime = isDoc ? String(document.mime_type || 'application/octet-stream') : 'image/jpeg';
-    const fileSize = isDoc ? Number(document.file_size || 0) : Number(photo.file_size || 0);
+  if (photo || document || (Array.isArray(attachments) && attachments.length)) {
+    const items = (Array.isArray(attachments) && attachments.length)
+      ? attachments.map((it) => ({
+          isDoc: Boolean(it.isDoc || it.document),
+          fileId: it.fileId || (it.document ? it.document.file_id : (it.photo && it.photo.file_id)),
+          originalName: it.rawName || (it.document ? String(it.document.file_name || 'document.bin') : 'photo.jpg'),
+          ext: path.extname(it.rawName || (it.document ? String(it.document.file_name || '') : '')) || ((it.isDoc || it.document) ? '.bin' : '.jpg'),
+          mime: it.mime || (it.document ? String(it.document.mime_type || 'application/octet-stream') : 'image/jpeg'),
+          fileSize: Number(it.fileSize || 0),
+        })).filter((it) => it.fileId)
+      : [{
+          isDoc: Boolean(document),
+          fileId: document ? document.file_id : photo.file_id,
+          originalName: document ? String(document.file_name || 'document.bin') : 'photo.jpg',
+          ext: path.extname(document ? String(document.file_name || '') : '') || (document ? '.bin' : '.jpg'),
+          mime: document ? String(document.mime_type || 'application/octet-stream') : 'image/jpeg',
+          fileSize: document ? Number(document.file_size || 0) : Number(photo.file_size || 0),
+        }];
+    if (!items.length) return;
+    const first = items[0];
+    const isBatch = items.length > 1;
+    const isDoc = first.isDoc;
+    const fileId = first.fileId;
 
     if (getTelegramChatTarget() === 'agy') {
       cleanupExpiredAgyAttachments();
       const token = require('crypto').randomBytes(4).toString('hex');
+      const totalSize = items.reduce((a, b) => a + (Number(b.fileSize) || 0), 0);
       pendingAgyAttachments.set(token, {
         chatId: String(chatId),
         isDoc,
         fileId,
-        originalName: rawName,
-        ext: path.extname(rawName) || (isDoc ? '.bin' : '.jpg'),
-        mime,
+        originalName: first.originalName,
+        ext: first.ext,
+        mime: first.mime,
         capText,
-        fileSize,
+        fileSize: totalSize,
+        items,
         expiresAt: Date.now() + AGY_ATTACHMENT_TTL_MS,
       });
-      const sizePart = formatByteSizeShort(fileSize);
-      const kindLabel = isDoc ? `文件「${rawName}」` : '图片';
+      const sizePart = formatByteSizeShort(totalSize);
+      const kindLabel = isBatch
+        ? `一组共 ${items.length} 份图片/附件`
+        : (isDoc ? `文件「${first.originalName}」` : '图片');
       const capLine = capText ? `\n• 附言：${capText.slice(0, 120)}` : '';
+      const sendBtnText = isBatch ? `🧠 全部发给哈基米查看（${items.length} 份）` : '🧠 发给哈基米（参谋）查看';
+      const backupBtnText = isBatch ? `📦 全部交给大肥鱼存档（${items.length} 份）` : '📦 交给大肥鱼上传存档';
       await notifier.sendTelegramMessage(
         `📎 已隔离自动存档（当前正与反重力参谋对话，未写入备份箱也未传给 AI）\n`
         + `• 附件：${kindLabel}${sizePart ? `（${sizePart}）` : ''}${capLine}\n\n`
-        + `请问要怎么处理这份附件？（10 分钟内有效）`,
+        + `请问要怎么处理${isBatch ? '这组附件' : '这份附件'}？（10 分钟内有效，只需确认一次）`,
         {
           chatId,
           replyMarkup: {
             inline_keyboard: [
-              [{ text: '🧠 发给哈基米（参谋）查看', callback_data: 'agyfile:send:' + token }],
-              [{ text: '📄 识别生活单据入日历/提醒', callback_data: 'agyfile:scan:' + token }],
+              [{ text: sendBtnText, callback_data: 'agyfile:send:' + token }],
+              ...(!isDoc ? [[{ text: isBatch ? '📄 识别首张生活单据入日历' : '📄 识别生活单据入日历/提醒', callback_data: 'agyfile:scan:' + token }]] : []),
               [
-                { text: '📦 交给大肥鱼上传存档', callback_data: 'agyfile:backup:' + token },
-                { text: '❌ 取消丢弃', callback_data: 'agyfile:cancel:' + token },
+                { text: backupBtnText, callback_data: 'agyfile:backup:' + token },
+                { text: isBatch ? '❌ 全部取消' : '❌ 取消丢弃', callback_data: 'agyfile:cancel:' + token },
               ],
             ],
           },
         }
+      );
+      return;
+    }
+
+    if (isBatch) {
+      let okCount = 0;
+      const savedNames = [];
+      for (const it of items) {
+        const dl = await notifier.downloadTelegramFile(it.fileId);
+        if (!dl || !dl.ok) continue;
+        const originalName = it.isDoc ? it.originalName : path.basename(dl.filePath || it.originalName || 'photo.jpg');
+        const ext = path.extname(originalName) || path.extname(dl.filePath || '') || it.ext;
+        const rec = getBackupVault().saveBuffer({
+          buffer: dl.buffer,
+          kind: it.isDoc ? 'file' : 'photo',
+          label: capText,
+          caption: capText,
+          originalName,
+          ext,
+          mime: it.mime,
+        });
+        if (rec) {
+          okCount += 1;
+          savedNames.push(rec.fileName);
+          try {
+            const mega = getMegaBackup();
+            if (mega && mega.isConfigured()) {
+              const up = await mega.uploadBuffer({ relPath: rec.relPath, fileName: rec.fileName, buffer: dl.buffer });
+              if (up && up.ok) getBackupVault().setMegaInfo(rec.id, { nodeId: up.nodeId, remotePath: up.remotePath });
+            }
+          } catch {}
+        }
+      }
+      await notifier.sendTelegramMessage(
+        `✅ 已批量安全备份 ${okCount}/${items.length} 份附件到本机保险箱！\n• 文件：${savedNames.slice(0, 6).join('、')}${savedNames.length > 6 ? ' 等' : ''}`,
+        { chatId }
       );
       return;
     }
@@ -7717,11 +7916,11 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     }
   }
 
-  // 1. 系统电源命令：/shutdown /reboot /logoff /lock（明确斜杠命令，直接执行；/restart 留给下方重启桌宠）
+  // 1. 系统电源命令：/sleep /shutdown /reboot /logoff /lock（明确斜杠命令，直接执行；/restart 留给下方重启桌宠）
   {
-    const powerMatch = trimmed.match(/^\/(shutdown|poweroff|reboot|logoff|lock)(@\w+)?$/i);
+    const powerMatch = trimmed.match(/^\/(sleep|shutdown|poweroff|reboot|logoff|lock)(@\w+)?$/i);
     if (powerMatch) {
-      const actionMap = { shutdown: 'shutdown', poweroff: 'shutdown', reboot: 'reboot', logoff: 'logoff', lock: 'lock' };
+      const actionMap = { sleep: 'sleep', shutdown: 'shutdown', poweroff: 'shutdown', reboot: 'reboot', logoff: 'logoff', lock: 'lock' };
       const action = actionMap[powerMatch[1].toLowerCase()];
       const def = POWER_ACTIONS[action];
       await notifier.sendTelegramMessage('收到，' + def.tip + '～', { chatId });
@@ -8092,27 +8291,64 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       return;
     }
     if (afAct === 'backup') {
-      await notifier.answerCallbackQuery(callbackQueryId, '📦 正在交给大肥鱼备份存档…');
-      const dl = await notifier.downloadTelegramFile(entry.fileId);
-      if (!dl || !dl.ok) {
-        await notifier.sendTelegramMessage('下载附件失败了，没备份成功：' + ((dl && dl.error) || '未知错误'), { chatId });
+      const entryItems = Array.isArray(entry.items) && entry.items.length ? entry.items : [entry];
+      await notifier.answerCallbackQuery(callbackQueryId, `📦 正在批量交给大肥鱼备份存档（${entryItems.length} 份）…`);
+      if (messageId) {
+        await notifier.editTelegramMessageText(chatId, messageId, (text || '附件处理') + `\n\n📦 已交给大肥鱼执行本地/MEGA 存档（共 ${entryItems.length} 份）`);
+      }
+      if (entryItems.length === 1) {
+        const it = entryItems[0];
+        const dl = await notifier.downloadTelegramFile(it.fileId);
+        if (!dl || !dl.ok) {
+          await notifier.sendTelegramMessage('下载附件失败了，没备份成功：' + ((dl && dl.error) || '未知错误'), { chatId });
+          return;
+        }
+        const originalName = it.isDoc ? it.originalName : path.basename(dl.filePath || it.originalName || 'photo.jpg');
+        const ext = path.extname(originalName) || path.extname(dl.filePath || '') || it.ext;
+        await archiveTelegramAttachmentToVault({
+          chatId,
+          buffer: dl.buffer,
+          isDoc: it.isDoc,
+          capText: entry.capText,
+          originalName,
+          ext,
+          mime: it.mime,
+          notifier,
+        });
         return;
       }
-      const originalName = entry.isDoc ? entry.originalName : path.basename(dl.filePath || entry.originalName || 'photo.jpg');
-      const ext = path.extname(originalName) || path.extname(dl.filePath || '') || entry.ext;
-      if (messageId) {
-        await notifier.editTelegramMessageText(chatId, messageId, (text || '附件处理') + '\n\n📦 已交给大肥鱼执行本地/MEGA 存档');
+      let okCount = 0;
+      const savedNames = [];
+      for (const it of entryItems) {
+        const dl = await notifier.downloadTelegramFile(it.fileId);
+        if (!dl || !dl.ok) continue;
+        const originalName = it.isDoc ? it.originalName : path.basename(dl.filePath || it.originalName || 'photo.jpg');
+        const ext = path.extname(originalName) || path.extname(dl.filePath || '') || it.ext;
+        const rec = getBackupVault().saveBuffer({
+          buffer: dl.buffer,
+          kind: it.isDoc ? 'file' : 'photo',
+          label: entry.capText,
+          caption: entry.capText,
+          originalName,
+          ext,
+          mime: it.mime,
+        });
+        if (rec) {
+          okCount += 1;
+          savedNames.push(rec.fileName);
+          try {
+            const mega = getMegaBackup();
+            if (mega && mega.isConfigured()) {
+              const up = await mega.uploadBuffer({ relPath: rec.relPath, fileName: rec.fileName, buffer: dl.buffer });
+              if (up && up.ok) getBackupVault().setMegaInfo(rec.id, { nodeId: up.nodeId, remotePath: up.remotePath });
+            }
+          } catch {}
+        }
       }
-      await archiveTelegramAttachmentToVault({
-        chatId,
-        buffer: dl.buffer,
-        isDoc: entry.isDoc,
-        capText: entry.capText,
-        originalName,
-        ext,
-        mime: entry.mime,
-        notifier,
-      });
+      await notifier.sendTelegramMessage(
+        `✅ 已批量安全备份 ${okCount}/${entryItems.length} 份附件！\n• 文件：${savedNames.slice(0, 6).join('、')}${savedNames.length > 6 ? ' 等' : ''}`,
+        { chatId }
+      );
       return;
     }
     if (afAct === 'scan') {
@@ -8140,28 +8376,42 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       return;
     }
     if (afAct === 'send') {
-      await notifier.answerCallbackQuery(callbackQueryId, '🧠 正在把附件交给哈基米查看…');
-      const dl = await notifier.downloadTelegramFile(entry.fileId);
-      if (!dl || !dl.ok) {
-        await notifier.sendTelegramMessage('下载附件失败，暂时无法交给参谋查看：' + ((dl && dl.error) || '未知错误'), { chatId });
-        return;
+      const entryItems = Array.isArray(entry.items) && entry.items.length ? entry.items : [entry];
+      await notifier.answerCallbackQuery(callbackQueryId, `🧠 正在把 ${entryItems.length} 份附件交给哈基米查看…`);
+      const savedList = [];
+      for (const it of entryItems) {
+        const dl = await notifier.downloadTelegramFile(it.fileId);
+        if (!dl || !dl.ok) continue;
+        const originalName = it.isDoc ? it.originalName : path.basename(dl.filePath || it.originalName || 'photo.jpg');
+        const ext = path.extname(originalName) || path.extname(dl.filePath || '') || it.ext;
+        try {
+          const tmpPath = saveTempAgyAttachment(dl.buffer, originalName, ext);
+          savedList.push({ tmpPath, originalName, isDoc: it.isDoc });
+        } catch {}
       }
-      const originalName = entry.isDoc ? entry.originalName : path.basename(dl.filePath || entry.originalName || 'photo.jpg');
-      const ext = path.extname(originalName) || path.extname(dl.filePath || '') || entry.ext;
-      let tmpPath = '';
-      try {
-        tmpPath = saveTempAgyAttachment(dl.buffer, originalName, ext);
-      } catch (err) {
-        await notifier.sendTelegramMessage('保存临时附件失败：' + ((err && err.message) || '未知错误'), { chatId });
+      if (!savedList.length) {
+        await notifier.sendTelegramMessage('下载或保存附件失败，暂时无法交给参谋查看。', { chatId });
         return;
       }
       if (messageId) {
-        await notifier.editTelegramMessageText(chatId, messageId, (text || '附件处理') + '\n\n🧠 已转交哈基米（反重力参谋）查看分析（未写入备份箱）');
+        await notifier.editTelegramMessageText(
+          chatId,
+          messageId,
+          (text || '附件处理') + `\n\n🧠 已一次性转交 ${savedList.length} 份附件给哈基米（反重力参谋）统一分析（未写入备份箱）`
+        );
       }
-      const kindWord = entry.isDoc ? `文件（${originalName}）` : '图片';
-      const prompt = entry.capText
-        ? `[主人通过 Telegram 发来一张/一份${kindWord}，已临时保存在本机路径：${tmpPath}，请先用 read_file 读取该文件再结合主人的附言回复]\n主人附言：${entry.capText}`
-        : `[主人通过 Telegram 发来一张/一份${kindWord}，已临时保存在本机路径：${tmpPath}，请先用 read_file 查看内容并给出你的分析或回应]`;
+      let prompt = '';
+      if (savedList.length === 1) {
+        const one = savedList[0];
+        const kindWord = one.isDoc ? `文件（${one.originalName}）` : '图片';
+        prompt = entry.capText
+          ? `[主人通过 Telegram 发来一张/一份${kindWord}，已临时保存在本机路径：${one.tmpPath}，请先用 read_file 读取该文件再结合主人的附言回复]\n主人附言：${entry.capText}`
+          : `[主人通过 Telegram 发来一张/一份${kindWord}，已临时保存在本机路径：${one.tmpPath}，请先用 read_file 查看内容并给出你的分析或回应]`;
+      } else {
+        const pathLines = savedList.map((s, idx) => `${idx + 1}. ${s.tmpPath}`).join('\n');
+        prompt = `[主人通过 Telegram 组团发来共 ${savedList.length} 份图片/附件，已全部临时保存在以下本机路径，请并行用 read_file 一次性读取全部文件并统一整合分析回复]\n${pathLines}`
+          + (entry.capText ? `\n主人附言：${entry.capText}` : '');
+      }
       await getAgyBridge().runAndDeliver({
         chatId,
         prompt,
@@ -9136,6 +9386,7 @@ app.whenReady().then(async () => {
     }
   }, 4500);
   installSystemProxyFetch();
+  startLanPowerBridge();
   applyAppleCaldavConfig();
   applyMegaBackupConfig();
   const initialVoice = voiceStatus();

@@ -271,15 +271,33 @@ function startSafetyComfortWatcher() {
           replyMarkup: { inline_keyboard: [[{ text: '🌧️ 看详细雨云雷达', callback_data: 'ha:jp:rain' }, { text: '⚡ 4路插座电费', callback_data: 'ha:jp:power' }]] },
         });
       }
-      if (tapoRes.idlePcNight) {
-        pushNotify({
-          event: 'reminder',
-          title: '⚡ 台式机半夜空转省电提醒',
-          body: 'ASUS 台式机已半夜空转超过 1 小时啦，如果不用了可以顺手让它睡眠省点日本电费哦～',
-          priority: 'quiet',
-          barkCall: false,
-          replyMarkup: { inline_keyboard: [[{ text: '⚡ 看4路插座功耗', callback_data: 'ha:jp:power' }]] },
-        });
+      if (tapoRes.idlePcNight && !pcAutoSleepTimer) {
+        const netAct = await checkWindowsPcActivity().catch(() => null);
+        if (netAct && netAct.ok && netAct.busyDownloading) {
+          log(`idlePcNight deferred: PC downloading/transferring (${formatSpeedKBps(netAct.downKBps)} down / ${formatSpeedKBps(netAct.upKBps)} up)`);
+        } else {
+          schedulePcAutoSleep(20);
+          const netNote = (netAct && netAct.ok && netAct.ready)
+            ? `\n📶 当前网络流量：下行 ${formatSpeedKBps(netAct.downKBps)} / 上行 ${formatSpeedKBps(netAct.upKBps)}（无下载任务）`
+            : '';
+          pushNotify({
+            event: 'reminder',
+            title: '⚡ 台式机半夜空转省电提醒（20分后自动休眠）',
+            body: `ASUS 台式机已半夜空转超过 1 小时啦～${netNote}\n⏳ 若 20 分钟内未在 Telegram 或语音回复/点取消，且无新下载流量，我将自动帮你远程休眠省电！`,
+            priority: 'quiet',
+            barkCall: false,
+            replyMarkup: {
+              inline_keyboard: [
+                [{ text: '✋ 别睡（取消自动休眠）', callback_data: 'ha:pc:stay_awake' }],
+                [
+                  { text: '😴 立即远程休眠', callback_data: 'ha:pc:sleep' },
+                  { text: '⏻ 远程关机', callback_data: 'ha:pc:shutdown' },
+                ],
+                [{ text: '⚡ 看4路插座功耗', callback_data: 'ha:jp:power' }],
+              ],
+            },
+          });
+        }
       }
       if (tapoRes.overloadWarning) {
         const ow = tapoRes.overloadWarning;
@@ -491,6 +509,168 @@ function executeMacPowerAction(action) {
     log('mac power action failed: ' + ((e && e.message) || e));
     return false;
   }
+}
+
+function derivePcLanPowerToken() {
+  const botTok = String((mobileNotifier && mobileNotifier.config && mobileNotifier.config.telegram && mobileNotifier.config.telegram.botToken) || '').trim();
+  if (!botTok) return '';
+  return crypto.createHash('sha256').update('fishpet-lan-power:' + botTok).digest('hex');
+}
+
+async function controlWindowsPc(action, targetArg) {
+  const act = String(action || '').toLowerCase();
+  if (!['sleep', 'shutdown', 'reboot', 'lock'].includes(act)) {
+    return { ok: false, error: '不支持的电源动作：' + act };
+  }
+  const target = targetArg || (hubConfig.wolTargets && hubConfig.wolTargets[0]);
+  if (!target || !target.ip) return { ok: false, error: '未配置台式机 IP（hub-config.json wolTargets）' };
+  const port = Number(target.powerPort || 18791);
+  const token = String(target.powerToken || derivePcLanPowerToken() || '');
+  const labelMap = { sleep: '远程休眠', shutdown: '远程关机', reboot: '远程重启', lock: '远程锁屏' };
+
+  // 1. 首选局域网直连 Windows 大肥鱼电源桥（:18791，零额外配置，自动复用 Bot Token 派生签名）
+  if (token) {
+    try {
+      const r = await fetch(`http://${target.ip}:${port}/api/pc/power`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ action: act }),
+        signal: AbortSignal.timeout(5000),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok && data.ok) {
+        return { ok: true, via: 'fishpet-lan-bridge', target, text: `✅ 已向 ${target.label || target.name}（${target.ip}）下发「${labelMap[act]}」（${data.tip || '马上执行'}）！` };
+      }
+    } catch {}
+  }
+
+  // 2. 备选 SSH（若 hub-config.json 的 wolTargets 配置了 sshUser）
+  if (target.sshUser) {
+    const remoteCmd = act === 'shutdown'
+      ? 'shutdown /s /t 5'
+      : act === 'reboot'
+        ? 'shutdown /r /t 5'
+        : 'powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState(\'Suspend\', $false, $false)"';
+    const sshRes = await new Promise((resolve) => {
+      execFile('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', `${target.sshUser}@${target.ip}`, remoteCmd], { timeout: 10000 }, (err) => {
+        resolve({ ok: !err, error: err ? err.message : '' });
+      });
+    });
+    if (sshRes.ok) {
+      return { ok: true, via: 'ssh', target, text: `✅ 已通过 SSH 向 ${target.label || target.name} 下发「${labelMap[act]}」！` };
+    }
+  }
+
+  return {
+    ok: false,
+    error: `未能连上 ${target.label || target.name}（${target.ip}:${port}），请确认台式机在线且已启动新版大肥鱼。`,
+  };
+}
+
+let pcAutoSleepTimer = null;
+let pcAutoSleepDueAt = 0;
+
+function cancelPcAutoSleep(reason = '') {
+  if (!pcAutoSleepTimer) return false;
+  clearTimeout(pcAutoSleepTimer);
+  pcAutoSleepTimer = null;
+  pcAutoSleepDueAt = 0;
+  log('pc auto-sleep cancelled' + (reason ? ' (' + reason + ')' : ''));
+  return true;
+}
+
+function formatSpeedKBps(kbps) {
+  const v = Number(kbps) || 0;
+  if (v >= 1024) return `${(v / 1024).toFixed(1)} MB/s`;
+  return `${Math.round(v)} KB/s`;
+}
+
+async function checkWindowsPcActivity(targetArg) {
+  const target = targetArg || (hubConfig.wolTargets && hubConfig.wolTargets[0]);
+  if (!target || !target.ip) return { ok: false, error: 'no-target' };
+  const port = Number(target.powerPort || 18791);
+  const token = String(target.powerToken || derivePcLanPowerToken() || '');
+  if (!token) return { ok: false, error: 'no-token' };
+  try {
+    const r = await fetch(`http://${target.ip}:${port}/api/pc/activity`, {
+      headers: { Authorization: 'Bearer ' + token },
+      signal: AbortSignal.timeout(4500),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (r.ok && data.ok) return data;
+    return { ok: false, error: data.error || `http-${r.status}` };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || 'unreachable' };
+  }
+}
+
+function schedulePcAutoSleep(delayMin = 20) {
+  cancelPcAutoSleep('reschedule');
+  const ms = Math.max(1, Number(delayMin) || 20) * 60 * 1000;
+  pcAutoSleepDueAt = Date.now() + ms;
+  log(`pc auto-sleep scheduled in ${delayMin} min`);
+  pcAutoSleepTimer = setTimeout(async () => {
+    pcAutoSleepTimer = null;
+    pcAutoSleepDueAt = 0;
+    try {
+      // 保险 1：核验 Tapo #2 实时功耗（已关机 <15W 或 高负载 >180W 不休眠）
+      const pwr = await smartHome.buildPowerCostReport(31).catch(() => null);
+      const pcDev = pwr && Array.isArray(pwr.devices) ? pwr.devices.find((d) => /pc|台式/i.test(String(d.key || d.label || ''))) : null;
+      if (pcDev && Number.isFinite(Number(pcDev.watts))) {
+        const w = Number(pcDev.watts);
+        if (w < 15) {
+          log(`pc auto-sleep skipped: already off (${w}W)`);
+          return;
+        }
+        if (w > 180) {
+          log(`pc auto-sleep skipped: active high load (${w}W)`);
+          return;
+        }
+      }
+      // 保险 2：核验 Windows 实时网络流量（正在下载/上传 >=300KB/s 或 >=200KB/s 不休眠！）
+      const netAct = await checkWindowsPcActivity().catch(() => null);
+      if (netAct && netAct.ok && netAct.busyDownloading) {
+        log(`pc auto-sleep aborted: downloading (${formatSpeedKBps(netAct.downKBps)} down / ${formatSpeedKBps(netAct.upKBps)} up)`);
+        pushNotify({
+          event: 'reminder',
+          title: '⬇️ 检测到下载流量 · 已暂缓自动休眠',
+          body: `ASUS 台式机当前网络活跃（下行 ${formatSpeedKBps(netAct.downKBps)} / 上行 ${formatSpeedKBps(netAct.upKBps)}），已跳过本次自动休眠，等下完后再观察～`,
+          priority: 'quiet',
+          barkCall: false,
+        });
+        return;
+      }
+      const r = await controlWindowsPc('sleep');
+      pushNotify({
+        event: 'reminder',
+        title: r.ok ? '🌙 台式机已自动远程休眠' : '⚠️ 台式机自动休眠未送达',
+        body: r.ok
+          ? '20 分钟未收到 Telegram/语音回应且无下载流量，已自动帮 ASUS 台式机进入休眠省电（需要时发 /wol 一键唤醒）～'
+          : `20 分钟未收到回应，尝试自动休眠失败：${r.error}`,
+        priority: 'quiet',
+        barkCall: false,
+      });
+    } catch (err) {
+      log('pc auto-sleep exec err: ' + ((err && err.message) || err));
+    }
+  }, ms);
+  if (pcAutoSleepTimer.unref) pcAutoSleepTimer.unref();
+}
+
+function buildPcPowerMarkup() {
+  return {
+    inline_keyboard: [
+      [
+        { text: '⚡ 远程开机 (/wol)', callback_data: 'ha:pc:wol' },
+        { text: '😴 远程休眠', callback_data: 'ha:pc:sleep' },
+        { text: '⏻ 远程关机', callback_data: 'ha:pc:shutdown' },
+      ],
+      [{ text: '⚡ 查4路插座功耗', callback_data: 'ha:jp:power' }],
+    ],
+  };
 }
 
 async function formatMacHubStatus() {
@@ -973,14 +1153,111 @@ async function executeHairGuard(action = 'start', opts = {}) {
 }
 
 // 8. Telegram 指令与回调总路由
-async function handleTelegramCommand({ chatId, text, caption, photo, document, voice, notifier }) {
+const hubPendingAgyAttachments = new Map();
+function saveHubTempAgyAttachment(buffer, originalName, ext) {
+  const inboxDir = path.join(os.tmpdir(), 'fishpet-agy-inbox');
+  fs.mkdirSync(inboxDir, { recursive: true });
+  const safeBase = path.basename(String(originalName || 'file')).replace(/[^\w.\-]/g, '_');
+  const finalName = `${Date.now()}-${safeBase.endsWith(ext) ? safeBase : safeBase + (ext || '.jpg')}`;
+  const fullPath = path.join(inboxDir, finalName);
+  fs.writeFileSync(fullPath, buffer);
+  return fullPath;
+}
+
+async function handleTelegramCommand({ chatId, text, caption, photo, document, attachments, voice, notifier }) {
   const trimmed = String(text || '').trim();
   const capText = String(caption || '').trim();
+  // 只要主人在 Telegram 有任何互动，说明未睡着/已联络，自动取消待执行的 20 分钟空转自动休眠
+  if (pcAutoSleepTimer) cancelPcAutoSleep('telegram-activity');
 
-  // 附件自动备份 / 单据识别（附言带识别意图直接识别，普通图片备份后附一键识别按钮）
-  if (photo || document) {
-    const isDoc = Boolean(document);
-    const dl = await notifier.downloadTelegramFile(isDoc ? document.file_id : photo.file_id);
+  // 附件自动备份 / 单据识别 / 组团多图一次确认（支持 media_group_id）
+  if (photo || document || (Array.isArray(attachments) && attachments.length)) {
+    const items = (Array.isArray(attachments) && attachments.length)
+      ? attachments.map((it) => ({
+          isDoc: Boolean(it.isDoc || it.document),
+          fileId: it.fileId || (it.document ? it.document.file_id : (it.photo && it.photo.file_id)),
+          originalName: it.rawName || (it.document ? String(it.document.file_name || 'document.bin') : 'photo.jpg'),
+          ext: path.extname(it.rawName || (it.document ? String(it.document.file_name || '') : '')) || ((it.isDoc || it.document) ? '.bin' : '.jpg'),
+          mime: it.mime || (it.document ? String(it.document.mime_type || 'application/octet-stream') : 'image/jpeg'),
+          fileSize: Number(it.fileSize || 0),
+        })).filter((it) => it.fileId)
+      : [{
+          isDoc: Boolean(document),
+          fileId: document ? document.file_id : photo.file_id,
+          originalName: document ? String(document.file_name || 'document.bin') : 'photo.jpg',
+          ext: path.extname(document ? String(document.file_name || '') : '') || (document ? '.bin' : '.jpg'),
+          mime: document ? String(document.mime_type || 'application/octet-stream') : 'image/jpeg',
+          fileSize: document ? Number(document.file_size || 0) : Number(photo.file_size || 0),
+        }];
+    if (!items.length) return;
+    const isBatch = items.length > 1;
+    const first = items[0];
+    const isDoc = first.isDoc;
+
+    // 处于 /agy 参谋对话模式且非显式打印/课本/单据/快递指令时：组团多图合并成 1 张确认卡！
+    const explicitSpecialCap = capText && /(?:打印|印一下|打出来|\/print|课本|教材|讲义|教科書|\/lecture|置き配|放哪|门口|邮箱|郵便受け|快递柜|宅配ボックス|定位|快递照|识别|扫描|单据|入日历|写日历|\/scan)/i.test(capText);
+    if (getHubTelegramTarget() === 'agy' && !explicitSpecialCap) {
+      const nowMs = Date.now();
+      for (const [k, v] of hubPendingAgyAttachments.entries()) {
+        if (!v || v.expiresAt < nowMs) hubPendingAgyAttachments.delete(k);
+      }
+      const token = crypto.randomBytes(4).toString('hex');
+      hubPendingAgyAttachments.set(token, {
+        chatId: String(chatId),
+        items,
+        capText,
+        expiresAt: nowMs + 10 * 60 * 1000,
+      });
+      const kindLabel = isBatch ? `一组共 ${items.length} 份图片/附件` : (isDoc ? `文件「${first.originalName}」` : '图片');
+      const capLine = capText ? `\n• 附言：${capText.slice(0, 120)}` : '';
+      await notifier.sendTelegramMessage(
+        `📎 已隔离自动存档（当前正与反重力参谋对话，未写入备份箱也未传给 AI）\n• 附件：${kindLabel}${capLine}\n\n请问要怎么处理？（只需确认一次，10 分钟内有效）`,
+        {
+          chatId,
+          replyMarkup: {
+            inline_keyboard: [
+              [{ text: isBatch ? `🧠 全部发给哈基米查看（${items.length} 份）` : '🧠 发给哈基米（参谋）查看', callback_data: 'hubagyfile:send:' + token }],
+              [
+                { text: isBatch ? `📦 全部交给大肥鱼存档（${items.length} 份）` : '📦 交给大肥鱼上传存档', callback_data: 'hubagyfile:backup:' + token },
+                { text: '❌ 取消丢弃', callback_data: 'hubagyfile:cancel:' + token },
+              ],
+            ],
+          },
+        }
+      );
+      return;
+    }
+
+    if (isBatch && !explicitSpecialCap) {
+      let okCount = 0;
+      const savedNames = [];
+      for (const it of items) {
+        const dl = await notifier.downloadTelegramFile(it.fileId);
+        if (!dl || !dl.ok) continue;
+        const originalName = it.isDoc ? it.originalName : path.basename(dl.filePath || it.originalName || 'photo.jpg');
+        const rec = backupVault.saveBuffer({
+          buffer: dl.buffer,
+          kind: it.isDoc ? 'file' : 'photo',
+          label: capText,
+          caption: capText,
+          originalName,
+          ext: path.extname(originalName) || it.ext,
+          mime: it.mime,
+        });
+        if (rec) {
+          okCount += 1;
+          savedNames.push(rec.fileName);
+          if (megaBackup.isConfigured()) {
+            const up = await megaBackup.uploadBuffer({ relPath: rec.relPath, fileName: rec.fileName, buffer: dl.buffer }).catch(() => null);
+            if (up && up.ok) backupVault.setMegaInfo(rec.id, { nodeId: up.nodeId, remotePath: up.remotePath });
+          }
+        }
+      }
+      await notifier.sendTelegramMessage(`✅ 已批量安全备份 ${okCount}/${items.length} 份附件到 Mac mini 保险箱！\n• 文件：${savedNames.slice(0, 6).join('、')}${savedNames.length > 6 ? ' 等' : ''}`, { chatId });
+      return;
+    }
+
+    const dl = await notifier.downloadTelegramFile(first.fileId);
     if (!dl || !dl.ok) {
       await notifier.sendTelegramMessage('下载附件失败：' + ((dl && dl.error) || '未知错误'), { chatId });
       return;
@@ -1116,6 +1393,44 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
     } catch (e) {
       await notifier.sendTelegramMessage(`⚠️ 课堂副驾驶服务（:${lecPort}）尚未启动，可在 Mac mini 运行：\nbash ~/fishpet-hub/mac-hub/lecture-copilot/setup-lecture-copilot.sh`, { chatId });
     }
+    return;
+  }
+
+  // /pc（含 /pc_sleep /pc_shutdown）台式机远程电源控制面板（开机/休眠/关机）
+  if (/^\/pc(?:_(sleep|shutdown|wol))?(@\w+)?(?:\s+(.+))?$/i.test(trimmed)) {
+    const m = trimmed.match(/^\/pc(?:_(sleep|shutdown|wol))?(@\w+)?(?:\s+(.+))?$/i);
+    const sub = String((m && m[1]) || '').toLowerCase();
+    const target = hubConfig.wolTargets && hubConfig.wolTargets[0];
+    if (sub === 'sleep') {
+      const r = await controlWindowsPc('sleep', target);
+      await notifier.sendTelegramMessage(r.ok ? r.text : `⚠️ ${r.error}`, { chatId });
+      return;
+    }
+    if (sub === 'shutdown') {
+      await notifier.sendTelegramMessage(
+        `⚠️ 确认要立即远程关闭 ${target ? (target.label || target.name) : 'ASUS 台式机'} 吗？（未保存的游戏/文档可能丢失，如只需省电建议点「😴 远程休眠」）`,
+        {
+          chatId,
+          replyMarkup: {
+            inline_keyboard: [[
+              { text: '✅ 确认立即关机', callback_data: 'ha:pc:shutdown_confirm' },
+              { text: '😴 改为远程休眠', callback_data: 'ha:pc:sleep' },
+              { text: '❌ 取消', callback_data: 'ha:pc:cancel' },
+            ]],
+          },
+        }
+      );
+      return;
+    }
+    const up = target ? await wol.probeHostOnline(target.ip, { timeoutMs: 1200 }).catch(() => false) : false;
+    const netAct = up ? await checkWindowsPcActivity(target).catch(() => null) : null;
+    const netLine = (netAct && netAct.ok && netAct.ready)
+      ? `\n• 实时流量：下行 ${formatSpeedKBps(netAct.downKBps)} / 上行 ${formatSpeedKBps(netAct.upKBps)}${netAct.busyDownloading ? '（⬇️ 下载/传输中，禁止自动休眠）' : '（空闲）'}`
+      : '';
+    await notifier.sendTelegramMessage(
+      `🖥️ 主力台式机远程电源面板\n• 主机：${target ? `${target.label || target.name}（${target.ip}）` : '未配置'}\n• 状态：${up ? '🟢 在线' : '⚪ 离线/休眠中'}${netLine}\n• 快捷命令：/wol 开机 ｜ /pc_sleep 远程休眠 ｜ /pc_shutdown 远程关机`,
+      { chatId, replyMarkup: buildPcPowerMarkup() }
+    );
     return;
   }
 
@@ -1298,13 +1613,15 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
     return;
   }
 
-  // /rain 15 分钟级雨云雷达 & 晾衣/带伞决策
-  if (/^\/rain(@\w+)?(?:\s+[\s\S]*)?$/i.test(trimmed)) {
+  // /rain 15 分钟级双点雨云雷达（白井出发 + 神保町/水道桥抵达时段天气推算 & 晾衣/带伞决策）
+  if (/^\/rain(@\w+)?(?:\s+([\s\S]*))?$/i.test(trimmed)) {
+    const m = trimmed.match(/^\/rain(@\w+)?(?:\s+([\s\S]*))?$/i);
+    const etaArg = String((m && m[2]) || '').trim();
     try {
-      const txt = await jpLifeGuard.formatRainRadarText();
+      const txt = await jpLifeGuard.formatRainRadarText(etaArg);
       await notifier.sendTelegramMessage(txt, {
         chatId,
-        replyMarkup: { inline_keyboard: [[{ text: '🔄 刷新雨云雷达', callback_data: 'ha:jp:rain' }, { text: '🚃 查关东电车', callback_data: 'ha:jp:train' }]] },
+        replyMarkup: { inline_keyboard: [[{ text: '🔄 刷新双点雷达', callback_data: 'ha:jp:rain' }, { text: '🚃 查通勤主干线', callback_data: 'ha:jp:train' }]] },
       });
     } catch (e) {
       await notifier.sendTelegramMessage('拉取雨云雷达失败：' + ((e && e.message) || e), { chatId });
@@ -1653,6 +1970,75 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
   if (await telegramBotExt.handleCallback({ chatId, messageId, text, callbackQueryId, data, notifier })) return;
   const parts = String(data || '').split(':');
 
+  if (parts[0] === 'hubagyfile') {
+    const act = parts[1] || '';
+    const tok = parts[2] || '';
+    const entry = hubPendingAgyAttachments.get(tok);
+    if (!entry || entry.chatId !== String(chatId)) {
+      await notifier.answerCallbackQuery(callbackQueryId, '该附件选择已过期或已处理 ⌛');
+      return;
+    }
+    hubPendingAgyAttachments.delete(tok);
+    if (act === 'cancel') {
+      await notifier.answerCallbackQuery(callbackQueryId, '已取消');
+      if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || '附件处理') + '\n\n❌ 已取消丢弃').catch(() => {});
+      return;
+    }
+    if (act === 'backup') {
+      await notifier.answerCallbackQuery(callbackQueryId, `📦 正在批量存档（${entry.items.length} 份）…`);
+      let okCount = 0;
+      const savedNames = [];
+      for (const it of entry.items) {
+        const dl = await notifier.downloadTelegramFile(it.fileId);
+        if (!dl || !dl.ok) continue;
+        const originalName = it.isDoc ? it.originalName : path.basename(dl.filePath || it.originalName || 'photo.jpg');
+        const rec = backupVault.saveBuffer({
+          buffer: dl.buffer,
+          kind: it.isDoc ? 'file' : 'photo',
+          label: entry.capText,
+          caption: entry.capText,
+          originalName,
+          ext: path.extname(originalName) || it.ext,
+          mime: it.mime,
+        });
+        if (rec) {
+          okCount += 1;
+          savedNames.push(rec.fileName);
+          if (megaBackup.isConfigured()) {
+            const up = await megaBackup.uploadBuffer({ relPath: rec.relPath, fileName: rec.fileName, buffer: dl.buffer }).catch(() => null);
+            if (up && up.ok) backupVault.setMegaInfo(rec.id, { nodeId: up.nodeId, remotePath: up.remotePath });
+          }
+        }
+      }
+      if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || '附件处理') + `\n\n📦 已批量归档 ${okCount}/${entry.items.length} 份`).catch(() => {});
+      await notifier.sendTelegramMessage(`✅ 已批量安全备份 ${okCount}/${entry.items.length} 份附件到 Mac mini 保险箱！\n• 文件：${savedNames.slice(0, 6).join('、')}`, { chatId });
+      return;
+    }
+    if (act === 'send') {
+      await notifier.answerCallbackQuery(callbackQueryId, `🧠 正在一次性转交 ${entry.items.length} 份给哈基米…`);
+      const savedList = [];
+      for (const it of entry.items) {
+        const dl = await notifier.downloadTelegramFile(it.fileId);
+        if (!dl || !dl.ok) continue;
+        const originalName = it.isDoc ? it.originalName : path.basename(dl.filePath || it.originalName || 'photo.jpg');
+        const ext = path.extname(originalName) || it.ext;
+        try {
+          savedList.push({ tmpPath: saveHubTempAgyAttachment(dl.buffer, originalName, ext), originalName, isDoc: it.isDoc });
+        } catch {}
+      }
+      if (!savedList.length) {
+        await notifier.sendTelegramMessage('下载或保存附件失败，无法转交参谋。', { chatId });
+        return;
+      }
+      if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || '附件处理') + `\n\n🧠 已一次性转交 ${savedList.length} 份给哈基米统一分析`).catch(() => {});
+      const prompt = savedList.length === 1
+        ? `[主人通过 Telegram 发来一张/一份${savedList[0].isDoc ? '文件' : '图片'}，已临时保存在本机路径：${savedList[0].tmpPath}，请先用 read_file 读取后再回复]${entry.capText ? '\n主人附言：' + entry.capText : ''}`
+        : `[主人通过 Telegram 组团发来共 ${savedList.length} 份图片/附件，已临时保存在以下本机路径，请并行用 read_file 一次性读取全部文件并统一分析回复]\n${savedList.map((s, i) => `${i + 1}. ${s.tmpPath}`).join('\n')}${entry.capText ? '\n主人附言：' + entry.capText : ''}`;
+      await agyBridge.runAndDeliver({ chatId, prompt, notifier, isLocked: getHubTelegramTarget() === 'agy' });
+      return;
+    }
+  }
+
   if (parts[0] === 'ha') {
     if (parts[1] === 'jp') {
       const act = parts[2] || '';
@@ -1688,6 +2074,67 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
             ],
           },
         });
+        return;
+      }
+    }
+    if (parts[1] === 'pc') {
+      const pAct = parts[2] || '';
+      const target = hubConfig.wolTargets && hubConfig.wolTargets[0];
+      if (pAct === 'stay_awake') {
+        const had = cancelPcAutoSleep('button-stay-awake');
+        await notifier.answerCallbackQuery(callbackQueryId, had ? '✋ 已取消自动休眠' : '当前无待执行休眠');
+        await notifier.sendTelegramMessage(had ? '✋ 收到！已取消本次 20 分钟自动休眠，台式机保持运行～' : '当前没有正在倒计时的自动休眠任务。', { chatId });
+        return;
+      }
+      if (pAct === 'cancel') {
+        await notifier.answerCallbackQuery(callbackQueryId, '已取消操作');
+        if (messageId) await notifier.editTelegramMessageText(chatId, messageId, '已取消台式机远程关机操作。').catch(() => {});
+        return;
+      }
+      if (pAct === 'wol') {
+        cancelPcAutoSleep('button-wol');
+        await notifier.answerCallbackQuery(callbackQueryId, '⚡ 正在发送 WoL 唤醒包…');
+        if (!target) {
+          await notifier.sendTelegramMessage('未配置台式机 WoL 目标。', { chatId });
+          return;
+        }
+        const res = await wol.wakeAndWait({ mac: target.mac, broadcast: hubConfig.subnetBroadcast, ip: target.ip, timeoutMs: 60000 });
+        await notifier.sendTelegramMessage(
+          res.online ? `✅ ${target.label || target.name} 已远程开机上线（${res.elapsedSec} 秒）！` : `⚡ 已发送魔术包，等待上线中（可稍后 /pc 查看状态）。`,
+          { chatId, replyMarkup: buildPcPowerMarkup() }
+        );
+        return;
+      }
+      if (pAct === 'sleep') {
+        cancelPcAutoSleep('button-sleep');
+        await notifier.answerCallbackQuery(callbackQueryId, '😴 正在远程休眠台式机…');
+        const r = await controlWindowsPc('sleep', target);
+        await notifier.sendTelegramMessage(r.ok ? r.text : `⚠️ ${r.error}`, { chatId });
+        return;
+      }
+      if (pAct === 'shutdown') {
+        cancelPcAutoSleep('button-shutdown');
+        await notifier.answerCallbackQuery(callbackQueryId, '请二次确认远程关机');
+        await notifier.sendTelegramMessage(
+          `⚠️ 确认要立即远程关闭 ${target ? (target.label || target.name) : 'ASUS 台式机'} 吗？`,
+          {
+            chatId,
+            replyMarkup: {
+              inline_keyboard: [[
+                { text: '✅ 确认立即关机', callback_data: 'ha:pc:shutdown_confirm' },
+                { text: '😴 改为远程休眠', callback_data: 'ha:pc:sleep' },
+                { text: '❌ 取消', callback_data: 'ha:pc:cancel' },
+              ]],
+            },
+          }
+        );
+        return;
+      }
+      if (pAct === 'shutdown_confirm') {
+        cancelPcAutoSleep('button-shutdown-confirm');
+        await notifier.answerCallbackQuery(callbackQueryId, '⏻ 正在远程关闭台式机…');
+        const r = await controlWindowsPc('shutdown', target);
+        await notifier.sendTelegramMessage(r.ok ? r.text : `⚠️ ${r.error}`, { chatId });
         return;
       }
     }
@@ -1841,7 +2288,14 @@ function startHubHttpServer() {
         const r = await wol.sendMagicPacket(t.mac, { subnetBroadcast: hubConfig.subnetBroadcast });
         return send(200, { ok: true, target: t.name, ...r });
       }
+      if (u.pathname === '/api/pc/power' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const t = (body.name && hubConfig.wolTargets.find((x) => x.name === body.name)) || hubConfig.wolTargets[0];
+        const r = await controlWindowsPc(body.action || 'sleep', t);
+        return send(r.ok ? 200 : 502, r);
+      }
       if (u.pathname === '/api/ask' && req.method === 'POST') {
+        if (pcAutoSleepTimer) cancelPcAutoSleep('voice-or-siri-activity');
         const body = await readJsonBody(req);
         const q = String(body.text || '').trim();
         if (!q) return send(400, { ok: false, error: 'empty-text' });
@@ -1913,6 +2367,9 @@ function boot() {
     { command: 'chat', description: '切回 Mac mini 大肥鱼陪聊模式' },
     { command: 'brief', description: '今日综合简报（天气/日程/行情/持仓/哨兵/二游/家居）' },
     { command: 'wol', description: '局域网一键远程开机家里 ASUS 台式机' },
+    { command: 'pc', description: '台式机远程电源面板（一键开机/休眠/关机）' },
+    { command: 'pc_sleep', description: '一键远程休眠家里 ASUS 台式机' },
+    { command: 'pc_shutdown', description: '远程关闭家里 ASUS 台式机（附一键确认）' },
     { command: 'home', description: '智能家居状态与开关（小米 Hub / HA）' },
     { command: 'ac', description: '调节老式空调（/ac 制热 24 或 /ac 关）' },
     { command: 'clean', description: '控制小米扫地机器人（/clean start|pause|dock|locate）' },
@@ -1928,9 +2385,9 @@ function boot() {
     { command: 'lecture_finish', description: '远程结束当前课堂并立刻整理推送精讲笔记' },
     { command: 'quake', description: '日本实时地震情报与全屋避险守护状态' },
     { command: 'quake_test', description: '安全演练一次地震速报全屋避险播报' },
-    { command: 'train', description: '关东电车实时延误守门员（Yahoo!路線情報）' },
-    { command: 'train_watch', description: '增删重点关注电车线路（/train_watch 北総線）' },
-    { command: 'rain', description: '15分钟级雨云雷达（晾衣/烘干与出门带伞决策）' },
+    { command: 'train', description: '通勤主干线守门员（白井↔東日本橋↔神保町，关东辅检）' },
+    { command: 'train_watch', description: '增删重点关注电车线路（/train_watch 京成本線）' },
+    { command: 'rain', description: '白井+神保町/水道桥双点15分雨云雷达与抵达天气推算' },
     { command: 'power', description: '4路 Tapo 插座实时功耗与电费（洗衣机/PC/Xbox/NS2）' },
     { command: 'hair', description: '吹头发护闸模式（暂关空调腾12A+查洗衣机/电饭煲负载）' },
     { command: 'hair_done', description: '吹完头发：立即恢复被暂停的空调' },
@@ -1990,9 +2447,9 @@ function boot() {
   mobileNotifier.helpTextBuilder = () => (
     '🍎 大肥鱼 Mac mini 永续家庭助手在线！\n'
     + '🧠 首席参谋：/agy [问题|new|mode|cwd|status|stop] 直连反重力；/consult 带实时情报会诊；/chat 切回陪聊\n'
-    + '⚡ 台式机 & 剪贴板：/wol 唤醒台式机；/clip [文字] 读写跨端剪贴板\n'
+    + '⚡ 台式机 & 剪贴板：/wol 唤醒台式机；/pc [/pc_sleep /pc_shutdown] 远程休眠与关机；/clip [文字] 读写跨端剪贴板\n'
     + '🏠 智能家居与主机：/home 面板；/ac 调空调；/hair [/hair_done /hair_status] 吹头发40A护闸；/clean 扫地机；/xbox [/xbox_on /xbox_off]；/ns2 底座功耗；/print [/print_ink /print_clean] 远程打印与墨盒；/power 4路Tapo电费\n'
-    + '🇯🇵 日本生活守护：/quake [/quake_test] 地震速报全屋避险；/train [/train_watch] 关东电车延误守门；/rain 15分钟雨云雷达（联动洗衣机晾衣/烘干）\n'
+    + '🇯🇵 日本生活守护：/quake [/quake_test] 地震速报全屋避险；/train [/train_watch] 白井↔神保町通勤守门；/rain [分钟或HH:MM] 白井+神保町/水道桥双点雷达与抵达天气推算\n'
     + '📋 简报与信息：/brief 综合简报；/weather [城市]；/search 关键词\n'
     + '📊 行情与持仓：/market [代码|add|del|unmute]；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_test] 锁盈抛售哨兵；/price [add 链接|refresh|del]\n'
     + '📅 日程与护理：/today /cal [add 日期时间 标题]；/route 起点 到 终点 [时间/几点前到]；/care [/care_am /care_pm /care_bottles] 护肤护发手册；/game 二游日历\n'
