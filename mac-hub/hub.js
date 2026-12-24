@@ -1003,6 +1003,36 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
       );
       return;
     }
+    if (isDoc && /\.pdf$/i.test(originalName) && capText && /(?:课本|教材|讲义|教科書|\/lecture)/i.test(capText)) {
+      const lecPort = Number(process.env.LECTURE_HTTP_PORT) || 18795;
+      try {
+        const cleanTitle = capText.replace(/\/lecture|课本|教材|讲义|教科書/gi, '').trim() || originalName.replace(/\.pdf$/i, '');
+        const upRes = await fetch(`http://127.0.0.1:${lecPort}/api/books/upload`, {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer ' + hubConfig.apiToken,
+            'Content-Type': 'application/pdf',
+            'X-File-Name': encodeURIComponent(originalName),
+            'X-Book-Title': encodeURIComponent(cleanTitle),
+          },
+          body: dl.buffer,
+          signal: AbortSignal.timeout(90000),
+        });
+        const upData = await upRes.json().catch(() => ({}));
+        if (upRes.ok && upData.ok && upData.book) {
+          const b = upData.book;
+          await notifier.sendTelegramMessage(
+            `📚 PDF 课本已自动录入 M4 课堂副驾驶！\n• 书名：${b.title}\n• 页数：${b.pageCount} 页${b.ocrPendingPages ? `（扫描页后台 OCR 中：${b.ocrPendingPages} 页）` : ''}\n• 提取日语术语：${(b.glossary || []).length} 个\n\n现在在 iPad「大肥鱼课堂」选这本书就能直接上课啦～`,
+            { chatId }
+          );
+        } else {
+          await notifier.sendTelegramMessage(`⚠️ 课本录入失败：${upData.error || ('HTTP ' + upRes.status)}`, { chatId });
+        }
+      } catch (e) {
+        await notifier.sendTelegramMessage(`⚠️ 课堂副驾驶服务（:${lecPort}）未运行：${(e && e.message) || e}`, { chatId });
+      }
+      return;
+    }
     const rec = backupVault.saveBuffer({
       buffer: dl.buffer,
       kind: isDoc ? 'file' : 'photo',
@@ -1030,6 +1060,61 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, v
           replyMarkup: { inline_keyboard: [[{ text: '📄 识别单据入日历/提醒', callback_data: 'scan:run:' + scanTok }]] },
         });
       }
+    }
+    return;
+  }
+
+  // /lecture（含 /lecture_books /lecture_finish）M4 日语课堂实时副驾驶
+  if (/^\/lecture(?:_(books|finish))?(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const m = trimmed.match(/^\/lecture(?:_(books|finish))?(@\w+)?(?:\s+([\s\S]+))?$/i);
+    const sub = String((m && m[1]) || '').toLowerCase();
+    const lecPort = Number(process.env.LECTURE_HTTP_PORT) || 18795;
+    const lecBase = `http://127.0.0.1:${lecPort}`;
+    const authHdr = { Authorization: 'Bearer ' + hubConfig.apiToken };
+    try {
+      if (sub === 'books') {
+        const r = await fetch(lecBase + '/api/books', { headers: authHdr, signal: AbortSignal.timeout(8000) }).then((x) => x.json());
+        const list = (r && r.books) || [];
+        if (!list.length) {
+          await notifier.sendTelegramMessage('📚 还没有上传任何 PDF 课本哦～\n直接把 PDF 发给我并在附言里写「课本」，或在 iPad 课堂 App 点右上角「传课本」即可入库！', { chatId });
+        } else {
+          const lines = list.slice(0, 12).map((b, i) => `${i + 1}. 《${b.title}》— ${b.pageCount} 页 · ${b.glossaryCount} 术语`);
+          await notifier.sendTelegramMessage(`📚 已建索引的 PDF 课本（共 ${list.length} 本）：\n${lines.join('\n')}`, { chatId });
+        }
+        return;
+      }
+      if (sub === 'finish') {
+        const h = await fetch(lecBase + '/api/health', { signal: AbortSignal.timeout(5000) }).then((x) => x.json());
+        const active = h && h.activeSession;
+        if (!active) {
+          await notifier.sendTelegramMessage('ℹ️ 当前没有正在录制中的课堂会话。', { chatId });
+          return;
+        }
+        await notifier.sendTelegramMessage(`⏳ 正在结束《${active.title}》并整理完整对照课本精讲笔记…`, { chatId });
+        const fRes = await fetch(`${lecBase}/api/sessions/${encodeURIComponent(active.id)}/finish`, {
+          method: 'POST',
+          headers: { ...authHdr, 'Content-Type': 'application/json' },
+          body: '{}',
+          signal: AbortSignal.timeout(120000),
+        }).then((x) => x.json());
+        if (!fRes.ok) {
+          await notifier.sendTelegramMessage(`⚠️ 整理失败：${fRes.error || '未知错误'}`, { chatId });
+        }
+        return;
+      }
+      const h = await fetch(lecBase + '/api/health', { signal: AbortSignal.timeout(5000) }).then((x) => x.json());
+      const asrLine = (h.asr && h.asr.ready)
+        ? `🟢 M4 MLX 就绪（${String(h.asr.model || '').split('/').pop()}）`
+        : `🟡 ${(h.asr && (h.asr.error || h.asr.mode)) || '预热中'}`;
+      const activeLine = h.activeSession
+        ? `🔴 正在上课：《${h.activeSession.title}》（${h.activeSession.currentPage ? 'P.' + h.activeSession.currentPage : '定位中'} · ${h.activeSession.entryCount} 要点）`
+        : '⚪ 当前空闲（在 iPad「大肥鱼课堂」点开始即可后台录制）';
+      await notifier.sendTelegramMessage(
+        `🎓 M4 日语课堂实时副驾驶\n• 语音引擎：${asrLine}\n• 当前状态：${activeLine}\n• 课本库：${h.booksCount || 0} 本 ｜ 历史课堂：${h.sessionsCount || 0} 节\n• 快捷操作：直接发 PDF + 附言「课本」即可入库；/lecture_books 查课本；/lecture_finish 远程下课出笔记`,
+        { chatId }
+      );
+    } catch (e) {
+      await notifier.sendTelegramMessage(`⚠️ 课堂副驾驶服务（:${lecPort}）尚未启动，可在 Mac mini 运行：\nbash ~/fishpet-hub/mac-hub/lecture-copilot/setup-lecture-copilot.sh`, { chatId });
     }
     return;
   }
@@ -1838,6 +1923,9 @@ function boot() {
     { command: 'print', description: 'Epson EW-056A 远程打印与墨盒面板（/print 文字）' },
     { command: 'print_ink', description: '查看 EW-056A 黑/青/品红/黄四色墨盒余量' },
     { command: 'print_clean', description: '立即打印 4 色喷墨防堵头养护页' },
+    { command: 'lecture', description: 'M4 日语课堂实时副驾驶状态（发PDF+附言课本自动入库）' },
+    { command: 'lecture_books', description: '查看已建索引的 PDF 课本与日语术语库' },
+    { command: 'lecture_finish', description: '远程结束当前课堂并立刻整理推送精讲笔记' },
     { command: 'quake', description: '日本实时地震情报与全屋避险守护状态' },
     { command: 'quake_test', description: '安全演练一次地震速报全屋避险播报' },
     { command: 'train', description: '关东电车实时延误守门员（Yahoo!路線情報）' },
@@ -1908,6 +1996,7 @@ function boot() {
     + '📋 简报与信息：/brief 综合简报；/weather [城市]；/search 关键词\n'
     + '📊 行情与持仓：/market [代码|add|del|unmute]；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_test] 锁盈抛售哨兵；/price [add 链接|refresh|del]\n'
     + '📅 日程与护理：/today /cal [add 日期时间 标题]；/route 起点 到 终点 [时间/几点前到]；/care [/care_am /care_pm /care_bottles] 护肤护发手册；/game 二游日历\n'
+    + '🎓 日语课堂：/lecture [/lecture_books /lecture_finish] M4实时课堂副驾驶（发PDF附言「课本」自动建索引）\n'
     + '⏰ 提醒与备份：/remind /reminders；发图/文件自动备份，/backups /find /backup\n'
     + '🛠 运维：/status 查状态；/say 音箱播报；/notify 切推送；/logs 查日志；/update 热更新；/restart 重启'
   );
