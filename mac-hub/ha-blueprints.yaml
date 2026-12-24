@@ -227,3 +227,227 @@ template:
 #       Authorization: "Bearer YOUR_HUB_API_TOKEN"
 #       Content-Type: "application/json"
 #     payload: '{"action": "{{ action | default(\"sleep\") }}"}'  # sleep | shutdown | reboot | lock
+#   fishpet_scene:
+#     url: "http://host.docker.internal:18790/api/scene"
+#     method: POST
+#     headers:
+#       Authorization: "Bearer YOUR_HUB_API_TOKEN"
+#       Content-Type: "application/json"
+#     payload: '{"scene": "{{ scene }}", "extra": "{{ extra | default(\"\") }}"}'
+#
+# # 试运行总开关（手机 HA 面板可一键暂停全部实验剧本；每条自动化也可单独开关评判）
+# input_boolean:
+#   fishpet_trial_scenes:
+#     name: "大肥鱼情景剧本试运行总开关"
+#     initial: true
+
+# -----------------------------------------------------------------------------
+# 11. 玄关 NFC「一键离家模式」（全屋关灯 + 关空调 + 断小太阳 + 米家3C开扫 + 播报白井↔神保町电车&双点雨云）
+# -----------------------------------------------------------------------------
+# - alias: "NFC#2 玄关一键离家模式"
+#   trigger:
+#     - platform: tag
+#       tag_id: "YOUR_NFC_ENTRANCE_ID"
+#   condition:
+#     - condition: state
+#       entity_id: input_boolean.fishpet_trial_scenes
+#       state: "on"
+#   action:
+#     - service: switch.turn_off
+#       target:
+#         entity_id: switch.switchbot_plug_mini_2_heater
+#     - service: climate.turn_off
+#       target:
+#         entity_id: climate.living_ac
+#     - service: vacuum.start
+#       target:
+#         entity_id: vacuum.xiaomi_3c
+#     - service: rest_command.fishpet_scene
+#       data:
+#         scene: "leave_home"
+
+# -----------------------------------------------------------------------------
+# 12. 书房 L 桌 NFC「一键游戏 / 氛围模式」（WOL 唤醒台式机 + 关刺眼主灯留屏挂灯）
+# -----------------------------------------------------------------------------
+# - alias: "NFC#3 书房一键游戏模式"
+#   trigger:
+#     - platform: tag
+#       tag_id: "YOUR_NFC_STUDY_ID"
+#   action:
+#     - service: rest_command.fishpet_scene
+#       data:
+#         scene: "study_game"
+#     - service: light.turn_on
+#       target:
+#         entity_id: light.xiaomi_monitor_light_bar
+#       data:
+#         brightness_pct: 65
+#         color_temp_kelvin: 3600
+
+# -----------------------------------------------------------------------------
+# 13. 洗衣机旁 NFC「扔完衣服顺手问天」（语音播报白井未来4小时雨云雷达，决定晾阳台还是烘干）
+# -----------------------------------------------------------------------------
+# - alias: "NFC#4 洗衣机旁问天决策"
+#   trigger:
+#     - platform: tag
+#       tag_id: "YOUR_NFC_WASHER_ID"
+#   action:
+#     - service: rest_command.fishpet_scene
+#       data:
+#         scene: "laundry_check"
+
+# -----------------------------------------------------------------------------
+# 14. 客厅茶几 NFC「一键 Xbox 影院模式」（开电视切 HDMI + 唤醒 Xbox + 吸顶灯切常夜灯）
+# -----------------------------------------------------------------------------
+# - alias: "NFC#5 客厅一键Xbox影院模式"
+#   trigger:
+#     - platform: tag
+#       tag_id: "YOUR_NFC_LIVING_XBOX_ID"
+#   action:
+#     - service: script.xbox_hdmi_switch
+#     - service: rest_command.fishpet_scene
+#       data:
+#         scene: "xbox_cinema"
+
+# -----------------------------------------------------------------------------
+# 15. 🎮 书房 5080 烤机自动排热（Tapo #2 >450W 持续 10 分钟 且 书房比客厅热 2℃+ → 自动送冷排热）
+# -----------------------------------------------------------------------------
+# - alias: "书房5080高载烤机自动抽冷排热"
+#   trigger:
+#     - platform: numeric_state
+#       entity_id: sensor.tapo_pc_current_consumption
+#       above: 450
+#       for:
+#         minutes: 10
+#   condition:
+#     - condition: state
+#       entity_id: input_boolean.fishpet_trial_scenes
+#       state: "on"
+#     - condition: template
+#       value_template: "{{ (states('sensor.study_temp')|float(24) - states('sensor.living_temp')|float(24)) >= 2.0 }}"
+#   action:
+#     - service: fan.turn_on
+#       target:
+#         entity_id: fan.xiaomi_standing_fan_2
+#       data:
+#         percentage: 55
+#
+# - alias: "书房游戏结束低载10分钟自动停排热扇"
+#   trigger:
+#     - platform: numeric_state
+#       entity_id: sensor.tapo_pc_current_consumption
+#       below: 120
+#       for:
+#         minutes: 10
+#   action:
+#     - service: fan.turn_off
+#       target:
+#         entity_id: fan.xiaomi_standing_fan_2
+
+# -----------------------------------------------------------------------------
+# 16. 🍚 戴耳机打游戏防饭凉（IH 电饭煲跳保温 + 书房人感 Pro #1 有人 → 屏挂灯轻闪 2 下 + 喊开饭）
+# -----------------------------------------------------------------------------
+# - alias: "电饭煲煮好饭闪屏挂灯提醒戴耳机主人"
+#   trigger:
+#     - platform: state
+#       entity_id: sensor.xiaomi_rice_cooker_mode
+#       to: "keep_warm"
+#   condition:
+#     - condition: state
+#       entity_id: binary_sensor.switchbot_presence_study
+#       state: "on"
+#   action:
+#     - repeat:
+#         count: 2
+#         sequence:
+#           - service: light.toggle
+#             target:
+#               entity_id: light.xiaomi_monitor_light_bar
+#           - delay: "00:00:01"
+#     - service: rest_command.fishpet_say
+#       data:
+#         text: "主人！米饭已经煮好跳保温啦，趁热去吃饭别打凉了哦～"
+
+# -----------------------------------------------------------------------------
+# 17. 💨 书房 CO2 爆表（≥1100ppm）提醒 + 开窗工业扇（SB #4）5 分钟加速换气自动停
+# -----------------------------------------------------------------------------
+# - alias: "工业扇开启满5分钟自动安全停止（换气防忘关）"
+#   trigger:
+#     - platform: state
+#       entity_id: switch.switchbot_plug_mini_4_industrial_fan
+#       to: "on"
+#       for:
+#         minutes: 5
+#   condition:
+#     - condition: numeric_state
+#       entity_id: sensor.switchbot_co2
+#       below: 900
+#   action:
+#     - service: switch.turn_off
+#       target:
+#         entity_id: switch.switchbot_plug_mini_4_industrial_fan
+
+# -----------------------------------------------------------------------------
+# 18. ⚖️ 早上踩 S400 Pro 体脂秤 → 结合阳台室外实温（防水 #1）大肥鱼报穿衣与抵达天气
+#     （夜间 23:00–07:30 自动静音不外放！）
+# -----------------------------------------------------------------------------
+# - alias: "早上上秤顺口报穿衣与白井神保町天气"
+#   trigger:
+#     - platform: state
+#       entity_id: sensor.xiaomi_s400_pro_weight
+#   condition:
+#     - condition: time
+#       after: "07:00:00"
+#       before: "11:30:00"
+#     - condition: state
+#       entity_id: input_boolean.fishpet_trial_scenes
+#       state: "on"
+#   action:
+#     - service: rest_command.fishpet_scene
+#       data:
+#         scene: "weigh_in"
+#         extra: "{{ states('sensor.switchbot_balcony_temp') }}"
+
+# -----------------------------------------------------------------------------
+# 19. 🧾 早晨起床（拿下床头 3-in-1 手机 / 起床触发）→ 自动播报早安与白井↔神保町通勤+双点天气
+# -----------------------------------------------------------------------------
+# - alias: "早安模式联动大肥鱼通勤与抵达天气简报"
+#   trigger:
+#     - platform: event
+#       event_type: fishpet_morning_wakeup
+#   condition:
+#     - condition: time
+#       after: "06:30:00"
+#       before: "11:00:00"
+#   action:
+#     - service: rest_command.fishpet_scene
+#       data:
+#         scene: "morning_brief"
+
+# -----------------------------------------------------------------------------
+# 20. 🔥 Nitori 小太阳（SB プラグミニ #2）防忘关防火安全神盾
+#     （离开书房 15 分钟 或 连续开满 2 小时 → 强制自动断电！）
+# -----------------------------------------------------------------------------
+# - alias: "Nitori小太阳离屋15分钟或满2小时强制断电"
+#   trigger:
+#     - platform: state
+#       entity_id: binary_sensor.switchbot_presence_study
+#       to: "off"
+#       for:
+#         minutes: 15
+#     - platform: state
+#       entity_id: switch.switchbot_plug_mini_2_heater
+#       to: "on"
+#       for:
+#         hours: 2
+#   condition:
+#     - condition: state
+#       entity_id: switch.switchbot_plug_mini_2_heater
+#       state: "on"
+#   action:
+#     - service: switch.turn_off
+#       target:
+#         entity_id: switch.switchbot_plug_mini_2_heater
+#     - service: rest_command.fishpet_say
+#       data:
+#         text: "安全提醒：检测到书房无人或小太阳已连开两小时，已自动帮你切断小太阳电源啦。"

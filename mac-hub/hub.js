@@ -138,7 +138,18 @@ async function synthesizeExternalVoice(text) {
   return null;
 }
 
-async function speakOnMacSpeaker(text) {
+function isNightQuietHours(now = new Date()) {
+  const hr = now.getHours();
+  const min = now.getMinutes();
+  return hr >= 23 || hr < 7 || (hr === 7 && min < 30);
+}
+
+async function speakOnMacSpeaker(text, { urgent = false } = {}) {
+  // 夜间 23:00–07:30 全局静音锁：除紧急警报（如地震速报 EEW）外不通过音箱突然外放扰眠
+  if (!urgent && isNightQuietHours()) {
+    log('speakOnMacSpeaker suppressed during night quiet hours (23:00-07:30)');
+    return { ok: true, skippedNightQuiet: true };
+  }
   const voiceRes = await synthesizeExternalVoice(text);
   if (!voiceRes || !voiceRes.audio) return { ok: false, error: '外部声源 API 未就绪' };
   if (process.platform !== 'darwin') {
@@ -201,7 +212,7 @@ async function handleQuakeEmergency(ev) {
     // 真实紧急地震速报：毫秒拉满全屋应急照明
     smartHome.triggerEmergencyLightsOn().catch(() => {});
   }
-  speakOnMacSpeaker(ev.voiceText || ev.title).catch(() => {});
+  speakOnMacSpeaker(ev.voiceText || ev.title, { urgent: true }).catch(() => {});
   pushNotify({
     event: 'hardwareAlert',
     title: ev.title,
@@ -217,7 +228,7 @@ const jpLifeGuard = createJpLifeGuard({
   log,
   onQuakeAlert: (ev) => { handleQuakeEmergency(ev).catch(() => {}); },
   onTrainDelayAlert: (ev) => {
-    speakOnMacSpeaker(ev.voiceText || ev.title).catch(() => {});
+    speakOnMacSpeaker(ev.voiceText || ev.title, { urgent: true }).catch(() => {});
     pushNotify({
       event: 'reminder',
       title: ev.title,
@@ -2293,6 +2304,57 @@ function startHubHttpServer() {
         const t = (body.name && hubConfig.wolTargets.find((x) => x.name === body.name)) || hubConfig.wolTargets[0];
         const r = await controlWindowsPc(body.action || 'sleep', t);
         return send(r.ok ? 200 : 502, r);
+      }
+      if (u.pathname === '/api/scene' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const scene = String(body.scene || '').trim().toLowerCase();
+        const extra = String(body.extra || '').trim();
+        if (scene === 'leave_home') {
+          const [trainTxt, rainTxt] = await Promise.all([
+            jpLifeGuard.formatTrainStatusText().catch(() => ''),
+            jpLifeGuard.formatRainRadarText().catch(() => ''),
+          ]);
+          const msg = `🚪 已执行离家模式！顺手给你报一下今日通勤与抵达天气：\n\n${rainTxt}\n\n${trainTxt.slice(0, 900)}`;
+          if (mobileNotifier && mobileNotifier.telegramReady()) {
+            mobileNotifier.sendTelegramMessage(msg).catch(() => {});
+          }
+          speakOnMacSpeaker('一路顺风！已经把屋里空调和小太阳关好，通勤电车和神保町抵达天气发到你手机啦。').catch(() => {});
+          return send(200, { ok: true, scene });
+        }
+        if (scene === 'laundry_check') {
+          const advice = await jpLifeGuard.getLaundryAdvice();
+          speakOnMacSpeaker(`查好白井未来四小时雨云雷达啦：${advice}`).catch(() => {});
+          if (mobileNotifier && mobileNotifier.telegramReady()) {
+            mobileNotifier.sendTelegramMessage(`🧺 洗衣问天决策：\n${advice}`).catch(() => {});
+          }
+          return send(200, { ok: true, scene, advice });
+        }
+        if (scene === 'study_game') {
+          const t = hubConfig.wolTargets && hubConfig.wolTargets[0];
+          if (t) wol.sendMagicPacket(t.mac, { subnetBroadcast: hubConfig.subnetBroadcast }).catch(() => {});
+          speakOnMacSpeaker('游戏模式已就位，正在帮你唤醒台式机啦！').catch(() => {});
+          return send(200, { ok: true, scene });
+        }
+        if (scene === 'xbox_cinema') {
+          smartHome.controlXbox('on').catch(() => {});
+          speakOnMacSpeaker('客厅 Xbox 影院模式开启，玩得开心哦！').catch(() => {});
+          return send(200, { ok: true, scene });
+        }
+        if (scene === 'weigh_in' || scene === 'morning_brief') {
+          const [rainTxt, trainTxt] = await Promise.all([
+            jpLifeGuard.formatRainRadarText().catch(() => ''),
+            jpLifeGuard.formatTrainStatusText().catch(() => ''),
+          ]);
+          const tempTip = extra && !Number.isNaN(Number(extra))
+            ? `阳台实测室外温度 ${Number(extra).toFixed(1)} 度，`
+            : '';
+          speakOnMacSpeaker(`早安！${tempTip}我已经把白井出发和神保町抵达天气还有电车状态发到你手机啦，出门顺顺利利哦！`).catch(() => {});
+          if (mobileNotifier && mobileNotifier.telegramReady()) {
+            mobileNotifier.sendTelegramMessage(`🌅 ${scene === 'weigh_in' ? '上秤早安简报' : '早安通勤简报'}\n\n${rainTxt}\n\n${trainTxt.slice(0, 700)}`).catch(() => {});
+          }
+          return send(200, { ok: true, scene });
+        }
+        return send(400, { ok: false, error: 'unknown-scene' });
       }
       if (u.pathname === '/api/ask' && req.method === 'POST') {
         if (pcAutoSleepTimer) cancelPcAutoSleep('voice-or-siri-activity');
