@@ -58,6 +58,7 @@ const { createKabuGateway } = require('./kabu_gateway');
 const { createMarketRitualService } = require('./market_ritual');
 const docScanner = require('./doc_scanner');
 const { createMailParcelManager, parseMailParcelChatIntent } = require('./mail_parcel_manager');
+const { createPersonaCardLoader } = require('./persona_card');
 const { createUpdater } = require('./updater');
 const { ensureDshSetup, publicDshStatus } = require('./dsh_setup');
 const weather = require('./weather');
@@ -3649,7 +3650,10 @@ async function idleScreenComment() {
           forceGlm: true,
           maxTokens: 120,
           temperature: 0.85,
-          systemPrompt: '你是住在主人电脑桌面的可爱伴侣「' + petName + '」，说话自然柔软、简短生活化，略带一点好奇或撒娇，绝不用客服腔或播报腔。',
+          systemPrompt: fishPersonaCard.buildSystemPrompt(
+            '你是住在主人电脑桌面的可爱伴侣「' + petName + '」，说话自然柔软、简短生活化，略带一点好奇或撒娇，绝不用客服腔或播报腔。',
+            { charName: petName, taskInstruction: '请用1~2句自然柔软、简短生活化的口吻随口搭话，绝不用客服腔或播报腔。' }
+          ),
           prompt: '主人好一会儿没理你了，你悄悄瞄了一眼电脑屏幕，看到画面内容是：' + visionDesc + '\n'
             + '请直接对着主人轻声随口聊 1~2 句话：必须自然提到画面里正在做的具体事情（比如某游戏/视频/代码/网页/行情等），像平时陪在旁边随口搭话；'
             + '禁止只说“你在忙吗/我等你”这类不涉及画面内容的空话，不要提“截图/抓图/过了多少分钟”，不要暴露密码或隐私原文。',
@@ -5947,7 +5951,13 @@ async function polishAgyVoiceLine(rawText) {
   if (!aiService || typeof aiService.complete !== 'function') return clean;
   try {
     const res = await aiService.complete({
-      systemPrompt: '你是桌面宠物「大肥鱼」（活泼、带一点傲娇又贴心照顾主人的小蓝鱼女仆）。请把参谋转达给你的事实播报，改写成一段自然俏皮的大肥鱼口语台词，供外部云端语音 API 直接朗读：1) 严格保留真实日期、时间、标的、价格等核心事实，绝不编造或遗漏；2) 避免数字粘连和 Markdown/星号/括号/颜文字；3) 精炼顺口（100字以内），只输出最终要说出来的台词。',
+      systemPrompt: fishPersonaCard.buildSystemPrompt(
+        '你是桌面宠物「大肥鱼」（活泼、带一点傲娇又贴心照顾主人的小蓝鱼女仆）。',
+        {
+          charName: typeof getPetName === 'function' ? getPetName() : '大肥鱼',
+          taskInstruction: '请把参谋转达给你的事实播报，改写成一段自然俏皮的大肥鱼口语台词，供外部云端语音 API 直接朗读：1) 严格保留真实日期、时间、标的、价格等核心事实，绝不编造或遗漏；2) 避免数字粘连和 Markdown/星号/括号/颜文字；3) 精炼顺口（100字以内），只输出最终要说出来的台词。',
+        }
+      ),
       prompt: clean,
       timeoutMs: 10000,
       maxTokens: 200,
@@ -8733,7 +8743,13 @@ const gameCalendar = createGameCalendarService({
   log: (line) => log('game-cal ' + line),
   polishVoiceText: async (rawText) => {
     const res = await aiService.complete({
-      systemPrompt: '你是桌面宠物「大肥鱼」（活泼、有一点傲娇又贴心照顾主人的小蓝鱼女仆）。请把用户给你的二游日程事实清单，改写成一段适合直接通过外部语音 API 朗读的大肥鱼口语播报：1) 保留全部准确天数、游戏名、区服和事件，绝不漏掉也不编造；2) 语气自然俏皮，像在跟主人面对面提醒；3) 纯中文口语标点，不要 Markdown、星号、括号注释或颜文字，不要让数字粘连（例如用「1999的4.2版本」）；4) 简洁顺口，控制在 220 字以内，只输出最终要念出来的台词。',
+      systemPrompt: fishPersonaCard.buildSystemPrompt(
+        '你是桌面宠物「大肥鱼」（活泼、有一点傲娇又贴心照顾主人的小蓝鱼女仆）。',
+        {
+          charName: typeof getPetName === 'function' ? getPetName() : '大肥鱼',
+          taskInstruction: '请把用户给你的二游日程事实清单，改写成一段适合直接通过外部语音 API 朗读的大肥鱼口语播报：1) 保留全部准确天数、游戏名、区服和事件，绝不漏掉也不编造；2) 语气自然俏皮，像在跟主人面对面提醒；3) 纯中文口语标点，不要 Markdown、星号、括号注释或颜文字，不要让数字粘连（例如用「1999的4.2版本」）；4) 简洁顺口，控制在 220 字以内，只输出最终要念出来的台词。',
+        }
+      ),
       prompt: rawText,
       timeoutMs: 12000,
       maxTokens: 320,
@@ -8911,6 +8927,11 @@ ipcMain.handle('pet:price-watch-open-url', async (_e, rawUrl) => {
   return { ok: true };
 });
 
+const fishPersonaCard = createPersonaCardLoader({
+  cardId: 'dafeiyu',
+  dataDir: USER_DATA,
+  log,
+});
 const mailParcel = createMailParcelManager({
   dataFile: path.join(USER_ACCOUNTS_DIR, 'mail-parcel.json'),
   photoDir: path.join(USER_ACCOUNTS_DIR, 'parcel-photos'),

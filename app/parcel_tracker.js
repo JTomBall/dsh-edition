@@ -132,16 +132,27 @@ function extractCargoSummaryFromEmail(msg) {
     }
   }
 
-  // 4) Rakuten/EC "[商品]" or "■商品詳細" fallback lines
+  // 4) Rakuten "[商品]" block: [商品]\n商品名...\n価格 2,580(円) x 2(個)
+  if (!items.length) {
+    const rakM = text.slice(0, 6000).match(/(?:^|\n)\s*\[商品\]\s*\n([\s\S]{4,900}?)(?:\n\*{4,}|\n-{4,}|\n={4,}|\n\[受注番号\]|$)/);
+    if (rakM) {
+      const rakLines = rakM[1].split('\n').map((l) => l.trim()).filter(Boolean);
+      const nameLine = rakLines.find((l) => l.length >= 3 && !/^(?:※|価格|小計|合計|送料|消費税|個数|数量|\[)/.test(l));
+      const qtyM = rakM[1].match(/[x×]\s*(\d+)\s*(?:\(個\)|個|点|本|枚|セット)?/);
+      if (nameLine) pushItem(nameLine, qtyM ? qtyM[1] : '');
+    }
+  }
+
+  // 5) Rakuten/EC "■商品詳細" / "【ご注文商品】" fallback lines
   if (!items.length) {
     const detM = text.slice(0, 6000).match(/(?:■\s*商品詳細|【ご注文商品】|【お買い上げ商品】|【商品明細】)[\s\S]{0,1200}/);
     if (detM) {
-      const detLines = detM[0].split('\n').map((l) => l.trim()).filter((l) => l.length >= 4 && !/^[-=■【】]|^(?:商品詳細|価格|小計|合計|送料|消費税|個数|数量)/.test(l));
+      const detLines = detM[0].split('\n').map((l) => l.trim()).filter((l) => l.length >= 4 && !/^[-=■【】※]|^(?:商品詳細|価格|小計|合計|送料|消費税|個数|数量)/.test(l));
       for (const dl of detLines.slice(0, 3)) pushItem(dl);
     }
   }
 
-  // 5) Amazon subject fallback: 配達中:「SwitchBot ハブミニ...」
+  // 6) Amazon subject fallback: 配達中:「SwitchBot ハブミニ...」
   if (!items.length) {
     const sm = subj.match(/[「"']([^」"']{3,48})[」"']/);
     if (sm) pushItem(sm[1]);
@@ -160,6 +171,26 @@ function extractCargoSummaryFromEmail(msg) {
   return '';
 }
 
+function extractOrderNumberFromEmail(msg) {
+  const blob = `${String((msg && msg.subject) || '')}\n${String((msg && msg.text) || '').slice(0, 4500)}`;
+  // 1) Rakuten order number: 202126-20261223-0260930901
+  const rak = blob.match(/\b(\d{6}-\d{8}-\d{10})\b/);
+  if (rak) return rak[1];
+  // 2) Amazon JP order number: 250-1234567-1234567
+  const amz = blob.match(/\b(\d{3}-\d{7}-\d{7})\b/);
+  if (amz) return amz[1];
+  // 3) Explicit labeled order number
+  const lbl = blob.match(/(?:ご注文番号|受注番号|注文番号|オーダー番号|Order\s*(?:Number|No\.?|ID|#))\s*[：:\s]*([A-Z0-9][A-Z0-9\-_]{7,28})/i);
+  if (lbl) return lbl[1].trim();
+  return '';
+}
+
+function isGenericParcelItemName(name) {
+  const s = String(name || '').trim();
+  if (!s || s.length < 2) return true;
+  return /(?:包裹$|商品の発送詳細について|商品発送の|商品出荷状況|の商品が発送されました|お届け完了|発送についての|発送のご連絡|発送のお知らせ|お荷物お届け|出荷のお知らせ|配送のお知らせ|ご注文商品$|の荷物$)/.test(s);
+}
+
 // ---------------- Extract Tracking Info from Email (Regex + LLM) ----------------
 function extractParcelFromEmailRule(msg) {
   const subj = String((msg && msg.subject) || '');
@@ -170,9 +201,9 @@ function extractParcelFromEmailRule(msg) {
   // Detect carrier
   const carrier = detectCarrier('', blob);
 
-  // Extract tracking number with Japanese/English labels
+  // Extract tracking number with Japanese/English labels (strip leading item index like 【1】/ (1) / [1])
   const patterns = [
-    /(?:荷物お問い合わせ番号|お問い合わせ(?:伝票)?番号|お問合?わせ(?:伝票)?番号|お問合せ(?:伝票)?番号|配送伝票番号|伝票番号|追跡番号|お荷物(?:伝票)?番号|荷物番号|送り状番号|配送番号|Tracking\s*(?:Number|ID|#))\s*[：:は]?\s*([A-Z]{0,2}\d[\d\-‐‑\s]{8,16}\d[A-Z]{0,2})/i,
+    /(?:荷物お問い合わせ番号|お問い合わせ(?:伝票)?番号|お問合?わせ(?:伝票)?番号|お問合せ(?:伝票)?番号|配送伝票番号|伝票番号|追跡番号|お荷物(?:伝票)?番号|荷物番号|送り状番号|配送番号|Tracking\s*(?:Number|ID|#))\s*[：:は]?\s*(?:【\d{1,2}】|\[\d{1,2}\]|\(\d{1,2}\))?\s*([A-Z]{0,2}\d[\d\-‐‑\s]{8,16}\d[A-Z]{0,2})/i,
     /(?:kuronekoyamato\.co\.jp|sagawa-exp\.co\.jp|post\.japanpost\.jp)[^\s"'<>]*?(?:id|okurijoNo|reqCodeNo1|number01)=([A-Z0-9\-]{10,16})/i,
     /\b(DA\d{8,14})\b/,
     /\b([A-Z]{2}\d{9}[A-Z]{2})\b/,
@@ -538,6 +569,8 @@ module.exports = {
   getCarrierInfo,
   statusLabel,
   extractCargoSummaryFromEmail,
+  extractOrderNumberFromEmail,
+  isGenericParcelItemName,
   extractParcelFromEmailRule,
   extractParcelWithAi,
   queryCarrierLive,

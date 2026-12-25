@@ -57,6 +57,7 @@ const { createKabuGateway } = require(path.join(APP_DIR, 'kabu_gateway'));
 const { createMarketRitualService } = require(path.join(APP_DIR, 'market_ritual'));
 const docScanner = require(path.join(APP_DIR, 'doc_scanner'));
 const { createMailParcelManager } = require(path.join(APP_DIR, 'mail_parcel_manager'));
+const { createPersonaCardLoader } = require(path.join(APP_DIR, 'persona_card'));
 const { createPriceWatch, parsePriceWatchChatIntent } = require(path.join(APP_DIR, 'price_watch'));
 const { createGameCalendarService } = require(path.join(APP_DIR, 'game_calendar'));
 const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, matchReminderAckReply, buildRecentReminderContext } = require(path.join(APP_DIR, 'reminder_center'));
@@ -1055,6 +1056,12 @@ const gameCalendar = createGameCalendarService({
   },
 });
 
+const fishPersonaCard = createPersonaCardLoader({
+  cardId: 'dafeiyu',
+  dataDir: DATA_DIR,
+  log,
+});
+
 // 7. 扩展 Telegram 指令引擎 + 对话记忆
 const mailParcel = createMailParcelManager({
   dataFile: path.join(DATA_DIR, 'mail-parcel.json'),
@@ -1162,7 +1169,13 @@ async function runCompanionChat(rawText, source = 'telegram') {
   ].filter(Boolean).join('\n\n');
 
   const res = await aiService.complete({
-    systemPrompt: `你是常驻在主人家里 Mac mini 上的智能助手「${hubConfig.petName}」（活泼、有一点傲娇但非常靠谱贴心的小蓝鱼女仆）。请结合给定的真实背景参考（天气、日程、路线、二游、家居状态、联网结果）自然简洁地回复主人，不要编造未查到的数据。若需要生成路线直链，按背景协议在末尾附 [[ROUTE_PLAN ...]]。`,
+    systemPrompt: fishPersonaCard.buildSystemPrompt(
+      `你是常驻在主人家里 Mac mini 上的智能助手「${hubConfig.petName}」（活泼、有一点傲娇但非常靠谱贴心的小蓝鱼女仆）。`,
+      {
+        charName: hubConfig.petName || '大肥鱼',
+        taskInstruction: '请结合给定的真实背景参考（天气、日程、路线、二游、家居状态、联网结果）自然简洁地回复主人，不要编造未查到的数据。若需要生成路线直链，按背景协议在末尾附 [[ROUTE_PLAN ...]]。',
+      }
+    ),
     prompt,
     timeoutMs: 25000,
     maxTokens: 600,
