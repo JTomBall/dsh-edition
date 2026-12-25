@@ -88,6 +88,7 @@ function createMailParcelManager(options = {}) {
   const log = typeof options.log === 'function' ? options.log : () => {};
   const onUpdate = typeof options.onUpdate === 'function' ? options.onUpdate : () => {};
   const onAlert = typeof options.onAlert === 'function' ? options.onAlert : () => {};
+  const onBankEmail = typeof options.onBankEmail === 'function' ? options.onBankEmail : null;
 
   let state = {
     config: { ...DEFAULT_CONFIG, gmailAccounts: [], labels: { ...DEFAULT_LABELS } },
@@ -868,6 +869,9 @@ function createMailParcelManager(options = {}) {
         }
         const cls = classifyEmailRule(msg);
         counts[cls.category] = (counts[cls.category] || 0) + 1;
+        if (onBankEmail) {
+          try { onBankEmail(msg); } catch {}
+        }
 
         const isNewUid = !uidBucket.includes(uid);
         if (isNewUid) uidBucket.push(uid);

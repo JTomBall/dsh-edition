@@ -183,6 +183,7 @@ function createTelegramBotExt(deps = {}) {
     marketRitual = null,
     docScanner = null,
     mailParcel = null,
+    expenseLedger = null,
     dispatchProfitGuardTest = null,
     getGameCalendar = null,
     calendar = null,
@@ -211,6 +212,7 @@ function createTelegramBotExt(deps = {}) {
   const pendingRouteTokens = new Map(); // token -> { origin, destination, url, time, timeMode, providerName, timeLabel, expiresAt }
   const pendingScanBuffers = new Map(); // token -> { chatId, buffer, mime, caption, expiresAt }
   const pendingScanResults = new Map(); // token -> { chatId, scanRes, onArchiveBackup, expiresAt }
+  const pendingPdfBuffers = new Map(); // token -> { chatId, buffer, fileName, caption, onArchiveBackup, expiresAt }
   const cachedGameSlots = new Map(); // chatId -> upcoming events array for quick remind
 
   function cleanExpiredTokens() {
@@ -227,6 +229,62 @@ function createTelegramBotExt(deps = {}) {
     for (const [k, v] of pendingScanResults.entries()) {
       if (!v || v.expiresAt <= now) pendingScanResults.delete(k);
     }
+    for (const [k, v] of pendingPdfBuffers.entries()) {
+      if (!v || v.expiresAt <= now) pendingPdfBuffers.delete(k);
+    }
+  }
+
+  function registerPendingPdfBuffer({ chatId, buffer, fileName = 'statement.pdf', caption = '', onArchiveBackup = null }) {
+    if (!expenseLedger || !buffer) return '';
+    cleanExpiredTokens();
+    const token = crypto.randomBytes(4).toString('hex');
+    pendingPdfBuffers.set(token, {
+      chatId: String(chatId),
+      buffer,
+      fileName,
+      caption,
+      onArchiveBackup,
+      expiresAt: Date.now() + 15 * 60 * 1000,
+    });
+    return token;
+  }
+
+  function buildLedgerReplyMarkup() {
+    return {
+      inline_keyboard: [
+        [
+          { text: '🏦 MUFG 明细', callback_data: 'ldg:bank:mufg' },
+          { text: '🏦 SMBC 明细', callback_data: 'ldg:bank:smbc' },
+        ],
+        [
+          { text: '📅 固定账单/对账排期', callback_data: 'ldg:bills' },
+          { text: '✉️ 扫邮件记账', callback_data: 'mp:clean' },
+        ],
+      ],
+    };
+  }
+
+  async function handleBankPdfMessage({ chatId, buffer, fileName = 'statement.pdf', caption = '', notifier, onArchiveBackup = null }) {
+    if (!expenseLedger) {
+      await notifier.sendTelegramMessage('当前未启用双银行记账对账模块。', { chatId });
+      return;
+    }
+    await notifier.sendTelegramMessage(`🧾 正在本地解析「${fileName}」并核对 MUFG / SMBC 残高（0 Token）…`, { chatId, silent: true });
+    const res = expenseLedger.reconcileBankPdfBuffer(buffer, { fileName, caption });
+    const rows = [
+      [
+        { text: '💳 双银行总览', callback_data: 'ldg:summary' },
+        { text: '📅 固定账单排期', callback_data: 'ldg:bills' },
+      ],
+    ];
+    if (typeof onArchiveBackup === 'function') {
+      const bakTok = registerPendingPdfBuffer({ chatId, buffer, fileName, caption, onArchiveBackup });
+      if (bakTok) rows.push([{ text: '📦 顺便存入备份保险箱', callback_data: 'ldg:bak:' + bakTok }]);
+    }
+    await notifier.sendTelegramMessage(expenseLedger.formatReconcileReport(res), {
+      chatId,
+      replyMarkup: { inline_keyboard: rows },
+    });
   }
 
   function registerPendingScanBuffer({ chatId, buffer, mime = 'image/jpeg', caption = '' }) {
@@ -520,13 +578,124 @@ function createTelegramBotExt(deps = {}) {
 
     let trimmed = String(text || '').trim();
     if (!trimmed) return false;
-    // 0.5 统一兼容 Telegram 菜单下级分支补全指令（/pos_buy -> /pos buy、/guard_add -> /guard add、/kabu_sync -> /kabu sync、/care_am -> /care am 等）
-    const subCmdAlias = trimmed.match(/^\/(pos|guard|market|kabu|ritual|care)_([a-z]+)(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    // 0.5 统一兼容 Telegram 菜单下级分支补全指令（/pos_buy -> /pos buy、/guard_add -> /guard add、/kabu_sync -> /kabu sync、/care_am -> /care am、/ledger_mufg -> /ledger mufg 等）
+    const subCmdAlias = trimmed.match(/^\/(pos|guard|market|kabu|ritual|care|ledger|bill)_([a-z]+)(?:@\w+)?(?:\s+([\s\S]+))?$/i);
     if (subCmdAlias) {
       const rootCmd = subCmdAlias[1].toLowerCase();
       const subCmd = subCmdAlias[2].toLowerCase();
       const rest = String(subCmdAlias[3] || '').trim();
       trimmed = rest ? `/${rootCmd} ${subCmd} ${rest}` : `/${rootCmd} ${subCmd}`;
+    }
+
+    // 0.55 /ledger /bill MUFG & SMBC 双银行记账、残高更新、商户退款核查与 PDF 自动对账
+    if (expenseLedger && /^\/(ledger|bills?)(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+      const lm = trimmed.match(/^\/(ledger|bills?)(@\w+)?(?:\s+([\s\S]+))?$/i);
+      const rootCmd = String((lm && lm[1]) || 'ledger').toLowerCase();
+      let lArg = String((lm && lm[3]) || '').trim();
+      if (rootCmd === 'bill' || rootCmd === 'bills') {
+        if (!lArg) lArg = 'bills';
+      }
+      if (!lArg || /^(?:summary|status|list|总览|概览)$/i.test(lArg)) {
+        await notifier.sendTelegramMessage(expenseLedger.formatSummaryText(), {
+          chatId,
+          replyMarkup: buildLedgerReplyMarkup(),
+        });
+        return true;
+      }
+      if (/^(?:mufg|ufj|smbc)$/i.test(lArg)) {
+        const bId = lArg.toLowerCase() === 'smbc' ? 'smbc' : 'mufg';
+        const txt = expenseLedger.formatSummaryText({ bank: bId }) + '\n\n' + expenseLedger.formatRecentEntriesText({ bank: bId, limit: 10 });
+        await notifier.sendTelegramMessage(txt, {
+          chatId,
+          replyMarkup: buildLedgerReplyMarkup(),
+        });
+        return true;
+      }
+      if (/^(?:bills?|排期|固定账单|年金|对账)$/i.test(lArg)) {
+        await notifier.sendTelegramMessage(expenseLedger.formatPendingBillsText(), {
+          chatId,
+          replyMarkup: buildLedgerReplyMarkup(),
+        });
+        return true;
+      }
+      if (/^(?:recent|history|logs?|流水|明细)$/i.test(lArg)) {
+        await notifier.sendTelegramMessage(expenseLedger.formatRecentEntriesText({ limit: 15 }), {
+          chatId,
+          replyMarkup: buildLedgerReplyMarkup(),
+        });
+        return true;
+      }
+      const setM = lArg.match(/^set(?:\s+(mufg|ufj|smbc)\s+[¥￥]?([\d,]+(?:\.\d+)?))?$/i);
+      if (setM) {
+        if (!setM[1] || !setM[2]) {
+          await notifier.sendTelegramMessage(
+            '💳 更新银行残高示范（点按可复制）：\n• /ledger_set mufg 588386\n• /ledger_set smbc 20000\n• 或直接说「记录现在ufj残高588386円」「SMBC残高20000」',
+            { chatId, replyMarkup: buildLedgerReplyMarkup() }
+          );
+          return true;
+        }
+        const r = expenseLedger.setBalance(setM[1], Number(setM[2].replace(/,/g, '')), 'Telegram 手动更新残高');
+        const diffNote = r.diff != null ? `（较上次 ${r.diff >= 0 ? '+' : '-'}¥${Math.abs(r.diff).toLocaleString()}）` : '';
+        await notifier.sendTelegramMessage(
+          r.ok
+            ? `✅ 已更新 ${r.label} 残高为 ¥${r.balance.toLocaleString()}${diffNote}\n\n${expenseLedger.formatCompactSnapshot()}`
+            : `⚠️ ${r.error}`,
+          { chatId, replyMarkup: buildLedgerReplyMarkup() }
+        );
+        return true;
+      }
+      const addM = lArg.match(/^add(?:\s+([\s\S]+))?$/i);
+      if (addM) {
+        const rest = String(addM[1] || '').trim();
+        if (!rest) {
+          await notifier.sendTelegramMessage(
+            '📝 手动记一笔示范：\n• /ledger add mufg 午饭 1200\n• /ledger add smbc 转入 +20000\n• 或直接说「记一笔 MUFG 午饭 1200」',
+            { chatId, replyMarkup: buildLedgerReplyMarkup() }
+          );
+          return true;
+        }
+        const bank = /smbc|三井住友/i.test(rest) ? 'smbc' : 'mufg';
+        const isIn = /\+|收入|转入|入金|退款/.test(rest);
+        const numM = rest.match(/[+-]?[¥￥]?\s*([\d,]+(?:\.\d+)?)/);
+        if (!numM) {
+          await notifier.sendTelegramMessage('⚠️ 没识别出金额哦～示范：/ledger add mufg 午饭 1200', { chatId });
+          return true;
+        }
+        const amount = Number(numM[1].replace(/,/g, ''));
+        const merchant = rest.replace(numM[0], ' ').replace(/\b(mufg|ufj|smbc)\b/gi, ' ').replace(/\s+/g, ' ').trim() || (isIn ? '手动入账' : '手动支出');
+        const r = expenseLedger.addEntry({ bank, dir: isIn ? 1 : -1, amount, merchant, source: 'telegram-cmd' });
+        await notifier.sendTelegramMessage(
+          r.ok ? `✅ 已记入 ${bank.toUpperCase()}：${isIn ? '+' : '-'}¥${amount.toLocaleString()}｜${merchant}` : `⚠️ ${r.error}`,
+          { chatId, replyMarkup: buildLedgerReplyMarkup() }
+        );
+        return true;
+      }
+      const findM = lArg.match(/^(?:find|search|查)(?:\s+([\s\S]+))?$/i);
+      if (findM) {
+        const kw = String(findM[1] || '').trim();
+        if (!kw) {
+          await notifier.sendTelegramMessage(
+            '🔍 按商户或金额查账示范：\n• /ledger_find じゃんぱら\n• /ledger_find 87677\n• 或直接说「じゃんぱら退款是不是只收到了一次？」',
+            { chatId, replyMarkup: buildLedgerReplyMarkup() }
+          );
+          return true;
+        }
+        const numOnly = kw.match(/^[¥￥]?(\d{3,8})$/);
+        const sr = expenseLedger.searchTransactions(numOnly ? { amount: Number(numOnly[1]), query: kw } : { query: kw });
+        await notifier.sendTelegramMessage(expenseLedger.formatSearchReply(sr, { includeRefundFocus: true }), {
+          chatId,
+          replyMarkup: buildLedgerReplyMarkup(),
+        });
+        return true;
+      }
+      // Fallback: treat arg as search keyword
+      const numOnly = lArg.match(/^[¥￥]?(\d{3,8})$/);
+      const sr = expenseLedger.searchTransactions(numOnly ? { amount: Number(numOnly[1]), query: lArg } : { query: lArg });
+      await notifier.sendTelegramMessage(expenseLedger.formatSearchReply(sr, { includeRefundFocus: true }), {
+        chatId,
+        replyMarkup: buildLedgerReplyMarkup(),
+      });
+      return true;
     }
 
     // 0.6 /care 每日洗护、护肤与造型手册（/care · /care_am · /care_pm · /care_bottles）
@@ -2354,6 +2523,66 @@ function createTelegramBotExt(deps = {}) {
       return false;
     }
 
+    // L. 双银行记账与 PDF 自动对账回调 (ldg:*)
+    if (parts[0] === 'ldg' && expenseLedger) {
+      const lAct = parts[1];
+      const lArg = parts.slice(2).join(':');
+      if (lAct === 'summary') {
+        await notifier.answerCallbackQuery(callbackQueryId);
+        await notifier.sendTelegramMessage(expenseLedger.formatSummaryText(), {
+          chatId,
+          replyMarkup: buildLedgerReplyMarkup(),
+        });
+        return true;
+      }
+      if (lAct === 'bank' && (lArg === 'mufg' || lArg === 'smbc')) {
+        await notifier.answerCallbackQuery(callbackQueryId);
+        const txt = expenseLedger.formatSummaryText({ bank: lArg }) + '\n\n' + expenseLedger.formatRecentEntriesText({ bank: lArg, limit: 10 });
+        await notifier.sendTelegramMessage(txt, {
+          chatId,
+          replyMarkup: buildLedgerReplyMarkup(),
+        });
+        return true;
+      }
+      if (lAct === 'bills') {
+        await notifier.answerCallbackQuery(callbackQueryId);
+        await notifier.sendTelegramMessage(expenseLedger.formatPendingBillsText(), {
+          chatId,
+          replyMarkup: buildLedgerReplyMarkup(),
+        });
+        return true;
+      }
+      if (lAct === 'reconcile' && lArg) {
+        const entry = pendingPdfBuffers.get(lArg);
+        pendingPdfBuffers.delete(lArg);
+        if (!entry) {
+          await notifier.answerCallbackQuery(callbackQueryId, 'PDF 缓存已过期，请重发明细 PDF');
+          return true;
+        }
+        await notifier.answerCallbackQuery(callbackQueryId, '🧾 正在自动平账对账…');
+        await handleBankPdfMessage({
+          chatId,
+          buffer: entry.buffer,
+          fileName: entry.fileName,
+          caption: entry.caption,
+          notifier,
+        });
+        return true;
+      }
+      if (lAct === 'bak' && lArg) {
+        const entry = pendingPdfBuffers.get(lArg);
+        pendingPdfBuffers.delete(lArg);
+        if (!entry || typeof entry.onArchiveBackup !== 'function') {
+          await notifier.answerCallbackQuery(callbackQueryId, '缓存已过期');
+          return true;
+        }
+        await notifier.answerCallbackQuery(callbackQueryId, '📦 正在存入备份保险箱…');
+        await entry.onArchiveBackup();
+        return true;
+      }
+      return false;
+    }
+
     // K. 每日洗护、护肤与造型手册回调
     if (parts[0] === 'care' && careGuide) {
       const sub = parts[1] || 'auto';
@@ -2450,6 +2679,12 @@ function createTelegramBotExt(deps = {}) {
       injected.push(careGuide.buildChatContext());
     }
 
+    // 4.6 双银行记账与消费上下文注入（杜绝大模型编造 MUFG / SMBC 残高或交易）
+    if (expenseLedger && /(?:mufg|ufj|smbc|三井住友|三菱|残高|余额|余額|账本|账单|开销|花销|花了|支出|退款|对账|年金|房租|流水|消费)/i.test(s)) {
+      domainInjected = true;
+      injected.push(expenseLedger.buildChatContext());
+    }
+
     // 5. 轻量联网速查
     if (!domainInjected && typeof shouldWebSearch === 'function' && typeof quickWebSearch === 'function' && typeof formatWebSearchContext === 'function' && shouldWebSearch(s)) {
       try {
@@ -2467,10 +2702,13 @@ function createTelegramBotExt(deps = {}) {
     handleCallback,
     buildChatContextForTelegram,
     buildMarketReplyMarkup,
+    buildLedgerReplyMarkup,
     buildMergedScheduleText,
     registerPendingScanBuffer,
+    registerPendingPdfBuffer,
     handleScannedImage,
     handleDeliveryPhotoMessage,
+    handleBankPdfMessage,
   };
 }
 

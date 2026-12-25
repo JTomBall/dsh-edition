@@ -47,6 +47,7 @@ const DIRECTIVE_TYPES = Object.freeze([
   'FISH_MAIL',
   'FISH_PORTFOLIO',
   'FISH_GUARD',
+  'FISH_LEDGER',
   'FISH_PUSH',
 ]);
 const DIRECTIVE_TYPE_SET = new Set(DIRECTIVE_TYPES);
@@ -699,6 +700,7 @@ function createAgyBridge(options = {}) {
       `• [[FISH_MAIL:{"action":"scan"}]] — 巡检 Gmail 收件箱抓快递并生成分类归档预览`,
       `• [[FISH_PORTFOLIO:{"action":"buy|sell|remove","symbol":"如 MX225 / 1346.T","price":59480,"qty":10,"unit":"口","at":"可选YYYY-MM-DD HH:MM","note":"可选"}]] — 记录持仓买卖并追踪实时收益`,
       `• [[FISH_GUARD:{"action":"add|pause|rearm|remove","symbol":"如 MX225 / 1346.T","mode":"fixed|trailing","metricType":"pct|pnl|price","armValue":10,"floorValue":9.5,"trailDrop":1.5}]] — 设置/管理达标上膛→回落抛售锁盈哨兵`,
+      `• [[FISH_LEDGER:{"action":"set_balance|add_entry","bank":"mufg|smbc","amount":588386,"dir":-1,"merchant":"可选商户说明"}]] — 同步更新 MUFG/SMBC 残高或记一笔收支`,
       `• [[FISH_PUSH:{"title":"推送标题","body":"推送正文","urgent":false,"bark":true}]] — 触发 Bark 强提醒`,
       `克制原则：非必要不乱发标签；纯讨论/脑暴时不要附加任何标签。`,
     ].join('\n');

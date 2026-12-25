@@ -259,15 +259,18 @@ function createDeepSeekBalance(options = {}) {
 
   function matchesNaturalQuery(text) {
     const s = String(text || '').trim();
-    if (!s || s.length > 36) return false;
-    return /^(?:帮我|请|麻烦)?(?:查|看|查询|看看|查一下|查下)?(?:一下|下)?(?:dsh|deepseek|ds|大肥鱼)?(?:的)?(?:api)?(?:余额|余額|还剩多少钱|剩多少钱)(?:是多少|还有多少|吗|呢|呀|吧)?[？?。！!]*$/i.test(s)
-      && /(?:dsh|deepseek|ds|余额|余額)/i.test(s);
+    if (!s || s.length > 40) return false;
+    // Must explicitly refer to DeepSeek / DSH / API / 大肥鱼 so bank balances (MUFG/SMBC/银行卡余额) are NEVER hijacked
+    if (/(?:mufg|ufj|三菱|smbc|三井住友|银行|口座|账本|残高)/i.test(s)) return false;
+    const hasProviderCue = /(?:dsh|deepseek|ds|api|token|大肥鱼|模型)/i.test(s);
+    const hasBalanceCue = /(?:余额|余額|还剩多少钱|剩多少钱|费用|账单余额)/i.test(s);
+    return hasProviderCue && hasBalanceCue && /^(?:帮我|请|麻烦|问一下|看看)?(?:查|看|查询|看看|查一下|查下|大肥鱼能看到|能看到)?/i.test(s);
   }
 
-  async function handleTelegramCommand({ chatId, text, notifier }) {
+  async function handleTelegramCommand({ chatId, text, notifier, allowNatural = true }) {
     const trimmed = String(text || '').trim();
-    const cmdM = trimmed.match(/^\/(?:balance|dsh_balance|ds_balance|余额)(?:@\w+)?(?:\s+([\s\S]+))?$/i);
-    if (!cmdM && !matchesNaturalQuery(trimmed)) return false;
+    const cmdM = trimmed.match(/^\/(?:balance|dsh_balance|ds_balance)(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    if (!cmdM && !(allowNatural && matchesNaturalQuery(trimmed))) return false;
 
     const arg = cmdM ? String(cmdM[1] || '').trim() : '';
 

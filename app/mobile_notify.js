@@ -805,6 +805,12 @@ class MobileNotifier {
             { command: 'pkg_add', description: '手动录入快递单号（已自动抓过会触发语音吐槽防重）' },
             { command: 'pkg_refresh', description: '刷新黑猫/佐川/日本郵便最新物流节点' },
             { command: 'pkg_done', description: '标记快递已签收完成（/pkg_done 1）' },
+            { command: 'ledger', description: 'MUFG/SMBC 双银行账本总览（/ledger_mufg /ledger_smbc /ledger_bills）' },
+            { command: 'ledger_mufg', description: '查看三菱UFJ (MUFG) 残高与最近刷卡流水' },
+            { command: 'ledger_smbc', description: '查看三井住友 (SMBC) 残高与最近流水' },
+            { command: 'ledger_set', description: '更新银行残高（/ledger_set mufg 588386）' },
+            { command: 'ledger_find', description: '按商户或金额核查消费与退款（/ledger_find じゃんぱら）' },
+            { command: 'ledger_bills', description: '查看每月年金转账与月末对账排期' },
             { command: 'care', description: '每日护肤/护发/造型手册（自动匹配早晚）' },
             { command: 'care_am', description: '早上出门 3 步（VC100防晒/路线A·B/SHIRO）' },
             { command: 'care_pm', description: '晚上洗完澡 5 步（CeraVe圆罐/绿瓶/Y-LINE）' },
@@ -1048,6 +1054,7 @@ class MobileNotifier {
           + '📊 行情与持仓：/market [代码|add|del|unmute] 查/管行情；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_test] 锁盈哨兵；/kabu [/kabu_sync /kabu_sim /kabu_stop] UFJ 交易网关；/ritual [/ritual_pre /ritual_post] 盘前收盘战报；/price [add 链接|refresh|del] 海外商品盯梢\n'
           + '📅 日程与单据：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/scan 发单据照片一键识别入日历与提醒；/care [/care_am /care_pm /care_bottles] 护肤护发手册；/game 二游日历\n'
           + '📦 邮箱与快递：/mail [/mail_digest 12:40与18:00定时汇总 /mail_clean /mail_setup] Gmail 扫到即变已读归档与自动抓单；/pkg [/pkg_list 含发出方与货物摘要 /pkg_add 单号 /pkg_refresh /pkg_done] 双路快递追踪（重复录入语音吐槽）＋ 发置き配照片识图定位\n'
+          + '💳 双银行记账对账：/ledger [/ledger_mufg /ledger_smbc /ledger_set /ledger_find /ledger_bills] MUFG/SMBC 分账管理、邮件 0-Token 自动记账、直传银行明细 PDF 自动平账到 ¥0；/chat 口语支持「记录MUFG残高 xxx」「这个月花了多少」「じゃんぱら退款查一下」\n'
           + '⏰ 提醒同步：/remind 18:30 买牛奶 或直接发「明天下午3点提醒我开会」；/reminders 查看/取消\n'
           + '📦 备份保险箱：发图片/文件自动备份到电脑；/backup 文本；/backups 列表；/find 关键词 找回\n'
           + '🖥 电脑与排错：/status 温度硬件；/fan 65 调风扇；/screen 截屏；/uac 查授权；/notify 切推送；/logs 查日志；/say 说话\n'

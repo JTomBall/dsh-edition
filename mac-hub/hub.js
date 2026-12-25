@@ -56,7 +56,8 @@ const { createProfitGuardService, parseGuardChatIntent, formatMetric: formatGuar
 const { createKabuGateway } = require(path.join(APP_DIR, 'kabu_gateway'));
 const { createMarketRitualService } = require(path.join(APP_DIR, 'market_ritual'));
 const docScanner = require(path.join(APP_DIR, 'doc_scanner'));
-const { createMailParcelManager } = require(path.join(APP_DIR, 'mail_parcel_manager'));
+const { createMailParcelManager, parseMailParcelChatIntent } = require(path.join(APP_DIR, 'mail_parcel_manager'));
+const { createExpenseLedger, parseExpenseLedgerChatIntent } = require(path.join(APP_DIR, 'expense_ledger'));
 const { createPersonaCardLoader } = require(path.join(APP_DIR, 'persona_card'));
 const { createPriceWatch, parsePriceWatchChatIntent } = require(path.join(APP_DIR, 'price_watch'));
 const { createGameCalendarService } = require(path.join(APP_DIR, 'game_calendar'));
@@ -522,6 +523,18 @@ async function handleHubAgyDirective(dir) {
     pushNotify({ event: 'reminder', title: String(p.title || '参谋强提醒'), body: String(p.body || p.text || ''), priority: p.urgent ? 'urgent' : 'normal', barkCall: Boolean(p.urgent) });
     return { ok: true, summary: `已发送强提醒：「${p.title || '参谋提醒'}」` };
   }
+  if (type === 'FISH_LEDGER') {
+    const action = String(p.action || 'set_balance').toLowerCase();
+    if (action === 'set_balance') {
+      const r = expenseLedger.setBalance(p.bank || 'mufg', Number(p.amount), p.note || '参谋同步残高');
+      return r.ok ? { ok: true, summary: `已同步更新 ${r.label} 残高为 ¥${r.balance.toLocaleString()}` } : { ok: false, summary: r.error || '更新残高失败' };
+    }
+    if (action === 'add_entry') {
+      const r = expenseLedger.addEntry({ bank: p.bank || 'mufg', dir: Number(p.dir) >= 0 ? 1 : -1, amount: Number(p.amount), merchant: p.merchant || '参谋记账', at: p.at, source: 'agy-directive' });
+      return r.ok ? { ok: true, summary: `已记账：${String(p.bank || 'mufg').toUpperCase()} ${Number(p.dir) >= 0 ? '+' : '-'}¥${Number(p.amount).toLocaleString()}` } : { ok: false, summary: r.error || '记账失败' };
+    }
+    return { ok: false, summary: `未知账本动作：${action}` };
+  }
   return { ok: false, summary: `不支持的指令：${type}` };
 }
 
@@ -542,6 +555,11 @@ const agyBridge = createAgyBridge({
     try {
       const dsLine = deepSeekBalance.formatCompactLine();
       if (dsLine) parts.push(dsLine);
+    } catch {}
+    try {
+      if (typeof expenseLedger !== 'undefined' && expenseLedger) {
+        parts.push('双银行账本快照：' + expenseLedger.formatCompactSnapshot());
+      }
     } catch {}
     try {
       const up = reminderCenter.listUpcoming().slice(0, 6);
@@ -1062,12 +1080,19 @@ const fishPersonaCard = createPersonaCardLoader({
   log,
 });
 
-// 7. 扩展 Telegram 指令引擎 + 对话记忆
+// 7. 扩展 Telegram 指令引擎 + 双银行记账 + 对话记忆
+const expenseLedger = createExpenseLedger({
+  dataFile: path.join(USER_ACCOUNTS_DIR, 'expense-ledger.json'),
+  log,
+});
 const mailParcel = createMailParcelManager({
   dataFile: path.join(DATA_DIR, 'mail-parcel.json'),
   photoDir: path.join(DATA_DIR, 'parcel-photos'),
   aiService,
   log,
+  onBankEmail: (msg) => {
+    try { expenseLedger.ingestEmailMessage(msg); } catch {}
+  },
   onAlert: async (alert) => {
     try {
       if (alert.speak && alert.voiceRaw) {
@@ -1115,6 +1140,7 @@ const telegramBotExt = createTelegramBotExt({
   marketRitual,
   docScanner,
   mailParcel,
+  expenseLedger,
   dispatchProfitGuardTest: async (ev) => { await dispatchHubProfitGuardSellAlert(ev); },
   getGameCalendar: () => gameCalendar,
   calendar,
@@ -1486,6 +1512,29 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
       );
       return;
     }
+    const isPdfDoc = isDoc && (/\.pdf$/i.test(originalName) || /application\/pdf/i.test(mime));
+    if (isPdfDoc && (/(?:入出金|明細|明细|通帳|通帐|三菱|mufg|ufj|smbc|三井住友|statement|bank)/i.test(originalName) || /(?:对账|理账|平账|记账|账单|明细|入出金|mufg|ufj|smbc)/i.test(capText))) {
+      await telegramBotExt.handleBankPdfMessage({
+        chatId,
+        buffer: dl.buffer,
+        fileName: originalName || 'bank-statement.pdf',
+        caption: capText,
+        notifier,
+        onArchiveBackup: async () => {
+          const recBk = backupVault.saveBuffer({
+            buffer: dl.buffer,
+            kind: 'file',
+            label: capText || originalName,
+            caption: capText,
+            originalName,
+            ext: '.pdf',
+            mime,
+          });
+          await notifier.sendTelegramMessage(`✅ 已同时存档到 Mac mini 保险箱：${recBk.fileName}（${recBk.sizeText}）`, { chatId });
+        },
+      });
+      return;
+    }
     if (isDoc && /\.pdf$/i.test(originalName) && capText && /(?:课本|教材|讲义|教科書|\/lecture)/i.test(capText)) {
       const lecPort = Number(process.env.LECTURE_HTTP_PORT) || 18795;
       try {
@@ -1541,6 +1590,15 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
           chatId,
           silent: true,
           replyMarkup: { inline_keyboard: [[{ text: '📄 识别单据入日历/提醒', callback_data: 'scan:run:' + scanTok }]] },
+        });
+      }
+    } else if (isPdfDoc) {
+      const pdfTok = telegramBotExt.registerPendingPdfBuffer({ chatId, buffer: dl.buffer, fileName: originalName || 'statement.pdf', caption: capText });
+      if (pdfTok) {
+        await notifier.sendTelegramMessage('💡 如是银行入出金明细 PDF（MUFG / SMBC），点下方可一键自动平账对账：', {
+          chatId,
+          silent: true,
+          replyMarkup: { inline_keyboard: [[{ text: '🧾 银行明细自动对账', callback_data: 'ldg:reconcile:' + pdfTok }]] },
         });
       }
     }
@@ -1733,9 +1791,42 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     if (handled) return;
   }
 
-  // /balance（/dsh_balance）DeepSeek / DSH 实时余额与一键充值入口
-  if (await deepSeekBalance.handleTelegramCommand({ chatId, text: trimmed, notifier })) {
+  // /balance（/dsh_balance）DeepSeek / DSH 实时余额与一键充值入口（口语仅 /chat 模式生效且绝不抢银行残高）
+  if (await deepSeekBalance.handleTelegramCommand({ chatId, text: trimmed, notifier, allowNatural: getHubTelegramTarget() === 'chat' })) {
     return;
+  }
+
+  // /chat 模式：双银行记账/残高/查退款 + 口语查提醒/查备份（0 Token 本地直出）
+  if (getHubTelegramTarget() === 'chat' && !/^\//.test(trimmed)) {
+    const ldgIntent = parseExpenseLedgerChatIntent(trimmed);
+    if (ldgIntent) {
+      const ldgMarkup = telegramBotExt.buildLedgerReplyMarkup();
+      if (ldgIntent.action === 'set_balance') {
+        const r = expenseLedger.setBalance(ldgIntent.bank, ldgIntent.amount, 'Mac mini 口语更新残高');
+        await notifier.sendTelegramMessage(r.ok ? `✅ 记好啦！${r.label} 残高已更新为 ¥${r.balance.toLocaleString()}\n\n${expenseLedger.formatCompactSnapshot()}` : `⚠️ ${r.error}`, { chatId, replyMarkup: ldgMarkup });
+        return;
+      }
+      if (ldgIntent.action === 'add_entry') {
+        const r = expenseLedger.addEntry({ bank: ldgIntent.bank, dir: ldgIntent.dir, amount: ldgIntent.amount, merchant: ldgIntent.merchant, source: 'hub-chat' });
+        await notifier.sendTelegramMessage(r.ok ? `✅ 已记入 ${ldgIntent.bank.toUpperCase()}：${ldgIntent.dir > 0 ? '+' : '-'}¥${ldgIntent.amount.toLocaleString()}｜${ldgIntent.merchant}` : `⚠️ ${r.error}`, { chatId, replyMarkup: ldgMarkup });
+        return;
+      }
+      if (ldgIntent.action === 'bills') {
+        await notifier.sendTelegramMessage(expenseLedger.formatPendingBillsText(), { chatId, replyMarkup: ldgMarkup });
+        return;
+      }
+      if (ldgIntent.action === 'recent') {
+        await notifier.sendTelegramMessage(expenseLedger.formatRecentEntriesText({ bank: ldgIntent.bank, limit: 12 }), { chatId, replyMarkup: ldgMarkup });
+        return;
+      }
+      if (ldgIntent.action === 'search') {
+        const sr = expenseLedger.searchTransactions({ query: ldgIntent.query, amount: ldgIntent.amount });
+        await notifier.sendTelegramMessage(expenseLedger.formatSearchReply(sr, { includeRefundFocus: Boolean(ldgIntent.includeRefundFocus) }), { chatId, replyMarkup: ldgMarkup });
+        return;
+      }
+      await notifier.sendTelegramMessage(expenseLedger.formatSummaryText({ bank: ldgIntent.bank || '', monthHint: ldgIntent.monthHint || 'current' }), { chatId, replyMarkup: ldgMarkup });
+      return;
+    }
   }
 
   // /chat 切回大肥鱼陪聊模式
@@ -2050,7 +2141,7 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
   }
 
   // /reminders & /remind
-  if (/^\/reminders(@\w+)?$/i.test(trimmed)) {
+  if (/^\/reminders(@\w+)?$/i.test(trimmed) || (getHubTelegramTarget() === 'chat' && /^(?:看看|查一下|查看)?(?:我的|还有(?:哪些|啥)|我设了哪些)?(?:待办)?提醒(?:列表|事项)?[吗呢呀？?。]*$/i.test(trimmed))) {
     const list = reminderCenter.listUpcoming();
     if (!list.length) {
       await notifier.sendTelegramMessage('目前没有待触发的提醒～发 /remind 18:30 买牛奶 新建。', { chatId });
@@ -2143,7 +2234,47 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     return;
   }
 
-  // 普通自然语言陪聊（内置口语持仓/锁盈哨兵 + 提醒确认 + 全域智能上下文 + 外部声源语音）
+  // 普通自然语言陪聊（内置口语邮箱/快递 + 护理手册 + 持仓/锁盈哨兵 + 提醒确认 + 全域智能上下文 + 外部声源语音）
+  const mpIntent = parseMailParcelChatIntent(trimmed);
+  if (mpIntent && mailParcel) {
+    if (mpIntent.domain === 'parcel' && mpIntent.action === 'done') {
+      const r = mailParcel.markParcelDone(mpIntent.query, true);
+      await notifier.sendTelegramMessage(r.ok ? `✅ 已标记签收完成：${r.parcel.itemName}（${r.parcel.trackingNo}）` : '⚠️ 没找到对应在途快递，发 /pkg 看序号吧～', { chatId });
+      return;
+    }
+    if (mpIntent.domain === 'parcel' && (mpIntent.action === 'list' || mpIntent.action === 'list_detailed')) {
+      await mailParcel.hydrateParcelSummaries();
+      await notifier.sendTelegramMessage('📦 在途快递追踪：\n\n' + mailParcel.formatParcelsBriefText(), { chatId, replyMarkup: { inline_keyboard: [[{ text: '🔄 刷新全部物流', callback_data: 'pkg:refresh:ALL' }, { text: '✉️ 扫 Gmail', callback_data: 'mp:clean' }]] } });
+      return;
+    }
+    if (mpIntent.domain === 'parcel' && mpIntent.action === 'refresh') {
+      await mailParcel.refreshAllParcels({ emitAlerts: false });
+      await notifier.sendTelegramMessage('📦 快递最新状态：\n' + mailParcel.formatParcelsBriefText(), { chatId });
+      return;
+    }
+    if (mpIntent.domain === 'parcel' && mpIntent.action === 'add') {
+      const r = await mailParcel.addParcel({ trackingNo: mpIntent.trackingNo, carrier: mpIntent.carrier, itemName: mpIntent.itemName, source: 'manual', emitVoice: true });
+      await notifier.sendTelegramMessage(r && r.ok ? (r.duplicate ? `💡 已自动去重：\n${r.duplicateVoice}\n${mailParcel.formatParcelLine(r.parcel)}` : `✅ 已加入快递追踪：\n${mailParcel.formatParcelLine(r.parcel)}`) : `⚠️ ${(r && r.error) || '录入失败'}`, { chatId });
+      return;
+    }
+    if (mpIntent.domain === 'mail') {
+      if (mpIntent.action === 'digest') {
+        const r = mailParcel.flushMailDigestNow({ slotLabel: '手动提前汇报', emitAlert: false, clearQueue: true });
+        await notifier.sendTelegramMessage(r.text, { chatId });
+        return;
+      }
+      const r = await mailParcel.scanGmailInbox({ days: 10, maxMessages: 25, createArchivePlan: true, emitAlerts: true });
+      await notifier.sendTelegramMessage(mailParcel.formatArchivePreviewText(r), { chatId });
+      return;
+    }
+  }
+  if (/^(?:帮我|请)?(?:看看|发一下|查一下|打开)?(?:我的)?(?:早间|早上|晚间|晚上|睡前|洗完澡|每日)?(?:护肤|护发|洗护|造型|护理)(?:手册|步骤|流程|顺序|指南)$|^(?:认一下?瓶子|瓶身对照|防混对照|哪个瓶子是干嘛的)[吗呢呀？?。]*$/i.test(trimmed)) {
+    const msg = /早|早上|出门/.test(trimmed)
+      ? careGuide.formatMorningRoutine()
+      : (/晚|睡前|洗澡/.test(trimmed) ? careGuide.formatEveningRoutine() : (/瓶|防混/.test(trimmed) ? careGuide.formatBottlesCheatsheet() : careGuide.formatAutoRoutine()));
+    await notifier.sendTelegramMessage(msg, { chatId, replyMarkup: { inline_keyboard: careGuide.getCareButtons() } });
+    return;
+  }
   const pfIntent = parsePortfolioChatIntent(trimmed);
   if (pfIntent) {
     if (pfIntent.action === 'summary') {
@@ -2925,6 +3056,12 @@ function boot() {
     { command: 'pkg_add', description: '手动录入快递单号（已自动抓过触发语音吐槽防重）' },
     { command: 'pkg_refresh', description: '刷新黑猫/佐川/日本郵便最新物流节点' },
     { command: 'pkg_done', description: '标记快递已签收完成（/pkg_done 1）' },
+    { command: 'ledger', description: 'MUFG/SMBC 双银行账本总览（/ledger_mufg /ledger_smbc /ledger_bills）' },
+    { command: 'ledger_mufg', description: '查看三菱UFJ (MUFG) 残高与最近刷卡流水' },
+    { command: 'ledger_smbc', description: '查看三井住友 (SMBC) 残高与最近流水' },
+    { command: 'ledger_set', description: '更新银行残高（/ledger_set mufg 588386）' },
+    { command: 'ledger_find', description: '按商户或金额核查消费与退款（/ledger_find じゃんぱら）' },
+    { command: 'ledger_bills', description: '查看每月年金转账与月末对账排期' },
     { command: 'care', description: '每日护肤/护发/造型手册（自动匹配早晚）' },
     { command: 'care_am', description: '早上出门 3 步（VC100防晒/路线A·B/SHIRO）' },
     { command: 'care_pm', description: '晚上洗完澡 5 步（CeraVe圆罐/绿瓶/Y-LINE）' },
@@ -2959,6 +3096,7 @@ function boot() {
     + '🇯🇵 日本生活守护：/quake [/quake_test] 地震速报全屋避险；/train [/train_watch] 白井↔神保町通勤守门；/rain [分钟或HH:MM] 白井+神保町/水道桥双点雷达与抵达天气推算；/health [/health_test] 身体体征异常警告\n'
     + '📋 简报与信息：/brief 综合简报；/weather [城市]；/search 关键词\n'
     + '📊 行情与持仓：/market [代码|add|del|unmute]；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_test] 锁盈抛售哨兵；/price [add 链接|refresh|del]\n'
+    + '💳 双银行记账对账：/ledger [/ledger_mufg /ledger_smbc /ledger_set /ledger_find /ledger_bills] MUFG/SMBC 分账、邮件自动记账、发银行明细 PDF 自动平账\n'
     + '📅 日程与护理：/today /cal [add 日期时间 标题]；/route 起点 到 终点 [时间/几点前到]；/care [/care_am /care_pm /care_bottles] 护肤护发手册；/game 二游日历\n'
     + '🎓 日语课堂：/lecture [/lecture_books /lecture_finish] M4实时课堂副驾驶（发PDF附言「课本」自动建索引）\n'
     + '⏰ 提醒与备份：/remind /reminders；发图/文件自动备份，/backups /find /backup\n'

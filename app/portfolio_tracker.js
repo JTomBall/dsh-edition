@@ -152,9 +152,13 @@ function parsePortfolioChatIntent(rawText, nowMs = Date.now()) {
     return { action: 'history', query: '' };
   }
 
-  // 3. 记录买入 / 卖出（核心解析）
-  const hasBuy = /(?:购入|买入|买进|加仓|建仓|买了|买了点|入场|定投)/i.test(original);
-  const hasSell = /(?:卖出|卖掉|减仓|清仓|止盈|止损|平仓|卖了)/i.test(original);
+  // 3. 记录买入 / 卖出（核心解析；避免把日常购物「买了2瓶牛奶500日元」「买了两根1.5m线」误判成股票交易）
+  const hasStrictBuy = /(?:购入|买入|买进|加仓|建仓|入场|定投)/i.test(original);
+  const hasStrictSell = /(?:卖出|减仓|清仓|止盈|止损|平仓)/i.test(original);
+  const hasLooseTrade = /(?:买了|买了点|卖掉|卖了)/i.test(original);
+  const hasMarketAssetCue = /(?:口|股|份|手|仓|股票|基金|etf|nisa|证券|mx225|gx225|上場高配当|高配当|日经|n225|dji|纳指|标普|道指|\b\d{4}\.T\b|\b632A\b|\b1346\b|\b1698\b|\b[A-Z]{2,5}\.(?:T|HK|SS|SZ|L)\b)/i.test(original);
+  const hasBuy = hasStrictBuy || (hasLooseTrade && /(?:买了|买了点)/.test(original) && hasMarketAssetCue);
+  const hasSell = hasStrictSell || (hasLooseTrade && /(?:卖掉|卖了)/.test(original) && hasMarketAssetCue);
   if (hasBuy || hasSell) {
     const side = hasSell && !hasBuy ? 'sell' : 'buy';
     const explicitAt = parseOptionalTradeDate(original, nowMs);
