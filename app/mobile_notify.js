@@ -796,7 +796,8 @@ class MobileNotifier {
             { command: 'ritual_pre', description: '立即演练一份盘前作战简报' },
             { command: 'ritual_post', description: '立即演练一份收盘盈亏复盘卡' },
             { command: 'scan', description: '日本生活单据拍照一键识别入日历/提醒' },
-            { command: 'mail', description: 'Gmail 邮箱管家状态（支持 /mail_clean /mail_setup）' },
+            { command: 'mail', description: 'Gmail 邮箱管家状态（/mail_digest /mail_clean /mail_setup）' },
+            { command: 'mail_digest', description: '提前查看待汇报的新邮件归档摘要（定时 12:40 / 18:00）' },
             { command: 'mail_clean', description: '巡检 Gmail 抓快递并预览安全分类归档' },
             { command: 'mail_setup', description: '配置 Gmail 16 位应用专用密码（IMAP 安全归档）' },
             { command: 'pkg', description: '在途快递追踪卡片（支持 /pkg_list /pkg_add /pkg_refresh /pkg_done）' },
@@ -1046,7 +1047,7 @@ class MobileNotifier {
           + '📋 简报与信息：/brief 综合简报；/weather [城市] 天气预报；/search 关键词 联网速查\n'
           + '📊 行情与持仓：/market [代码|add|del|unmute] 查/管行情；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_test] 锁盈哨兵；/kabu [/kabu_sync /kabu_sim /kabu_stop] UFJ 交易网关；/ritual [/ritual_pre /ritual_post] 盘前收盘战报；/price [add 链接|refresh|del] 海外商品盯梢\n'
           + '📅 日程与单据：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/scan 发单据照片一键识别入日历与提醒；/care [/care_am /care_pm /care_bottles] 护肤护发手册；/game 二游日历\n'
-          + '📦 邮箱与快递：/mail [/mail_clean /mail_setup] Gmail 安全分类归档与自动抓单；/pkg [/pkg_list 含发出方与货物摘要 /pkg_add 单号 /pkg_refresh /pkg_done] 双路快递追踪（重复录入语音吐槽）＋ 发置き配照片识图定位\n'
+          + '📦 邮箱与快递：/mail [/mail_digest 12:40与18:00定时汇总 /mail_clean /mail_setup] Gmail 扫到即变已读归档与自动抓单；/pkg [/pkg_list 含发出方与货物摘要 /pkg_add 单号 /pkg_refresh /pkg_done] 双路快递追踪（重复录入语音吐槽）＋ 发置き配照片识图定位\n'
           + '⏰ 提醒同步：/remind 18:30 买牛奶 或直接发「明天下午3点提醒我开会」；/reminders 查看/取消\n'
           + '📦 备份保险箱：发图片/文件自动备份到电脑；/backup 文本；/backups 列表；/find 关键词 找回\n'
           + '🖥 电脑与排错：/status 温度硬件；/fan 65 调风扇；/screen 截屏；/uac 查授权；/notify 切推送；/logs 查日志；/say 说话\n'

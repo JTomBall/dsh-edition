@@ -70,6 +70,12 @@ $hubCfg = [ordered]@{
     url   = 'http://127.0.0.1:8123'
     token = ''
   }
+  xiaoaiSpeaker    = [ordered]@{
+    enabled       = $false
+    entityId      = ''
+    lanIp         = ''
+    alsoPlayOnMac = $true
+  }
   dailyBriefCronHm = '08:00'
 }
 $hubCfg | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $OutDir 'hub-config.json') -Encoding UTF8

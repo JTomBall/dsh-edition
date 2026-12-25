@@ -1032,13 +1032,14 @@ function createTelegramBotExt(deps = {}) {
               + '\n移除账号：/mail_setup del <序号或邮箱>')
             : '';
           await notifier.sendTelegramMessage(
-            '🔐 绑定多个 Gmail 应用专用密码（IMAP 安全归档，¥0 免费、永不过期、绝不删信/发信）：\n\n'
-            + '1️⃣ 分别登录你的每个 Google 账号 → 安全性 → 两步验证 → 应用专用密码（App passwords）\n'
-            + '2️⃣ 各自新建一个名为「FishPet」的 16 位应用专用密码\n'
-            + '3️⃣ 按以下格式逐个发给我（末尾可加自定义别名如「主号/购物号」）：\n'
-            + '/mail_setup 邮箱1@gmail.com abcd efgh ijkl mnop 主号\n'
-            + '/mail_setup 邮箱2@gmail.com qrst uvwx yzab cdef 副号\n'
-            + '（绑定完建议顺手删掉聊天里那条含密码的消息）' + boundBlock,
+            '🔐 绑定多邮箱 IMAP 安全管家（支持 Gmail / QQ / Foxmail / 网易163·126 / iCloud / Yahoo JP 及自定义 IMAP，¥0 免费、绝不删信/发信）：\n\n'
+            + '• Gmail / iCloud：在账号安全里开启两步验证 → 生成 16 位应用专用密码\n'
+            + '• QQ / 网易163·126：在网页版邮箱「设置 → POP3/IMAP」开启 IMAP 服务并获取授权码\n'
+            + '• 按格式发给我（系统自动识别常见邮箱服务器，自建域名邮箱可在末尾附加 imap.域名:993）：\n'
+            + '/mail_setup 邮箱@gmail.com abcd efgh ijkl mnop 主号\n'
+            + '/mail_setup 123456@qq.com 你的QQ授权码 QQ邮箱\n'
+            + '/mail_setup me@mydomain.com 密码 公司邮 imap.mydomain.com:993\n'
+            + '（注：微软个人版 Outlook/Hotmail 已停用应用密码 IMAP 暂不支持；绑定完建议顺手删掉含密码的消息）' + boundBlock,
             { chatId }
           );
           return true;
@@ -1054,31 +1055,47 @@ function createTelegramBotExt(deps = {}) {
         }
         const toks = rawArg.split(/\s+/).filter(Boolean);
         const email = toks[0] || '';
-        // Collect 16-char app password tokens (4×4 groups or single 16-char token), optional trailing alias
+        // Support both Gmail 4x4 spaced app passwords and single-token QQ/163/iCloud/custom auth codes
         let appPw = '';
         let alias = '';
+        let imapHost = '';
+        let imapPort = 0;
         let idx = 1;
-        while (idx < toks.length && appPw.length < 16 && /^[a-zA-Z0-9]{4,16}$/.test(toks[idx])) {
-          appPw += toks[idx];
-          idx++;
+        if (toks.length >= 5 && toks.slice(1, 5).every((t) => /^[a-zA-Z0-9]{4}$/.test(t))) {
+          appPw = toks.slice(1, 5).join('');
+          idx = 5;
+        } else if (toks[1]) {
+          appPw = toks[1];
+          idx = 2;
         }
-        if (idx < toks.length) alias = toks.slice(idx).join(' ').trim();
-        if (!/@/.test(email) || appPw.length < 12) {
-          await notifier.sendTelegramMessage('⚠️ 格式不对哦～示范：\n/mail_setup yourname@gmail.com abcd efgh ijkl mnop 主号', { chatId });
+        const tailToks = toks.slice(idx);
+        const aliasParts = [];
+        for (const t of tailToks) {
+          const hm = t.match(/^([a-z0-9.-]+\.[a-z]{2,})(?::(\d{2,5}))?$/i);
+          if (hm && !imapHost) {
+            imapHost = hm[1];
+            if (hm[2]) imapPort = Number(hm[2]) || 993;
+          } else {
+            aliasParts.push(t);
+          }
+        }
+        alias = aliasParts.join(' ').trim();
+        if (!/@/.test(email) || appPw.length < 6) {
+          await notifier.sendTelegramMessage('⚠️ 格式不对哦～示范：\n/mail_setup yourname@qq.com 授权码 QQ主号\n或 /mail_setup yourname@gmail.com abcd efgh ijkl mnop 主号', { chatId });
           return true;
         }
-        const addRes = mailParcel.addOrUpdateGmailAccount({ email, appPassword: appPw, alias });
+        const addRes = mailParcel.addOrUpdateGmailAccount({ email, appPassword: appPw, alias, imapHost, imapPort });
         if (!addRes || !addRes.ok) {
           await notifier.sendTelegramMessage('⚠️ 保存失败：' + ((addRes && addRes.error) || ''), { chatId });
           return true;
         }
-        await notifier.sendTelegramMessage(`🔐 已${addRes.updated ? '更新' : '新增'}邮箱（当前共 ${addRes.total} 个），正在测试连接…`, { chatId, silent: true });
+        await notifier.sendTelegramMessage(`🔐 已${addRes.updated ? '更新' : '新增'}邮箱（${addRes.provider || 'IMAP'} · ${addRes.imapHost}:${addRes.imapPort}，当前共 ${addRes.total} 个），正在测试连接…`, { chatId, silent: true });
         const testRes = await mailParcel.testGmailConnection(email);
         if (testRes && testRes.ok) {
           await notifier.sendTelegramMessage(
-            `✅ Gmail 连接成功！（${testRes.alias || ''} ${testRes.email}，近 7 天收件箱共 ${testRes.recentCount} 封｜当前共绑定 ${addRes.total} 个邮箱）\n`
-            + `💡 安全建议：顺手把上面含密码的那条聊天记录删掉即可。\n`
-            + (addRes.total === 1 ? '还有第 2 个谷歌邮箱的话，直接再发一次 /mail_setup 邮箱2@gmail.com 密码 就能同时绑定！' : '两个邮箱都就位啦！点下方一次性巡检抓快递 & 预览分类归档！'),
+            `✅ ${addRes.provider || 'IMAP'} 邮箱连接成功！（${testRes.alias || ''} ${testRes.email}，近 7 天收件箱共 ${testRes.recentCount} 封｜当前共绑定 ${addRes.total} 个邮箱）\n`
+            + `💡 安全建议：顺手把上面含授权码/密码的那条聊天记录删掉即可。\n`
+            + '点下方即可立即巡检抓快递 & 预览分类归档！',
             {
               chatId,
               replyMarkup: {
@@ -1090,15 +1107,28 @@ function createTelegramBotExt(deps = {}) {
             }
           );
         } else {
-          await notifier.sendTelegramMessage(`⚠️ ${email} 连接测试失败：${(testRes && testRes.error) || '请确认该邮箱已开两步验证且用的是 16 位应用专用密码'}`, { chatId });
+          await notifier.sendTelegramMessage(`⚠️ ${email} 连接测试失败：${(testRes && testRes.error) || '请确认已开启 IMAP 服务并填写正确的授权码 / 应用专用密码'}`, { chatId });
         }
         return true;
       }
 
-      const mMail = trimmed.match(/^\/mail(?:_(clean|scan))?(@\w+)?(?:\s+([\s\S]+))?$/i);
+      const mMail = trimmed.match(/^\/mail(?:_(clean|scan|digest))?(@\w+)?(?:\s+([\s\S]+))?$/i);
       if (mMail) {
         const sub = String(mMail[1] || mMail[3] || '').trim();
         const subLow = sub.toLowerCase();
+        if (mMail[1] === 'digest' || /^(?:digest|汇总|汇报)/i.test(subLow)) {
+          const r = mailParcel.flushMailDigestNow({ slotLabel: '手动提前汇报', emitAlert: false, clearQueue: true });
+          await notifier.sendTelegramMessage(r.text, {
+            chatId,
+            replyMarkup: {
+              inline_keyboard: [[
+                { text: '🧹 立即巡检邮箱', callback_data: 'mp:clean' },
+                { text: '📦 在途快递卡片', callback_data: 'pkg:list' },
+              ]],
+            },
+          });
+          return true;
+        }
         if (mMail[1] || /^(?:clean|scan|整理|归档)/i.test(subLow)) {
           if (!mailParcel.isGmailConfigured()) {
             await notifier.sendTelegramMessage('✉️ 还没绑定 Gmail 应用专用密码哦～先发 /mail_setup 查看多账号 3 步绑定教程！', { chatId });
@@ -1128,20 +1158,28 @@ function createTelegramBotExt(deps = {}) {
         const snap = mailParcel.getSnapshot();
         const cfg = snap.config || {};
         const accts = Array.isArray(cfg.gmailAccounts) ? cfg.gmailAccounts : [];
+        const digestDesc = cfg.digestScheduleEnabled !== false
+          ? `定时汇总（每日 ${(cfg.digestTimes || ['12:40', '18:00']).join(' / ')} · 待汇报 ${snap.pendingDigestCount || 0} 封）`
+          : '即时推送';
         const statusTxt = accts.length
           ? `✉️ Gmail 多账号管家：✅ 已绑定 ${accts.length} 个邮箱（每 ${cfg.mailIntervalMinutes} 分钟静默巡检）\n`
             + accts.map((a, i) => `  ${i + 1}. ${a.alias}：${a.email}（${a.maskedPassword}）${a.lastError ? ' ⚠️' + a.lastError : ''}`).join('\n')
-            + `\n• 当前在途快递：${snap.activeCount} 件\n`
+            + `\n• 自动处理：${cfg.autoOrganizeNewMail ? '扫到即变已读 → 分类归档（0 删除）' : '仅巡检预览'}\n`
+            + `• 汇报策略：${digestDesc}\n`
+            + `• 当前在途快递：${snap.activeCount} 件\n`
           : '✉️ Gmail 邮箱管家：尚未绑定（支持同时绑定多个 Gmail，发 /mail_setup 查看教程）\n';
         await notifier.sendTelegramMessage(
-          statusTxt + '\n快捷指令：/mail_clean [序号或全部] · /mail_setup（添加/移除邮箱）· /pkg（快递卡片）',
+          statusTxt + '\n快捷指令：/mail_digest（提前看汇总）· /mail_clean [序号或全部] · /mail_setup · /pkg',
           {
             chatId,
             replyMarkup: {
-              inline_keyboard: [[
-                { text: '🧹 巡检全部 & 预览归档', callback_data: 'mp:clean' },
-                { text: '📦 在途快递卡片', callback_data: 'pkg:list' },
-              ]],
+              inline_keyboard: [
+                [
+                  { text: `📬 提前看汇总(${snap.pendingDigestCount || 0})`, callback_data: 'mp:digest' },
+                  { text: '🧹 巡检全部 & 预览归档', callback_data: 'mp:clean' },
+                ],
+                [{ text: '📦 在途快递卡片', callback_data: 'pkg:list' }],
+              ],
             },
           }
         );
@@ -2062,6 +2100,20 @@ function createTelegramBotExt(deps = {}) {
     if (parts[0] === 'mp' && mailParcel) {
       const mAct = parts[1];
       const mArg = parts.slice(2).join(':');
+      if (mAct === 'digest') {
+        await notifier.answerCallbackQuery(callbackQueryId, '📬 正在拉取待汇报邮件汇总…');
+        const r = mailParcel.flushMailDigestNow({ slotLabel: '手动提前汇报', emitAlert: false, clearQueue: true });
+        await notifier.sendTelegramMessage(r.text, {
+          chatId,
+          replyMarkup: {
+            inline_keyboard: [[
+              { text: '🧹 立即巡检邮箱', callback_data: 'mp:clean' },
+              { text: '📦 在途快递卡片', callback_data: 'pkg:list' },
+            ]],
+          },
+        });
+        return true;
+      }
       if (mAct === 'clean' || mAct === 'scan') {
         await notifier.answerCallbackQuery(callbackQueryId, '✉️ 正在巡检 Gmail 并生成归档预览…');
         const r = await mailParcel.scanGmailInbox({ days: 10, maxMessages: 25, createArchivePlan: true, emitAlerts: true });

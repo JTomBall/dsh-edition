@@ -187,7 +187,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"ok": False, "error": "audio-file-not-found"})
             return
 
-        language = str(body.get("language") or "ja").strip() or "ja"
+        raw_lang = body.get("language")
+        if raw_lang is None or str(raw_lang).strip().lower() in ("", "auto", "none"):
+            language = None
+        else:
+            language = str(raw_lang).strip()
         initial_prompt = str(body.get("initial_prompt") or "").strip()[:300]
         model_repo = str(body.get("model") or MODEL_REPO).strip() or MODEL_REPO
 
@@ -210,11 +214,12 @@ class Handler(BaseHTTPRequestHandler):
             mw = ensure_mlx_whisper()
             kwargs = {
                 "path_or_hf_repo": model_repo,
-                "language": language,
                 "condition_on_previous_text": False,
                 "no_speech_threshold": 0.65,
                 "compression_ratio_threshold": 2.4,
             }
+            if language:
+                kwargs["language"] = language
             if initial_prompt:
                 kwargs["initial_prompt"] = initial_prompt
             with _transcribe_lock:

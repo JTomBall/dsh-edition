@@ -486,3 +486,16 @@ template:
 #         source: "Xiaomi-S400Pro"
 #         weight: "{{ states('sensor.xiaomi_s400_pro_weight') }}"
 #         hr: "{{ states('sensor.xiaomi_s400_pro_heart_rate') | default('null') }}"
+
+# ============================================================================
+# 22. 小爱音箱 Play 增强版直推大肥鱼外部原声（BreezeBlue Wi-Fi play_media）
+# ----------------------------------------------------------------------------
+# 无需额外自动化！mac-hub/hub.js 已内置局域网临时音频端点：
+#   GET http://<MacMini局域网IP>:18790/api/tts-clip/<24位随机Token>.mp3（仅允许局域网访问，3分钟自动销毁）
+# 启用步骤（10 秒搞定）：
+#   1. 小爱音箱 Play 增强版通过小米官方 Xiaomi Home / Xiaomi Miot Auto 接入 HA，记下 media_player 实体名
+#      （例如 media_player.xiaomi_l05c_xxxx_play_control）；
+#   2. 编辑 ~/fishpet-hub-data/hub-config.json：
+#      "xiaoaiSpeaker": { "enabled": true, "entityId": "media_player.你的小爱实体", "lanIp": "", "alsoPlayOnMac": false }
+#   3. 重启中枢：launchctl kickstart -k gui/$(id -u)/com.fishpet.hub
+#   此后地震速报、洗完澡吹干提醒、早安播报、/say 均通过 Wi-Fi 由小爱音箱播放大肥鱼 BreezeBlue 原声（不占蓝牙 Mesh 网关）！

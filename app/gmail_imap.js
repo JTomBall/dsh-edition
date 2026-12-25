@@ -21,7 +21,65 @@ const DEFAULT_LABELS = {
   bill: `${DEFAULT_ARCHIVE_ROOT}/💳账单缴费`,
   schedule: `${DEFAULT_ARCHIVE_ROOT}/📅预约日程`,
   promo: `${DEFAULT_ARCHIVE_ROOT}/📢促销通知`,
+  other: `${DEFAULT_ARCHIVE_ROOT}/🗂已读归档`,
 };
+
+const IMAP_PROVIDER_PRESETS = {
+  'gmail.com':      { provider: 'Gmail',      host: 'imap.gmail.com',        port: 993, needsImapId: false },
+  'googlemail.com': { provider: 'Gmail',      host: 'imap.gmail.com',        port: 993, needsImapId: false },
+  'qq.com':         { provider: 'QQ邮箱',     host: 'imap.qq.com',           port: 993, needsImapId: false },
+  'vip.qq.com':     { provider: 'QQ邮箱',     host: 'imap.qq.com',           port: 993, needsImapId: false },
+  'foxmail.com':    { provider: 'Foxmail',    host: 'imap.qq.com',           port: 993, needsImapId: false },
+  '163.com':        { provider: '网易163',    host: 'imap.163.com',          port: 993, needsImapId: true },
+  '126.com':        { provider: '网易126',    host: 'imap.126.com',          port: 993, needsImapId: true },
+  'yeah.net':       { provider: '网易Yeah',   host: 'imap.yeah.net',         port: 993, needsImapId: true },
+  'icloud.com':     { provider: 'iCloud',     host: 'imap.mail.me.com',      port: 993, needsImapId: false },
+  'me.com':         { provider: 'iCloud',     host: 'imap.mail.me.com',      port: 993, needsImapId: false },
+  'mac.com':        { provider: 'iCloud',     host: 'imap.mail.me.com',      port: 993, needsImapId: false },
+  'yahoo.co.jp':    { provider: 'Yahoo!JP',   host: 'imap.mail.yahoo.co.jp', port: 993, needsImapId: false },
+  'yahoo.com':      { provider: 'Yahoo',      host: 'imap.mail.yahoo.com',   port: 993, needsImapId: false },
+  'aliyun.com':     { provider: '阿里邮箱',   host: 'imap.aliyun.com',       port: 993, needsImapId: false },
+  'sina.com':       { provider: '新浪邮箱',   host: 'imap.sina.com',         port: 993, needsImapId: false },
+  'sina.cn':        { provider: '新浪邮箱',   host: 'imap.sina.com',         port: 993, needsImapId: false },
+  'sohu.com':       { provider: '搜狐邮箱',   host: 'imap.sohu.com',         port: 993, needsImapId: false },
+  'fastmail.com':   { provider: 'Fastmail',   host: 'imap.fastmail.com',     port: 993, needsImapId: false },
+  'fastmail.fm':    { provider: 'Fastmail',   host: 'imap.fastmail.com',     port: 993, needsImapId: false },
+};
+
+function resolveImapPreset(email, customHost = '', customPort = 0) {
+  const em = String(email || '').trim().toLowerCase();
+  const domain = em.includes('@') ? em.split('@')[1].trim() : '';
+  const ch = String(customHost || '').trim();
+  const cp = Number(customPort) > 0 ? Number(customPort) : 993;
+
+  if (ch) {
+    const needsId = /(?:163\.com|126\.com|yeah\.net)$/i.test(ch);
+    return { provider: ch, host: ch, port: cp, needsImapId: needsId, unsupportedBasicAuth: false };
+  }
+  if (/^(?:outlook|hotmail|live|msn)\./i.test(domain)) {
+    return {
+      provider: 'Outlook/Hotmail',
+      host: 'outlook.office365.com',
+      port: 993,
+      needsImapId: false,
+      unsupportedBasicAuth: true,
+      warning: '微软已停用个人版 Outlook/Hotmail 的传统应用密码 IMAP 登录（需 OAuth2），暂不支持密码直连；推荐使用 Gmail / QQ / 163 / iCloud / Yahoo JP 或自建域名邮箱。',
+    };
+  }
+  if (IMAP_PROVIDER_PRESETS[domain]) {
+    return { ...IMAP_PROVIDER_PRESETS[domain], unsupportedBasicAuth: false };
+  }
+  if (domain) {
+    return {
+      provider: domain,
+      host: `imap.${domain}`,
+      port: cp,
+      needsImapId: false,
+      unsupportedBasicAuth: false,
+    };
+  }
+  return { provider: 'Gmail', host: 'imap.gmail.com', port: 993, needsImapId: false, unsupportedBasicAuth: false };
+}
 
 // ---------------- IMAP Modified UTF-7 (RFC 3501 §5.1.3) ----------------
 function encodeImapUtf7(str) {
@@ -269,9 +327,14 @@ function parseMimeMessage(rawStr) {
 
 // ---------------- Pure Node TLS IMAP4rev1 Client ----------------
 class SimpleImapClient {
-  constructor({ host = 'imap.gmail.com', port = 993, user = '', password = '', timeoutMs = 20000 } = {}) {
-    this.host = host;
-    this.port = port;
+  constructor({ host = '', port = 0, user = '', password = '', needsImapId = null, timeoutMs = 20000 } = {}) {
+    const preset = resolveImapPreset(user, host, port);
+    this.host = preset.host || 'imap.gmail.com';
+    this.port = Number(preset.port) || 993;
+    this.provider = preset.provider || 'IMAP';
+    this.needsImapId = needsImapId != null ? Boolean(needsImapId) : Boolean(preset.needsImapId);
+    this.delimiter = '/';
+    this.delimiterChecked = false;
     this.user = String(user || '').trim();
     this.password = String(password || '').replace(/\s+/g, '');
     this.timeoutMs = timeoutMs;
@@ -295,7 +358,7 @@ class SimpleImapClient {
       };
       const timer = setTimeout(() => {
         try { this.socket && this.socket.destroy(); } catch {}
-        done(new Error('IMAP 连接超时（请检查网络/代理是否可连 imap.gmail.com:993）'));
+        done(new Error(`IMAP 连接超时（请检查网络是否可连 ${this.host}:${this.port}）`));
       }, this.timeoutMs);
 
       this.greetingResolve = () => done();
@@ -427,13 +490,42 @@ class SimpleImapClient {
 
   async login() {
     if (!this.user || !this.password) {
-      throw new Error('请先填写 Gmail 邮箱地址与 16 位应用专用密码（App Password）');
+      throw new Error('请先填写邮箱地址与 IMAP 授权码 / 应用专用密码');
     }
     await this.command(`LOGIN ${quoteImap(this.user)} ${quoteImap(this.password)}`, 'LOGIN');
+    // 网易 163 / 126 / yeah 等邮箱强制要求登录前或登录后上报 RFC 2971 客户端 ID，否则报 Unsafe Login
+    if (this.needsImapId) {
+      try {
+        await this.command('ID ("name" "FishPet" "version" "1.19" "vendor" "FishPet")', 'ID');
+      } catch {}
+    }
+  }
+
+  async detectDelimiter() {
+    if (this.delimiterChecked) return this.delimiter;
+    this.delimiterChecked = true;
+    try {
+      const r = await this.command('LIST "" ""', 'LIST_DELIM');
+      for (const ln of r.lines) {
+        const m = ln.match(/^\*\s+LIST\s+\([^)]*\)\s+"([^"]+)"/i);
+        if (m && m[1]) {
+          this.delimiter = m[1];
+          break;
+        }
+      }
+    } catch {}
+    return this.delimiter;
+  }
+
+  normalizeMailboxPath(labelName) {
+    const s = String(labelName || '').trim();
+    if (!s) return '';
+    return this.delimiter && this.delimiter !== '/' ? s.replace(/\//g, this.delimiter) : s;
   }
 
   async selectBox(mailbox = 'INBOX') {
-    return this.command(`SELECT ${quoteImap(encodeImapUtf7(mailbox))}`, 'SELECT');
+    const target = mailbox === 'INBOX' ? 'INBOX' : this.normalizeMailboxPath(mailbox);
+    return this.command(`SELECT ${quoteImap(encodeImapUtf7(target))}`, 'SELECT');
   }
 
   async listBoxes() {
@@ -442,6 +534,10 @@ class SimpleImapClient {
     for (const ln of r.lines) {
       const m = ln.match(/^\*\s+LIST\s+\(([^)]*)\)\s+"([^"]*)"\s+(?:"([^"]+)"|(\S+))/i);
       if (m) {
+        if (m[2] && !this.delimiterChecked) {
+          this.delimiter = m[2];
+          this.delimiterChecked = true;
+        }
         boxes.push({ flags: m[1], name: decodeImapUtf7(m[3] || m[4] || '') });
       }
     }
@@ -449,14 +545,17 @@ class SimpleImapClient {
   }
 
   async ensureMailbox(labelName) {
-    const encoded = encodeImapUtf7(labelName);
+    await this.detectDelimiter();
+    const norm = this.normalizeMailboxPath(labelName);
+    const encoded = encodeImapUtf7(norm);
     try {
       await this.command(`CREATE ${quoteImap(encoded)}`, 'CREATE');
     } catch (e) {
-      if (!/ALREADYEXISTS|already exists/i.test(String(e && e.message))) {
+      if (!/ALREADYEXISTS|already exists|exists/i.test(String(e && e.message))) {
         throw e;
       }
     }
+    return norm;
   }
 
   async searchRecentUids(days = 14) {
@@ -500,18 +599,18 @@ class SimpleImapClient {
     }
     if (!targetLabel) return { moved: 0, flagged: list.length };
 
-    await this.ensureMailbox(targetLabel);
-    const encoded = encodeImapUtf7(targetLabel);
+    const normTarget = await this.ensureMailbox(targetLabel);
+    const encoded = encodeImapUtf7(normTarget);
     try {
-      // Gmail natively supports RFC 6851 UID MOVE: removes INBOX label + adds target label (Archive)
+      // RFC 6851 UID MOVE（Gmail / iCloud / QQ / Fastmail 等主流服务器原生支持）
       await this.command(`UID MOVE ${seq} ${quoteImap(encoded)}`, 'MOVE');
     } catch {
-      // Safe fallback: COPY into target label first, then remove INBOX label only
+      // 安全降级：先 COPY 到归档文件夹，再仅从 INBOX 移除（绝不进垃圾箱）
       await this.command(`UID COPY ${seq} ${quoteImap(encoded)}`, 'COPY');
       await this.command(`UID STORE ${seq} +FLAGS.SILENT (\\Deleted)`, 'ARCHIVE_FLAG');
       await this.command('EXPUNGE', 'ARCHIVE_EXPUNGE');
     }
-    return { moved: list.length, label: targetLabel };
+    return { moved: list.length, label: normTarget };
   }
 
   async logout() {
@@ -531,10 +630,10 @@ function classifyEmailRule(msg) {
   const text = String((msg && msg.text) || '').slice(0, 1800);
   const blob = `${subj}\n${from}\n${text}`;
 
-  // 1. Parcel / Shipping / Delivery notifications
-  const isDeliveryDone = /配達完了|お届け完了|お荷物の配達を完了|置き配(?:で|にて|により)?(?:配達|お届け|投函)?完了|置き配しました|投函完了|お届けいたしました|玄関(?:ドア前)?に配達|郵便受けに配達|宅配ボックスに配達|delivered|left near/i.test(blob);
+  // 1. Parcel / Shipping / Delivery notifications (JP + CN + International)
+  const isDeliveryDone = /配達完了|お届け完了|お荷物の配達を完了|置き配(?:で|にて|により)?(?:配達|お届け|投函)?完了|置き配しました|投函完了|お届けいたしました|玄関(?:ドア前)?に配達|郵便受けに配達|宅配ボックスに配達|已签收|已投递|已送达|驿站取件|丰巢取件|delivered|left near/i.test(blob);
   const isParcel = isDeliveryDone
-    || /発送完了|発送のお知らせ|発送のご案内|商品が発送されました|出荷完了|出荷のお知らせ|出荷のご連絡|商品出荷|配送のお知らせ|お届けのご案内|お荷物お届けのご案内|お荷物.*お届け予定|配送状況|追跡番号|伝票番号|配送伝票番号|お問い合わせ番号|お問合せ番号|お問合わせ番号|不在連絡票|ご不在連絡|ヤマト運輸|クロネコヤマト|らくらくメルカリ便|佐川急便|日本郵便|ゆうパック|ゆうゆうメルカリ便|クリックポスト|tracking number|shipped|out for delivery/i.test(blob);
+    || /発送完了|発送のお知らせ|発送のご案内|商品が発送されました|出荷完了|出荷のお知らせ|出荷のご連絡|商品出荷|配送のお知らせ|お届けのご案内|お荷物お届けのご案内|お荷物.*お届け予定|配送状況|追跡番号|伝票番号|配送伝票番号|お問い合わせ番号|お問合せ番号|お問合わせ番号|不在連絡票|ご不在連絡|ヤマト運輸|クロネコヤマト|らくらくメルカリ便|佐川急便|日本郵便|ゆうパック|ゆうゆうメルカリ便|クリックポスト|已发货|运单号|快递单号|顺丰速运|京东物流|中通快递|圆通速递|韵达快递|申通快递|菜鸟驿站|tracking number|shipped|out for delivery/i.test(blob);
   if (isParcel) {
     return {
       category: 'parcel',
@@ -562,7 +661,7 @@ function classifyEmailRule(msg) {
   }
 
   // 3. E-commerce order confirmation / receipts in SUBJECT (avoid misclassifying as bank bill due to "お支払い方法" in body)
-  if (/ご注文ありがとう|注文確認|ご注文内容|お買い上げありがとう|購入履歴|オーダー確認|order confirmation|receipt from/i.test(subj)) {
+  if (/ご注文ありがとう|注文確認|ご注文内容|お買い上げありがとう|購入履歴|オーダー確認|订单确认|购买成功|下单成功|电子发票|order confirmation|receipt from/i.test(subj)) {
     return {
       category: 'order',
       label: DEFAULT_LABELS.order,
@@ -575,7 +674,7 @@ function classifyEmailRule(msg) {
   }
 
   // 4. Important bills / security / banking / government (keep in inbox + star)
-  if (/ご利用のお知らせ|ご請求|引き落とし|口座振替|ご利用明細|公共料金|ガス料金|電気料金|水道料金|UR都市機構|市役所|年金事務所|運転免許|税務署|ログイン通知|セキュリティ警告|確認コード|認証コード|verification code/i.test(blob)) {
+  if (/ご利用のお知らせ|ご請求|引き落とし|口座振替|ご利用明細|公共料金|ガス料金|電気料金|水道料金|UR都市機構|市役所|年金事務所|運転免許|税務署|ログイン通知|セキュリティ警告|確認コード|認証コード|信用卡账单|电子账单|还款提醒|扣款通知|验证码|安全提醒|异地登录|verification code/i.test(blob)) {
     return {
       category: 'bill',
       label: DEFAULT_LABELS.bill,
@@ -583,12 +682,12 @@ function classifyEmailRule(msg) {
       keepInInbox: true,
       markSeen: false,
       star: true,
-      reason: '账单/银行/官方重要通知（留收件箱加星）',
+      reason: '账单/银行/官方重要通知（加星重点标注）',
     };
   }
 
   // 5. Appointments / schedules / reservations (keep in inbox + star)
-  if (/予約確認|予約完了|ご予約ありがとう|予約内容|来院|診療予約|粗大ごみ|受付番号|搭乗|航空券|新幹線|ホテル予約/i.test(blob)) {
+  if (/予約確認|予約完了|ご予約ありがとう|予約内容|来院|診療予約|粗大ごみ|受付番号|搭乗|航空券|新幹線|ホテル予約|行程单|机票预订|火车票|12306|酒店预订|面试通知|会议邀请/i.test(blob)) {
     return {
       category: 'schedule',
       label: DEFAULT_LABELS.schedule,
@@ -643,6 +742,8 @@ function classifyEmailRule(msg) {
 module.exports = {
   DEFAULT_ARCHIVE_ROOT,
   DEFAULT_LABELS,
+  IMAP_PROVIDER_PRESETS,
+  resolveImapPreset,
   encodeImapUtf7,
   decodeImapUtf7,
   decodeMimeWords,

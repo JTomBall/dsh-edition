@@ -105,6 +105,12 @@ function loadHubConfig() {
       url: String((raw.homeAssistant && raw.homeAssistant.url) || 'http://127.0.0.1:8123'),
       token: String((raw.homeAssistant && raw.homeAssistant.token) || ''),
     },
+    xiaoaiSpeaker: {
+      enabled: Boolean(raw.xiaoaiSpeaker && raw.xiaoaiSpeaker.enabled),
+      entityId: String((raw.xiaoaiSpeaker && raw.xiaoaiSpeaker.entityId) || '').trim(),
+      lanIp: String((raw.xiaoaiSpeaker && raw.xiaoaiSpeaker.lanIp) || '').trim(),
+      alsoPlayOnMac: !raw.xiaoaiSpeaker || raw.xiaoaiSpeaker.alsoPlayOnMac !== false,
+    },
     dailyBriefCronHm: String(raw.dailyBriefCronHm || ''), // e.g. "08:00"
     telegramTarget: raw.telegramTarget === 'agy' ? 'agy' : 'chat',
   };
@@ -146,6 +152,48 @@ function isNightQuietHours(now = new Date()) {
   return hr >= 23 || hr < 7 || (hr === 7 && min < 30);
 }
 
+const ttsClipCache = new Map(); // clipId -> { buffer, mime, expiresAt }
+
+function getLanIpv4() {
+  if (hubConfig.xiaoaiSpeaker && hubConfig.xiaoaiSpeaker.lanIp) {
+    return hubConfig.xiaoaiSpeaker.lanIp;
+  }
+  const nets = os.networkInterfaces();
+  for (const name of Object.keys(nets)) {
+    for (const iface of nets[name] || []) {
+      if (iface.family !== 'IPv4' || iface.internal) continue;
+      const ip = String(iface.address || '');
+      // 跳过 Tailscale 100.64.0.0/10，只取局域网段供小爱音箱 Wi-Fi 拉取
+      if (/^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip)) return ip;
+    }
+  }
+  return '127.0.0.1';
+}
+
+function isPrivateLanRemote(rawAddr) {
+  const ip = String(rawAddr || '').replace(/^::ffff:/, '');
+  if (!ip) return false;
+  if (ip === '127.0.0.1' || ip === '::1') return true;
+  return /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(ip);
+}
+
+function registerTtsClip(buffer, mime = 'audio/mpeg') {
+  const now = Date.now();
+  for (const [k, v] of ttsClipCache.entries()) {
+    if (v.expiresAt <= now) ttsClipCache.delete(k);
+  }
+  while (ttsClipCache.size >= 20) {
+    const oldestKey = ttsClipCache.keys().next().value;
+    ttsClipCache.delete(oldestKey);
+  }
+  const clipId = crypto.randomBytes(12).toString('hex');
+  ttsClipCache.set(clipId, { buffer, mime, expiresAt: now + 180000 });
+  const ext = String(mime).includes('wav') ? 'wav' : 'mp3';
+  const lanIp = getLanIpv4();
+  const port = Number(hubConfig.httpPort) || 18790;
+  return { clipId, url: `http://${lanIp}:${port}/api/tts-clip/${clipId}.${ext}` };
+}
+
 async function speakOnMacSpeaker(text, { urgent = false } = {}) {
   // 夜间 23:00–07:30 全局静音锁：除紧急警报（如地震速报 EEW）外不通过音箱突然外放扰眠
   if (!urgent && isNightQuietHours()) {
@@ -154,15 +202,35 @@ async function speakOnMacSpeaker(text, { urgent = false } = {}) {
   }
   const voiceRes = await synthesizeExternalVoice(text);
   if (!voiceRes || !voiceRes.audio) return { ok: false, error: '外部声源 API 未就绪' };
-  if (process.platform !== 'darwin') {
-    return { ok: true, skippedLocalPlay: true, audio: voiceRes.audio, mime: voiceRes.mime };
+
+  // 优先通过 Home Assistant media_player.play_media 将 BreezeBlue 外部原声直推小爱音箱 Play 增强版（走 Wi-Fi，不抢蓝牙 Mesh 网关）
+  let playedOnXiaoai = false;
+  const xCfg = hubConfig.xiaoaiSpeaker || {};
+  if (xCfg.enabled && xCfg.entityId && typeof smartHome !== 'undefined' && smartHome && smartHome.isConfigured()) {
+    try {
+      const clip = registerTtsClip(voiceRes.audio, voiceRes.mime);
+      await smartHome.callService('media_player', 'play_media', {
+        entity_id: xCfg.entityId,
+        media_content_id: clip.url,
+        media_content_type: 'music',
+      });
+      playedOnXiaoai = true;
+      log(`xiaoai speaker pushed external TTS -> ${xCfg.entityId} (${clip.url})`);
+    } catch (e) {
+      log('xiaoai speaker play_media failed (fallback to Mac): ' + ((e && e.message) || e));
+    }
+  }
+
+  const shouldPlayMac = (xCfg.alsoPlayOnMac !== false) || !playedOnXiaoai;
+  if (process.platform !== 'darwin' || !shouldPlayMac) {
+    return { ok: true, played: playedOnXiaoai, playedOnXiaoai, skippedLocalPlay: !shouldPlayMac, audio: voiceRes.audio, mime: voiceRes.mime };
   }
   const tmpMp3 = path.join(os.tmpdir(), 'fishpet-hub-say-' + Date.now() + '.mp3');
   fs.writeFileSync(tmpMp3, voiceRes.audio);
   execFile('afplay', [tmpMp3], { timeout: 60000 }, () => {
     try { fs.unlinkSync(tmpMp3); } catch {}
   });
-  return { ok: true, played: true, audio: voiceRes.audio, mime: voiceRes.mime };
+  return { ok: true, played: true, playedOnXiaoai, audio: voiceRes.audio, mime: voiceRes.mime };
 }
 
 // 2. 日历配置加载（Apple iCloud CalDAV + ICS，强制关闭 Windows Outlook COM）
@@ -1219,11 +1287,81 @@ function saveHubTempAgyAttachment(buffer, originalName, ext) {
   return fullPath;
 }
 
+async function transcribeVoiceViaMlx(audioPath) {
+  const asrUrl = String(process.env.FISHPET_ASR_URL || 'http://127.0.0.1:18796/transcribe');
+  try {
+    const res = await fetch(asrUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        audio_path: audioPath,
+        language: 'auto',
+        initial_prompt: '以下是中文、日语或英文的日常语音对话或智能家居与大肥鱼指令。',
+      }),
+      signal: AbortSignal.timeout(45000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || `asr-http-${res.status}` };
+    }
+    return {
+      ok: true,
+      text: String(data.text || '').trim(),
+      silent: Boolean(data.silent),
+      elapsedMs: Number(data.elapsedMs) || 0,
+    };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || 'mlx-asr-unreachable' };
+  }
+}
+
 async function handleTelegramCommand({ chatId, text, caption, photo, document, attachments, voice, notifier }) {
   const trimmed = String(text || '').trim();
   const capText = String(caption || '').trim();
   // 只要主人在 Telegram 有任何互动，说明未睡着/已联络，自动取消待执行的 20 分钟空转自动休眠
   if (pcAutoSleepTimer) cancelPcAutoSleep('telegram-activity');
+
+  // Telegram 语音条直连 Mac mini 本地 mlx-whisper（0 费用，中/日/英自动识别后转交全指令与对话路由）
+  if (voice && voice.file_id && !trimmed && !photo && !document && !(Array.isArray(attachments) && attachments.length)) {
+    const dl = await notifier.downloadTelegramFile(voice.file_id);
+    if (!dl || !dl.ok || !dl.buffer) {
+      await notifier.sendTelegramMessage('🎙️ 下载这条语音失败了，麻烦重发一下哦～', { chatId });
+      return;
+    }
+    const ext = path.extname(String(dl.filePath || '')) || '.ogg';
+    const tmpAudio = path.join(os.tmpdir(), `fishpet-tg-voice-${Date.now()}-${crypto.randomBytes(3).toString('hex')}${ext}`);
+    fs.writeFileSync(tmpAudio, dl.buffer);
+    let asr;
+    try {
+      asr = await transcribeVoiceViaMlx(tmpAudio);
+    } finally {
+      try { fs.unlinkSync(tmpAudio); } catch {}
+    }
+    if (!asr || !asr.ok) {
+      await notifier.sendTelegramMessage(
+        `🎙️ 收到语音啦，但 Mac mini 本地 mlx-whisper 语音引擎暂未就绪（${(asr && asr.error) || '离线'}）。确认 com.fishpet.lecture 启动后即可自动转文字哦～`,
+        { chatId }
+      );
+      return;
+    }
+    if (!asr.text || asr.silent) {
+      await notifier.sendTelegramMessage('🎙️ 这条语音声音太轻或全是静音，没听清，麻烦靠近麦再说一遍～', { chatId });
+      return;
+    }
+    const secStr = asr.elapsedMs > 0 ? ` · ${(asr.elapsedMs / 1000).toFixed(1)}s` : '';
+    await notifier.sendTelegramMessage(`🎙️ 已识别语音${secStr}：「${asr.text}」`, { chatId, silent: true });
+    await handleTelegramCommand({
+      chatId,
+      text: asr.text,
+      caption: '',
+      photo: null,
+      document: null,
+      attachments: null,
+      voice: null,
+      notifier,
+    });
+    return;
+  }
 
   // 附件自动备份 / 单据识别 / 组团多图一次确认（支持 media_group_id）
   if (photo || document || (Array.isArray(attachments) && attachments.length)) {
@@ -2365,6 +2503,28 @@ function readJsonBody(req) {
   });
 }
 
+let watchVoiceTarget = 'agy'; // Apple Watch Ultra 2 对讲机默认直连哈基米，喊「大肥鱼 / 哈基米」无缝交接棒
+
+function resolveWatchHandoff(rawText, petName = '大肥鱼') {
+  const s = String(rawText || '').trim();
+  const std = detectAgentHandoff(s, watchVoiceTarget, petName);
+  if (std && (std.toTarget === 'agy' || std.toTarget === 'chat')) {
+    return std;
+  }
+  // 额外兼容对讲机口语切换：「换大肥鱼 / 叫大肥鱼 / 切大肥鱼 / 换哈基米 / 叫哈基米 / 切哈基米」
+  const swChat = s.match(/^(?:换|切|切回|叫|转|交给|让)(?:一下)?(?:大肥鱼|小肥鱼|肥鱼|鱼鱼)(?:来|吧|说话|接棒)?[，,。！!\s]*([\s\S]*)$/i);
+  if (swChat) {
+    const rest = String(swChat[1] || '').trim();
+    return { fromTarget: watchVoiceTarget, toTarget: 'chat', calledAlias: petName, switchOnly: !rest, forwardedText: rest };
+  }
+  const swAgy = s.match(/^(?:换|切|切回|叫|转|交给|让)(?:一下)?(?:哈基米|反重力|参谋|紫毛猫)(?:来|吧|说话|接棒)?[，,。！!\s]*([\s\S]*)$/i);
+  if (swAgy) {
+    const rest = String(swAgy[1] || '').trim();
+    return { fromTarget: watchVoiceTarget, toTarget: 'agy', calledAlias: '哈基米', switchOnly: !rest, forwardedText: rest };
+  }
+  return null;
+}
+
 function startHubHttpServer() {
   const srv = http.createServer(async (req, res) => {
     const send = (code, obj) => {
@@ -2374,6 +2534,24 @@ function startHubHttpServer() {
     const u = new URL(req.url || '/', 'http://127.0.0.1');
     if (u.pathname === '/api/health') {
       return send(200, { ok: true, mode: 'mac-hub', uptimeSec: Math.round(process.uptime()), hostname: os.hostname() });
+    }
+    // 局域网专属临时大肥鱼原声音频流端点（供小爱音箱 Play 增强版通过 Wi-Fi play_media 拉取播放，3 分钟自动过期）
+    const clipMatch = u.pathname.match(/^\/api\/tts-clip\/([a-f0-9]{24})\.(?:mp3|wav)$/i);
+    if (clipMatch && req.method === 'GET') {
+      if (!isPrivateLanRemote(req.socket && req.socket.remoteAddress)) {
+        return send(403, { ok: false, error: 'lan-only' });
+      }
+      const entry = ttsClipCache.get(clipMatch[1].toLowerCase());
+      if (!entry || entry.expiresAt <= Date.now()) {
+        return send(404, { ok: false, error: 'clip-expired' });
+      }
+      res.writeHead(200, {
+        'Content-Type': entry.mime || 'audio/mpeg',
+        'Content-Length': entry.buffer.length,
+        'Cache-Control': 'no-store',
+      });
+      res.end(entry.buffer);
+      return;
     }
     const auth = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim() || String(u.searchParams.get('token') || '');
     if (!hubConfig.apiToken || auth !== hubConfig.apiToken) {
@@ -2496,9 +2674,34 @@ function startHubHttpServer() {
           const hRes = await executeHairGuard('done', { speakLocal: body.speakLocal !== false });
           return send(200, { ok: true, action: 'hair_guard_done', text: hRes.speech || hRes.text, detail: hRes.text });
         }
-        const answer = await runCompanionChat(q, body.source || 'Siri');
+        const wantAudio = body.returnAudio === true || u.searchParams.get('audio') === '1';
+        const coachStyle = body.mode === 'coach' || String(body.source || '').toLowerCase().includes('watch');
+        const effectiveQ = coachStyle
+          ? `[来自 Apple Watch 实时语音求助：请直接给出简洁清晰的口语化步骤指导，控制在 2-4 句以内，方便手表扬声器朗读]\n${q}`
+          : q;
+        const answer = await runCompanionChat(effectiveQ, body.source || 'Siri');
         if (body.speakLocal === true) speakOnMacSpeaker(answer).catch(() => {});
-        return send(200, { ok: true, text: answer });
+        if (wantAudio) {
+          const voiceRes = await synthesizeExternalVoice(answer);
+          if (voiceRes && voiceRes.audio) {
+            res.writeHead(200, {
+              'Content-Type': voiceRes.mime || 'audio/mpeg',
+              'Content-Length': voiceRes.audio.length,
+              'X-FishPet-Text': encodeURIComponent(String(answer || '').slice(0, 600)),
+              'Cache-Control': 'no-store',
+            });
+            res.end(voiceRes.audio);
+            return;
+          }
+        }
+        let audioUrl = '';
+        if (body.includeAudioUrl === true) {
+          const voiceRes = await synthesizeExternalVoice(answer);
+          if (voiceRes && voiceRes.audio) {
+            audioUrl = registerTtsClip(voiceRes.audio, voiceRes.mime).url;
+          }
+        }
+        return send(200, { ok: true, text: answer, ...(audioUrl ? { audioUrl } : {}) });
       }
       if (u.pathname === '/api/hair' && req.method === 'POST') {
         const body = await readJsonBody(req);
@@ -2507,16 +2710,115 @@ function startHubHttpServer() {
         const hRes = await executeHairGuard(act, { durationMin: durMin, speakLocal: body.speakLocal !== false });
         return send(200, { ok: true, ...hRes });
       }
+      if (u.pathname === '/api/watch/coach' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const rawQ = String(body.text || '').trim();
+        if (!rawQ) return send(400, { ok: false, error: 'empty-text' });
+
+        if (body.target === 'agy' || body.target === 'chat') {
+          watchVoiceTarget = body.target;
+        }
+        const handoff = resolveWatchHandoff(rawQ, hubConfig.petName);
+        let handoffPrefix = '';
+        let activeQ = rawQ;
+        const sendWatchAudioOrJson = async (text, { handoffFlag = false } = {}) => {
+          const wantAudioReply = body.returnAudio !== false && u.searchParams.get('json') !== '1';
+          if (body.speakLocal === true) speakOnMacSpeaker(text).catch(() => {});
+          if (wantAudioReply) {
+            const voiceRes = await synthesizeExternalVoice(text);
+            if (voiceRes && voiceRes.audio) {
+              res.writeHead(200, {
+                'Content-Type': voiceRes.mime || 'audio/mpeg',
+                'Content-Length': voiceRes.audio.length,
+                'X-FishPet-Target': watchVoiceTarget,
+                'X-FishPet-Text': encodeURIComponent(String(text || '').slice(0, 600)),
+                'Cache-Control': 'no-store',
+              });
+              res.end(voiceRes.audio);
+              return;
+            }
+          }
+          return send(200, { ok: true, target: watchVoiceTarget, handoff: handoffFlag, text });
+        };
+
+        if (handoff) {
+          const switched = handoff.toTarget !== watchVoiceTarget;
+          watchVoiceTarget = handoff.toTarget;
+          if (handoff.switchOnly) {
+            const ack = switched
+              ? (watchVoiceTarget === 'chat'
+                ? `${hubConfig.petName}接棒啦！现在归我听你指挥，不花哈基米额度，直接说事儿吧！`
+                : '哈基米接棒就位！我在听，直接说下一步想干嘛！')
+              : (watchVoiceTarget === 'chat'
+                ? `${hubConfig.petName}本来就在接听啦，直接说事儿吧！`
+                : '哈基米本来就在听着呢，直接说下一步！');
+            return await sendWatchAudioOrJson(ack, { handoffFlag: switched });
+          }
+          if (switched) {
+            handoffPrefix = watchVoiceTarget === 'chat' ? `${hubConfig.petName}接棒！` : '哈基米接棒！';
+          }
+          activeQ = handoff.forwardedText || rawQ;
+        }
+
+        let finalReply = '';
+        if (watchVoiceTarget === 'chat') {
+          // 大肥鱼接棒：0 消耗哈基米额度，原生直通吹发护闸 / 空调扫地机实控 / 陪聊
+          if (/(?:我要|准备|打算|去|开始|马上)?(?:吹|烘干|烘一下|吹干)(?:个|一下)?头发|开吹风机|吹发护闸/i.test(activeQ)) {
+            const minM = activeQ.match(/(\d{1,2})\s*(?:分钟|分)/);
+            const hRes = await executeHairGuard('start', { durationMin: minM ? Number(minM[1]) : 10, speakLocal: false });
+            finalReply = hRes.speech || hRes.text;
+          } else if (/(?:头发)?(?:吹|烘)完(?:了|啦)?|关吹风机|(?:吹完|护闸)恢复空调/i.test(activeQ)) {
+            const hRes = await executeHairGuard('done', { speakLocal: false });
+            finalReply = hRes.speech || hRes.text;
+          } else if (smartHome.isConfigured() && /(?:开|关|关闭|打开|调|设|定).*空调|空调.*(?:开|关|度|制冷|制热|暖气|冷气|除湿|送风|自动)/i.test(activeQ)) {
+            const acRes = await smartHome.controlClimate(activeQ).catch((e) => ({ ok: false, error: (e && e.message) || String(e) }));
+            finalReply = acRes.ok ? acRes.text : `空调控制有点小状况：${acRes.error}`;
+          } else if (smartHome.isConfigured() && /(?:扫地|扫地机|扫地机器人).*(?:开始|清扫|扫|停|暂停|回充|回家)|(?:开始|去|暂停)扫地|扫地机回充/i.test(activeQ)) {
+            const vacArg = /回充|回家/.test(activeQ) ? 'dock' : (/停|暂停/.test(activeQ) ? 'pause' : 'start');
+            const vRes = await smartHome.controlVacuum(vacArg).catch((e) => ({ ok: false, error: (e && e.message) || String(e) }));
+            finalReply = vRes.ok ? vRes.text : `扫地机控制失败：${vRes.error}`;
+          } else {
+            const promptFish = `[来自 Apple Watch 实时对讲机：请用2到4句简洁口语化中文直接回复，不要带Markdown符号，方便手表播报]\n${activeQ}`;
+            finalReply = await runCompanionChat(promptFish, 'AppleWatch');
+          }
+        } else {
+          // 哈基米接棒（默认）：直连反重力参谋，附带大肥鱼实时情报快照
+          const promptAgy = `[主人正通过 Apple Watch Ultra 2 实时语音对讲机求助，双手正在干活！请用简洁口语化中文直接给当前这一步的操作指导（2到4句，不要长篇大论和Markdown符号）]\n${activeQ}`;
+          const resAgy = await agyBridge.ask(promptAgy, {
+            forceNew: body.forceNew === true,
+            includeContext: body.includeContext !== false,
+          });
+          if (!resAgy.ok) return send(500, resAgy);
+          finalReply = resAgy.text;
+        }
+
+        const spokenText = handoffPrefix ? `${handoffPrefix}${finalReply}` : finalReply;
+        return await sendWatchAudioOrJson(spokenText, { handoffFlag: Boolean(handoffPrefix) });
+      }
       if (u.pathname === '/api/agy' && req.method === 'POST') {
         const body = await readJsonBody(req);
         const q = String(body.text || '').trim();
         if (!q) return send(400, { ok: false, error: 'empty-text' });
-        const res = await agyBridge.ask(q, {
+        const wantAudio = body.returnAudio === true || u.searchParams.get('audio') === '1';
+        const resAgy = await agyBridge.ask(q, {
           forceNew: body.forceNew === true,
           includeContext: body.includeContext === true,
         });
-        if (res.ok && body.speakLocal === true) speakOnMacSpeaker(res.text).catch(() => {});
-        return send(res.ok ? 200 : 500, res);
+        if (resAgy.ok && body.speakLocal === true) speakOnMacSpeaker(resAgy.text).catch(() => {});
+        if (resAgy.ok && wantAudio) {
+          const voiceRes = await synthesizeExternalVoice(resAgy.text);
+          if (voiceRes && voiceRes.audio) {
+            res.writeHead(200, {
+              'Content-Type': voiceRes.mime || 'audio/mpeg',
+              'Content-Length': voiceRes.audio.length,
+              'X-FishPet-Text': encodeURIComponent(String(resAgy.text || '').slice(0, 600)),
+              'Cache-Control': 'no-store',
+            });
+            res.end(voiceRes.audio);
+            return;
+          }
+        }
+        return send(resAgy.ok ? 200 : 500, resAgy);
       }
       if (u.pathname === '/api/agy/usage' && req.method === 'GET') {
         const uRes = await agyBridge.fetchUsage();
@@ -2601,7 +2903,8 @@ function boot() {
     { command: 'ritual_pre', description: '立即演练盘前作战简报' },
     { command: 'ritual_post', description: '立即演练收盘盈亏复盘卡' },
     { command: 'scan', description: '日本生活单据拍照一键识别入日历/提醒' },
-    { command: 'mail', description: 'Gmail 邮箱管家状态（支持 /mail_clean /mail_setup）' },
+    { command: 'mail', description: 'Gmail 邮箱管家状态（/mail_digest /mail_clean /mail_setup）' },
+    { command: 'mail_digest', description: '提前查看待汇报的新邮件归档摘要（定时 12:40 / 18:00）' },
     { command: 'mail_clean', description: '巡检 Gmail 抓快递并预览安全分类归档' },
     { command: 'mail_setup', description: '配置 Gmail 16 位应用专用密码（IMAP 安全归档）' },
     { command: 'pkg', description: '在途快递追踪卡片（支持 /pkg_list /pkg_add /pkg_refresh /pkg_done）' },
