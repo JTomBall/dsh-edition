@@ -1,3 +1,12 @@
+# 2026.12.26（fu-v1.27 海外商品盯梢 eBay 防扰静默退避 + 官方 Watchlist 邮件秒推 + 官方 Browse API 预接线）
+
+- **🔕 海外商品盯梢防刷屏与夜间免打扰（`app/price_watch.js` + `app/main.js`）**：
+  - 遇到站点人机验证时，冷却时间延长至 **24 小时**、新增 **23:00–08:30 夜间免打扰**与静音推送，并在提示卡片增加「`🔕 静音此类验证提醒`」一键按钮（静音验证提醒后，真实降价与售罄仍照常秒推）。
+- **🛍️ eBay 官方 Watchlist 邮件 5 分钟秒推接管（`app/mail_parcel_manager.js`）**：
+  - 在 eBay 商品页点 ♡ Watch 开启官方邮件通知后，邮箱 5 分钟探针捕获到 eBay 官方发来的 **降价（Price drop）/ 卖家专属 Offer / 即将结拍 / 已售罄下架** 邮件时，直接绕过定时汇总秒推 Telegram，零验证码稳定盯梢。
+- **🔌 预留 eBay 官方 Browse API 零验证码通道（`/price ebay <ClientID> <ClientSecret>`）**：
+  - 支持填入免费 eBay Developer 凭据（本机私密存储），自动切走官方 JSON 接口（每天 5,000 次免费调用，永久告别网页人机验证）。
+
 # 2026.12.26（fu-v1.26 双银行记账与 PDF 自动平账引擎 + 全功能 /chat 生活化口语触发排查修复）
 
 - **💳 新增双银行记账 & 银行明细 PDF 自动对账引擎（`app/expense_ledger.js` + `app/vendor/adobe-japan1-ucs2.json.gz`）**：

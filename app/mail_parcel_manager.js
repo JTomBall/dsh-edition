@@ -970,6 +970,31 @@ function createMailParcelManager(options = {}) {
           importantMailLines.push(`⭐ [${acc.alias || acc.email.split('@')[0]} · ${cls.category === 'bill' ? '账单/官方' : '预约日程'}] ${(msg.subject || '(无主题)').slice(0, 44)}`);
         }
 
+        // eBay 官方 Watchlist 异动邮件即时秒推（降价 / 卖家发 Offer / 即将结拍 / 已售罄下架，绕过 12:40/18:00 汇总延迟）
+        if (isNewUid && !isInitialBaseline && emitAlerts && /@[^\s>]*ebay\./i.test(String(msg.from || ''))) {
+          const ebSubj = String(msg.subject || '').trim();
+          const ebBody = String(msg.text || '');
+          const ebBlob = `${ebSubj}\n${ebBody.slice(0, 1200)}`;
+          const isEbayWatchEvent = /(?:price\s*drop|lowered\s*the\s*price|sent\s*you\s*an\s*offer|special\s*offer|offer\s*from|ending\s*soon|item\s*you(?:'re|\s*are)\s*watching|out\s*of\s*stock|sold\s*out|has\s*ended|relisted|値下げ|オファー|ウォッチ|まもなく終了|終了しました|売り切れ)/i.test(ebBlob);
+          if (isEbayWatchEvent) {
+            const ebUrlM = ebBody.match(/https?:\/\/(?:www\.)?ebay\.[a-z.]+\/itm\/[^\s"'<>)]+/i);
+            const ebPriceM = ebBlob.match(/(?:US\s*\$|\$|¥|￥|GBP\s*£|£|EUR\s*€|€)\s*[\d,]+(?:\.\d{1,2})?/i);
+            const ebTag = /offer|オファー/i.test(ebBlob)
+              ? '💸 卖家发来专属 Offer'
+              : (/price\s*drop|lowered|値下げ/i.test(ebBlob)
+                ? '📉 官方降价提醒'
+                : (/sold|ended|out\s*of\s*stock|終了|売り切れ/i.test(ebBlob)
+                  ? '🔴 商品已售罄/结拍'
+                  : '⏳ 关注商品即将结拍'));
+            onAlert({
+              kind: 'ebay_watchlist_mail',
+              speak: false,
+              pushTitle: `🛍️ eBay 官方邮件盯梢 · ${ebTag}`,
+              pushBody: `[${acc.alias || acc.email}] ${ebSubj}${ebPriceM ? `\n💰 邮件提及价格：${ebPriceM[0]}` : ''}\n${summarizeEmailSnippet(msg)}${ebUrlM ? `\n\n${ebUrlM[0]}` : ''}`,
+            });
+          }
+        }
+
         const customLabel = (state.config.labels && state.config.labels[cls.category]) || cls.label;
         const accAlias = acc.alias || acc.email.split('@')[0];
         if (!cls.keepInInbox && customLabel) {
