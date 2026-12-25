@@ -737,6 +737,12 @@ class MobileNotifier {
             { command: 'pkg_add', description: '手动录入快递单号（已自动抓过会触发语音吐槽防重）' },
             { command: 'pkg_refresh', description: '刷新黑猫/佐川/日本郵便最新物流节点' },
             { command: 'pkg_done', description: '标记快递已签收完成（/pkg_done 1）' },
+            { command: 'ledger', description: '双银行记账总览（/ledger_mufg /ledger_smbc /ledger_bills）' },
+            { command: 'ledger_mufg', description: '查看三菱UFJ (MUFG) 残高与最近流水' },
+            { command: 'ledger_smbc', description: '查看三井住友 (SMBC) 残高与最近流水' },
+            { command: 'ledger_set', description: '更新银行残高（/ledger_set mufg 500000）' },
+            { command: 'ledger_find', description: '按商户或金额核查消费与退款（/ledger_find 关键词）' },
+            { command: 'ledger_bills', description: '查看固定账单与月末对账排期' },
             { command: 'weather', description: '实时天气与未来3天预报（/weather 城市）' },
             { command: 'search', description: '联网实时速查（/search 关键词）' },
             { command: 'reminders', description: '查看或取消待触发提醒' },
@@ -950,7 +956,8 @@ class MobileNotifier {
         : ('大肥鱼远程助手在线！\n'
           + '📋 简报与信息：/brief 综合简报；/weather [城市] 天气预报；/search 关键词 联网速查\n'
           + '🛍 商品盯梢：/price [add 链接|refresh|del] 海外商品盯梢\n'
-          + '📦 邮箱与快递：/mail [/mail_clean /mail_setup] 多 Gmail 安全分类归档与自动抓单；/pkg [/pkg_list 含发出方与货物摘要 /pkg_add 单号 /pkg_refresh /pkg_done] 双路快递追踪（重复录入语音吐槽）＋ 发置き配照片识图定位\n'
+          + '📦 邮箱与快递：/mail [/mail_digest /mail_clean /mail_setup] 多邮箱安全分类归档与自动抓单；/pkg [/pkg_list 含发出方与货物摘要 /pkg_add 单号 /pkg_refresh /pkg_done] 双路快递追踪（重复录入语音吐槽）＋ 发置き配照片识图定位\n'
+          + '💳 双银行记账对账：/ledger [/ledger_mufg /ledger_smbc /ledger_set /ledger_find /ledger_bills] 多银行分账、邮件 0-Token 自动记账、直传银行明细 PDF 自动平账到 ¥0\n'
           + '📅 日程与出行：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/game 二游日历\n'
           + '⏰ 提醒同步：/remind 18:30 买牛奶 或直接发「明天下午3点提醒我开会」；/reminders 查看/取消\n'
           + '📦 备份保险箱：发图片/文件自动备份到电脑；/backup 文本；/backups 列表；/find 关键词 找回\n'

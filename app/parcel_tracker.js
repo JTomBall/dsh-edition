@@ -530,33 +530,49 @@ async function analyzeDeliveryPhoto({ aiService, buffer, mime = 'image/jpeg', ho
 // ---------------- Natural-Language Chat Intent Parser ----------------
 function parseMailParcelChatIntent(rawText) {
   const s = String(rawText || '').trim();
-  if (!s) return null;
+  if (!s || /^\//.test(s) || s.length > 180) return null;
 
-  // Gmail intents
-  if (/(?:整理|归档|清理).{0,6}(?:邮箱|邮件|gmail|收件箱)/i.test(s) || /(?:邮箱|邮件|gmail).{0,6}(?:整理|归档|清理)/i.test(s)) {
+  // Gmail / Mail digest intents ("邮件汇总", "有什么新邮件", "提前汇报邮件")
+  if (/(?:邮件|邮箱|gmail).{0,6}(?:汇总|汇报|摘要|简报)|(?:汇总|汇报|看看有什么).{0,4}(?:新)?(?:邮件|邮箱)/i.test(s)) {
+    return { domain: 'mail', action: 'digest' };
+  }
+  // Gmail organize / scan intents ("整理邮件", "你帮我整理邮件了吗", "扫描全部邮件")
+  if (/(?:整理|归档|清理|扫描).{0,8}(?:邮箱|邮件|gmail|收件箱)|(?:邮箱|邮件|gmail).{0,8}(?:整理|归档|清理|扫描)/i.test(s)) {
     return { domain: 'mail', action: 'preview_archive' };
   }
-  if (/(?:查|看|巡检|刷新|检查).{0,6}(?:邮箱|邮件|gmail|收件箱)/i.test(s) || /^(?:邮箱|gmail|收件箱)[状态情况]?$/i.test(s)) {
+  if (/(?:查|看|巡检|刷新|检查|有(?:没有)?新).{0,6}(?:邮箱|邮件|gmail|收件箱)|^(?:邮箱|gmail|收件箱)[状态情况]?[吗呢呀？?。]*$/i.test(s)) {
     return { domain: 'mail', action: 'check' };
   }
 
-  // Parcel intents: manual tracking number
-  const trackM = s.match(/(?:查|追|追踪|加|添加|录入|盯).{0,8}(?:快递|包裹|单号|运单|黑猫|ヤマト|佐川|邮便|日本郵便)[^A-Za-z0-9]*([A-Za-z]{0,2}\d[\d\-‐‑\s]{8,16}\d[A-Za-z]{0,2})/i)
-    || s.match(/(?:快递|单号|运单)[：:\s]+([A-Za-z]{0,2}\d[\d\-‐‑\s]{8,16}\d[A-Za-z]{0,2})/i);
+  // Parcel intents: manual tracking number (supports "新快递 クロネコ 505130675571 威士忌", "黑猫 505130675571", "查快递 123456789012")
+  const trackM = s.match(/(?:新快递|新包裹|查|追|追踪|加|添加|录入|记一下|记一个|盯)?\s*(?:快递|包裹|单号|运单|黑猫|クロネコ|ヤマト|yamato|佐川|sagawa|邮便|日本郵便|ゆうパック)[^A-Za-z0-9\n]{0,6}([A-Za-z]{0,2}\d[\d\-‐‑]{8,16}\d[A-Za-z]{0,2})/i)
+    || s.match(/(?:快递|包裹|单号|运单)[：:\s]+([A-Za-z]{0,2}\d[\d\-‐‑]{8,16}\d[A-Za-z]{0,2})/i);
   if (trackM && trackM[1]) {
     const no = normalizeTrackingNo(trackM[1]);
     if (no.length >= 10 && no.length <= 18) {
-      const rest = s.replace(trackM[0], '').replace(/^(?:帮我|请|把|一下|备注|商品|是)+/, '').trim().slice(0, 40);
+      const rest = s
+        .replace(trackM[0], ' ')
+        .replace(/^(?:帮我|请|把|一下|备注|商品|是|新快递|新包裹|黑猫|クロネコ|ヤマト|佐川|日本郵便)+/i, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 40);
       return { domain: 'parcel', action: 'add', trackingNo: no, carrier: detectCarrier(no, s), itemName: rest };
     }
+  }
+  // Parcel mark done ("签收快递 1", "标已签收 威士忌", "把快递1标记签收")
+  const doneM = s.match(/^(?:请|帮我)?(?:把)?(?:快递|包裹)?\s*([^\s，,。]{1,24}?)\s*(?:标记?为?已?签收|签收了|已签收|已收到)[吧呀呢哦!！。]*$/i)
+    || s.match(/^(?:请|帮我)?(?:标记?为?已?签收|签收)(?:一下)?(?:快递|包裹)?\s*(.+)$/i);
+  if (doneM && /(?:快递|包裹|签收)/.test(s) && !/怎么|什么时候|还没/.test(s)) {
+    const q = String(doneM[1] || '').replace(/^(?:第|号|#)/, '').trim();
+    if (q) return { domain: 'parcel', action: 'done', query: q };
   }
   if (/(?:刷新|更新|重查).{0,6}(?:快递|包裹|物流)/.test(s)) {
     return { domain: 'parcel', action: 'refresh' };
   }
-  if (/(?:已拉取|拉取|已抓|抓到|详单|明细|货物摘要|发出方).{0,6}(?:快递|包裹)|(?:快递|包裹).{0,6}(?:详单|明细|货物摘要|发出方)/.test(s)) {
+  if (/(?:已拉取|拉取|已抓|抓到|详单|明细|货物摘要|发出方).{0,6}(?:快递|包裹)|(?:快递|包裹).{0,6}(?:详单|明细|货物摘要|发出方|抓到了)/.test(s)) {
     return { domain: 'parcel', action: 'list_detailed' };
   }
-  if (/(?:查|看|列出|有什么|几个).{0,6}(?:快递|包裹|物流)/.test(s) || /^(?:快递|我的快递|在途快递|包裹)[列表状态]?$/.test(s)) {
+  if (/(?:查|看|列出|有什么|几个|有(?:没有)?新|到哪|到了|怎么样).{0,6}(?:快递|包裹|物流)|(?:快递|包裹|物流).{0,6}(?:到哪|到了|怎么样|状态|情况|抓到了吗|有新的吗)|^(?:快递|我的快递|在途快递|包裹|新包裹)[列表状态情况吗呢？?。]*$/i.test(s)) {
     return { domain: 'parcel', action: 'list' };
   }
   return null;
