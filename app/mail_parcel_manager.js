@@ -26,6 +26,8 @@ const {
   getCarrierInfo,
   statusLabel,
   extractCargoSummaryFromEmail,
+  extractOrderNumberFromEmail,
+  isGenericParcelItemName,
   extractParcelFromEmailRule,
   extractParcelWithAi,
   queryCarrierLive,
@@ -432,6 +434,118 @@ function createMailParcelManager(options = {}) {
     };
   }
 
+  async function lookupParcelGoodsAcrossMailboxes({ preferredEmail = '', orderNo = '', trackingNo = '', senderName = '' } = {}) {
+    const accounts = getActiveAccounts();
+    if (!accounts.length) return null;
+    const orderedAccounts = preferredEmail
+      ? [...accounts.filter((a) => a.email === normEmail(preferredEmail)), ...accounts.filter((a) => a.email !== normEmail(preferredEmail))]
+      : accounts;
+
+    const cleanOrder = String(orderNo || '').trim();
+    const cleanTrack = normalizeTrackingNo(trackingNo);
+    const cleanSender = String(senderName || '').replace(/[^\p{L}\p{N}\u3040-\u30ff\u4e00-\u9fff\s-]/gu, '').trim().slice(0, 24);
+    const isRealSummary = (sum) => Boolean(sum && !/未列品名/.test(sum) && !isGenericParcelItemName(sum));
+
+    for (const acc of orderedAccounts) {
+      const client = buildImapClient(acc, 16000);
+      try {
+        await client.connect();
+        await client.login();
+        const isGmail = /imap\.gmail\.com/i.test(client.host);
+        let searchBox = 'INBOX';
+        if (isGmail) {
+          const boxes = await client.listBoxes().catch(() => []);
+          const allBox = boxes.find((b) => /\\All\b/i.test(b.flags || ''));
+          if (allBox && allBox.name) searchBox = allBox.name;
+        }
+        const candidateBoxes = isGmail
+          ? [searchBox]
+          : [
+              (state.config.labels && state.config.labels.order) || DEFAULT_LABELS.order,
+              'INBOX',
+              (state.config.labels && state.config.labels.parcel) || DEFAULT_LABELS.parcel,
+            ];
+
+        const searchTerms = [
+          cleanOrder ? { key: 'order', val: cleanOrder } : null,
+          cleanTrack && cleanTrack.length >= 10 ? { key: 'track', val: cleanTrack } : null,
+          cleanSender && cleanSender.length >= 2 && !/ヤマト|佐川|日本郵便|ラストワンマイル/.test(cleanSender)
+            ? { key: 'sender', val: cleanSender }
+            : null,
+        ].filter(Boolean);
+
+        for (const box of candidateBoxes) {
+          try { await client.selectBox(box); } catch { continue; }
+          for (const term of searchTerms) {
+            let uids = [];
+            try {
+              const rawQ = isGmail
+                ? (term.key === 'sender' ? `newer_than:21d "${term.val}" (注文 OR 確認 OR 購入 OR order)` : `"${term.val}"`)
+                : term.val;
+              const cmd = isGmail
+                ? `UID SEARCH X-GM-RAW ${JSON.stringify(rawQ)}`
+                : `UID SEARCH TEXT ${JSON.stringify(term.val)}`;
+              const sr = await client.command(cmd, 'GOODS_SEARCH');
+              for (const ln of sr.lines) {
+                if (/^\*\s+SEARCH\b/i.test(ln)) {
+                  uids.push(...ln.replace(/^\*\s+SEARCH\s*/i, '').trim().split(/\s+/).filter(Boolean).map(Number).filter(Number.isFinite));
+                }
+              }
+            } catch {}
+            if (!uids.length) continue;
+            // Check earliest + latest matches (order confirmation is usually older than shipping notice!)
+            const uniq = Array.from(new Set(uids)).sort((a, b) => a - b);
+            const picks = uniq.length <= 4 ? uniq : [uniq[0], uniq[1], uniq[uniq.length - 2], uniq[uniq.length - 1]];
+            for (const uid of picks) {
+              try {
+                const m = await client.fetchMessageByUid(uid);
+                const sum = extractCargoSummaryFromEmail(m);
+                if (isRealSummary(sum)) {
+                  const firstGood = sum.split(' ／ ')[0].trim().slice(0, 48);
+                  return {
+                    cargoSummary: sum,
+                    itemName: firstGood || sum.slice(0, 48),
+                    matchedBy: term.key,
+                    matchedEmail: acc.email,
+                  };
+                }
+              } catch {}
+            }
+          }
+        }
+      } catch (e) {
+        log(`lookupParcelGoods[${acc.email}] err: ${(e && e.message) || e}`);
+      } finally {
+        await client.logout();
+      }
+    }
+    return null;
+  }
+
+  async function ensureParcelGoodsSummary(parcel, { orderNo = '' } = {}) {
+    if (!parcel) return false;
+    const needSummary = !parcel.cargoSummary || /未列品名/.test(parcel.cargoSummary);
+    const needName = isGenericParcelItemName(parcel.itemName);
+    if (!needSummary && !needName) return false;
+    const resolvedOrder = orderNo || extractOrderNumberFromEmail({
+      subject: parcel.gmailSubject || '',
+      text: parcel.gmailSnippet || '',
+    });
+    const found = await lookupParcelGoodsAcrossMailboxes({
+      preferredEmail: parcel.gmailAccount || '',
+      orderNo: resolvedOrder,
+      trackingNo: parcel.trackingNo || '',
+      senderName: parcel.senderName || '',
+    });
+    if (!found) return false;
+    if (found.cargoSummary && needSummary) parcel.cargoSummary = found.cargoSummary.slice(0, 180);
+    if (found.itemName && needName) parcel.itemName = found.itemName.slice(0, 48);
+    parcel.updatedAt = Date.now();
+    save();
+    onUpdate(getSnapshot());
+    return true;
+  }
+
   // ---------------- Parcel Management + Duplicate Roast ----------------
   function findParcelByTracking(trackingNo) {
     const no = normalizeTrackingNo(trackingNo);
@@ -584,6 +698,11 @@ function createMailParcelManager(options = {}) {
     save();
     onUpdate(getSnapshot());
 
+    // 规则 #14：推送快递通知前，若未拿到明确商品名/摘要，先反查邮箱补齐商品摘要再推送！
+    if (emitVoice && (source === 'gmail_auto' || isGenericParcelItemName(parcel.itemName) || !parcel.cargoSummary)) {
+      await ensureParcelGoodsSummary(parcel).catch(() => {});
+    }
+
     if (emitVoice && source === 'gmail_auto' && state.config.voiceOnNewAuto) {
       const etaPart = parcel.etaDate ? `，预计${parcel.etaDate}${parcel.etaWindow ? ' ' + parcel.etaWindow : ''}送达` : '';
       const locPart = parcel.dropLocation ? `，${parcel.dropLocation}` : '';
@@ -622,6 +741,8 @@ function createMailParcelManager(options = {}) {
       onUpdate(getSnapshot());
 
       if (emitAlerts && prevStatus !== p.status && (p.status === 'out_for_delivery' || p.status === 'delivered' || p.status === 'exception')) {
+        // 规则 #14：状态变更推送前先核验并反查邮箱补齐商品摘要
+        await ensureParcelGoodsSummary(p).catch(() => {});
         const cLabel = getCarrierInfo(p.carrier).label;
         const msg = p.status === 'out_for_delivery'
           ? `主人注意！${cLabel}的「${p.itemName}」正在派送中（${p.statusText}），今天记得留意门铃或邮箱哦～`
