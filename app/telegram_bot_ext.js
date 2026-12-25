@@ -1073,10 +1073,11 @@ function createTelegramBotExt(deps = {}) {
         return true;
       }
 
-      const mMail = trimmed.match(/^\/mail(?:_(clean|scan))?(@\w+)?(?:\s+([\s\S]+))?$/i);
+      const mMail = trimmed.match(/^\/mail(?:_(clean|scan|digest))?(@\w+)?(?:\s+([\s\S]+))?$/i);
       if (mMail) {
         const sub = String(mMail[1] || mMail[3] || '').trim();
         const subLow = sub.toLowerCase();
+        if (mMail[1] === 'digest' || /^(?:digest|汇总|汇报)/i.test(subLow)) { const r = mailParcel.flushMailDigestNow({ slotLabel: '手动提前汇报', emitAlert: false, clearQueue: true }); await notifier.sendTelegramMessage(r.text, { chatId }); return true; }
         if (mMail[1] || /^(?:clean|scan|整理|归档)/i.test(subLow)) {
           if (!mailParcel.isGmailConfigured()) {
             await notifier.sendTelegramMessage('✉️ 还没绑定 Gmail 应用专用密码哦～先发 /mail_setup 查看多账号 3 步绑定教程！', { chatId });

@@ -77,7 +77,50 @@
     background:rgba(37,99,235,.05);border-radius:0 8px 8px 0;color:#334155;font-size:12.5px;
   }
   .md hr{border:none;border-top:1px solid var(--line);margin:14px 0}
+  .md table{width:100%;border-collapse:collapse;margin:10px 0;font-size:12.4px}
+  .md th,.md td{border:1px solid var(--line);padding:6px 9px;text-align:left;vertical-align:top}
+  .md th{background:#eff6ff;color:#1e3a8a;font-weight:700}
+  .md tr:nth-child(even) td{background:#f8fafc}
   .pinned .md li,.pinned .md p{font-size:12.6px;line-height:1.58;margin:3px 0}
+  .addons-banner{
+    margin:12px 20px 0;padding:12px 15px;border-radius:14px;
+    background:linear-gradient(145deg,#fffbeb 0%,#eff6ff 100%);
+    border:1.5px solid rgba(245,158,11,.36);
+    box-shadow:0 6px 18px rgba(245,158,11,.1);
+    flex:0 0 auto;
+  }
+  .addons-banner[hidden]{display:none}
+  .addons-banner-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+  .addons-pill{
+    font-size:11px;font-weight:700;color:#fff;
+    background:linear-gradient(135deg,#f59e0b,#ea580c);
+    padding:2px 9px;border-radius:999px;
+  }
+  .addons-sub{font-size:11.5px;color:#64748b}
+  .addon-item{
+    display:flex;align-items:center;justify-content:space-between;gap:12px;
+    background:rgba(255,255,255,.92);border:1px solid rgba(148,163,184,.25);
+    border-radius:11px;padding:9px 12px;margin-top:6px;
+  }
+  .addon-info{min-width:0;flex:1}
+  .addon-name{font-size:13px;font-weight:700;color:#0f172a;display:flex;align-items:center;gap:6px}
+  .addon-size{font-size:10.5px;font-weight:600;color:#475569;background:#f1f5f9;padding:1px 6px;border-radius:999px}
+  .addon-desc{font-size:11.8px;color:#475569;margin-top:2px;line-height:1.45}
+  .addon-acts{display:flex;align-items:center;gap:6px;flex:0 0 auto}
+  .btn-install{
+    border:none;border-radius:9px;padding:7px 13px;cursor:pointer;
+    font-size:12px;font-weight:700;color:#fff;
+    background:linear-gradient(135deg,#2563eb,#4f46e5);
+    box-shadow:0 4px 12px rgba(37,99,235,.22);
+  }
+  .btn-install:hover:not(:disabled){filter:brightness(1.06)}
+  .btn-install:disabled{opacity:.65;cursor:wait}
+  .btn-install.is-done{background:linear-gradient(135deg,#059669,#10b981);cursor:pointer;opacity:1}
+  .btn-skip{
+    border:1px solid rgba(148,163,184,.36);background:#fff;color:#475569;
+    border-radius:9px;padding:6px 10px;cursor:pointer;font-size:11.8px;font-weight:600;
+  }
+  .btn-skip:hover{background:#f8fafc;color:#0f172a}
   .foot{
     padding:12px 20px;background:rgba(255,255,255,.92);border-top:1px solid var(--line);
     display:flex;align-items:center;justify-content:space-between;gap:12px;flex:0 0 auto;
@@ -102,6 +145,14 @@
     </div>
   </header>
 
+  <section id="newAddonsBanner" class="addons-banner" aria-label="本次上线的新云端模块" hidden>
+    <div class="addons-banner-head">
+      <span class="addons-pill">🎁 新云端模块上线 · 自主选择是否实装</span>
+      <span class="addons-sub">暂不安装以后也可随时在「设置 → 云端功能模块」一键补装</span>
+    </div>
+    <div id="newAddonsList"></div>
+  </section>
+
   <section class="pinned" aria-label="本次新功能顶置">
     <div class="pinned-head">
       <span class="pinned-pill">✨ 新功能顶置</span>
@@ -111,17 +162,17 @@
   </section>
 
   <nav class="tabs" role="tablist">
-    <button id="tabChangelog" class="tab active" type="button" role="tab" aria-selected="true">📋 完整更新日志</button>
-    <button id="tabManual" class="tab" type="button" role="tab" aria-selected="false">📖 操作手册</button>
+    <button id="tabManual" class="tab active" type="button" role="tab" aria-selected="true">📖 全功能设置与操作手册（最新顶置）</button>
+    <button id="tabChangelog" class="tab" type="button" role="tab" aria-selected="false">📋 完整更新目录</button>
   </nav>
 
   <main class="content-wrap">
-    <article id="paneChangelog" class="pane active md"></article>
-    <article id="paneManual" class="pane md"></article>
+    <article id="paneManual" class="pane active md"></article>
+    <article id="paneChangelog" class="pane md"></article>
   </main>
 
   <footer class="foot">
-    <span class="foot-tip">本窗口仅在每次更新后首次启动弹出；之后可随时在右下角托盘右键「操作手册与更新列表」再次打开。</span>
+    <span class="foot-tip">本窗口仅在每次更新后首次启动弹出；之后可随时在右下角托盘右键「更新日志与操作手册」再次打开。</span>
     <button id="okBtn" class="btn-ok" type="button">我知道了，开始陪伴</button>
   </footer>
 </div>
@@ -145,7 +196,23 @@ function renderMarkdown(md) {
   const out = [];
   let inUl = false;
   let inOl = false;
+  let tableRows = [];
+  const flushTable = () => {
+    if (!tableRows.length) return;
+    const rows = tableRows.filter((r) => !/^\|?[\s:-]+(?:\|[\s:-]+)+\|?$/.test(r.trim()));
+    if (rows.length) {
+      out.push('<table>');
+      rows.forEach((r, idx) => {
+        const cells = r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => inlineMd(c.trim()));
+        const tag = idx === 0 ? 'th' : 'td';
+        out.push('<tr>' + cells.map((c) => '<' + tag + '>' + c + '</' + tag + '>').join('') + '</tr>');
+      });
+      out.push('</table>');
+    }
+    tableRows = [];
+  };
   const closeLists = () => {
+    flushTable();
     if (inUl) { out.push('</ul>'); inUl = false; }
     if (inOl) { out.push('</ol>'); inOl = false; }
   };
@@ -153,6 +220,13 @@ function renderMarkdown(md) {
     const line = raw.trimEnd();
     const trimmed = line.trim();
     if (!trimmed) { closeLists(); continue; }
+    if (/^\|.+\|$/.test(trimmed)) {
+      if (inUl) { out.push('</ul>'); inUl = false; }
+      if (inOl) { out.push('</ol>'); inOl = false; }
+      tableRows.push(trimmed);
+      continue;
+    }
+    flushTable();
     if (/^---+$/.test(trimmed)) { closeLists(); out.push('<hr>'); continue; }
     const h = trimmed.match(/^(#{1,3})\s+(.+)$/);
     if (h) {
@@ -218,14 +292,77 @@ document.addEventListener('keydown', (e) => {
   try {
     const data = window.whatsNew && window.whatsNew.getData ? await window.whatsNew.getData() : null;
     if (!data) return;
-    const verTag = data.version ? (/^(?:fu-)?v/i.test(data.version) ? data.version : ('v' + data.version)) : '';
-    document.title = (data.editionTitle || '大肥鱼桌宠') + ' ' + verTag + ' · 更新日志与操作手册';
-    document.getElementById('editionBadge').textContent = '✨ 已更新至 ' + (verTag || '最新版本');
-    document.getElementById('heroTitle').textContent = (data.editionTitle || '大肥鱼桌宠') + ' · 更新日志与操作手册';
+    const verTag = data.version ? ('v' + String(data.version).replace(/^v/i, '')) : '';
+    document.title = (data.editionTitle || '大肥鱼桌宠') + ' ' + verTag + ' · 更新目录与操作手册';
+    document.getElementById('editionBadge').textContent = data.badgeText || ('✨ 已更新至 ' + (verTag || '最新版本'));
+    document.getElementById('heroTitle').textContent = (data.editionTitle || '大肥鱼桌宠') + ' · 更新目录与操作手册';
     document.getElementById('pinnedHeading').textContent = data.pinnedHeading || ('最新版本 ' + verTag);
     document.getElementById('pinnedBody').innerHTML = renderMarkdown(data.pinnedBody || '');
     document.getElementById('paneChangelog').innerHTML = renderMarkdown(data.changelogMd || '');
     document.getElementById('paneManual').innerHTML = renderMarkdown(data.manualMd || '');
+
+    const banner = document.getElementById('newAddonsBanner');
+    const listEl = document.getElementById('newAddonsList');
+    const newAddons = Array.isArray(data.newAddons) ? data.newAddons : [];
+    if (banner && listEl && newAddons.length) {
+      banner.hidden = false;
+      listEl.innerHTML = newAddons.map((a) => `
+        <div class="addon-item" data-addon-card="${esc(a.id)}">
+          <div class="addon-info">
+            <div class="addon-name">${esc(a.name)} <span class="addon-size">${esc(a.sizeHint || '')}</span></div>
+            <div class="addon-desc">${esc(a.desc || '')}</div>
+          </div>
+          <div class="addon-acts">
+            <button type="button" class="btn-install" data-install-id="${esc(a.id)}" data-hot="${a.hotActivate ? '1' : '0'}">📥 立即实装</button>
+            <button type="button" class="btn-skip" data-skip-id="${esc(a.id)}">暂不安装</button>
+          </div>
+        </div>
+      `).join('');
+
+      listEl.querySelectorAll('[data-install-id]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const id = btn.dataset.installId;
+          const isHot = btn.dataset.hot === '1';
+          if (btn.classList.contains('is-done')) {
+            if (isHot && window.whatsNew.openAddon) {
+              await window.whatsNew.openAddon(id);
+            } else if (window.whatsNew.restartNow) {
+              await window.whatsNew.restartNow();
+            }
+            return;
+          }
+          btn.disabled = true;
+          btn.textContent = '⏳ 下载校验中…';
+          const skipBtn = listEl.querySelector(`[data-skip-id="${id}"]`);
+          try {
+            const res = await window.whatsNew.installAddon(id);
+            if (res && res.ok) {
+              btn.disabled = false;
+              btn.classList.add('is-done');
+              btn.textContent = isHot ? '✅ 已实装 · 立即打开 ↗' : '✅ 已实装 · 重启生效';
+              if (skipBtn) skipBtn.style.display = 'none';
+            } else {
+              btn.disabled = false;
+              btn.textContent = '重试实装';
+              alert('下载或校验失败：' + ((res && res.error) || '请检查网络后重试'));
+            }
+          } catch (err) {
+            btn.disabled = false;
+            btn.textContent = '重试实装';
+          }
+        });
+      });
+
+      listEl.querySelectorAll('[data-skip-id]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const id = btn.dataset.skipId;
+          try { await window.whatsNew.dismissAddon(id); } catch {}
+          const card = listEl.querySelector(`[data-addon-card="${id}"]`);
+          if (card) card.remove();
+          if (!listEl.children.length) banner.hidden = true;
+        });
+      });
+    }
   } catch {}
 })();
 </script>

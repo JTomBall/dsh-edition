@@ -16,6 +16,7 @@ const path = require('path');
 const crypto = require('crypto');
 const {
   DEFAULT_LABELS,
+  resolveImapPreset,
   SimpleImapClient,
   classifyEmailRule,
 } = require('./gmail_imap');
@@ -35,15 +36,38 @@ const {
 const DEFAULT_CONFIG = {
   gmailEnabled: true,
   gmailAccounts: [], // [{ id, alias, email, appPassword, enabled, lastCheckAt, lastError }]
-  mailIntervalMinutes: 15,
+  mailIntervalMinutes: 5,     // 5 分钟轻量新邮件探针
   parcelIntervalMinutes: 30,
   voiceOnNewAuto: true,       // A+1+2: 新快递自动入库也播报
   voiceOnDuplicate: true,     // A+1+2: 重复手动录入语音吐槽
   voiceOnDelivery: true,      // A+1+2: 派送中/到货/识图定位播报
-  autoArchivePromo: false,    // 默认「先预览后确认」，用户熟悉后可手动开启纯促销自动归档
-  homeSceneHint: '日本公寓常见放置点：玄関ドア前（门口走廊地面）/ 郵便受け（一楼信箱）/ 宅配ボックス（快递柜）/ ガスメーターボックス（煤气表箱）',
+  autoArchivePromo: false,    // 纯促销批量自动归档开关
+  autoOrganizeNewMail: false, // 新邮件到达探针即时分类移动（仅 UID MOVE / 标星，绝不删除）
+  markNewMailRead: true,      // 探针扫到的新邮件直接标为已读（\Seen）
+  archiveAllScanned: true,    // 开启即时归档时，连同账单(加星)/日程(加星)/常规邮件一并移入对应归档标签
+  reportNewMailDigest: true,  // 向主人汇报新邮件摘要与最终去向
+  digestScheduleEnabled: true,// true=按固定时间点汇总汇报避免刷屏；false=每次探针即时推送
+  digestTimes: ['12:40', '18:00'], // 每日定时邮件归档汇报时刻（本地时间 HH:MM）
+  homeSceneHint: '',
   labels: { ...DEFAULT_LABELS },
 };
+
+function summarizeEmailSnippet(msg) {
+  const raw = String((msg && msg.text) || '')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/[ \t\r]+/g, ' ')
+    .replace(/\n+/g, ' ')
+    .replace(/[-=_*#]{4,}/g, ' ')
+    .trim();
+  if (!raw) return '（无正文预览）';
+  return raw.length > 72 ? (raw.slice(0, 72) + '…') : raw;
+}
+
+function cleanSenderDisplay(from) {
+  const s = String(from || '').trim();
+  const m = s.match(/^"?([^"<]+?)"?\s*<[^>]+>/);
+  return (m && m[1] ? m[1].trim() : s.replace(/<[^>]+>/g, '').trim() || '未知发件人').slice(0, 26);
+}
 
 function normEmail(raw) {
   return String(raw || '').trim().toLowerCase();
@@ -67,6 +91,8 @@ function createMailParcelManager(options = {}) {
     config: { ...DEFAULT_CONFIG, gmailAccounts: [], labels: { ...DEFAULT_LABELS } },
     parcels: [],
     processedUidsByEmail: {}, // { [email]: number[] }
+    pendingMailDigest: [],    // 待定时汇总汇报的新邮件队列 [{ ts, email, uid, alias, from, subject, snippet, category, destination, star }]
+    lastDigestSlots: {},      // { 'YYYY-MM-DD@12:40': timestamp } 防重复推送
     lastMailCheckAt: 0,
     lastMailError: '',
     lastMailSummary: null,
@@ -75,6 +101,7 @@ function createMailParcelManager(options = {}) {
   const pendingArchivePlans = new Map(); // planId -> { createdAt, accounts: [{ email, alias, items }] }
   let mailTimer = null;
   let parcelTimer = null;
+  let digestTimer = null;
   let checkingMail = false;
   let checkingParcels = false;
   let lastLoadedMtimeMs = 0;
@@ -90,6 +117,8 @@ function createMailParcelManager(options = {}) {
           alias: String(a.alias || '').trim(),
           email: normEmail(a.email),
           appPassword: String(a.appPassword || '').replace(/\s+/g, ''),
+          imapHost: String(a.imapHost || '').trim(),
+          imapPort: Number(a.imapPort) > 0 ? Number(a.imapPort) : 0,
           enabled: a.enabled !== false,
           lastCheckAt: Number(a.lastCheckAt) || 0,
           lastError: String(a.lastError || ''),
@@ -120,10 +149,15 @@ function createMailParcelManager(options = {}) {
             ...DEFAULT_CONFIG,
             ...rawCfg,
             gmailAccounts: accounts,
+            digestTimes: Array.isArray(rawCfg.digestTimes) && rawCfg.digestTimes.length
+              ? rawCfg.digestTimes.map((t) => String(t || '').trim()).filter((t) => /^\d{1,2}:\d{2}$/.test(t))
+              : [...DEFAULT_CONFIG.digestTimes],
             labels: { ...DEFAULT_LABELS, ...(rawCfg.labels || {}) },
           },
           parcels: Array.isArray(j.parcels) ? j.parcels : [],
           processedUidsByEmail: uidMap,
+          pendingMailDigest: Array.isArray(j.pendingMailDigest) ? j.pendingMailDigest.slice(-500) : [],
+          lastDigestSlots: (j.lastDigestSlots && typeof j.lastDigestSlots === 'object') ? { ...j.lastDigestSlots } : {},
           lastMailCheckAt: Number(j.lastMailCheckAt) || 0,
           lastMailError: String(j.lastMailError || ''),
           lastMailSummary: j.lastMailSummary || null,
@@ -187,10 +221,14 @@ function createMailParcelManager(options = {}) {
     return list.find((a) => a.email.includes(ql) || (a.alias && a.alias.toLowerCase().includes(ql))) || null;
   }
 
-  function addOrUpdateGmailAccount({ email, appPassword = '', alias = '', enabled = true } = {}) {
+  function addOrUpdateGmailAccount({ email, appPassword = '', alias = '', imapHost = '', imapPort = 0, enabled = true } = {}) {
     const em = normEmail(email);
     if (!em || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)) {
-      return { ok: false, error: '请输入有效的 Gmail 邮箱地址（例如 xxx@gmail.com）' };
+      return { ok: false, error: '请输入有效的邮箱地址（支持 Gmail / QQ / 163 / 126 / iCloud / Yahoo JP 及自定义 IMAP）' };
+    }
+    const preset = resolveImapPreset(em, imapHost, imapPort);
+    if (preset.unsupportedBasicAuth) {
+      return { ok: false, error: preset.warning };
     }
     const cleanPw = String(appPassword || '').replace(/\s+/g, '');
     const list = state.config.gmailAccounts || [];
@@ -198,21 +236,25 @@ function createMailParcelManager(options = {}) {
     if (existing) {
       if (cleanPw) existing.appPassword = cleanPw;
       if (alias) existing.alias = String(alias).trim().slice(0, 24);
+      if (imapHost) existing.imapHost = String(imapHost).trim();
+      if (Number(imapPort) > 0) existing.imapPort = Number(imapPort);
       existing.enabled = enabled !== false;
       state.config.gmailEnabled = true;
       save();
       onUpdate(getSnapshot());
       scheduleTimers();
-      return { ok: true, updated: true, account: { ...existing, appPassword: '', maskedPassword: maskPassword(existing.appPassword) }, total: list.length };
+      return { ok: true, updated: true, provider: preset.provider, imapHost: preset.host, imapPort: preset.port, account: { ...existing, appPassword: '', maskedPassword: maskPassword(existing.appPassword) }, total: list.length };
     }
-    if (!cleanPw || cleanPw.length < 12) {
-      return { ok: false, error: '首次添加账号需要填写 16 位 Google 应用专用密码（App Password）' };
+    if (!cleanPw || cleanPw.length < 6) {
+      return { ok: false, error: '首次添加账号需要填写邮箱 IMAP 授权码或应用专用密码' };
     }
     const acc = {
       id: 'gm_' + crypto.randomBytes(3).toString('hex'),
-      alias: String(alias || (list.length === 0 ? '主邮箱' : `邮箱${list.length + 1}`)).trim().slice(0, 24),
+      alias: String(alias || (list.length === 0 ? preset.provider : `${preset.provider}${list.length + 1}`)).trim().slice(0, 24),
       email: em,
       appPassword: cleanPw,
+      imapHost: String(imapHost || '').trim(),
+      imapPort: Number(imapPort) > 0 ? Number(imapPort) : 0,
       enabled: enabled !== false,
       lastCheckAt: 0,
       lastError: '',
@@ -223,7 +265,7 @@ function createMailParcelManager(options = {}) {
     save();
     onUpdate(getSnapshot());
     scheduleTimers();
-    return { ok: true, updated: false, account: { ...acc, appPassword: '', maskedPassword: maskPassword(acc.appPassword) }, total: list.length };
+    return { ok: true, updated: false, provider: preset.provider, imapHost: preset.host, imapPort: preset.port, account: { ...acc, appPassword: '', maskedPassword: maskPassword(acc.appPassword) }, total: list.length };
   }
 
   function removeGmailAccount(query) {
@@ -282,6 +324,7 @@ function createMailParcelManager(options = {}) {
         trackUrl: getCarrierInfo(p.carrier).trackUrl(p.trackingNo),
       })),
       activeCount: active.length,
+      pendingDigestCount: Array.isArray(state.pendingMailDigest) ? state.pendingMailDigest.length : 0,
       lastMailCheckAt: state.lastMailCheckAt,
       lastMailError: state.lastMailError,
       lastMailSummary: state.lastMailSummary,
@@ -299,6 +342,15 @@ function createMailParcelManager(options = {}) {
     if (typeof patch.voiceOnDuplicate === 'boolean') next.voiceOnDuplicate = patch.voiceOnDuplicate;
     if (typeof patch.voiceOnDelivery === 'boolean') next.voiceOnDelivery = patch.voiceOnDelivery;
     if (typeof patch.autoArchivePromo === 'boolean') next.autoArchivePromo = patch.autoArchivePromo;
+    if (typeof patch.autoOrganizeNewMail === 'boolean') next.autoOrganizeNewMail = patch.autoOrganizeNewMail;
+    if (typeof patch.markNewMailRead === 'boolean') next.markNewMailRead = patch.markNewMailRead;
+    if (typeof patch.archiveAllScanned === 'boolean') next.archiveAllScanned = patch.archiveAllScanned;
+    if (typeof patch.reportNewMailDigest === 'boolean') next.reportNewMailDigest = patch.reportNewMailDigest;
+    if (typeof patch.digestScheduleEnabled === 'boolean') next.digestScheduleEnabled = patch.digestScheduleEnabled;
+    if (Array.isArray(patch.digestTimes)) {
+      const cleaned = patch.digestTimes.map((t) => String(t || '').trim()).filter((t) => /^\d{1,2}:\d{2}$/.test(t));
+      if (cleaned.length) next.digestTimes = cleaned;
+    }
     if (patch.homeSceneHint != null) next.homeSceneHint = String(patch.homeSceneHint).trim().slice(0, 200);
     if (patch.mailIntervalMinutes != null) {
       next.mailIntervalMinutes = Math.max(5, Math.min(180, Math.round(Number(patch.mailIntervalMinutes) || 15)));
@@ -324,12 +376,18 @@ function createMailParcelManager(options = {}) {
     return getSnapshot();
   }
 
-  async function testSingleAccount(acc) {
-    const client = new SimpleImapClient({
+  function buildImapClient(acc, timeoutMs = 20000) {
+    return new SimpleImapClient({
+      host: acc.imapHost || '',
+      port: acc.imapPort || 0,
       user: acc.email,
       password: acc.appPassword,
-      timeoutMs: 18000,
+      timeoutMs,
     });
+  }
+
+  async function testSingleAccount(acc) {
+    const client = buildImapClient(acc, 18000);
     try {
       await client.connect();
       await client.login();
@@ -659,13 +717,9 @@ function createMailParcelManager(options = {}) {
     return { ok: true, ...vis, locLine, savedPath, matched };
   }
 
-  // ---------------- Multi-Gmail Inbox Scan + Archive Preview & Execute ----------------
+  // ---------------- Multi-Provider IMAP Inbox Scan + Archive Preview & Execute ----------------
   async function scanOneAccount(acc, { days = 10, maxMessages = 20, emitAlerts = true } = {}) {
-    const client = new SimpleImapClient({
-      user: acc.email,
-      password: acc.appPassword,
-      timeoutMs: 22000,
-    });
+    const client = buildImapClient(acc, 22000);
     const uidBucket = Array.isArray(state.processedUidsByEmail[acc.email]) ? state.processedUidsByEmail[acc.email] : [];
     state.processedUidsByEmail[acc.email] = uidBucket;
 
@@ -680,6 +734,8 @@ function createMailParcelManager(options = {}) {
       const counts = { parcel: 0, order: 0, bill: 0, schedule: 0, promo: 0, keep: 0 };
       const newParcels = [];
       const importantMailLines = [];
+      const newMailReports = [];
+      const isInitialBaseline = uidBucket.length === 0;
 
       for (const uid of uids) {
         let msg;
@@ -790,11 +846,13 @@ function createMailParcelManager(options = {}) {
         }
 
         const customLabel = (state.config.labels && state.config.labels[cls.category]) || cls.label;
+        const accAlias = acc.alias || acc.email.split('@')[0];
         if (!cls.keepInInbox && customLabel) {
           planItems.push({
             uid,
+            isNewUid,
             email: acc.email,
-            alias: acc.alias || acc.email.split('@')[0],
+            alias: accAlias,
             subject: (msg.subject || '(无主题)').slice(0, 60),
             from: (msg.from || '').slice(0, 45),
             category: cls.category,
@@ -805,8 +863,9 @@ function createMailParcelManager(options = {}) {
         } else if (cls.star) {
           planItems.push({
             uid,
+            isNewUid,
             email: acc.email,
-            alias: acc.alias || acc.email.split('@')[0],
+            alias: accAlias,
             subject: (msg.subject || '(无主题)').slice(0, 60),
             from: (msg.from || '').slice(0, 45),
             category: cls.category,
@@ -815,20 +874,93 @@ function createMailParcelManager(options = {}) {
             star: true,
           });
         }
+
+        // 记录本轮探针发现的全新邮件（首次初始化建基线时不刷屏旧邮件）
+        if (isNewUid && !isInitialBaseline) {
+          const allArchiveLabel = customLabel || (state.config.labels && state.config.labels.other) || DEFAULT_LABELS.other;
+          newMailReports.push({
+            ts: Date.now(),
+            email: acc.email,
+            uid,
+            alias: accAlias,
+            from: cleanSenderDisplay(msg.from),
+            subject: String(msg.subject || '(无主题)').slice(0, 54),
+            snippet: summarizeEmailSnippet(msg),
+            category: cls.category,
+            targetLabel: (!cls.keepInInbox && customLabel) ? customLabel : (state.config.archiveAllScanned !== false ? allArchiveLabel : ''),
+            markSeen: Boolean(state.config.markNewMailRead !== false || cls.markSeen),
+            star: Boolean(cls.star),
+            destination: '📥 保留在「收件箱」',
+          });
+        }
       }
 
+      const movedUids = new Set();
       let autoArchivedPromo = 0;
+
+      // 1) 新邮件即时变已读 + 安全分类移动归档（严格仅 UID STORE \Seen / \Flagged + UID MOVE，绝不删邮件！）
+      if (state.config.autoOrganizeNewMail && newMailReports.length) {
+        const moveGroups = new Map(); // label|markSeen|star -> { label, markSeen, star, uids: [] }
+        const flagOnlyGroups = new Map(); // markSeen|star -> { markSeen, star, uids: [] }
+        for (const item of newMailReports) {
+          const shouldMove = Boolean(item.targetLabel) && (
+            state.config.archiveAllScanned !== false || ['promo', 'parcel', 'order'].includes(item.category)
+          );
+          if (shouldMove) {
+            const gk = `${item.targetLabel}|${item.markSeen ? '1' : '0'}|${item.star ? '1' : '0'}`;
+            if (!moveGroups.has(gk)) moveGroups.set(gk, { label: item.targetLabel, markSeen: item.markSeen, star: item.star, uids: [] });
+            moveGroups.get(gk).uids.push(item.uid);
+          } else if (item.markSeen || item.star) {
+            const fk = `${item.markSeen ? '1' : '0'}|${item.star ? '1' : '0'}`;
+            if (!flagOnlyGroups.has(fk)) flagOnlyGroups.set(fk, { markSeen: item.markSeen, star: item.star, uids: [] });
+            flagOnlyGroups.get(fk).uids.push(item.uid);
+          }
+        }
+        for (const grp of moveGroups.values()) {
+          if (!grp.uids.length) continue;
+          try {
+            await client.archiveMoveUids(grp.uids, grp.label, { markSeen: grp.markSeen, addStar: grp.star });
+            for (const u of grp.uids) movedUids.add(u);
+          } catch (e) {
+            log(`gmail[${acc.email}] autoOrganize move ${grp.label} err: ${(e && e.message) || e}`);
+          }
+        }
+        for (const fgrp of flagOnlyGroups.values()) {
+          if (!fgrp.uids.length) continue;
+          try {
+            await client.archiveMoveUids(fgrp.uids, '', { markSeen: fgrp.markSeen, addStar: fgrp.star });
+          } catch (e) {
+            log(`gmail[${acc.email}] autoOrganize flag err: ${(e && e.message) || e}`);
+          }
+        }
+        for (const item of newMailReports) {
+          const flagsTag = [item.markSeen ? '已读' : '', item.star ? '⭐' : ''].filter(Boolean).join('');
+          if (movedUids.has(item.uid)) {
+            item.destination = `📁 移入「${item.targetLabel}」${flagsTag ? '（' + flagsTag + '）' : ''}`;
+            if (item.category === 'promo') autoArchivedPromo += 1;
+          } else if (item.star) {
+            item.destination = `⭐ 保留在「收件箱（${flagsTag || '已标星'}）」`;
+          } else if (item.markSeen) {
+            item.destination = '📥 保留在「收件箱（已读）」';
+          } else {
+            item.destination = '📥 保留在「收件箱」';
+          }
+        }
+      }
+
+      // 2) 兼容纯促销批量自动归档开关（针对历史残留未移动的促销邮件）
       if (state.config.autoArchivePromo) {
-        const promoUids = planItems.filter((x) => x.category === 'promo').map((x) => x.uid);
+        const promoUids = planItems.filter((x) => x.category === 'promo' && !movedUids.has(x.uid)).map((x) => x.uid);
         if (promoUids.length) {
           await client.archiveMoveUids(promoUids, state.config.labels.promo || DEFAULT_LABELS.promo, { markSeen: true });
-          autoArchivedPromo = promoUids.length;
+          for (const u of promoUids) movedUids.add(u);
+          autoArchivedPromo += promoUids.length;
         }
       }
 
       acc.lastCheckAt = Date.now();
       acc.lastError = '';
-      const actionable = planItems.filter((x) => !(state.config.autoArchivePromo && x.category === 'promo'));
+      const actionable = planItems.filter((x) => !movedUids.has(x.uid));
       return {
         ok: true,
         email: acc.email,
@@ -837,13 +969,14 @@ function createMailParcelManager(options = {}) {
         counts,
         newParcels,
         importantMailLines,
+        newMailReports,
         planItems: actionable,
         autoArchivedPromo,
       };
     } catch (e) {
       const msg = (e && e.message) || '连接失败';
       acc.lastError = msg;
-      return { ok: false, email: acc.email, alias: acc.alias || acc.email.split('@')[0], error: msg, scanned: 0, newParcels: [], importantMailLines: [], planItems: [], autoArchivedPromo: 0 };
+      return { ok: false, email: acc.email, alias: acc.alias || acc.email.split('@')[0], error: msg, scanned: 0, newParcels: [], importantMailLines: [], newMailReports: [], planItems: [], autoArchivedPromo: 0 };
     } finally {
       await client.logout();
     }
@@ -863,6 +996,7 @@ function createMailParcelManager(options = {}) {
       let totalScanned = 0;
       const allNewParcels = [];
       const allImportant = [];
+      const allNewMailReports = [];
       const allPlanItems = [];
       let totalAutoPromo = 0;
 
@@ -872,8 +1006,58 @@ function createMailParcelManager(options = {}) {
         totalScanned += rep.scanned || 0;
         allNewParcels.push(...(rep.newParcels || []));
         allImportant.push(...(rep.importantMailLines || []));
+        allNewMailReports.push(...(rep.newMailReports || []));
         allPlanItems.push(...(rep.planItems || []));
         totalAutoPromo += rep.autoArchivedPromo || 0;
+      }
+
+      // 新邮件摘要汇报：定时汇总模式（默认 12:40 & 18:00 两次汇报防刷屏）或即时推送模式
+      if (emitAlerts && state.config.reportNewMailDigest !== false && allNewMailReports.length > 0) {
+        if (state.config.digestScheduleEnabled !== false) {
+          if (!Array.isArray(state.pendingMailDigest)) state.pendingMailDigest = [];
+          const existingKeys = new Set(state.pendingMailDigest.map((x) => `${x.email || x.alias}:${x.uid}`));
+          for (const item of allNewMailReports) {
+            const k = `${item.email || item.alias}:${item.uid}`;
+            if (existingKeys.has(k)) continue;
+            existingKeys.add(k);
+            state.pendingMailDigest.push({
+              ts: item.ts || Date.now(),
+              email: item.email || '',
+              uid: item.uid,
+              alias: item.alias,
+              from: item.from,
+              subject: item.subject,
+              snippet: item.snippet,
+              category: item.category,
+              destination: item.destination,
+              star: Boolean(item.star),
+            });
+          }
+          if (state.pendingMailDigest.length > 500) {
+            state.pendingMailDigest = state.pendingMailDigest.slice(-500);
+          }
+          log(`mail-parcel queued ${allNewMailReports.length} new mail(s) for scheduled digest (pending=${state.pendingMailDigest.length})`);
+        } else {
+          const capped = allNewMailReports.slice(0, 8);
+          const allPromoOnly = allNewMailReports.every((m) => m.category === 'promo');
+          const lines = capped.map((m, idx) => (
+            `${idx + 1}. [${m.alias}] ${m.from} — ${m.subject}\n`
+            + `   摘要：${m.snippet}\n`
+            + `   去向：${m.destination}`
+          ));
+          if (allNewMailReports.length > capped.length) {
+            lines.push(`…其余 ${allNewMailReports.length - capped.length} 封新邮件已按同样规则分类处理。`);
+          }
+          try {
+            onAlert({
+              kind: 'new_mail_digest',
+              speak: false,
+              silent: allPromoOnly,
+              pushTitle: `📬 收到 ${allNewMailReports.length} 封新邮件 · 已自动分类整理（0 删除）`,
+              pushBody: lines.join('\n\n'),
+            });
+          } catch {}
+        }
       }
 
       const anyOk = accountReports.some((r) => r.ok);
@@ -942,11 +1126,7 @@ function createMailParcelManager(options = {}) {
         errors.push(`${em}: 账号已移除`);
         continue;
       }
-      const client = new SimpleImapClient({
-        user: acc.email,
-        password: acc.appPassword,
-        timeoutMs: 25000,
-      });
+      const client = buildImapClient(acc, 25000);
       try {
         await client.connect();
         await client.login();
@@ -1025,7 +1205,7 @@ function createMailParcelManager(options = {}) {
     if (!p.gmailSnippet && p.gmailAccount && p.gmailUid) {
       const acc = findAccount(p.gmailAccount);
       if (acc && acc.appPassword) {
-        const client = new SimpleImapClient({ user: acc.email, password: acc.appPassword, timeoutMs: 18000 });
+        const client = buildImapClient(acc, 18000);
         try {
           await client.connect();
           await client.login();
@@ -1085,7 +1265,7 @@ function createMailParcelManager(options = {}) {
     for (const [em, list] of byAcct.entries()) {
       const acc = findAccount(em);
       if (!acc || !acc.appPassword) continue;
-      const client = new SimpleImapClient({ user: acc.email, password: acc.appPassword, timeoutMs: 18000 });
+      const client = buildImapClient(acc, 18000);
       try {
         await client.connect();
         await client.login();
@@ -1204,10 +1384,136 @@ function createMailParcelManager(options = {}) {
     return lines.join('\n');
   }
 
+  // ---------------- Scheduled Mail Digest (e.g. 12:40 & 18:00) ----------------
+  function formatScheduledDigestReport(items, slotLabel = '') {
+    const list = Array.isArray(items) ? items : [];
+    if (!list.length) return { title: '', body: '', allPromoOnly: true };
+
+    const catOrder = ['bill', 'schedule', 'parcel', 'order', 'keep', 'promo'];
+    const catNames = { bill: '💳账单/重要', schedule: '📅日程', parcel: '📦快递', order: '🛒订单', keep: '🗂常规', promo: '📢推广' };
+    const counts = {};
+    for (const it of list) {
+      const c = catNames[it.category] ? it.category : 'keep';
+      counts[c] = (counts[c] || 0) + 1;
+    }
+    const statBar = catOrder.filter((c) => counts[c] > 0).map((c) => `${catNames[c]} ${counts[c]}`).join(' · ');
+
+    const important = list.filter((it) => it.category !== 'promo');
+    const promos = list.filter((it) => it.category === 'promo');
+    const lines = [`📊 分类统计：${statBar}`];
+
+    if (important.length) {
+      lines.push('');
+      const shown = important.slice(0, 15);
+      shown.forEach((m, idx) => {
+        lines.push(
+          `${idx + 1}. [${m.alias}] ${m.from} — ${m.subject}\n`
+          + `   摘要：${m.snippet}\n`
+          + `   去向：${m.destination}`
+        );
+      });
+      if (important.length > shown.length) {
+        lines.push(`…其余 ${important.length - shown.length} 封非推广邮件已同样标已读并归档。`);
+      }
+    }
+
+    if (promos.length) {
+      const sampleSenders = Array.from(new Set(promos.map((p) => p.from).filter(Boolean))).slice(0, 4).join('、');
+      const promoLabel = (state.config.labels && state.config.labels.promo) || DEFAULT_LABELS.promo;
+      lines.push(
+        `\n📢 推广/通知共 ${promos.length} 封（已全部标已读并移入「${promoLabel}」`
+        + (sampleSenders ? `，含 ${sampleSenders} 等` : '') + '）'
+      );
+    }
+
+    const slotTag = slotLabel ? `（${slotLabel}）` : '';
+    const title = `📬 定时邮件归档汇报${slotTag} · 共 ${list.length} 封（已全部已读归档，0 删除）`;
+    return {
+      title,
+      body: lines.join('\n'),
+      allPromoOnly: important.length === 0,
+    };
+  }
+
+  function flushMailDigestNow({ slotLabel = '', emitAlert = true, clearQueue = true } = {}) {
+    reloadIfDiskChanged();
+    const pending = Array.isArray(state.pendingMailDigest) ? state.pendingMailDigest.slice() : [];
+    if (!pending.length) {
+      return { ok: true, count: 0, text: '📭 自上次汇报以来暂无新邮件入库，收件箱保持清爽 0 未读～' };
+    }
+    const rep = formatScheduledDigestReport(pending, slotLabel);
+    if (clearQueue) {
+      state.pendingMailDigest = [];
+      save();
+      onUpdate(getSnapshot());
+    }
+    if (emitAlert) {
+      try {
+        onAlert({
+          kind: 'scheduled_mail_digest',
+          speak: false,
+          silent: rep.allPromoOnly,
+          pushTitle: rep.title,
+          pushBody: rep.body,
+        });
+      } catch (e) {
+        log('flushMailDigestNow alert err: ' + ((e && e.message) || e));
+      }
+    }
+    return { ok: true, count: pending.length, title: rep.title, body: rep.body, text: `${rep.title}\n\n${rep.body}` };
+  }
+
+  function checkScheduledMailDigest(now = new Date()) {
+    reloadIfDiskChanged();
+    if (!state.config.gmailEnabled || !isGmailConfigured()) return false;
+    if (state.config.reportNewMailDigest === false || state.config.digestScheduleEnabled === false) return false;
+    const times = Array.isArray(state.config.digestTimes) && state.config.digestTimes.length
+      ? state.config.digestTimes
+      : DEFAULT_CONFIG.digestTimes;
+
+    const yyyy = now.getFullYear();
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    const dd = String(now.getDate()).padStart(2, '0');
+    const dayStr = `${yyyy}-${mm}-${dd}`;
+    const nowMin = now.getHours() * 60 + now.getMinutes();
+
+    if (!state.lastDigestSlots || typeof state.lastDigestSlots !== 'object') state.lastDigestSlots = {};
+    // Prune slot keys older than 7 days
+    const cutoffMs = now.getTime() - 7 * 24 * 3600 * 1000;
+    for (const k of Object.keys(state.lastDigestSlots)) {
+      if ((Number(state.lastDigestSlots[k]) || 0) < cutoffMs) delete state.lastDigestSlots[k];
+    }
+
+    for (const tStr of times) {
+      const m = String(tStr || '').match(/^(\d{1,2}):(\d{2})$/);
+      if (!m) continue;
+      const hh = Number(m[1]);
+      const mi = Number(m[2]);
+      const slotMin = hh * 60 + mi;
+      // 15-minute catch-up window after scheduled time so brief sleep/restart never misses a report
+      if (nowMin >= slotMin && nowMin <= slotMin + 15) {
+        const normSlot = `${String(hh).padStart(2, '0')}:${String(mi).padStart(2, '0')}`;
+        const slotKey = `${dayStr}@${normSlot}`;
+        if (state.lastDigestSlots[slotKey]) continue;
+        state.lastDigestSlots[slotKey] = now.getTime();
+        const pendingCount = Array.isArray(state.pendingMailDigest) ? state.pendingMailDigest.length : 0;
+        if (pendingCount > 0) {
+          const periodName = hh < 15 ? `午间 ${normSlot}` : `晚间 ${normSlot}`;
+          flushMailDigestNow({ slotLabel: periodName, emitAlert: true, clearQueue: true });
+          log(`scheduled mail digest fired slot=${slotKey} count=${pendingCount}`);
+          return true;
+        }
+        save();
+      }
+    }
+    return false;
+  }
+
   // ---------------- Background Timers ----------------
   function scheduleTimers() {
     if (mailTimer) { clearInterval(mailTimer); mailTimer = null; }
     if (parcelTimer) { clearInterval(parcelTimer); parcelTimer = null; }
+    if (digestTimer) { clearInterval(digestTimer); digestTimer = null; }
 
     if (state.config.gmailEnabled && isGmailConfigured()) {
       const ms = Math.max(5, Number(state.config.mailIntervalMinutes) || 15) * 60 * 1000;
@@ -1215,6 +1521,11 @@ function createMailParcelManager(options = {}) {
         scanGmailInbox({ days: 7, maxMessages: 20, createArchivePlan: false, emitAlerts: true }).catch(() => {});
       }, ms);
       if (mailTimer.unref) mailTimer.unref();
+
+      digestTimer = setInterval(() => {
+        try { checkScheduledMailDigest(new Date()); } catch {}
+      }, 30 * 1000);
+      if (digestTimer.unref) digestTimer.unref();
     }
 
     const pMs = Math.max(10, Number(state.config.parcelIntervalMinutes) || 30) * 60 * 1000;
@@ -1228,12 +1539,13 @@ function createMailParcelManager(options = {}) {
 
   function start() {
     scheduleTimers();
-    log(`mail-parcel started accounts=${getActiveAccounts().length} activeParcels=${state.parcels.filter((p) => !p.done).length}`);
+    log(`mail-parcel started accounts=${getActiveAccounts().length} activeParcels=${state.parcels.filter((p) => !p.done).length} digestTimes=${(state.config.digestTimes || []).join(',')}`);
   }
 
   function stop() {
     if (mailTimer) { clearInterval(mailTimer); mailTimer = null; }
     if (parcelTimer) { clearInterval(parcelTimer); parcelTimer = null; }
+    if (digestTimer) { clearInterval(digestTimer); digestTimer = null; }
   }
 
   return {
@@ -1247,6 +1559,8 @@ function createMailParcelManager(options = {}) {
     isGmailConfigured,
     testGmailConnection,
     scanGmailInbox,
+    flushMailDigestNow,
+    checkScheduledMailDigest,
     executeArchivePlan,
     cancelArchivePlan,
     getArchivePlanSnapshot,

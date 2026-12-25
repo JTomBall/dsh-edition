@@ -663,9 +663,13 @@ class ReminderCenter {
         changed = true;
       }
 
-      // 超过 12 小时前的陈旧单次过期条目直接清理，不补发打扰
+      // 超过 12 小时前的陈旧过期条目不再补发打扰：
+      // - 每日重复提醒（repeat === 'daily'）：绝不删除！已顺延到下一轮次，直接跳过补发保留；
+      // - 仅单次过期提醒（repeat !== 'daily'）才清理删除。
       if (missed && lateMs > 12 * 3600 * 1000) {
-        this.items.delete(id);
+        if (item.repeat !== 'daily') {
+          this.items.delete(id);
+        }
         changed = true;
         continue;
       }

@@ -729,6 +729,7 @@ class MobileNotifier {
             { command: 'route', description: '出行路线规划（默认Google Maps，支持到达反推）' },
             { command: 'scan', description: '生活单据拍照一键识别入日历/提醒' },
             { command: 'mail', description: 'Gmail 多账号管家状态（支持 /mail_clean /mail_setup）' },
+            { command: 'mail_digest', description: '提前查看待汇报的新邮件归档摘要（定时 12:40 / 18:00）' },
             { command: 'mail_clean', description: '巡检 Gmail 抓快递并预览安全分类归档' },
             { command: 'mail_setup', description: '绑定多个 Gmail 16 位应用专用密码（IMAP 安全归档）' },
             { command: 'pkg', description: '在途快递追踪卡片（支持 /pkg_list /pkg_add /pkg_refresh /pkg_done）' },
@@ -865,7 +866,7 @@ class MobileNotifier {
           if (typeof upd.update_id === 'number' && upd.update_id > this.lastUpdateId) {
             this.lastUpdateId = upd.update_id;
           }
-          await this.handleIncomingUpdate(upd);
+          this.handleIncomingUpdate(upd).catch((err) => { this.log('notify telegram update handler err: ' + ((err && err.message) || 'unknown')); });
         }
       } else {
         nextDelay = 5000;
