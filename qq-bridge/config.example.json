@@ -1,0 +1,33 @@
+{
+  "napcat": {
+    "wsUrl": "ws://127.0.0.1:3001",
+    "httpUrl": "http://127.0.0.1:3000",
+    "token": "REPLACE_WITH_YOUR_ONEBOT_TOKEN",
+    "offlineAlertMs": 60000
+  },
+  "dsh": {
+    "defaultOwnerMode": "work",
+    "endpoint": "",
+    "token": "",
+    "timeoutMs": 180000,
+    "fallbackToApiWhenOffline": true
+  },
+  "deepseekApi": {
+    "apiKey": "",
+    "model": "deepseek-chat",
+    "guestSystemPrompt": "你是一个在 QQ 上友善、机智、简洁的 AI 助手。回答自然口语化、重点清晰、不啰嗦。你没有访问宿主机电脑文件的权限。"
+  },
+  "whitelist": {
+    "ownerQQs": [
+      "填入你的主力QQ大号"
+    ],
+    "allowedFriendQQs": [],
+    "allowedGroupIds": [],
+    "groupRequireAt": true,
+    "groupPrefix": "/ask"
+  },
+  "rateLimit": {
+    "minIntervalMs": 2500,
+    "maxChunkChars": 1100
+  }
+}

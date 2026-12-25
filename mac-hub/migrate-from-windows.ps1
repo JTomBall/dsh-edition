@@ -33,7 +33,8 @@ if (Test-Path $uaSrc) {
     'mail-parcel.json',
     'game-calendar-config.json',
     'apple-ics.json',
-    'mega-vault.json'
+    'mega-vault.json',
+    'deepseek-balance.json'
   )) {
     $p = Join-Path $uaSrc $fn
     if (Test-Path $p) { Copy-Item $p (Join-Path $OutDir "user-accounts\$fn") -Force }

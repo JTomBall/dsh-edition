@@ -167,6 +167,9 @@ template:
 #     - service: switch.turn_on
 #       target:
 #         entity_id: switch.switchbot_plug_mini_1_bath_fan
+#     - service: rest_command.fishpet_scene
+#       data:
+#         scene: "bath_fan_started"
 #
 # - alias: "浴室湿度达标或吹满2小时自动关闭循环扇"
 #   trigger:
@@ -451,3 +454,35 @@ template:
 #     - service: rest_command.fishpet_say
 #       data:
 #         text: "安全提醒：检测到书房无人或小太阳已连开两小时，已自动帮你切断小太阳电源啦。"
+
+# -----------------------------------------------------------------------------
+# 21. 🩺 身体体征异常警告联动（B+C 双路：iOS Health Auto Export + Android Health Connect / S400 Pro）
+#     - 路线 B（iOS Health Auto Export App）：
+#       Automation -> REST API -> URL: http://<MacMini的TailscaleIP>:18790/api/health/ingest
+#       Header: Authorization: Bearer <hub-config.json里的apiToken>
+#       格式选 JSON（每 15-60 分钟后台静默推送心率/静息心率/血氧/HRV/体温/睡眠/步数）
+#     - 路线 C（Android Health Connect / Home Assistant S400 Pro 同步模板）：
+#       放入 configuration.yaml & automations.yaml：
+# -----------------------------------------------------------------------------
+# rest_command:
+#   fishpet_health_ingest:
+#     url: "http://host.docker.internal:18790/api/health/ingest"
+#     method: POST
+#     headers:
+#       Authorization: "Bearer YOUR_HUB_API_TOKEN"
+#       Content-Type: "application/json"
+#     payload: '{"source": "{{ source }}", "weightKg": {{ weight | default("null") }}, "heartRate": {{ hr | default("null") }}, "spo2": {{ spo2 | default("null") }}, "bodyTemp": {{ temp | default("null") }}}'
+#
+# - alias: "小米S400Pro上秤自动同步体重与心率到大肥鱼健康守护"
+#   trigger:
+#     - platform: state
+#       entity_id: sensor.xiaomi_s400_pro_weight
+#   condition:
+#     - condition: template
+#       value_template: "{{ trigger.to_state.state not in ['unknown', 'unavailable', 'none'] }}"
+#   action:
+#     - service: rest_command.fishpet_health_ingest
+#       data:
+#         source: "Xiaomi-S400Pro"
+#         weight: "{{ states('sensor.xiaomi_s400_pro_weight') }}"
+#         hr: "{{ states('sensor.xiaomi_s400_pro_heart_rate') | default('null') }}"

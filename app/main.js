@@ -42,6 +42,7 @@ const { createVoiceTts } = require('./voice_tts');
 const { createMobileNotifier } = require('./mobile_notify');
 const { createTelegramBotExt } = require('./telegram_bot_ext');
 const { createAgyBridge } = require('./agy_bridge');
+const { createDeepSeekBalance } = require('./deepseek_balance');
 const { detectAgentHandoff, getTargetLabel, buildSwitchBackMarkup } = require('./agent_handoff');
 const { createPriceWatch, parsePriceWatchChatIntent } = require('./price_watch');
 const { createGameCalendarService } = require('./game_calendar');
@@ -5734,6 +5735,7 @@ function restartPetApp(reason = 'manual') {
 
   try { if (typeof reminderCenter !== 'undefined' && reminderCenter) reminderCenter.stop(); priceWatch.stop(); if (typeof mailParcel !== 'undefined' && mailParcel) mailParcel.stop(); gameCalendar.stop(); closeGameCalendarWindow(); } catch (e) {}
   try { if (_agyBridge) _agyBridge.stopUsageWatcher(); } catch (e) {}
+  try { if (_deepSeekBalance) _deepSeekBalance.stopWatcher(); } catch (e) {}
   try { if (typeof megaBackup !== 'undefined' && megaBackup) megaBackup.dispose(); } catch (e) {}
   try { if (typeof mobileNotifier !== 'undefined' && mobileNotifier) mobileNotifier.dispose(); } catch (e) {}
   try { destroyTray(); } catch (e) {}
@@ -6372,11 +6374,27 @@ function getAgyBridge() {
             parts.push(`主力机状态：CPU ${hw.maxTemp != null ? Math.round(hw.maxTemp) + '°C' : '-'} / ${hw.cpuLoad != null ? Math.round(hw.cpuLoad) + '%' : '-'}，GPU ${hw.gpuTemp != null ? Math.round(hw.gpuTemp) + '°C' : '-'}`);
           }
         } catch {}
+        try {
+          const dsLine = getDeepSeekBalance().formatCompactLine();
+          if (dsLine) parts.push(dsLine);
+        } catch {}
         return parts.join('\n\n');
       },
     });
   }
   return _agyBridge;
+}
+
+let _deepSeekBalance = null;
+function getDeepSeekBalance() {
+  if (!_deepSeekBalance) {
+    _deepSeekBalance = createDeepSeekBalance({
+      configFile: path.join(USER_ACCOUNTS_DIR, 'deepseek-balance.json'),
+      hostLabel: '主力电脑',
+      log,
+    });
+  }
+  return _deepSeekBalance;
 }
 
 // 2026-12-07：Telegram 消息目标（/work、/chat、/agy、/target 切换，持久化到 petPrefs）
@@ -7367,6 +7385,11 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       },
     });
     if (handledAgy) return;
+  }
+
+  // A3. DeepSeek / DSH 实时余额与低余额充值预警（/balance、/dsh_balance、自然口语查余额）
+  if (await getDeepSeekBalance().handleTelegramCommand({ chatId, text: trimmed, notifier })) {
+    return;
   }
 
   // B. 备份列表查询（/backups / 口语模糊查询）
@@ -8426,6 +8449,8 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
 
   if (await getAgyBridge().handleTelegramCallback({
     chatId,
+    messageId,
+    text,
     callbackQueryId,
     data,
     notifier,
@@ -8448,6 +8473,9 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       await flushHeldMessages('chat', chatId);
     },
   })) {
+    return;
+  }
+  if (await getDeepSeekBalance().handleTelegramCallback({ chatId, callbackQueryId, data, notifier })) {
     return;
   }
   if (await getTelegramBotExt().handleCallback({ chatId, messageId, text, callbackQueryId, data, notifier })) {
@@ -9458,6 +9486,29 @@ app.whenReady().then(async () => {
   priceWatch.start();
   mailParcel.start();
   gameCalendar.start();
+  getDeepSeekBalance().startWatcher({
+    onLowAlert: async (ev) => {
+      try {
+        if (mobileNotifier && mobileNotifier.telegramReady()) {
+          await mobileNotifier.sendTelegramMessage(ev.text, { replyMarkup: ev.replyMarkup });
+        }
+      } catch (e) {
+        log('deepseek low-balance telegram push err: ' + ((e && e.message) || e));
+      }
+      try {
+        if (mobileNotifier && mobileNotifier.barkConfigured()) {
+          await mobileNotifier.sendBark({
+            title: ev.title,
+            body: ev.summary,
+            priority: 'high',
+            url: ev.topUpUrl || mobileNotifier.barkTapUrl(),
+          });
+        }
+      } catch (e) {
+        log('deepseek low-balance bark push err: ' + ((e && e.message) || e));
+      }
+    },
+  });
   getAgyBridge().startUsageWatcher({
     onResetAlert: async (ev) => {
       const pctStr = ev.newPct != null ? `${ev.newPct.toFixed(ev.newPct % 1 === 0 ? 0 : 1)}%` : '100%';

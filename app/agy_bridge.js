@@ -305,7 +305,9 @@ function createAgyBridge(options = {}) {
     },
   };
 
-  let activeRun = null; // { child, startedAt, promptPreview, aborted }
+  let activeRun = null; // { child, startedAt, promptPreview, aborted, forceAbort }
+  let pendingInterjections = []; // [{ chatId, prompt, forceNew, includeContext, isLocked, notifier, queuedAt }]
+  let interruptRequestedForQueue = false;
   let activeEscalation = null; // { startedAt, key }
   let lastEscalationBrief = null; // { at, category, title, summary, analysis }
   let usagePollTimer = null;
@@ -638,17 +640,48 @@ function createAgyBridge(options = {}) {
     if (usageTickTimer) { clearInterval(usageTickTimer); usageTickTimer = null; }
   }
 
+  function killChildTree(child) {
+    if (!child) return;
+    const pid = child.pid;
+    if (process.platform === 'win32' && pid) {
+      // Windows 下 child.kill() 仅杀顶层进程，子进程（shell/语言服务/工具）若继续占着 stdout/stderr 管道，
+      // 会导致 Node 的 close 事件迟迟不触发、任务卡死且无法真正中止；必须用 taskkill /T /F 杀整棵进程树。
+      try {
+        const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+        killer.on('error', () => {
+          try { child.kill('SIGKILL'); } catch {}
+        });
+      } catch {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+      try { child.stdout && child.stdout.destroy(); } catch {}
+      try { child.stderr && child.stderr.destroy(); } catch {}
+    } else {
+      try { child.kill('SIGTERM'); } catch {}
+      setTimeout(() => {
+        try {
+          if (child && child.exitCode === null) child.kill('SIGKILL');
+        } catch {}
+      }, 1500);
+    }
+  }
+
   function stop() {
     if (!activeRun || !activeRun.child) return false;
-    activeRun.aborted = true;
-    const child = activeRun.child;
-    try { child.kill('SIGTERM'); } catch {}
+    const runRef = activeRun;
+    runRef.aborted = true;
+    const child = runRef.child;
+    killChildTree(child);
+    // 兜底：若底层句柄异常延迟未触发 close/exit，1.8s 后强制结束 Promise 并释放 activeRun，避免卡死后续对话
     setTimeout(() => {
       try {
-        if (child && !child.killed) child.kill('SIGKILL');
+        if (typeof runRef.forceAbort === 'function') runRef.forceAbort();
       } catch {}
-    }, 1500);
-    log('agy_bridge aborted active run');
+    }, 1800);
+    log(`agy_bridge aborted active run pid=${child.pid || 'unknown'}`);
     return true;
   }
 
@@ -990,11 +1023,21 @@ function createAgyBridge(options = {}) {
         return;
       }
 
+      let settled = false;
+      const finish = (payload) => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        if (activeRun && activeRun.child === child) activeRun = null;
+        resolve(payload);
+      };
+
       activeRun = {
         child,
         startedAt: Date.now(),
         promptPreview: cleanPrompt.replace(/\s+/g, ' ').slice(0, 26),
         aborted: false,
+        forceAbort: () => finish({ ok: false, aborted: true, error: '⏹ 已中断当前反重力任务。' }),
       };
 
       // 启动阶梯间隔心跳 + 无输出失活看门狗（活跃输出自动续命直至 20 分钟总上限）
@@ -1009,8 +1052,20 @@ function createAgyBridge(options = {}) {
           stallAborted = true;
           clearTimers();
           log(`agy_bridge stall watchdog abort after ${Math.round(idleSec)}s idle`);
-          try { child.kill('SIGTERM'); } catch {}
-          setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 3000);
+          killChildTree(child);
+          setTimeout(() => {
+            if (detectedConvId) {
+              state.conversationId = detectedConvId;
+              state.lastActiveAt = Date.now();
+              saveState();
+            }
+            finish({
+              ok: false,
+              status: 'STALL_TIMEOUT',
+              conversationId: detectedConvId,
+              error: `⚠️ 反重力参谋连续 ${Math.round(idleAbortSec / 60)} 分钟无任何新输出，已自动安全中止。${detectedConvId ? '当前会话上下文已保留，直接发一句「继续」即可无缝续接～' : ''}`,
+            });
+          }, 1800);
           return;
         }
         if (idleSec >= 240 && idleWarnStage < 2) {
@@ -1065,29 +1120,43 @@ function createAgyBridge(options = {}) {
         if (stderrBuf.length < 16000) stderrBuf += chunk.toString('utf8');
       });
 
+      const runRefForEvents = activeRun;
+
       child.on('error', (err) => {
-        clearTimers();
-        const wasAborted = activeRun && activeRun.aborted;
-        activeRun = null;
+        const wasAborted = runRefForEvents && runRefForEvents.aborted;
         if (wasAborted) {
-          resolve({ ok: false, aborted: true, error: '已按你的指令中断本次反重力任务。' });
+          finish({ ok: false, aborted: true, error: '⏹ 已中断当前反重力任务。' });
           return;
         }
-        resolve({
+        finish({
           ok: false,
           error: `启动 agy CLI 失败：${(err && err.message) || err}。请确认本机已安装 agy（Windows: irm https://antigravity.google/cli/install.ps1 | iex；Mac: curl -fsSL https://antigravity.google/cli/install.sh | bash）。`,
         });
       });
 
+      child.on('exit', () => {
+        if (runRefForEvents && runRefForEvents.aborted) {
+          if (detectedConvId) {
+            state.conversationId = detectedConvId;
+            state.lastActiveAt = Date.now();
+            saveState();
+          }
+          finish({ ok: false, aborted: true, conversationId: detectedConvId, error: '⏹ 已中断当前反重力任务。' });
+        }
+      });
+
       child.on('close', (code) => {
-        clearTimers();
         if (stdoutBuf.trim()) parseLine(stdoutBuf);
-        const runRef = activeRun;
-        activeRun = null;
+        const runRef = runRefForEvents;
         const elapsedSec = runRef ? ((Date.now() - runRef.startedAt) / 1000) : 0;
 
         if (runRef && runRef.aborted) {
-          resolve({ ok: false, aborted: true, error: '⏹ 已中断当前反重力任务。' });
+          if (detectedConvId) {
+            state.conversationId = detectedConvId;
+            state.lastActiveAt = Date.now();
+            saveState();
+          }
+          finish({ ok: false, aborted: true, conversationId: detectedConvId, error: '⏹ 已中断当前反重力任务。' });
           return;
         }
 
@@ -1097,7 +1166,7 @@ function createAgyBridge(options = {}) {
             state.lastActiveAt = Date.now();
             saveState();
           }
-          resolve({
+          finish({
             ok: false,
             status: 'STALL_TIMEOUT',
             conversationId: detectedConvId,
@@ -1126,7 +1195,7 @@ function createAgyBridge(options = {}) {
           const stderrTip = stderrBuf.trim().split(/\r?\n/).slice(-4).join('\n');
           const needLogin = /authentication required|not logged in|sign in/i.test(errMsg + '\n' + stderrTip);
           const isPrintTimeout = /print timeout/i.test(errMsg + '\n' + stderrTip);
-          resolve({
+          finish({
             ok: false,
             status,
             conversationId: detectedConvId,
@@ -1146,7 +1215,7 @@ function createAgyBridge(options = {}) {
         }
 
         log(`agy_bridge done status=${status} conv=${(detectedConvId || '').slice(0, 8)} dur=${durationSec.toFixed(1)}s chars=${text.length}`);
-        resolve({
+        finish({
           ok: true,
           status,
           text: (text || '（反重力已完成本轮思考，未返回文本内容）') + permNote,
@@ -1181,16 +1250,34 @@ function createAgyBridge(options = {}) {
   function buildUsageMarkup() {
     const on = state.usageWatch.enabled !== false;
     return {
-      inline_keyboard: [[
-        { text: '🔄 刷新额度', callback_data: 'agy:usage' },
-        { text: on ? '🔕 关闭重置提醒' : '🔔 开启重置提醒', callback_data: 'agy:alert:toggle' },
-      ]],
+      inline_keyboard: [
+        [
+          { text: '🔄 刷新额度', callback_data: 'agy:usage' },
+          { text: on ? '🔕 关闭重置提醒' : '🔔 开启重置提醒', callback_data: 'agy:alert:toggle' },
+        ],
+        [
+          { text: '💰 查 DSH/DeepSeek 余额', callback_data: 'dsbal:refresh' },
+        ],
+      ],
     };
   }
 
   function buildBusyMarkup() {
     return {
       inline_keyboard: [[{ text: '⏹ 中断当前反重力任务', callback_data: 'agy:stop' }]],
+    };
+  }
+
+  function buildInterjectionMarkup(count = 1) {
+    const goLabel = count > 1 ? `⚡ 立即打断并执行这 ${count} 条` : '⚡ 立即打断并切到这条';
+    return {
+      inline_keyboard: [
+        [{ text: goLabel, callback_data: 'agy:interrupt_now' }],
+        [
+          { text: '⏹ 仅中断当前任务', callback_data: 'agy:stop' },
+          { text: '🗑 撤回插话', callback_data: 'agy:drop_queue' },
+        ],
+      ],
     };
   }
 
@@ -1214,7 +1301,7 @@ function createAgyBridge(options = {}) {
       `• 工作目录：${getWorkingDir()}`,
       `• 模型覆盖：${state.model || '跟随 Antigravity 默认模型'}`,
       `• 当前会话：${state.conversationId ? `${state.conversationId.slice(0, 8)}…（已聊 ${state.turnCount} 轮）` : '尚未开始（下次发消息自动建立）'}`,
-      `• 运行状态：${activeRun ? `🏃 思考/执行中（${Math.round((Date.now() - activeRun.startedAt) / 1000)} 秒）` : (activeEscalation ? '🚨 后台异动快评中' : '🟢 待命中')}`,
+      `• 运行状态：${activeRun ? `🏃 思考/执行中（${Math.round((Date.now() - activeRun.startedAt) / 1000)} 秒${pendingInterjections.length ? ` · 待接插话 ${pendingInterjections.length} 条` : ''}）` : (activeEscalation ? '🚨 后台异动快评中' : '🟢 待命中')}`,
       `• 超时与守护：活跃自动续命上限 ${Math.round(defaultTimeoutSec / 60)} 分钟（无输出 ${Math.round(idleAbortSec / 60)} 分钟自动熔断 · 阶梯静默心跳）`,
       `• 参谋指令桥：${onDirective ? '✅ 已开通（桌面口癖播报 / 提醒 / 日历路线 / 盯梢 / Bark）' : '⚪ 未挂载'}`,
       `• 异动反向唤醒：${escOn ? `🚨 已开启（冷却 ${state.escalation.cooldownMinutes} 分钟 · 夜间 ${state.escalation.quietStartHour}:00-${state.escalation.quietEndHour}:00 静默常规事件）` : '🔕 已关闭'}`,
@@ -1227,7 +1314,90 @@ function createAgyBridge(options = {}) {
     return lines.join('\n');
   }
 
+  function drainPendingInterjections(wasInterrupted = false) {
+    if (!pendingInterjections.length || activeRun) return false;
+    const batch = pendingInterjections.splice(0);
+    const last = batch[batch.length - 1];
+    const mergedPrompt = batch.length === 1
+      ? (wasInterrupted
+          ? `[主人中途打断了上一轮执行，转而要求]\n${batch[0].prompt}`
+          : `[主人在上一轮执行期间插话补充]\n${batch[0].prompt}`)
+      : (wasInterrupted
+          ? `[主人中途打断了上一轮执行，并连续补充了 ${batch.length} 条指令]\n`
+          : `[主人在上一轮执行期间连续插话补充了 ${batch.length} 条消息]\n`)
+        + batch.map((item, idx) => `${idx + 1}. ${item.prompt}`).join('\n');
+
+    const includeContext = batch.some((item) => item.includeContext);
+    const forceNew = batch.some((item) => item.forceNew);
+
+    setImmediate(async () => {
+      try {
+        if (!wasInterrupted && last.notifier && typeof last.notifier.sendTelegramMessage === 'function') {
+          await last.notifier.sendTelegramMessage(
+            batch.length > 1
+              ? `💬 上一轮已完成，正在无缝接上你刚才的 ${batch.length} 条插话…`
+              : `💬 上一轮已完成，正在无缝接上你的插话：「${batch[0].prompt.replace(/\s+/g, ' ').slice(0, 28)}」…`,
+            { chatId: last.chatId, silent: true }
+          ).catch(() => {});
+        }
+        await runAndDeliver({
+          chatId: last.chatId,
+          prompt: mergedPrompt,
+          notifier: last.notifier,
+          forceNew,
+          includeContext,
+          isLocked: last.isLocked,
+        });
+      } catch (e) {
+        log('agy_bridge drainPendingInterjections err: ' + ((e && e.message) || e));
+      }
+    });
+    return true;
+  }
+
   async function runAndDeliver({ chatId, prompt, notifier, forceNew = false, includeContext = false, isLocked = false }) {
+    const cleanPrompt = String(prompt || '').trim();
+    if (!cleanPrompt) {
+      await notifier.sendTelegramMessage('消息内容不能为空哦～', { chatId });
+      return { ok: false, error: '消息内容不能为空哦～' };
+    }
+
+    // 执行中插话通道：绝不丢消息！纯“停/别做了”直接秒中断，其余自动排队并附「⚡ 立即打断并切到这条」一键按钮
+    if (activeRun && activeRun.child) {
+      if (/^(?:停|停下|停一下|先停|先停一下|别做了|不要做了|停止|中断|中止|取消任务|stop|cancel|abort)[!！。.~～]*$/i.test(cleanPrompt)) {
+        interruptRequestedForQueue = false;
+        pendingInterjections = [];
+        stop();
+        await notifier.sendTelegramMessage('⏹ 收到，正在立即中断当前反重力任务…', { chatId });
+        return { ok: true, stopRequested: true };
+      }
+
+      if (pendingInterjections.length >= 10) pendingInterjections.shift();
+      pendingInterjections.push({
+        chatId,
+        prompt: cleanPrompt,
+        forceNew,
+        includeContext,
+        isLocked,
+        notifier,
+        queuedAt: Date.now(),
+      });
+      const count = pendingInterjections.length;
+      const sec = Math.max(1, Math.round((Date.now() - activeRun.startedAt) / 1000));
+      const preview = cleanPrompt.replace(/\s+/g, ' ').slice(0, 48);
+      await notifier.sendTelegramMessage(
+        `💬 收到你的插话（已暂存排队第 ${count} 条 · 当前任务已运行 ${sec}s）：\n「${preview}${cleanPrompt.length > 48 ? '…' : ''}」\n\n`
+        + `• 等当前任务跑完会自动无缝接上；\n`
+        + `• 如果很急，点下方按钮立刻打断并切到这条 👇`,
+        {
+          chatId,
+          silent: true,
+          replyMarkup: buildInterjectionMarkup(count),
+        }
+      );
+      return { ok: true, queued: true, queueLength: count };
+    }
+
     let typingTimer = null;
     const pulseTyping = () => {
       if (notifier && typeof notifier.sendChatAction === 'function') {
@@ -1240,7 +1410,7 @@ function createAgyBridge(options = {}) {
 
     let res;
     try {
-      res = await ask(prompt, {
+      res = await ask(cleanPrompt, {
         forceNew,
         includeContext,
         onProgress: (note, extra = {}) => {
@@ -1256,10 +1426,20 @@ function createAgyBridge(options = {}) {
     }
 
     if (!res.ok) {
+      // 若是用户点击「⚡ 立即打断并切到这条」触发的中断，直接无缝切入排队插话，不发多余报错
+      if (res.aborted && interruptRequestedForQueue && pendingInterjections.length > 0) {
+        interruptRequestedForQueue = false;
+        drainPendingInterjections(true);
+        return res;
+      }
+      interruptRequestedForQueue = false;
       await notifier.sendTelegramMessage(res.error || '反重力暂时没有响应。', {
         chatId,
-        replyMarkup: res.busy ? buildBusyMarkup() : undefined,
+        replyMarkup: res.busy ? buildBusyMarkup() : (res.aborted ? buildReplyMarkup(isLocked) : undefined),
       });
+      if (!res.aborted && pendingInterjections.length > 0) {
+        drainPendingInterjections(false);
+      }
       return res;
     }
 
@@ -1306,12 +1486,15 @@ function createAgyBridge(options = {}) {
     if (onTurnComplete) {
       try {
         onTurnComplete({
-          prompt,
+          prompt: cleanPrompt,
           replyText: deliveryText,
           directiveResults,
           isNewSession: res.isNewSession,
         });
       } catch {}
+    }
+    if (pendingInterjections.length > 0) {
+      drainPendingInterjections(false);
     }
     return res;
   }
@@ -1332,7 +1515,7 @@ function createAgyBridge(options = {}) {
       + `• /agy model [模型名|default]（或 /agy_model）— 切换或恢复默认模型\n`
       + `• /agy stop（或 /agy_stop）— 中断正在执行的任务\n`
       + `• /agy help（或 /agy_help）— 查看本速查表\n\n`
-      + `⏱ 长任务守护：单轮活跃自动续命上限 20 分钟（30s→+45s→+60s→+90s→+120s→每3分钟阶梯静默汇报，无输出满 6 分钟自动安全熔断并保留上下文）。\n`
+      + `⏱ 长任务守护与插话：单轮活跃自动续命上限 20 分钟（无输出 6 分钟熔断）；任务运行中可直接发消息插话（自动排队接续，或一键「⚡ 立即打断并切到这条」），直接发「停 / 别做了」亦可秒中断。\n`
       + `🔀 自动交接：在任意模式直接喊「大肥鱼 / 哈基米 / 主工作区」自动切换通道并转达。\n`
       + `🔗 参谋→${petName} 指令桥已内置（只读模式也可用）：直接用自然语言让我让${petName}桌面口癖播报、定提醒、写带 Google Maps 路线的 iCloud 日程、记持仓、设锁盈抛售哨兵、增删行情/商品盯梢或发 Bark 强提醒即可。`
     );
@@ -1578,12 +1761,14 @@ function createAgyBridge(options = {}) {
     return true;
   }
 
-  async function handleTelegramCallback({ chatId, callbackQueryId, data, notifier, getTarget, setTarget, onSwitchChat }) {
+  async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier, getTarget, setTarget, onSwitchChat }) {
     const parts = String(data || '').split(':');
     if (parts[0] !== 'agy') return false;
     const act = parts[1] || '';
 
     if (act === 'new') {
+      pendingInterjections = [];
+      interruptRequestedForQueue = false;
       resetConversation();
       if (typeof setTarget === 'function') setTarget('agy');
       await notifier.answerCallbackQuery(callbackQueryId, '✨ 已新开话题并锁定反重力参谋');
@@ -1621,8 +1806,65 @@ function createAgyBridge(options = {}) {
       return true;
     }
     if (act === 'stop') {
+      interruptRequestedForQueue = false;
+      const dropped = pendingInterjections.length;
+      pendingInterjections = [];
       const ok = stop();
-      await notifier.answerCallbackQuery(callbackQueryId, ok ? '⏹ 正在中断任务' : '当前无运行中任务');
+      await notifier.answerCallbackQuery(callbackQueryId, ok ? '⏹ 已发出中断指令，正在停止任务' : '当前无运行中任务');
+      if (messageId && typeof notifier.editTelegramMessageText === 'function') {
+        const base = String(text || '🧠 反重力参谋执行中').replace(/\n+(?:⏹ 已收到中断指令|⚡ 已打断上一轮|🗑 已撤回)[\s\S]*$/, '');
+        await notifier.editTelegramMessageText(
+          chatId,
+          messageId,
+          base + (ok
+            ? `\n\n⏹ 已收到中断指令，正在强制中止当前反重力任务…${dropped > 0 ? `（同时已清空 ${dropped} 条暂存插话）` : ''}`
+            : '\n\nℹ️ 当前已无运行中的反重力任务')
+        ).catch(() => {});
+      }
+      return true;
+    }
+    if (act === 'interrupt_now') {
+      if (!pendingInterjections.length) {
+        await notifier.answerCallbackQuery(callbackQueryId, '插话已执行或已清空');
+        if (messageId && typeof notifier.editTelegramMessageText === 'function') {
+          await notifier.editTelegramMessageText(chatId, messageId, String(text || '插话') + '\n\nℹ️ 该插话已处理').catch(() => {});
+        }
+        return true;
+      }
+      if (activeRun && activeRun.child) {
+        interruptRequestedForQueue = true;
+        stop();
+        await notifier.answerCallbackQuery(callbackQueryId, '⚡ 正在打断上一轮并切到你的插话…');
+        if (messageId && typeof notifier.editTelegramMessageText === 'function') {
+          const base = String(text || '💬 插话').replace(/\n+⚡ 已打断上一轮[\s\S]*$/, '');
+          await notifier.editTelegramMessageText(
+            chatId,
+            messageId,
+            base + '\n\n⚡ 已打断上一轮任务，正在立刻切入执行你的插话…'
+          ).catch(() => {});
+        }
+      } else {
+        await notifier.answerCallbackQuery(callbackQueryId, '上一轮刚结束，立刻执行你的插话');
+        if (messageId && typeof notifier.editTelegramMessageText === 'function') {
+          await notifier.editTelegramMessageText(chatId, messageId, String(text || '💬 插话') + '\n\n⚡ 正在执行你的插话…').catch(() => {});
+        }
+        drainPendingInterjections(false);
+      }
+      return true;
+    }
+    if (act === 'drop_queue') {
+      const dropped = pendingInterjections.length;
+      pendingInterjections = [];
+      interruptRequestedForQueue = false;
+      await notifier.answerCallbackQuery(callbackQueryId, dropped > 0 ? `🗑 已撤回 ${dropped} 条插话` : '当前没有排队的插话');
+      if (messageId && typeof notifier.editTelegramMessageText === 'function') {
+        const base = String(text || '💬 插话').replace(/\n+🗑 已撤回[\s\S]*$/, '');
+        await notifier.editTelegramMessageText(
+          chatId,
+          messageId,
+          base + '\n\n🗑 已撤回这条插话（原任务不受影响继续执行）'
+        ).catch(() => {});
+      }
       return true;
     }
     if (act === 'brief') {

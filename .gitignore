@@ -5,3 +5,8 @@
 # 日志与临时产物
 *.log
 *.part
+
+# QQ 独立桥接私密配置与运行缓存
+qq-bridge/config.json
+qq-bridge/logs/
+qq-bridge/inbox/

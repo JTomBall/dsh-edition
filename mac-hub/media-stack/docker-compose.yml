@@ -1,0 +1,30 @@
+services:
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    container_name: jellyfin
+    restart: unless-stopped
+    ports:
+      - "8096:8096"
+    volumes:
+      # 元数据/海报墙/转码缓存放在 Mac mini 超快内置 SSD（选片 0.1 秒秒开）
+      - ${HOME}/media-stack/jellyfin/config:/config
+      - ${HOME}/media-stack/jellyfin/cache:/cache
+      # 热片目录（Mac mini 内置 SSD）
+      - ${HOME}/media-stack/local-media:/media/hot
+      # 冷片目录（现有 2TB 绿联盒机械盘，Mac 上格式化为 APFS 并命名为 Media2TB）
+      - /Volumes:/media/volumes:ro
+    environment:
+      - TZ=Asia/Tokyo
+
+  openlist:
+    image: openlistteam/openlist:latest
+    container_name: openlist
+    restart: unless-stopped
+    ports:
+      - "5244:5244"
+    volumes:
+      - ${HOME}/media-stack/openlist/data:/opt/openlist/data
+      - /Volumes:/mnt/volumes:ro
+    environment:
+      - UMASK=022
+      - TZ=Asia/Tokyo

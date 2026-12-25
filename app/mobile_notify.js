@@ -832,6 +832,7 @@ class MobileNotifier {
             { command: 'agy_status', description: '参谋状态面板（CLI/模式/指令桥/异动唤醒/额度）' },
             { command: 'agy_mode', description: '切换参谋权限模式（首席参谋/实战编辑/全权委托）' },
             { command: 'agy_usage', description: '查看反重力剩余额度与重置倒计时（0 消耗）' },
+            { command: 'balance', description: '查询 DeepSeek/DSH 实时余额与低余额充值预警（0 消耗）' },
             { command: 'agy_alert', description: '开关反重力额度重置自动提醒（/agy_alert on|off）' },
             { command: 'agy_escalate', description: '开关或调冷却：大肥鱼异动反向唤醒快评' },
             { command: 'agy_new', description: '清空上下文，开启一段全新反重力参谋话题' },
@@ -954,7 +955,12 @@ class MobileNotifier {
           if (typeof upd.update_id === 'number' && upd.update_id > this.lastUpdateId) {
             this.lastUpdateId = upd.update_id;
           }
-          await this.handleIncomingUpdate(upd);
+          // 必须非阻塞异步派发：绝不能让长任务（如 /agy 参谋执行）卡住 getUpdates 长轮询，
+          // 否则任务期间点击「⏹ 中断」按钮或发 /agy_stop 会被彻底阻塞直到任务结束才收到！
+          // 直接调用 async 方法会同步执行前置判断（含 media_group_id 组图聚合）再在首个 await 处让出，兼顾顺序与实时性。
+          this.handleIncomingUpdate(upd).catch((err) => {
+            this.log('notify telegram dispatch error: ' + ((err && err.message) || 'unknown'));
+          });
         }
       } else {
         nextDelay = 5000;
@@ -1045,7 +1051,7 @@ class MobileNotifier {
           + '📦 备份保险箱：发图片/文件自动备份到电脑；/backup 文本；/backups 列表；/find 关键词 找回\n'
           + '🖥 电脑与排错：/status 温度硬件；/fan 65 调风扇；/screen 截屏；/uac 查授权；/notify 切推送；/logs 查日志；/say 说话\n'
           + '⚡ 电源管理：/lock 锁屏；/sleep 睡眠；/restart 重启桌宠；/reboot 重启；/shutdown 关机；/logoff 注销（高危操作需20秒内确认）\n'
-          + '🧠 首席参谋：/agy [问题|help|status|mode|usage|alert|escalate|brief|new|cwd|model|stop]（亦支持 /agy_status 等快捷斜杠）；/consult 带实时情报会诊\n'
+          + '🧠 首席参谋与余额：/agy [问题|help|status|mode|usage|alert|escalate|brief|new|cwd|model|stop]（亦支持 /agy_status 等快捷斜杠）；/consult 带实时情报会诊；/balance（/dsh_balance）查 DeepSeek/DSH 实时余额与一键充值入口\n'
           + '💬 会话模式：/agy 反重力参谋、/work 主工作区（/work_status 查进度，均带20分钟阶梯心跳守护）；/chat 陪聊（智能上下文+原声语音）；喊「大肥鱼/哈基米/主工作区」自动交接切换；/voice 开关语音；/target 查状态');
       await this.sendTelegramMessage(helpText, { chatId });
       return;

@@ -47,6 +47,7 @@ function log(line) {
 const { createMobileNotifier } = require(path.join(APP_DIR, 'mobile_notify'));
 const { createTelegramBotExt } = require(path.join(APP_DIR, 'telegram_bot_ext'));
 const { createAgyBridge } = require(path.join(APP_DIR, 'agy_bridge'));
+const { createDeepSeekBalance } = require(path.join(APP_DIR, 'deepseek_balance'));
 const { detectAgentHandoff, getTargetLabel, buildSwitchBackMarkup } = require(path.join(APP_DIR, 'agent_handoff'));
 const careGuide = require(path.join(APP_DIR, 'care_guide'));
 const { createMarketWatchService } = require(path.join(APP_DIR, 'market_watch'));
@@ -72,6 +73,7 @@ const wol = require('./wol');
 const { createSmartHomeClient } = require('./smart_home');
 const { createPrinterController } = require('./printer');
 const { createJpLifeGuard } = require('./jp_life_guard');
+const { createHealthGuard } = require('./health_guard');
 
 function readJsonSafe(file, fallback = {}) {
   try {
@@ -205,6 +207,38 @@ const printerCtrl = createPrinterController({
     });
   },
 });
+
+const healthGuard = createHealthGuard({
+  storageFile: path.join(USER_ACCOUNTS_DIR, 'health-metrics.json'),
+  log,
+});
+
+async function dispatchHealthAlerts(alerts, { source = '', isTest = false } = {}) {
+  if (!Array.isArray(alerts) || !alerts.length) return;
+  let co2Ppm = null;
+  if (alerts.some((a) => a.id && a.id.startsWith('spo2'))) {
+    try {
+      const dash = await smartHome.buildDashboard();
+      if (dash && dash.co2 && Number.isFinite(Number(dash.co2.ppm))) co2Ppm = Number(dash.co2.ppm);
+    } catch {}
+  }
+  const formatted = healthGuard.formatAlertMessage(alerts, { source: isTest ? '安全演练' : source, co2Ppm });
+  if (!formatted) return;
+  speakOnMacSpeaker(formatted.voiceText, { urgent: formatted.isCritical }).catch(() => {});
+  pushNotify({
+    event: formatted.isHigh ? 'hardwareAlert' : 'reminder',
+    title: (isTest ? '[演练] ' : '') + formatted.title,
+    body: formatted.body,
+    priority: formatted.isCritical ? 'urgent' : (formatted.isHigh ? 'normal' : 'quiet'),
+    barkCall: formatted.isCritical && !isTest,
+    replyMarkup: {
+      inline_keyboard: [[
+        { text: '🩺 查看最新体征', callback_data: 'ha:health:status' },
+        { text: '🏠 查室内空气/CO2', callback_data: 'ha:refresh' },
+      ]],
+    },
+  });
+}
 
 async function handleQuakeEmergency(ev) {
   if (!ev) return;
@@ -422,6 +456,12 @@ async function handleHubAgyDirective(dir) {
   return { ok: false, summary: `不支持的指令：${type}` };
 }
 
+const deepSeekBalance = createDeepSeekBalance({
+  configFile: path.join(USER_ACCOUNTS_DIR, 'deepseek-balance.json'),
+  hostLabel: 'Mac mini 永续家庭中枢',
+  log,
+});
+
 const agyBridge = createAgyBridge({
   stateFile: path.join(DATA_DIR, 'agy-bridge.json'),
   hostLabel: 'Mac mini 永续家庭中枢',
@@ -430,6 +470,10 @@ const agyBridge = createAgyBridge({
   onDirective: async (dir) => await handleHubAgyDirective(dir),
   getContextSnapshot: async () => {
     const parts = [];
+    try {
+      const dsLine = deepSeekBalance.formatCompactLine();
+      if (dsLine) parts.push(dsLine);
+    } catch {}
     try {
       const up = reminderCenter.listUpcoming().slice(0, 6);
       if (up.length) parts.push('待触发提醒：\n' + up.map((r) => `- ${r.dateTimeText} ${r.label}`).join('\n'));
@@ -1407,6 +1451,34 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     return;
   }
 
+  // /health（含 /health_test）身体体征看板与异常警报演练（B+C 双路同步）
+  if (/^\/health(?:_(test))?(@\w+)?$/i.test(trimmed)) {
+    const m = trimmed.match(/^\/health(?:_(test))?(@\w+)?$/i);
+    const sub = String((m && m[1]) || '').toLowerCase();
+    if (sub === 'test') {
+      const simAlerts = [{
+        id: 'rhr_high',
+        severity: 'high',
+        title: '❤️ 静息心率过高警告（108 bpm）',
+        detail: '模拟演练：静息心率达到 108 bpm（高于平时基线 +20 bpm）',
+        advice: '请立即停酒、小口喝常温水或电解质饮料、安静坐卧观察 15 分钟；若伴胸闷气短请拨 #7119 或 119。',
+      }];
+      await dispatchHealthAlerts(simAlerts, { source: '安全演练', isTest: true });
+      await notifier.sendTelegramMessage('✅ 已完成一次「身体异常警告」安全演练（Telegram + 音箱外放）！', { chatId });
+      return;
+    }
+    await notifier.sendTelegramMessage(healthGuard.formatStatusText(), {
+      chatId,
+      replyMarkup: {
+        inline_keyboard: [[
+          { text: '🔄 刷新体征看板', callback_data: 'ha:health:status' },
+          { text: '🚨 演练异常警报', callback_data: 'ha:health:test' },
+        ]],
+      },
+    });
+    return;
+  }
+
   // /pc（含 /pc_sleep /pc_shutdown）台式机远程电源控制面板（开机/休眠/关机）
   if (/^\/pc(?:_(sleep|shutdown|wol))?(@\w+)?(?:\s+(.+))?$/i.test(trimmed)) {
     const m = trimmed.match(/^\/pc(?:_(sleep|shutdown|wol))?(@\w+)?(?:\s+(.+))?$/i);
@@ -1508,6 +1580,11 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
       setTarget: setHubTelegramTarget,
     });
     if (handled) return;
+  }
+
+  // /balance（/dsh_balance）DeepSeek / DSH 实时余额与一键充值入口
+  if (await deepSeekBalance.handleTelegramCommand({ chatId, text: trimmed, notifier })) {
+    return;
   }
 
   // /chat 切回大肥鱼陪聊模式
@@ -1966,6 +2043,8 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
 async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier }) {
   if (await agyBridge.handleTelegramCallback({
     chatId,
+    messageId,
+    text,
     callbackQueryId,
     data,
     notifier,
@@ -1978,6 +2057,7 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
   })) {
     return;
   }
+  if (await deepSeekBalance.handleTelegramCallback({ chatId, callbackQueryId, data, notifier })) return;
   if (await telegramBotExt.handleCallback({ chatId, messageId, text, callbackQueryId, data, notifier })) return;
   const parts = String(data || '').split(':');
 
@@ -2087,6 +2167,23 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
         });
         return;
       }
+    }
+    if (parts[1] === 'health') {
+      const hAct = parts[2] || 'status';
+      if (hAct === 'test') {
+        await notifier.answerCallbackQuery(callbackQueryId, '🚨 正在演练身体异常警报…');
+        await dispatchHealthAlerts([{
+          id: 'rhr_high',
+          severity: 'high',
+          title: '❤️ 静息心率过高警告（108 bpm）',
+          detail: '模拟演练：静息心率达到 108 bpm',
+          advice: '请立即停酒、喝常温水坐卧休息观察；如伴胸闷气短请拨 #7119 或 119。',
+        }], { source: '安全演练', isTest: true });
+        return;
+      }
+      await notifier.answerCallbackQuery(callbackQueryId, '🩺 正在刷新体征看板…');
+      await notifier.sendTelegramMessage(healthGuard.formatStatusText(), { chatId });
+      return;
     }
     if (parts[1] === 'pc') {
       const pAct = parts[2] || '';
@@ -2299,6 +2396,24 @@ function startHubHttpServer() {
         const r = await wol.sendMagicPacket(t.mac, { subnetBroadcast: hubConfig.subnetBroadcast });
         return send(200, { ok: true, target: t.name, ...r });
       }
+      if (u.pathname === '/api/health/ingest' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const res = healthGuard.ingest(body);
+        if (!res.ok) return send(400, res);
+        log(`health ingest ok source=${res.source} keys=${res.ingestedKeys.join(',')} alerts=${res.alerts.length}`);
+        if (res.alerts.length) {
+          dispatchHealthAlerts(res.alerts, { source: res.source }).catch(() => {});
+        }
+        return send(200, res);
+      }
+      if (u.pathname === '/api/health/metrics' && req.method === 'GET') {
+        return send(200, {
+          ok: true,
+          summary: healthGuard.formatCompactBriefLine(),
+          text: healthGuard.formatStatusText(),
+          snapshot: healthGuard.getSnapshot(),
+        });
+      }
       if (u.pathname === '/api/pc/power' && req.method === 'POST') {
         const body = await readJsonBody(req);
         const t = (body.name && hubConfig.wolTargets.find((x) => x.name === body.name)) || hubConfig.wolTargets[0];
@@ -2319,6 +2434,17 @@ function startHubHttpServer() {
             mobileNotifier.sendTelegramMessage(msg).catch(() => {});
           }
           speakOnMacSpeaker('一路顺风！已经把屋里空调和小太阳关好，通勤电车和神保町抵达天气发到你手机啦。').catch(() => {});
+          return send(200, { ok: true, scene });
+        }
+        if (scene === 'bath_fan_started') {
+          speakOnMacSpeaker('洗完澡啦！脱衣室小循环扇已经自动开启吹干浴室。千万别让手臂自然风干，直接用手掌刮掉明水，趁微湿三分钟内把白底蓝标圆罐 CeraVe 抹匀大小臂锁水哦！').catch(() => {});
+          if (mobileNotifier && mobileNotifier.telegramReady()) {
+            mobileNotifier.sendTelegramMessage(
+              '🛁 浴室自动吹干循环扇（PCF-MKM15N）已开启！\n'
+              + '🚫 **严禁自然风干 & 严禁毛巾搓澡**（风干会反向抽干角质水分加重鸡皮肤）！\n'
+              + '✨ **10 秒懒人湿涂法**：关花洒直接用手掌刮掉大小臂明水（或浴巾轻按不摩擦），趁微湿 3 分钟内涂匀 **白底蓝标圆罐 CeraVe SA**（或处方尿素 20% 软膏）把水汽直接锁进皮肤里～'
+            ).catch(() => {});
+          }
           return send(200, { ok: true, scene });
         }
         if (scene === 'laundry_check') {
@@ -2423,6 +2549,7 @@ function boot() {
     { command: 'agy_status', description: '参谋状态面板（CLI/模式/20分阶梯守护/额度）' },
     { command: 'agy_mode', description: '切换参谋权限模式（首席参谋/实战编辑/全权委托）' },
     { command: 'agy_usage', description: '查看反重力剩余额度与重置倒计时（0消耗）' },
+    { command: 'balance', description: '查询 DeepSeek/DSH 实时余额与低余额充值预警（0消耗）' },
     { command: 'agy_new', description: '清空上下文，新开一段参谋话题' },
     { command: 'agy_stop', description: '中断当前正在执行的反重力任务' },
     { command: 'agy_help', description: '查看 /agy 全部下级指令与隐藏指令桥说明' },
@@ -2450,6 +2577,8 @@ function boot() {
     { command: 'train', description: '通勤主干线守门员（白井↔東日本橋↔神保町，关东辅检）' },
     { command: 'train_watch', description: '增删重点关注电车线路（/train_watch 京成本線）' },
     { command: 'rain', description: '白井+神保町/水道桥双点15分雨云雷达与抵达天气推算' },
+    { command: 'health', description: '身体体征看板与异常警告状态（支持 B+C 双路同步）' },
+    { command: 'health_test', description: '安全演练一次身体异常警告推送' },
     { command: 'power', description: '4路 Tapo 插座实时功耗与电费（洗衣机/PC/Xbox/NS2）' },
     { command: 'hair', description: '吹头发护闸模式（暂关空调腾12A+查洗衣机/电饭煲负载）' },
     { command: 'hair_done', description: '吹完头发：立即恢复被暂停的空调' },
@@ -2511,7 +2640,7 @@ function boot() {
     + '🧠 首席参谋：/agy [问题|new|mode|cwd|status|stop] 直连反重力；/consult 带实时情报会诊；/chat 切回陪聊\n'
     + '⚡ 台式机 & 剪贴板：/wol 唤醒台式机；/pc [/pc_sleep /pc_shutdown] 远程休眠与关机；/clip [文字] 读写跨端剪贴板\n'
     + '🏠 智能家居与主机：/home 面板；/ac 调空调；/hair [/hair_done /hair_status] 吹头发40A护闸；/clean 扫地机；/xbox [/xbox_on /xbox_off]；/ns2 底座功耗；/print [/print_ink /print_clean] 远程打印与墨盒；/power 4路Tapo电费\n'
-    + '🇯🇵 日本生活守护：/quake [/quake_test] 地震速报全屋避险；/train [/train_watch] 白井↔神保町通勤守门；/rain [分钟或HH:MM] 白井+神保町/水道桥双点雷达与抵达天气推算\n'
+    + '🇯🇵 日本生活守护：/quake [/quake_test] 地震速报全屋避险；/train [/train_watch] 白井↔神保町通勤守门；/rain [分钟或HH:MM] 白井+神保町/水道桥双点雷达与抵达天气推算；/health [/health_test] 身体体征异常警告\n'
     + '📋 简报与信息：/brief 综合简报；/weather [城市]；/search 关键词\n'
     + '📊 行情与持仓：/market [代码|add|del|unmute]；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_test] 锁盈抛售哨兵；/price [add 链接|refresh|del]\n'
     + '📅 日程与护理：/today /cal [add 日期时间 标题]；/route 起点 到 终点 [时间/几点前到]；/care [/care_am /care_pm /care_bottles] 护肤护发手册；/game 二游日历\n'
@@ -2529,6 +2658,29 @@ function boot() {
   printerCtrl.start();
   jpLifeGuard.start();
   startSafetyComfortWatcher();
+  deepSeekBalance.startWatcher({
+    onLowAlert: async (ev) => {
+      try {
+        if (mobileNotifier && mobileNotifier.telegramReady()) {
+          await mobileNotifier.sendTelegramMessage(ev.text, { replyMarkup: ev.replyMarkup });
+        }
+      } catch (e) {
+        log('deepseek low-balance telegram push err: ' + ((e && e.message) || e));
+      }
+      try {
+        if (mobileNotifier && mobileNotifier.barkConfigured()) {
+          await mobileNotifier.sendBark({
+            title: ev.title,
+            body: ev.summary,
+            priority: 'high',
+            url: ev.topUpUrl || mobileNotifier.barkTapUrl(),
+          });
+        }
+      } catch (e) {
+        log('deepseek low-balance bark push err: ' + ((e && e.message) || e));
+      }
+    },
+  });
   agyBridge.startUsageWatcher({
     onResetAlert: async (ev) => {
       const pctStr = ev.newPct != null ? `${ev.newPct.toFixed(ev.newPct % 1 === 0 ? 0 : 1)}%` : '100%';
@@ -2597,6 +2749,7 @@ function boot() {
     try { priceWatch.stop(); } catch {}
     try { gameCalendar.stop(); } catch {}
     try { agyBridge.stopUsageWatcher(); } catch {}
+    try { deepSeekBalance.stopWatcher(); } catch {}
     process.exit(0);
   };
   process.on('SIGINT', shutdown);

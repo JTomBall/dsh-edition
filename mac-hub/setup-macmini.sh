@@ -139,3 +139,35 @@ if [[ -f "$LECTURE_SETUP" && "${SKIP_LECTURE_COPILOT:-0}" != "1" ]]; then
     fi
   fi
 fi
+
+echo ""
+echo "=== 8. 部署 24小时永续 NapCatQQ + DSH QQ 独立桥接 ==="
+QQ_SETUP="$REPO_DIR/qq-bridge/setup-mac-napcat.sh"
+if [[ -f "$QQ_SETUP" && "${SKIP_QQ_BRIDGE:-0}" != "1" ]]; then
+  if [[ "${INSTALL_QQ_BRIDGE:-}" == "1" ]] || [[ ! -t 0 ]]; then
+    bash "$QQ_SETUP"
+  else
+    read -r -p "是否紧接着部署 24小时永续 NapCatQQ（OrbStack ARM64 + qq-bridge launchd）？[Y/n] " qq_ans
+    if [[ "${qq_ans:-Y}" =~ ^[Yy]$ ]]; then
+      bash "$QQ_SETUP"
+    else
+      echo "ℹ️ 已跳过 QQ 独立桥接，之后可随时运行：bash $QQ_SETUP"
+    fi
+  fi
+fi
+
+echo ""
+echo "=== 9. 部署方案 1+2 家庭串流媒体库（Jellyfin + OpenList WebDAV + 绿联盘分时防休眠） ==="
+MEDIA_SETUP="$REPO_DIR/mac-hub/media-stack/setup-media-stack.sh"
+if [[ -f "$MEDIA_SETUP" && "${SKIP_MEDIA_STACK:-0}" != "1" ]]; then
+  if [[ "${INSTALL_MEDIA_STACK:-}" == "1" ]] || [[ ! -t 0 ]]; then
+    bash "$MEDIA_SETUP"
+  else
+    read -r -p "是否紧接着部署家庭串流媒体库（Jellyfin 8096 + OpenList 5244 + 硬盘盒防休眠）？[Y/n] " md_ans
+    if [[ "${md_ans:-Y}" =~ ^[Yy]$ ]]; then
+      bash "$MEDIA_SETUP"
+    else
+      echo "ℹ️ 已跳过媒体库，之后可随时运行：bash $MEDIA_SETUP"
+    fi
+  fi
+fi
