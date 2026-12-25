@@ -7822,6 +7822,17 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
         }
         return;
       }
+      const ebayM = pArg.match(/^ebay\s+(\S+)\s+(\S+)$/i);
+      if (ebayM) {
+        const ok = priceWatch.setEbayApiCredentials(ebayM[1], ebayM[2]);
+        await notifier.sendTelegramMessage(
+          ok
+            ? '✅ 已保存 eBay 官方 Browse API 凭据（本机私密存储，0 验证码每天 5,000 次免费）！建议顺手删掉上面含密钥的消息，现在发 /price refresh 即可实测官方通道～'
+            : '⚠️ 凭据格式无效，请检查 Client ID 与 Client Secret。',
+          { chatId }
+        );
+        return;
+      }
       const delM = pArg.match(/^(?:del|rm|remove|delete|删除|取消)\s+(.+)$/i);
       if (delM) {
         const r = priceWatch.removeItem(delM[1].trim());
@@ -9015,6 +9026,14 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       }
       return;
     }
+    if (pwAction === 'muteblocked' && pwId) {
+      const r = priceWatch.muteBlockedAlertsForItem(pwId, true);
+      await notifier.answerCallbackQuery(callbackQueryId, r.ok ? '已静音该商品的人机验证提示 🔕' : '商品已不在列表');
+      if (messageId && r.ok) {
+        await notifier.editTelegramMessageText(chatId, messageId, (text || '商品盯梢') + '\n\n🔕 已静音此类验证提醒（真实降价/售罄仍会第一时间推送）');
+      }
+      return;
+    }
     if (pwAction === 'remove' && pwId) {
       const r = priceWatch.removeItem(pwId);
       await notifier.answerCallbackQuery(callbackQueryId, r.ok ? '已停止盯梢该商品 🛑' : '该商品已不在列表');
@@ -9306,21 +9325,23 @@ const priceWatch = createPriceWatch({
   onAlert: (alert) => {
     log('price-watch alert kind=' + alert.kind + ' url=' + alert.url);
     emitChatTurn(alert.chatLine);
+    const kbRows = [
+      [{ text: '🔗 打开商品页', url: alert.url }],
+      [
+        { text: '🔄 立即复查', callback_data: 'pw:refresh:' + (alert.item && alert.item.id ? alert.item.id : 'ALL') },
+        { text: '🛑 停止盯梢', callback_data: 'pw:remove:' + (alert.item && alert.item.id ? alert.item.id : '') },
+      ],
+    ];
+    if (alert.kind === 'blocked' && alert.item && alert.item.id) {
+      kbRows.push([{ text: '🔕 静音此类验证提醒（仍报降价/售罄）', callback_data: 'pw:muteblocked:' + alert.item.id }]);
+    }
     const payload = {
       event: 'priceWatch',
       title: alert.pushTitle,
       body: alert.pushBody,
-      priority: alert.severe ? 'urgent' : 'normal',
+      priority: alert.severe ? 'urgent' : (alert.quiet ? 'quiet' : 'normal'),
       barkCall: false,
-      replyMarkup: {
-        inline_keyboard: [
-          [{ text: '🔗 打开商品页', url: alert.url }],
-          [
-            { text: '🔄 立即复查', callback_data: 'pw:refresh:' + (alert.item && alert.item.id ? alert.item.id : 'ALL') },
-            { text: '🛑 停止盯梢', callback_data: 'pw:remove:' + (alert.item && alert.item.id ? alert.item.id : '') },
-          ],
-        ],
-      },
+      replyMarkup: { inline_keyboard: kbRows },
     };
     const shouldEscalate = ['restock', 'target_hit', 'price_drop', 'sold_out'].includes(String(alert.kind || ''));
     if (shouldEscalate) {

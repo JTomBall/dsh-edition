@@ -564,11 +564,117 @@ function createPriceWatch(options = {}) {
     return next;
   }
 
+  let ebayTokenCache = { accessToken: '', expiresAt: 0 };
+
+  function extractEbayLegacyItemId(rawUrl) {
+    const m = String(rawUrl || '').match(/\/itm\/(?:[^/?#]+\/)?(\d{9,15})(?:[/?#]|$)/i);
+    return m ? m[1] : '';
+  }
+
+  async function getEbayAccessToken() {
+    const cid = String((state.config && state.config.ebayClientId) || '').trim();
+    const csec = String((state.config && state.config.ebayClientSecret) || '').trim();
+    if (!cid || !csec) return '';
+    if (ebayTokenCache.accessToken && ebayTokenCache.expiresAt > Date.now() + 60000) {
+      return ebayTokenCache.accessToken;
+    }
+    const basic = Buffer.from(`${cid}:${csec}`, 'utf8').toString('base64');
+    const res = await fetch('https://api.ebay.com/identity/v1/oauth2/token', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Basic ' + basic,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: 'grant_type=client_credentials&scope=' + encodeURIComponent('https://api.ebay.com/oauth/api_scope'),
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!res.ok) throw new Error('ebay_oauth_http_' + res.status);
+    const data = await res.json();
+    if (!data || !data.access_token) throw new Error('ebay_oauth_no_token');
+    ebayTokenCache = {
+      accessToken: String(data.access_token),
+      expiresAt: Date.now() + Math.max(300, Number(data.expires_in) || 7200) * 1000,
+    };
+    return ebayTokenCache.accessToken;
+  }
+
+  async function fetchEbayBrowseApi(url, site) {
+    const legacyId = extractEbayLegacyItemId(url);
+    if (!legacyId) return null;
+    const cid = String((state.config && state.config.ebayClientId) || '').trim();
+    const csec = String((state.config && state.config.ebayClientSecret) || '').trim();
+    if (!cid || !csec) return null;
+    try {
+      const token = await getEbayAccessToken();
+      if (!token) return null;
+      const apiUrl = `https://api.ebay.com/buy/browse/v1/item/get_item_by_legacy_id?legacy_item_id=${encodeURIComponent(legacyId)}`;
+      const res = await fetch(apiUrl, {
+        headers: {
+          Authorization: 'Bearer ' + token,
+          'X-EBAY-C-MARKETPLACE-ID': /\.co\.uk$/i.test(site.host) ? 'EBAY_GB' : (/\.de$/i.test(site.host) ? 'EBAY_DE' : 'EBAY_US'),
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (res.status === 404) {
+        return { ok: true, blocked: false, hardEnded: true, layer: 0, site, title: '', price: null, currency: 'USD', availability: 'ended', qtyNote: 'eBay 官方 API 确认商品已下架/售罄' };
+      }
+      if (!res.ok) return { ok: false, blocked: false, reason: 'ebay_api_http_' + res.status, layer: 0, site };
+      const j = await res.json();
+      const priceVal = j && j.price && j.price.value != null ? Number(j.price.value) : null;
+      const cur = (j && j.price && j.price.currency) ? String(j.price.currency).toUpperCase() : 'USD';
+      const avObj = Array.isArray(j && j.estimatedAvailabilities) && j.estimatedAvailabilities[0] ? j.estimatedAvailabilities[0] : {};
+      const st = String(avObj.estimatedAvailabilityStatus || '').toUpperCase();
+      let availability = 'in_stock';
+      if (st === 'OUT_OF_STOCK' || (j && j.itemEndDate && Date.parse(j.itemEndDate) < Date.now())) {
+        availability = 'out_of_stock';
+      }
+      const rem = avObj.estimatedRemainingQuantity;
+      const qtyNote = Number.isFinite(Number(rem)) ? `官方API余量 ${rem}` : 'eBay官方API';
+      return {
+        ok: true,
+        blocked: false,
+        layer: 0,
+        site,
+        title: String((j && j.title) || '').slice(0, 90),
+        price: Number.isFinite(priceVal) ? priceVal : null,
+        currency: cur,
+        availability,
+        qtyNote,
+      };
+    } catch (e) {
+      log('price-watch ebay official api err: ' + ((e && e.message) || e));
+      return null;
+    }
+  }
+
+  function setEbayApiCredentials(clientId, clientSecret) {
+    state.config.ebayClientId = String(clientId || '').trim();
+    state.config.ebayClientSecret = String(clientSecret || '').trim();
+    ebayTokenCache = { accessToken: '', expiresAt: 0 };
+    save();
+    return Boolean(state.config.ebayClientId && state.config.ebayClientSecret);
+  }
+
+  function muteBlockedAlertsForItem(idOrQuery, mute = true) {
+    const q = String(idOrQuery || '').trim().toLowerCase();
+    const target = state.items.find((it) => it.id === idOrQuery || String(it.id).toLowerCase() === q || String(it.title || '').toLowerCase().includes(q));
+    if (!target) return { ok: false, error: '未找到对应盯梢商品' };
+    target.muteBlockedAlerts = Boolean(mute);
+    save();
+    return { ok: true, item: { ...target } };
+  }
+
   async function fetchProductSnapshot(url, itemHint = null) {
     const site = detectSite(url);
     if (site.id === 'invalid') return { ok: false, error: 'INVALID_URL', message: '链接格式无效' };
     if (site.blockedDomestic) {
       return { ok: false, error: 'DOMESTIC_UNSUPPORTED', message: '当前商品盯梢仅支持海外站点（eBay / Amazon / Mercari / 雅虎拍卖 / 乐天 / 独立站等），暂不支持淘宝/京东。' };
+    }
+    // Layer 0: Official eBay Browse API (0 CAPTCHA, 5,000 free calls/day once Client ID/Secret configured)
+    if (site.id === 'ebay') {
+      const apiRes = await fetchEbayBrowseApi(url, site);
+      if (apiRes && apiRes.ok) return apiRes;
     }
 
     // Layer 1: lightweight HTTP fetch (skip temporarily if site consistently returns 403 and Layer 2 is enabled)
@@ -665,22 +771,34 @@ function createPriceWatch(options = {}) {
 
     if (snap.blocked) {
       item.consecutiveBlocked = (Number(item.consecutiveBlocked) || 0) + 1;
-      const backoffMins = item.consecutiveBlocked === 1 ? 30
-        : (item.consecutiveBlocked === 2 ? 60 : (item.consecutiveBlocked === 3 ? 120 : 240));
+      const backoffMins = item.consecutiveBlocked === 1 ? 60
+        : (item.consecutiveBlocked === 2 ? 120 : (item.consecutiveBlocked === 3 ? 240 : 360));
       item.nextRetryAfter = now + backoffMins * 60 * 1000;
       item.lastError = `遇到站点人机验证/访问限制（已自动退避 ${backoffMins} 分钟）`;
       item.lastCheckedAt = now;
       item.lastLayer = snap.layer || 1;
-      if (emitAlerts && item.consecutiveBlocked >= 2 && (!item.lastBlockedAlertAt || now - item.lastBlockedAlertAt > 6 * 3600 * 1000)) {
+      // 夜间免打扰（23:00 - 08:30）+ 24 小时冷却 + 单品可一键静音验证提示，绝不半夜刷屏
+      const hr = new Date(now).getHours();
+      const mn = new Date(now).getMinutes();
+      const isQuietNight = hr >= 23 || hr < 8 || (hr === 8 && mn < 30);
+      const cooldownMs = Math.max(12, Number(state.config.blockedAlertCooldownHours) || 24) * 3600 * 1000;
+      if (
+        emitAlerts
+        && !item.muteBlockedAlerts
+        && !isQuietNight
+        && item.consecutiveBlocked >= 2
+        && (!item.lastBlockedAlertAt || now - item.lastBlockedAlertAt > cooldownMs)
+      ) {
         item.lastBlockedAlertAt = now;
         onAlert({
           kind: 'blocked',
           severe: false,
+          quiet: true,
           item: { ...item },
           url: item.url,
           chatLine: `【商品盯梢提醒】${item.title || item.siteLabel} 连续遇到站点人机验证，已自动降频（${backoffMins} 分钟后再试），不会误报售罄～`,
           pushTitle: `🛡 商品盯梢需确认 · ${item.siteLabel}`,
-          pushBody: `${item.title || item.url}\n连续遇到人机验证，已自动降频退避 ${backoffMins} 分钟，不会误报售罄。`,
+          pushBody: `${item.title || item.url}\n连续遇到人机验证，已自动退避 ${backoffMins} 分钟（不会误报售罄；可点下方静音此类提示，或等 eBay 开发者 API 审核通过后发 /price ebay <ClientID> <ClientSecret> 切官方 0 验证通道）。`,
         });
       }
       return;
@@ -1057,6 +1175,8 @@ function createPriceWatch(options = {}) {
     formatBriefText,
     detectSite,
     normalizeUrl,
+    setEbayApiCredentials,
+    muteBlockedAlertsForItem,
     _evaluateForTest: evaluateAndEmitAlerts,
   };
 }
