@@ -84,6 +84,61 @@ function Test-UacConsentWaiting {
     }
 }
 
+function Restore-LastGoodRollback([string]$workDir, [string]$targetAppDir) {
+    $rbRoot = Join-Path $workDir 'rollbacks'
+    if (-not (Test-Path -LiteralPath $rbRoot -PathType Container)) { return $null }
+    $chosenDir = $null
+    $chosenId = ""
+    $goodFile = Join-Path $rbRoot 'last-good.txt'
+    if (Test-Path -LiteralPath $goodFile -PathType Leaf) {
+        try {
+            $gid = ([System.IO.File]::ReadAllText($goodFile, [System.Text.Encoding]::UTF8)).Trim()
+            if ($gid) {
+                $cand = Join-Path $rbRoot $gid
+                if (Test-Path -LiteralPath (Join-Path $cand 'app') -PathType Container) {
+                    $chosenDir = $cand
+                    $chosenId = $gid
+                }
+            }
+        } catch {}
+    }
+    if (-not $chosenDir) {
+        try {
+            $dirs = @(Get-ChildItem -LiteralPath $rbRoot -Directory -Filter 'rb-*' | Sort-Object LastWriteTime -Descending)
+            foreach ($d in $dirs) {
+                $metaPath = Join-Path $d.FullName 'meta.json'
+                if (Test-Path -LiteralPath $metaPath -PathType Leaf) {
+                    try {
+                        $m = ([System.IO.File]::ReadAllText($metaPath, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json
+                        if ($m -and $m.verified -eq $true -and (Test-Path -LiteralPath (Join-Path $d.FullName 'app') -PathType Container)) {
+                            $chosenDir = $d.FullName
+                            $chosenId = $d.Name
+                            break
+                        }
+                    } catch {}
+                }
+            }
+            if (-not $chosenDir -and $dirs.Count -ge 2) {
+                $fallback = $dirs[1]
+                if (Test-Path -LiteralPath (Join-Path $fallback.FullName 'app') -PathType Container) {
+                    $chosenDir = $fallback.FullName
+                    $chosenId = $fallback.Name
+                }
+            }
+        } catch {}
+    }
+    if (-not $chosenDir) { return $null }
+    try {
+        $srcApp = Join-Path $chosenDir 'app'
+        Copy-Item -Path (Join-Path $srcApp '*') -Destination $targetAppDir -Recurse -Force
+        Write-RestartLog "auto-rollback restored snapshot=$chosenId into $targetAppDir"
+        return $chosenId
+    } catch {
+        Write-RestartLog ("auto-rollback restore failed: " + $_.Exception.Message)
+        return $null
+    }
+}
+
 try {
     Write-RestartLog "restart-pet started reason=$Reason pid=$ParentPid install=$InstallDir"
 
@@ -215,6 +270,29 @@ try {
             $chatIdJson = ($tg.chatId -replace '[\\"]', '')
             $okBody = '{"chat_id":"' + $chatIdJson + '","text":"\u2705 UAC \u6388\u6743\u5DF2\u901A\u8FC7\uFF0C\u5927\u80A5\u9C7C\u684C\u5BA0\u5DF2\u6062\u590D\u8FD0\u884C\uFF01"}'
             Invoke-TgApi $tg "sendMessage" $okBody 6 | Out-Null
+        }
+        # Startup-crash watchdog: verify Electron stays alive for 6s; if it dies immediately, auto-rollback.
+        if ($Reason -ne 'rollback') {
+            Start-Sleep -Seconds 6
+            $stillLive = @(Get-FishPetElectronPids $InstallDir)
+            if ($stillLive.Count -eq 0) {
+                Write-RestartLog "startup crash detected within 6s after reason=$Reason; attempting auto-rollback"
+                $restoredId = Restore-LastGoodRollback $workRoot $appDir
+                if ($restoredId) {
+                    try {
+                        Start-Process -FilePath $electron -ArgumentList @("`"$appDir`"") -WorkingDirectory $InstallDir
+                        Write-RestartLog "auto-rollback relaunched electron with snapshot=$restoredId"
+                        if ($tg) {
+                            $chatIdJson = ($tg.chatId -replace '[\\"]', '')
+                            $safeId = ($restoredId -replace '[\\"]', '')
+                            $rbBody = '{"chat_id":"' + $chatIdJson + '","text":"\uD83D\uDEE1\uFE0F \u68C0\u6D4B\u5230\u5927\u80A5\u9C7C\u91CD\u542F\u540E 6 \u79D2\u5185\u542F\u52A8\u95EA\u9000\uFF0C\u5DF2\u81EA\u52A8\u56DE\u6EDA\u81F3\u7A33\u5B9A\u5FEB\u7167 ' + $safeId + ' \u5E76\u91CD\u65B0\u62C9\u8D77\uFF01"}'
+                            Invoke-TgApi $tg "sendMessage" $rbBody 8 | Out-Null
+                        }
+                    } catch {
+                        Write-RestartLog ("auto-rollback relaunch error: " + $_.Exception.Message)
+                    }
+                }
+            }
         }
     } else {
         Write-RestartLog "restart-pet did not detect electron after UAC wait jobRes=$jobRes"

@@ -1,0 +1,20 @@
+services:
+  apc:
+    image: ghcr.io/x-zero-l/azurpromiliacopilot:${APC_IMAGE_TAG:-latest}
+    container_name: azur-promilia-copilot
+    restart: unless-stopped
+    # 为无头 Chromium 网页云游戏 WebRTC H.264 解码预留充足共享内存
+    shm_size: '1gb'
+    ports:
+      - '${APC_PORT:-22467}:22467'
+    environment:
+      TZ: ${TZ:-Asia/Tokyo}
+      # 留空时首次启动自动生成 16 位随机密码并写入 ~/apc-stack/config/deploy.yaml（可通过 docker logs 查看）
+      APC_PASSWORD: ${APC_PASSWORD:-}
+      # 首次配好账号与任务后，可设为 apc 实现容器重启自动接续托管
+      APC_AUTORUN: ${APC_AUTORUN:-}
+      # 日服或自建安卓模拟器/手机走 ADB 时填写（如 192.168.1.7:16384）；国服/B服网页云游戏留空即可
+      ADB_CONNECT: ${ADB_CONNECT:-}
+    volumes:
+      - ${HOME}/apc-stack/config:/app/config
+      - ${HOME}/apc-stack/log:/app/log

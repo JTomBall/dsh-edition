@@ -123,6 +123,8 @@ curl -fsS http://127.0.0.1:18790/api/health && echo ""
 echo "🎉 大肥鱼 Mac mini 永续中枢已启动！"
 echo "   • 日志查看：tail -f $DATA_DIR/hub.log"
 echo "   • 把 Windows 迁移包里的配置放到 $DATA_DIR 后执行：launchctl kickstart -k gui/$(id -u)/com.fishpet.hub"
+echo "   • 401 室 HA 自动化蓝图（含 6 路 Tapo P110M / 动态算载 /hair / 4 态智能照明状态机 / Abitelax 幂等脚本）："
+echo "     $REPO_DIR/mac-hub/ha-blueprints.yaml"
 
 echo ""
 echo "=== 7. 部署 M4 日语课堂实时副驾驶（Lecture Copilot） ==="
@@ -168,6 +170,22 @@ if [[ -f "$MEDIA_SETUP" && "${SKIP_MEDIA_STACK:-0}" != "1" ]]; then
       bash "$MEDIA_SETUP"
     else
       echo "ℹ️ 已跳过媒体库，之后可随时运行：bash $MEDIA_SETUP"
+    fi
+  fi
+fi
+
+echo ""
+echo "=== 10. 部署 24×7 后台抓宠/刷闪容器（AzurPromiliaCopilot ARM64 :22467，不抢鼠标） ==="
+APC_SETUP="$REPO_DIR/mac-hub/apc-stack/setup-apc.sh"
+if [[ -f "$APC_SETUP" && "${SKIP_APC_STACK:-0}" != "1" ]]; then
+  if [[ "${INSTALL_APC_STACK:-}" == "1" ]] || [[ ! -t 0 ]]; then
+    bash "$APC_SETUP"
+  else
+    read -r -p "是否紧接着部署蓝色星原后台抓宠容器（AzurPromiliaCopilot ARM64 :22467，零抢鼠标）？[Y/n] " apc_ans
+    if [[ "${apc_ans:-Y}" =~ ^[Yy]$ ]]; then
+      bash "$APC_SETUP"
+    else
+      echo "ℹ️ 已跳过 APC 后台抓宠容器，之后可随时运行：bash $APC_SETUP"
     fi
   fi
 fi

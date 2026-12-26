@@ -50,6 +50,7 @@ const { shouldWebSearch, quickWebSearch, formatWebSearchContext } = require('./w
 const routePlanner = require('./route_planner');
 const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, reminderQueryReply, matchReminderAckReply, buildRecentReminderContext } = require('./reminder_center');
 const { createBackupVault } = require('./backup_vault');
+const { createRollbackManager } = require('./rollback_manager');
 const { createMegaBackupClient } = require('./mega_backup');
 const { createMarketWatchService } = require('./market_watch');
 const { createPortfolioTracker, parsePortfolioChatIntent } = require('./portfolio_tracker');
@@ -5719,6 +5720,33 @@ function refreshTrayMenu() {
 
 const RESTART_PET_PATTERN = /^(?!.*(?:电脑|系统|机器|主机|路由器|网络|手机|服务器|游戏|浏览器|微信|QQ|软件|服务|IDE|VS\s*Code|DSH))(?:(?:大肥鱼|桌宠|小肥鱼|你)[,，\s]*)?(?:请|帮我|麻烦|卡住了|有点卡)?(?:把?(?:桌宠|大肥鱼|小肥鱼|自己|你))?(?:重启|重新启动|重开|刷新)(?:一下|下)?(?:桌宠|大肥鱼|小肥鱼|自己|程序|你)?[吧呀呢哦~～!！。.]*$/i;
 let petRestarting = false;
+let _rollbackManager = null;
+
+function getRollbackManager() {
+  if (!_rollbackManager) {
+    const osMod = require('os');
+    const workRoot = path.join(
+      process.env.LOCALAPPDATA || path.join(osMod.homedir(), 'AppData', 'Local'),
+      'FishPet-Updates',
+    );
+    _rollbackManager = createRollbackManager({
+      rollbackRoot: path.join(workRoot, 'rollbacks'),
+      sourceDirs: [{ key: 'app', dir: __dirname }],
+      maxSnapshots: 3,
+      log,
+    });
+  }
+  return _rollbackManager;
+}
+
+// 启动 8 秒后确认本次启动稳定，将当前版本记为防暴死兜底回滚点
+setTimeout(() => {
+  try {
+    getRollbackManager().markCurrentBootHealthy();
+  } catch (e) {
+    log('rollback boot-ok mark err: ' + ((e && e.message) || e));
+  }
+}, 8000);
 
 function restartPetApp(reason = 'manual') {
   if (petRestarting) return false;
@@ -5733,11 +5761,21 @@ function restartPetApp(reason = 'manual') {
       'FishPet-Updates',
     );
     fs.mkdirSync(workRoot, { recursive: true });
+    // 每次重启前自动建立回滚快照（最多保留最近 3 次，第 4 次自动清理最早一份）
+    const safeReason = String(reason || 'manual').replace(/[^a-zA-Z0-9_-]/g, '') || 'manual';
+    if (safeReason !== 'rollback') {
+      try {
+        const snap = getRollbackManager().createSnapshot({ reason: safeReason });
+        if (snap && snap.ok) {
+          log(`restart rollback saved id=${snap.id} kept=${snap.keptCount} pruned=${(snap.pruned || []).length}`);
+        }
+      } catch (rbErr) {
+        log('restart rollback snapshot err: ' + ((rbErr && rbErr.message) || rbErr));
+      }
+    }
     const srcScript = path.join(__dirname, 'restart-pet.ps1');
     const dstScript = path.join(workRoot, 'restart-pet.ps1');
     fs.copyFileSync(srcScript, dstScript);
-
-    const safeReason = String(reason || 'manual').replace(/[^a-zA-Z0-9_-]/g, '') || 'manual';
     const psCmd = 'powershell.exe -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'
       + dstScript + '" -ParentPid ' + String(process.pid)
       + ' -InstallDir "' + installDir + '" -Reason ' + safeReason
@@ -6025,7 +6063,7 @@ async function polishAgyVoiceLine(rawText) {
   return clean;
 }
 
-async function handleAgyDirective(dir) {
+async function handleAgyDirective(dir, ctx = {}) {
   if (!dir || !dir.type || !dir.payload) {
     return { ok: false, summary: '指令格式无效' };
   }
@@ -6045,8 +6083,57 @@ async function handleAgyDirective(dir) {
     };
   }
 
-  // 2. 热写入提醒中心 + 同步 iCloud
+  // 2. 提醒中心增删查 + 同步 iCloud
   if (type === 'FISH_REMIND') {
+    const action = String(p.action || 'add').toLowerCase();
+    if (action === 'list') {
+      const up = reminderCenter.listUpcoming().slice(0, 8);
+      if (!up.length) return { ok: true, summary: '当前没有待触发的提醒' };
+      return {
+        ok: true,
+        summary: '待触发提醒：' + up.map((it) => `${formatReminderWhen(it)}「${it.label}」`).join(' / '),
+      };
+    }
+    if (action === 'remove' || action === 'delete' || action === 'del') {
+      const targetId = String(p.id || '').trim();
+      const kw = String(p.label || p.query || p.keyword || p.title || '').trim().toLowerCase();
+      if (!targetId && !kw) {
+        return { ok: false, summary: '删除提醒缺少 id 或 label 关键词' };
+      }
+      const allItems = Array.isArray(reminderCenter.items)
+        ? [...reminderCenter.items]
+        : reminderCenter.listUpcoming();
+      const matched = allItems.filter((it) => (
+        (targetId && String(it.id) === targetId)
+        || (kw && String(it.label || '').toLowerCase().includes(kw))
+      ));
+      if (!matched.length) {
+        return { ok: false, summary: `未找到匹配「${targetId || kw}」的本地提醒` };
+      }
+      const toDel = p.all ? matched.slice(0, 5) : [matched[0]];
+      const deletedLabels = [];
+      let icloudDeleted = 0;
+      for (const it of toDel) {
+        const ok = reminderCenter.remove(it.id);
+        if (ok) {
+          deletedLabels.push(it.label || it.id);
+          if (it.icloudEventUrl && calendar && calendar.appleCaldav && typeof calendar.appleCaldav.deleteEvent === 'function') {
+            try {
+              const r = await calendar.appleCaldav.deleteEvent(it.icloudEventUrl);
+              if (r && r.ok) icloudDeleted += 1;
+            } catch {}
+          }
+        }
+      }
+      if (icloudDeleted > 0) {
+        try { calendar.appleCaldav.clearCache(); } catch {}
+        try { refreshTodayCache(true).catch(() => {}); } catch {}
+      }
+      return {
+        ok: deletedLabels.length > 0,
+        summary: `已删除提醒：${deletedLabels.map((l) => `「${l}」`).join('、')}${icloudDeleted > 0 ? '（已同步移除 iCloud 日程）' : ''}`,
+      };
+    }
     const label = String(p.label || p.title || p.text || '').trim();
     const parsed = parseAgyDirectiveDateTime(p.time || p.at || p.when);
     if (!label || !parsed) {
@@ -6069,8 +6156,153 @@ async function handleAgyDirective(dir) {
     };
   }
 
-  // 3. 写入日程（含起终点时自动生成默认 Google Maps 精确到达/出发时间路线）
+  // 3. 日历增删改（含起终点时自动生成默认 Google Maps 精确到达/出发时间路线）
   if (type === 'FISH_CAL') {
+    const action = String(p.action || 'add').toLowerCase();
+    const loadLiveIcloudEvents = async () => {
+      if (calendar && calendar.appleCaldav && typeof calendar.appleCaldav.isConfigured === 'function' && calendar.appleCaldav.isConfigured()) {
+        try {
+          calendar.appleCaldav.clearCache();
+          const from = new Date(Date.now() - 24 * 3600000);
+          const to = new Date(Date.now() + 30 * 24 * 3600000);
+          const evs = await calendar.appleCaldav.readRange(from, to);
+          if (Array.isArray(evs) && evs.length) return evs;
+        } catch (e) {
+          log('agy FISH_CAL readRange err: ' + ((e && e.message) || e));
+        }
+      }
+      return Array.isArray(lastKnownIcloudEvents) ? lastKnownIcloudEvents : [];
+    };
+
+    if (action === 'delete' || action === 'remove' || action === 'del') {
+      const kw = String(p.title || p.subject || p.query || p.keyword || '').trim().toLowerCase();
+      const targetUrl = String(p.eventUrl || '').trim();
+      const targetUid = String(p.uid || '').trim();
+      const dateFilter = String(p.date || '').trim();
+      if (!kw && !targetUrl && !targetUid) {
+        return { ok: false, summary: '删除日程缺少 title/query 或 eventUrl' };
+      }
+      if (!(calendar && calendar.appleCaldav && typeof calendar.appleCaldav.deleteEvent === 'function' && calendar.appleCaldav.isConfigured())) {
+        return { ok: false, summary: 'iCloud 日历未配置，无法执行云端删除' };
+      }
+      const events = await loadLiveIcloudEvents();
+      const matched = events.filter((ev) => {
+        if (!ev || !ev.eventUrl) return false;
+        if (targetUrl && ev.eventUrl === targetUrl) return true;
+        if (targetUid && String(ev.uid || '') === targetUid) return true;
+        if (dateFilter && !String(ev.start || '').startsWith(dateFilter)) return false;
+        return kw && String(ev.subject || '').toLowerCase().includes(kw);
+      });
+      if (!matched.length) {
+        return { ok: false, summary: `iCloud 日历未找到匹配「${p.title || p.query || p.keyword || targetUid}」的日程` };
+      }
+      const formatEvStart = (val) => {
+        const dt = val instanceof Date ? val : new Date(String(val || '').replace(' ', 'T'));
+        if (!isNaN(dt.getTime())) {
+          const pad2 = (n) => String(n).padStart(2, '0');
+          return `${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+        }
+        return String(val || '').slice(0, 16);
+      };
+      const toDel = p.all ? matched.slice(0, 5) : [matched[0]];
+      const removed = [];
+      for (const ev of toDel) {
+        const res = await calendar.appleCaldav.deleteEvent(ev.eventUrl);
+        if (res && res.ok) {
+          removed.push(`${formatEvStart(ev.start)}「${ev.subject}」`);
+          lastKnownIcloudEvents = (lastKnownIcloudEvents || []).filter((x) => x.eventUrl !== ev.eventUrl);
+          // 同步清除关联本地提醒
+          try {
+            const allRems = Array.isArray(reminderCenter.items) ? [...reminderCenter.items] : reminderCenter.listUpcoming();
+            for (const rem of allRems) {
+              if ((rem.icloudEventUrl && rem.icloudEventUrl === ev.eventUrl)
+                || (ev.subject && String(rem.label || '').trim() === String(ev.subject || '').trim())) {
+                reminderCenter.remove(rem.id);
+              }
+            }
+          } catch {}
+        }
+      }
+      if (!removed.length) {
+        return { ok: false, summary: '删除 iCloud 日程失败，服务器未返回成功' };
+      }
+      try { calendar.appleCaldav.clearCache(); } catch {}
+      try { await refreshTodayCache(true); } catch {}
+      return {
+        ok: true,
+        summary: `已从 iCloud 日历删除：${removed.join('、')}`,
+      };
+    }
+
+    if (action === 'update' || action === 'edit') {
+      const kw = String(p.query || p.keyword || p.title || p.subject || '').trim().toLowerCase();
+      const targetUrl = String(p.eventUrl || '').trim();
+      const targetUid = String(p.uid || '').trim();
+      if (!kw && !targetUrl && !targetUid) {
+        return { ok: false, summary: '修改日程缺少匹配关键词或 eventUrl' };
+      }
+      if (!(calendar && calendar.appleCaldav && typeof calendar.appleCaldav.updateEvent === 'function' && calendar.appleCaldav.isConfigured())) {
+        return { ok: false, summary: 'iCloud 日历未配置，无法修改云端日程' };
+      }
+      const events = await loadLiveIcloudEvents();
+      const target = events.find((ev) => (
+        ev && ev.eventUrl && (
+          (targetUrl && ev.eventUrl === targetUrl)
+          || (targetUid && String(ev.uid || '') === targetUid)
+          || (kw && String(ev.subject || '').toLowerCase().includes(kw))
+        )
+      ));
+      if (!target) {
+        return { ok: false, summary: `iCloud 日历未找到匹配「${p.query || p.title || targetUid}」的日程` };
+      }
+      const newSubject = String(p.newTitle || p.newSubject || p.title || target.subject || '').trim();
+      const startParsed = p.start ? parseAgyDirectiveDateTime(p.start) : null;
+      const newStart = startParsed ? startParsed.date : new Date(target.startMs || Date.parse(String(target.start || '').replace(' ', 'T')));
+      const durMs = Math.max(30 * 60000, (Number(target.endMs) && Number(target.startMs)) ? (target.endMs - target.startMs) : 60 * 60000);
+      const endParsed = p.end ? parseAgyDirectiveDateTime(p.end, newStart.getTime()) : null;
+      const newEnd = (endParsed && endParsed.date.getTime() > newStart.getTime())
+        ? endParsed.date
+        : new Date(newStart.getTime() + durMs);
+      let routeUrl = String(p.url || target.url || '').trim();
+      let routeNote = '';
+      const origin = String(p.origin || '').trim();
+      const destination = String(p.destination || '').trim();
+      if (origin && destination && routePlanner && typeof routePlanner.buildRoutePlanUrl === 'function') {
+        const built = routePlanner.buildRoutePlanUrl({
+          provider: routePlanner.normalizeProviderId(p.provider || getDefaultMapProviderId()),
+          origin,
+          destination,
+          time: newStart,
+          timeMode: p.timeMode === 'depart' ? 'depart' : 'arrive',
+          travelMode: p.travelMode || 'transit',
+        });
+        if (built && built.ok && built.url) {
+          routeUrl = built.url;
+          routeNote = `${built.providerName} ${built.timeMode === 'arrive' ? '按到达时间反推' : '按出发时间规划'}：${built.origin} → ${built.destination}\n${built.url}`;
+        }
+      }
+      const newNotes = [String(p.notes !== undefined ? p.notes : (target.notes || '')).trim(), routeNote].filter(Boolean).join('\n\n');
+      const res = await calendar.appleCaldav.updateEvent(target.eventUrl, {
+        uid: target.uid,
+        etag: target.etag,
+        sequence: target.sequence,
+        subject: newSubject,
+        start: newStart,
+        end: newEnd,
+        notes: newNotes,
+        url: routeUrl,
+        location: String(p.location || destination || target.location || '').trim(),
+      });
+      if (res && res.ok) {
+        try { calendar.appleCaldav.clearCache(); } catch {}
+        try { await refreshTodayCache(true); } catch {}
+        const pad2 = (n) => String(n).padStart(2, '0');
+        const ts = `${pad2(newStart.getMonth() + 1)}-${pad2(newStart.getDate())} ${pad2(newStart.getHours())}:${pad2(newStart.getMinutes())}`;
+        return { ok: true, summary: `已修改 iCloud 日历：${ts}「${newSubject}」` };
+      }
+      return { ok: false, summary: `修改 iCloud 日历失败：${(res && res.error) || '服务器拒绝'}` };
+    }
+
     const title = String(p.title || p.subject || '').trim();
     const startParsed = parseAgyDirectiveDateTime(p.start || p.time);
     if (!title || !startParsed) {
@@ -6352,6 +6584,57 @@ async function handleAgyDirective(dir) {
     return { ok: true, summary: `已通过桌面气泡提醒：「${title}」` };
   }
 
+  // 8. 参谋→大肥鱼万能指挥桥（FISH_CMD）：保持用户当前 /agy 模式不切换，安全调度大肥鱼本地全部能力
+  if (type === 'FISH_CMD') {
+    const cmdText = String(p.text || p.command || p.cmd || '').trim();
+    if (!cmdText) return { ok: false, summary: 'FISH_CMD 缺少 text' };
+    if (/^\/(?:agy(?:_[a-z]+)?|consult|work)(?:@\w+)?(?:\s|$)/i.test(cmdText)) {
+      return { ok: false, summary: `FISH_CMD 已拦截递归/跨通道命令：${cmdText.slice(0, 32)}` };
+    }
+    if (/^\/restart(?:@\w+)?$/i.test(cmdText)) {
+      return {
+        ok: true,
+        summary: `回复送达后等${getPetName()}说完语音再自动热重启（约 9 秒后无缝回归）`,
+        afterDeliver: () => {
+          setTimeout(() => restartPetApp('agy-bridge'), 9000);
+        },
+      };
+    }
+    const bridgeNotifier = (ctx && ctx.notifier) || mobileNotifier;
+    const bridgeChatId = (ctx && ctx.chatId) || lastStrictChatId || (bridgeNotifier && typeof bridgeNotifier.getTelegramChatId === 'function' ? bridgeNotifier.getTelegramChatId() : '');
+    if (!bridgeNotifier || !bridgeChatId) {
+      return { ok: false, summary: 'FISH_CMD 缺少 Telegram 通道上下文' };
+    }
+    const prevTarget = getTelegramChatTarget();
+    const prevScope = telegramReceiveScope;
+    try {
+      setTelegramChatTarget('chat');
+      await handleTelegramRemoteCommand({
+        chatId: bridgeChatId,
+        text: cmdText,
+        caption: '',
+        photo: null,
+        document: null,
+        attachments: null,
+        voice: null,
+        notifier: bridgeNotifier,
+        _handoffDepth: 1,
+        _fromAgyBridge: true,
+      });
+      return {
+        ok: true,
+        summary: `已通过指挥桥交由${getPetName()}执行：「${cmdText.slice(0, 48)}${cmdText.length > 48 ? '…' : ''}」`,
+      };
+    } catch (e) {
+      return { ok: false, summary: `指挥桥转交执行失败：${(e && e.message) || e}` };
+    } finally {
+      if (getTelegramChatTarget() !== prevTarget) {
+        setTelegramChatTarget(prevTarget);
+      }
+      telegramReceiveScope = prevScope;
+    }
+  }
+
   return { ok: false, summary: `不支持的指令类型：${type}` };
 }
 
@@ -6400,7 +6683,7 @@ function getAgyBridge() {
         }
         return res;
       },
-      onTurnComplete: ({ prompt, replyText }) => {
+      onTurnComplete: ({ prompt, replyText, directiveResults = [], durationSec = 0, hadExplicitSay = false, willRestart = false }) => {
         const cleanQ = String(prompt || '')
           .replace(/\[主人通过 Telegram 发来一张\/一份[\s\S]*?\]\s*/g, '[发图/文件] ')
           .replace(/\s+/g, ' ')
@@ -6409,6 +6692,44 @@ function getAgyBridge() {
         const cleanA = String(replyText || '').replace(/\s+/g, ' ').trim().slice(0, 56);
         if (cleanQ || cleanA) {
           recordPartnerJournal('agy', 'chat', `主人问哈基米「${cleanQ}」→ 哈基米回「${cleanA}」`);
+        }
+        // 大肥鱼外部云端语音主动汇报进度与指挥桥回执（严禁本地 SAPI，统一走 emitChatTurn -> 外部云端 TTS + Live2D 口型）
+        if (hadExplicitSay) return;
+        const pet = getPetName();
+        if (willRestart) {
+          const restartLines = [
+            `听从哈基米指挥！${pet}建好回滚点啦，这就重启一下，马上回来！`,
+            `收到首席参谋调度！${pet}这就去热重启更新，几秒后见哦！`,
+          ];
+          emitChatTurn(restartLines[Math.floor(Math.random() * restartLines.length)]);
+          return;
+        }
+        const okDirs = (Array.isArray(directiveResults) ? directiveResults : [])
+          .filter((l) => String(l || '').startsWith('✅'))
+          .map((l) => String(l).replace(/^✅\s*/, '').trim())
+          .filter(Boolean);
+        if (okDirs.length > 0) {
+          const joined = okDirs.slice(0, 3).join('，').slice(0, 88);
+          const fact = `请用听从哈基米指挥、完成任务的俏皮口癖向主人语音汇报：刚刚已经按哈基米指令办妥了：${joined}${okDirs.length > 3 ? ` 等共${okDirs.length}项` : ''}`;
+          polishAgyVoiceLine(fact)
+            .then((spoken) => { if (spoken) emitChatTurn(spoken); })
+            .catch(() => { emitChatTurn(`收到哈基米指挥啦，已经帮你办妥${joined}`); });
+          return;
+        }
+        if (Number(durationSec) >= 12) {
+          const plainHead = String(replyText || '')
+            .replace(/```[\s\S]*?```/g, ' ')
+            .replace(/https?:\/\/\S+/g, ' ')
+            .replace(/[*#_`>\[\]()]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 54);
+          const fact = plainHead
+            ? `请用俏皮简洁的口语提醒切在后台的主人：哈基米刚才那件事已经处理完了，结果大概是：${plainHead}，让主人回来看一下`
+            : '请用俏皮简洁的口语提醒切在后台的主人：哈基米刚才那件事已经处理完啦，快回来看一眼吧';
+          polishAgyVoiceLine(fact)
+            .then((spoken) => { if (spoken) emitChatTurn(spoken); })
+            .catch(() => { emitChatTurn('主人，哈基米刚才那件事已经处理完啦，快回来看看结果吧'); });
         }
       },
       onEscalationComplete: ({ title, analysis }) => {
@@ -7165,15 +7486,44 @@ async function formatRemoteHwStatus() {
   return parts.length ? ('家里电脑当前状态：\n' + parts.join('\n')) : '传感器暂时读不到数据呢……';
 }
 
-// 2026-12-22：/agy 对话模式下隔离文件/图片自动存档，待用户手动确认后再决定给参谋看或交给大肥鱼备份
-const pendingAgyAttachments = new Map(); // token -> { chatId, isDoc, fileId, originalName, ext, mime, capText, fileSize, expiresAt }
-const AGY_ATTACHMENT_TTL_MS = 10 * 60 * 1000;
+// 2026-12-22：/agy 对话模式下隔离文件/图片自动存档，持久化到磁盘防重启丢失，待用户手动确认后再决定给参谋看或交给大肥鱼备份
+const PENDING_AGY_ATTACHMENTS_FILE = path.join(app.getPath('userData'), 'pending-agy-attachments.json');
+const pendingAgyAttachments = new Map(); // token -> { chatId, isDoc, fileId, originalName, ext, mime, capText, fileSize, items, expiresAt }
+const AGY_ATTACHMENT_TTL_MS = 30 * 60 * 1000;
+
+function loadPendingAgyAttachmentsFromDisk() {
+  try {
+    if (!fs.existsSync(PENDING_AGY_ATTACHMENTS_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(PENDING_AGY_ATTACHMENTS_FILE, 'utf8'));
+    const now = Date.now();
+    if (raw && typeof raw === 'object') {
+      for (const [k, v] of Object.entries(raw)) {
+        if (v && Number(v.expiresAt) > now) pendingAgyAttachments.set(k, v);
+      }
+    }
+  } catch {}
+}
+
+function savePendingAgyAttachmentsToDisk() {
+  try {
+    const obj = {};
+    for (const [k, v] of pendingAgyAttachments.entries()) obj[k] = v;
+    fs.writeFileSync(PENDING_AGY_ATTACHMENTS_FILE, JSON.stringify(obj), 'utf8');
+  } catch {}
+}
+
+loadPendingAgyAttachmentsFromDisk();
 
 function cleanupExpiredAgyAttachments() {
   const now = Date.now();
+  let changed = false;
   for (const [k, v] of pendingAgyAttachments.entries()) {
-    if (!v || v.expiresAt <= now) pendingAgyAttachments.delete(k);
+    if (!v || v.expiresAt <= now) {
+      pendingAgyAttachments.delete(k);
+      changed = true;
+    }
   }
+  if (changed) savePendingAgyAttachmentsToDisk();
 }
 
 function formatByteSizeShort(bytes) {
@@ -7259,7 +7609,7 @@ async function archiveTelegramAttachmentToVault({ chatId, buffer, isDoc, capText
   }
 }
 
-async function handleTelegramRemoteCommand({ chatId, text, caption, photo, document, attachments, voice, notifier, _handoffDepth = 0 }) {
+async function handleTelegramRemoteCommand({ chatId, text, caption, photo, document, attachments, voice, notifier, _handoffDepth = 0, _fromAgyBridge = false }) {
   let trimmed = String(text || '').trim();
   if (chatId) lastStrictChatId = String(chatId);
   // 任意 Telegram 输入均刷新当前单侧模式的空闲倒计时（/chat 5 分钟无输入静默解除；/work 10 分钟空闲解除）
@@ -7334,11 +7684,15 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
         items,
         expiresAt: Date.now() + AGY_ATTACHMENT_TTL_MS,
       });
+      savePendingAgyAttachmentsToDisk();
       const sizePart = formatByteSizeShort(totalSize);
       const kindLabel = isBatch
         ? `一组共 ${items.length} 份图片/附件`
         : (isDoc ? `文件「${first.originalName}」` : '图片');
-      const capLine = effectiveCapText ? `\n• 附言：${effectiveCapText.slice(0, 120)}` : '';
+      const busyTip = getAgyBridge().isBusy()
+        ? '\n• ⏳ 哈基米正在处理上一轮，点「发给哈基米查看」会自动进入插话队列（重启不丢）'
+        : '';
+      const capLine = (effectiveCapText ? `\n• 附言：${effectiveCapText.slice(0, 120)}` : '') + busyTip;
       const sendBtnText = isBatch ? `🧠 全部发给哈基米查看（${items.length} 份）` : '🧠 发给哈基米（参谋）查看';
       const backupBtnText = isBatch ? `📦 全部交给大肥鱼存档（${items.length} 份）` : '📦 交给大肥鱼上传存档';
       await notifier.sendTelegramMessage(
@@ -7496,15 +7850,32 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
 
   if (!trimmed) return;
 
-  // A0. 紧急逃生舱：显式 /restart 永远优先于所有扩展模块，防止扩展抛错时把远程重启锁死
+  // A0. 紧急逃生舱：显式 /restart 与 /rollback 永远优先于所有扩展模块，防止扩展抛错时把远程恢复锁死
   if (/^\/restart(@\w+)?$/i.test(trimmed)) {
-    await notifier.sendTelegramMessage('收到，家里电脑上的大肥鱼这就重启，几秒后回来～', { chatId });
+    await notifier.sendTelegramMessage('收到，家里电脑上的大肥鱼已建好回滚点，这就重启，几秒后回来～', { chatId });
     setTimeout(() => restartPetApp('telegram'), 700);
+    return;
+  }
+  const rbM = trimmed.match(/^\/rollback(?:@\w+)?(?:\s+(.*))?$/i);
+  if (rbM) {
+    const arg = String(rbM[1] || '').trim();
+    if (!arg || /^(list|ls|lsit|状态|列表)$/i.test(arg)) {
+      const card = getRollbackManager().formatListCard(getPetName());
+      await notifier.sendTelegramMessage(card.text, { chatId, replyMarkup: card.replyMarkup || undefined });
+      return;
+    }
+    const r = getRollbackManager().restoreSnapshot(arg);
+    if (!r || !r.ok) {
+      await notifier.sendTelegramMessage(`⚠️ 回滚失败：${(r && r.error) || '未知错误'}`, { chatId });
+      return;
+    }
+    await notifier.sendTelegramMessage(`⏪ 已恢复回滚点「${r.id}」（${r.restoredCount} 个文件），正在热重启大肥鱼…`, { chatId });
+    setTimeout(() => restartPetApp('rollback'), 700);
     return;
   }
 
   // A1. 多 Agent 喊错人自动交接路由（如在 /agy 中喊「大肥鱼 ...」或在 /chat 中喊「哈基米 ...」）
-  if (_handoffDepth < 1 && !/^\//.test(trimmed)) {
+  if (!_fromAgyBridge && _handoffDepth < 1 && !/^\//.test(trimmed)) {
     const handoff = detectAgentHandoff(trimmed, getTelegramChatTarget(), getPetName());
     if (handoff) {
       const fromLabel = getTargetLabel(handoff.fromTarget, getPetName());
@@ -8478,7 +8849,7 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
   }
 
   // 4.8 常驻反重力参谋模式（/agy 锁定后，普通文字直达 Google Antigravity，不依赖 DSH 连接）
-  if (getTelegramChatTarget() === 'agy') {
+  if (!_fromAgyBridge && getTelegramChatTarget() === 'agy') {
     await getAgyBridge().runAndDeliver({
       chatId,
       prompt: trimmed,
@@ -8739,6 +9110,20 @@ const reminderCenter = createReminderCenter({
 });
 
 async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier }) {
+  // -1. 一键回滚按钮（rb:<snapshotId>）
+  if (String(data || '').startsWith('rb:')) {
+    const snapId = String(data || '').slice(3).trim();
+    const r = getRollbackManager().restoreSnapshot(snapId);
+    if (!r || !r.ok) {
+      await notifier.answerCallbackQuery(callbackQueryId, (r && r.error) || '回滚失败');
+      return;
+    }
+    await notifier.answerCallbackQuery(callbackQueryId, `已恢复 ${r.id}，正在重启…`);
+    await notifier.sendTelegramMessage(`⏪ 已一键恢复回滚点「${r.id}」（${r.restoredCount} 个文件），正在热重启大肥鱼…`, { chatId });
+    setTimeout(() => restartPetApp('rollback'), 700);
+    return;
+  }
+
   // 0. /agy 模式下隔离的附件处理选择（发给参谋查看 / 交给大肥鱼备份存档 / 取消）
   if (String(data || '').startsWith('agyfile:')) {
     cleanupExpiredAgyAttachments();
@@ -8754,6 +9139,7 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       return;
     }
     pendingAgyAttachments.delete(afToken);
+    savePendingAgyAttachmentsToDisk();
     if (afAct === 'cancel') {
       await notifier.answerCallbackQuery(callbackQueryId, '已取消，未存档也未发给 AI');
       if (messageId) {
@@ -9153,6 +9539,16 @@ const uacWatcher = typeof createUacWatcher === 'function'
     })
   : null;
 if (uacWatcher) uacWatcher.start();
+// 热重启回来 2.8 秒后自动续接重启前暂存的参谋插话队列，确保绝不漏单
+setTimeout(() => {
+  try {
+    if (mobileNotifier && mobileNotifier.telegramConfigured && mobileNotifier.telegramConfigured()) {
+      getAgyBridge().resumeDeferredInterjections({ notifier: mobileNotifier });
+    }
+  } catch (e) {
+    log('resumeDeferredInterjections boot err: ' + ((e && e.message) || e));
+  }
+}, 2800);
 
 function pushMobileNotification(payload) {
   try {

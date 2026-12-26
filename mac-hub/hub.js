@@ -63,6 +63,7 @@ const { createPriceWatch, parsePriceWatchChatIntent } = require(path.join(APP_DI
 const { createGameCalendarService } = require(path.join(APP_DIR, 'game_calendar'));
 const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, matchReminderAckReply, buildRecentReminderContext } = require(path.join(APP_DIR, 'reminder_center'));
 const { createBackupVault } = require(path.join(APP_DIR, 'backup_vault'));
+const { createRollbackManager } = require(path.join(APP_DIR, 'rollback_manager'));
 const { createMegaBackupClient } = require(path.join(APP_DIR, 'mega_backup'));
 const { createVoiceTts } = require(path.join(APP_DIR, 'voice_tts'));
 const { shouldWebSearch, quickWebSearch, formatWebSearchContext } = require(path.join(APP_DIR, 'web_search'));
@@ -371,7 +372,7 @@ function startSafetyComfortWatcher() {
           barkCall: false,
         });
       }
-      // 4 路 Tapo P110M 联动：洗衣机洗完自动查 4 小时雨云雷达决定晾阳台还是烘干 + 半夜台式机空转省电提醒
+      // 6 路 Tapo P110M 联动：洗衣机洗完自动查 4 小时雨云雷达决定晾阳台还是烘干 + 半夜台式机空转省电提醒
       const tapoRes = await smartHome.checkTapoAutomations(now);
       if (tapoRes.washerDone) {
         const rainAdvice = await jpLifeGuard.getLaundryAdvice();
@@ -383,7 +384,7 @@ function startSafetyComfortWatcher() {
           body: msg,
           priority: 'normal',
           barkCall: false,
-          replyMarkup: { inline_keyboard: [[{ text: '🌧️ 看详细雨云雷达', callback_data: 'ha:jp:rain' }, { text: '⚡ 4路插座电费', callback_data: 'ha:jp:power' }]] },
+          replyMarkup: { inline_keyboard: [[{ text: '🌧️ 看详细雨云雷达', callback_data: 'ha:jp:rain' }, { text: '⚡ 6路插座电费', callback_data: 'ha:jp:power' }]] },
         });
       }
       if (tapoRes.idlePcNight && !pcAutoSleepTimer) {
@@ -408,7 +409,7 @@ function startSafetyComfortWatcher() {
                   { text: '😴 立即远程休眠', callback_data: 'ha:pc:sleep' },
                   { text: '⏻ 远程关机', callback_data: 'ha:pc:shutdown' },
                 ],
-                [{ text: '⚡ 看4路插座功耗', callback_data: 'ha:jp:power' }],
+                [{ text: '⚡ 看6路插座功耗', callback_data: 'ha:jp:power' }],
               ],
             },
           });
@@ -424,7 +425,7 @@ function startSafetyComfortWatcher() {
           body: msg,
           priority: 'normal',
           barkCall: false,
-          replyMarkup: { inline_keyboard: [[{ text: '💨 开启吹发护闸', callback_data: 'ha:hair:start' }, { text: '⚡ 刷新4路功耗', callback_data: 'ha:jp:power' }]] },
+          replyMarkup: { inline_keyboard: [[{ text: '💨 开启吹发护闸', callback_data: 'ha:hair:start' }, { text: '⚡ 刷新6路功耗', callback_data: 'ha:jp:power' }]] },
         });
       }
       // 米家电动牙刷刷牙结束 → 按早晚时段 + 室内湿度自动播报皮肤/头发护理步骤
@@ -455,8 +456,8 @@ function setHubTelegramTarget(mode) {
   return hubConfig.telegramTarget;
 }
 
-// 3.5 Google Antigravity 首席参谋桥接（Mac mini 常驻版，含全 8 条隐藏指令桥）
-async function handleHubAgyDirective(dir) {
+// 3.5 Google Antigravity 首席参谋桥接（Mac mini 常驻版，含提醒/日历增删改与万能指挥桥 FISH_CMD）
+async function handleHubAgyDirective(dir, ctx = {}) {
   if (!dir || !dir.type || !dir.payload) return { ok: false, summary: '指令无效' };
   const type = String(dir.type).toUpperCase();
   const p = dir.payload;
@@ -467,6 +468,33 @@ async function handleHubAgyDirective(dir) {
     return { ok: true, summary: `Mac mini 音箱播报：「${raw.slice(0, 28)}」` };
   }
   if (type === 'FISH_REMIND') {
+    const action = String(p.action || 'add').toLowerCase();
+    if (action === 'list') {
+      const up = reminderCenter.listUpcoming().slice(0, 8);
+      if (!up.length) return { ok: true, summary: '当前没有待触发的提醒' };
+      return { ok: true, summary: '待触发提醒：' + up.map((it) => `${formatReminderWhen(it)}「${it.label}」`).join(' / ') };
+    }
+    if (action === 'remove' || action === 'delete' || action === 'del') {
+      const targetId = String(p.id || '').trim();
+      const kw = String(p.label || p.query || p.keyword || p.title || '').trim().toLowerCase();
+      if (!targetId && !kw) return { ok: false, summary: '删除提醒缺少 id 或 label 关键词' };
+      const allItems = Array.isArray(reminderCenter.items) ? [...reminderCenter.items] : reminderCenter.listUpcoming();
+      const matched = allItems.filter((it) => (targetId && String(it.id) === targetId) || (kw && String(it.label || '').toLowerCase().includes(kw)));
+      if (!matched.length) return { ok: false, summary: `未找到匹配「${targetId || kw}」的提醒` };
+      const toDel = p.all ? matched.slice(0, 5) : [matched[0]];
+      const deleted = [];
+      let icloudDel = 0;
+      for (const it of toDel) {
+        if (reminderCenter.remove(it.id)) {
+          deleted.push(it.label || it.id);
+          if (it.icloudEventUrl && calendar.appleCaldav && typeof calendar.appleCaldav.deleteEvent === 'function') {
+            try { const r = await calendar.appleCaldav.deleteEvent(it.icloudEventUrl); if (r && r.ok) icloudDel += 1; } catch {}
+          }
+        }
+      }
+      if (icloudDel > 0 && calendar.appleCaldav) { try { calendar.appleCaldav.clearCache(); } catch {} }
+      return { ok: deleted.length > 0, summary: `已删除提醒：${deleted.map((l) => `「${l}」`).join('、')}${icloudDel > 0 ? '（已同步移除 iCloud 日程）' : ''}` };
+    }
     const label = String(p.label || p.title || p.text || '').trim();
     const parsed = parseReminderText(`${p.time || ''} 提醒我 ${label}`);
     if (!label || !parsed) return { ok: false, summary: '无法解析提醒时间' };
@@ -474,6 +502,82 @@ async function handleHubAgyDirective(dir) {
     return item ? { ok: true, summary: `已设提醒：${formatReminderWhen(item)}「${label}」` } : { ok: false, summary: '写入提醒失败' };
   }
   if (type === 'FISH_CAL') {
+    const action = String(p.action || 'add').toLowerCase();
+    if (action === 'delete' || action === 'remove' || action === 'del') {
+      const kw = String(p.title || p.subject || p.query || p.keyword || '').trim().toLowerCase();
+      const targetUrl = String(p.eventUrl || '').trim();
+      const targetUid = String(p.uid || '').trim();
+      const dateFilter = String(p.date || '').trim();
+      if (!kw && !targetUrl && !targetUid) return { ok: false, summary: '删除日程缺少 title/query 或 eventUrl' };
+      if (!(calendar.appleCaldav && typeof calendar.appleCaldav.deleteEvent === 'function' && calendar.appleCaldav.isConfigured())) {
+        return { ok: false, summary: 'iCloud 日历未配置，无法执行云端删除' };
+      }
+      calendar.appleCaldav.clearCache();
+      const evs = await calendar.appleCaldav.readRange(new Date(Date.now() - 24 * 3600000), new Date(Date.now() + 30 * 24 * 3600000));
+      const matched = (evs || []).filter((ev) => {
+        if (!ev || !ev.eventUrl) return false;
+        if (targetUrl && ev.eventUrl === targetUrl) return true;
+        if (targetUid && String(ev.uid || '') === targetUid) return true;
+        if (dateFilter && !String(ev.start || '').startsWith(dateFilter)) return false;
+        return kw && String(ev.subject || '').toLowerCase().includes(kw);
+      });
+      if (!matched.length) return { ok: false, summary: `iCloud 日历未找到匹配「${p.title || p.query || targetUid}」的日程` };
+      const formatEvStart = (val) => {
+        const dt = val instanceof Date ? val : new Date(String(val || '').replace(' ', 'T'));
+        if (!isNaN(dt.getTime())) {
+          const pad2 = (n) => String(n).padStart(2, '0');
+          return `${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
+        }
+        return String(val || '').slice(0, 16);
+      };
+      const toDel = p.all ? matched.slice(0, 5) : [matched[0]];
+      const removed = [];
+      for (const ev of toDel) {
+        const res = await calendar.appleCaldav.deleteEvent(ev.eventUrl);
+        if (res && res.ok) {
+          removed.push(`${formatEvStart(ev.start)}「${ev.subject}」`);
+          try {
+            const allRems = Array.isArray(reminderCenter.items) ? [...reminderCenter.items] : reminderCenter.listUpcoming();
+            for (const rem of allRems) {
+              if ((rem.icloudEventUrl && rem.icloudEventUrl === ev.eventUrl) || (ev.subject && String(rem.label || '').trim() === String(ev.subject || '').trim())) {
+                reminderCenter.remove(rem.id);
+              }
+            }
+          } catch {}
+        }
+      }
+      if (!removed.length) return { ok: false, summary: '删除 iCloud 日程失败' };
+      calendar.appleCaldav.clearCache();
+      return { ok: true, summary: `已从 iCloud 日历删除：${removed.join('、')}` };
+    }
+    if (action === 'update' || action === 'edit') {
+      const kw = String(p.query || p.keyword || p.title || p.subject || '').trim().toLowerCase();
+      const targetUrl = String(p.eventUrl || '').trim();
+      const targetUid = String(p.uid || '').trim();
+      if (!kw && !targetUrl && !targetUid) return { ok: false, summary: '修改日程缺少匹配关键词或 eventUrl' };
+      if (!(calendar.appleCaldav && typeof calendar.appleCaldav.updateEvent === 'function' && calendar.appleCaldav.isConfigured())) {
+        return { ok: false, summary: 'iCloud 日历未配置' };
+      }
+      calendar.appleCaldav.clearCache();
+      const evs = await calendar.appleCaldav.readRange(new Date(Date.now() - 24 * 3600000), new Date(Date.now() + 30 * 24 * 3600000));
+      const target = (evs || []).find((ev) => ev && ev.eventUrl && ((targetUrl && ev.eventUrl === targetUrl) || (targetUid && String(ev.uid || '') === targetUid) || (kw && String(ev.subject || '').toLowerCase().includes(kw))));
+      if (!target) return { ok: false, summary: `iCloud 日历未找到匹配「${p.query || p.title || targetUid}」的日程` };
+      const newSubject = String(p.newTitle || p.newSubject || p.title || target.subject || '').trim();
+      const parsedStart = p.start ? Date.parse(String(p.start).replace(' ', 'T')) : NaN;
+      const newStart = Number.isFinite(parsedStart) ? new Date(parsedStart) : new Date(target.startMs || Date.parse(String(target.start || '').replace(' ', 'T')));
+      const durMs = Math.max(30 * 60000, (Number(target.endMs) && Number(target.startMs)) ? (target.endMs - target.startMs) : 3600000);
+      const parsedEnd = p.end ? Date.parse(String(p.end).replace(' ', 'T')) : NaN;
+      const newEnd = (Number.isFinite(parsedEnd) && parsedEnd > newStart.getTime()) ? new Date(parsedEnd) : new Date(newStart.getTime() + durMs);
+      let routeUrl = String(p.url || target.url || '').trim();
+      if (p.origin && p.destination) {
+        const rt = routePlanner.buildRouteUrl({ provider: hubConfig.mapProvider || 'google', origin: p.origin, destination: p.destination, time: newStart, timeMode: p.timeMode === 'depart' ? 'depart' : 'arrive', travelMode: 'transit' });
+        if (rt && rt.ok && rt.url) routeUrl = rt.url;
+      }
+      const newNotes = [String(p.notes !== undefined ? p.notes : (target.notes || '')).trim(), routeUrl && p.origin ? `🗺 路线：${routeUrl}` : ''].filter(Boolean).join('\n');
+      const r = await calendar.appleCaldav.updateEvent(target.eventUrl, { uid: target.uid, etag: target.etag, sequence: target.sequence, subject: newSubject, start: newStart, end: newEnd, notes: newNotes, url: routeUrl, location: String(p.location || p.destination || target.location || '').trim() });
+      if (r && r.ok) { calendar.appleCaldav.clearCache(); return { ok: true, summary: `已修改 iCloud 日历：「${newSubject}」` }; }
+      return { ok: false, summary: `修改 iCloud 日历失败：${(r && r.error) || '服务器拒绝'}` };
+    }
     const title = String(p.title || '').trim();
     const startMs = Date.parse(String(p.start || '').replace(' ', 'T'));
     if (!title || !Number.isFinite(startMs)) return { ok: false, summary: '缺少标题或有效开始时间' };
@@ -535,6 +639,46 @@ async function handleHubAgyDirective(dir) {
     }
     return { ok: false, summary: `未知账本动作：${action}` };
   }
+  if (type === 'FISH_CMD') {
+    const cmdText = String(p.text || p.command || p.cmd || '').trim();
+    if (!cmdText) return { ok: false, summary: 'FISH_CMD 缺少 text' };
+    if (/^\/(?:agy(?:_[a-z]+)?|consult|work)(?:@\w+)?(?:\s|$)/i.test(cmdText)) {
+      return { ok: false, summary: `FISH_CMD 已拦截递归/跨通道命令：${cmdText.slice(0, 32)}` };
+    }
+    if (/^\/restart(?:@\w+)?$/i.test(cmdText)) {
+      return {
+        ok: true,
+        summary: `回复送达后等 ${hubConfig.petName} 说完语音再建回滚点热重启（约 9 秒后无缝回归）`,
+        afterDeliver: () => {
+          try { hubRollbackManager.createSnapshot({ reason: 'agy-bridge' }); } catch {}
+          setTimeout(() => { process.exit(0); }, 9000);
+        },
+      };
+    }
+    const bridgeNotifier = (ctx && ctx.notifier) || mobileNotifier;
+    const bridgeChatId = (ctx && ctx.chatId) || (bridgeNotifier && typeof bridgeNotifier.getTelegramChatId === 'function' ? bridgeNotifier.getTelegramChatId() : '');
+    if (!bridgeNotifier || !bridgeChatId) return { ok: false, summary: 'FISH_CMD 缺少 Telegram 通道上下文' };
+    const prevTarget = getHubTelegramTarget();
+    try {
+      setHubTelegramTarget('chat');
+      await handleTelegramCommand({
+        chatId: bridgeChatId,
+        text: cmdText,
+        caption: '',
+        photo: null,
+        document: null,
+        attachments: null,
+        voice: null,
+        notifier: bridgeNotifier,
+        _fromAgyBridge: true,
+      });
+      return { ok: true, summary: `已通过指挥桥交由${hubConfig.petName}执行：「${cmdText.slice(0, 48)}${cmdText.length > 48 ? '…' : ''}」` };
+    } catch (e) {
+      return { ok: false, summary: `指挥桥转交执行失败：${(e && e.message) || e}` };
+    } finally {
+      if (getHubTelegramTarget() !== prevTarget) setHubTelegramTarget(prevTarget);
+    }
+  }
   return { ok: false, summary: `不支持的指令：${type}` };
 }
 
@@ -549,7 +693,37 @@ const agyBridge = createAgyBridge({
   hostLabel: 'Mac mini 永续家庭中枢',
   petName: hubConfig.petName,
   log,
-  onDirective: async (dir) => await handleHubAgyDirective(dir),
+  onDirective: async (dir, ctx) => await handleHubAgyDirective(dir, ctx),
+  onTurnComplete: ({ replyText, directiveResults = [], durationSec = 0, hadExplicitSay = false, willRestart = false }) => {
+    if (hadExplicitSay) return;
+    const pet = hubConfig.petName || '大肥鱼';
+    if (willRestart) {
+      speakOnMacSpeaker(`听从哈基米指挥，${pet}建好回滚点啦，这就重启一下，马上回来！`).catch(() => {});
+      return;
+    }
+    const okDirs = (Array.isArray(directiveResults) ? directiveResults : [])
+      .filter((l) => String(l || '').startsWith('✅'))
+      .map((l) => String(l).replace(/^✅\s*/, '').trim())
+      .filter(Boolean);
+    if (okDirs.length > 0) {
+      const joined = okDirs.slice(0, 3).join('，').slice(0, 80);
+      speakOnMacSpeaker(`收到哈基米指挥啦，已经帮主人办妥：${joined}`).catch(() => {});
+      return;
+    }
+    if (Number(durationSec) >= 12) {
+      const plainHead = String(replyText || '')
+        .replace(/```[\s\S]*?```/g, ' ')
+        .replace(/https?:\/\/\S+/g, ' ')
+        .replace(/[*#_`>\[\]()]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 48);
+      const line = plainHead
+        ? `主人，哈基米刚才的事处理完啦，重点是：${plainHead}`
+        : '主人，哈基米刚才那件事已经处理完啦，快回来看一眼吧';
+      speakOnMacSpeaker(line).catch(() => {});
+    }
+  },
   getContextSnapshot: async () => {
     const parts = [];
     try {
@@ -836,6 +1010,18 @@ async function formatMacHubStatus() {
 
 // 6. 业务服务初始化：备份箱 / MEGA / 提醒 / 行情 / 海外商品 / 二游日历
 const backupVault = createBackupVault({ rootDir: BACKUP_VAULT_DIR, log });
+const hubRollbackManager = createRollbackManager({
+  rollbackRoot: path.join(DATA_DIR, 'rollbacks'),
+  sourceDirs: [
+    { key: 'app', dir: APP_DIR },
+    { key: 'mac-hub', dir: __dirname },
+  ],
+  maxSnapshots: 3,
+  log,
+});
+setTimeout(() => {
+  try { hubRollbackManager.markCurrentBootHealthy(); } catch {}
+}, 8000);
 const megaBackup = createMegaBackupClient({
   configFile: path.join(USER_ACCOUNTS_DIR, 'mega-vault.json'),
   log,
@@ -1243,12 +1429,12 @@ async function runCompanionChat(rawText, source = 'telegram') {
 function buildHairGuardButtons(active) {
   if (active) {
     return [
-      [{ text: '✅ 吹完了·恢复空调', callback_data: 'ha:hair:done' }, { text: '⏱ 再延 5 分钟', callback_data: 'ha:hair:extend' }],
-      [{ text: '💆‍♂️ 晚间护发步骤', callback_data: 'care:pm' }, { text: '⚡ 查4路功耗', callback_data: 'ha:jp:power' }],
+      [{ text: '✅ 吹完了·恢复设备', callback_data: 'ha:hair:done' }, { text: '⏱ 再延 5 分钟', callback_data: 'ha:hair:extend' }],
+      [{ text: '💆‍♂️ 晚间护发步骤', callback_data: 'care:pm' }, { text: '⚡ 查6路功耗', callback_data: 'ha:jp:power' }],
     ];
   }
   return [
-    [{ text: '💨 启动吹发护闸(10分)', callback_data: 'ha:hair:start' }, { text: '⚡ 查4路功耗', callback_data: 'ha:jp:power' }],
+    [{ text: '💨 算载吹发护闸(12分)', callback_data: 'ha:hair:start' }, { text: '⚡ 查6路功耗', callback_data: 'ha:jp:power' }],
     [{ text: '💆‍♂️ 晚间护发步骤', callback_data: 'care:pm' }, { text: '🏠 智能家居面板', callback_data: 'ha:refresh' }],
   ];
 }
@@ -1270,9 +1456,13 @@ async function executeHairGuard(action = 'start', opts = {}) {
 
   if (act === 'status') {
     const st = smartHome.getHairGuardStatus();
+    const pausedAll = [
+      ...(st.pausedSwitches || []).map((s) => s.name),
+      ...(st.pausedClimates || []).map((c) => c.name),
+    ];
     const txt = st.active
-      ? `💨 吹头发护闸模式运行中：\n• 剩余倒计时：约 ${st.remainMin} 分钟（${st.remainSec}s）\n• 已暂停空调：${st.pausedClimates.length ? st.pausedClimates.map((c) => c.name).join('、') : '无'}`
-      : '💨 当前未开启吹发护闸模式。发 /hair 或说「我要吹头发」即可启动 40A 护闸！';
+      ? `💨 吹头发动态算载护闸运行中：\n• 剩余倒计时：约 ${st.remainMin} 分钟（${st.remainSec}s）\n• 已暂停设备：${pausedAll.length ? pausedAll.join('、') : '无'}`
+      : '💨 当前未开启吹发护闸模式。发 /hair 或说「我要吹头发」即可自动先算电流再按需护闸！';
     await sendCard(txt, st.active);
     return { ok: true, ...st, text: txt };
   }
@@ -1286,7 +1476,7 @@ async function executeHairGuard(action = 'start', opts = {}) {
 
   const durMin = act === 'extend'
     ? Math.max(5, (smartHome.getHairGuardStatus().remainMin || 0) + (Number(opts.durationMin) || 5))
-    : (Number(opts.durationMin) || 10);
+    : (Number(opts.durationMin) || 12);
   const res = await smartHome.startHairDryerGuard({
     durationMin: durMin,
     onAutoRestore: async (autoRes) => {
@@ -1354,7 +1544,7 @@ async function transcribeVoiceViaMlx(audioPath) {
   }
 }
 
-async function handleTelegramCommand({ chatId, text, caption, photo, document, attachments, voice, notifier }) {
+async function handleTelegramCommand({ chatId, text, caption, photo, document, attachments, voice, notifier, _fromAgyBridge = false }) {
   const trimmed = String(text || '').trim();
   const capText = String(caption || '').trim();
   // 只要主人在 Telegram 有任何互动，说明未睡着/已联络，自动取消待执行的 20 分钟空转自动休眠
@@ -1759,7 +1949,7 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
   }
 
   // 喊错人自动交接（支持 大肥鱼 <-> 哈基米）
-  if (!/^\//.test(trimmed)) {
+  if (!_fromAgyBridge && !/^\//.test(trimmed)) {
     const handoff = detectAgentHandoff(trimmed, getHubTelegramTarget(), hubConfig.petName);
     if (handoff && (handoff.toTarget === 'chat' || handoff.toTarget === 'agy')) {
       const fromLabel = getTargetLabel(handoff.fromTarget, hubConfig.petName);
@@ -1959,14 +2149,14 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     return;
   }
 
-  // /power 4 路 Tapo P110M 功耗与日本电费看板
+  // /power 6 路 Tapo P110M 功耗与日本电费看板
   if (/^\/power(@\w+)?(?:\s+[\s\S]*)?$/i.test(trimmed)) {
     const r = await smartHome.buildPowerCostReport(31);
     await notifier.sendTelegramMessage(r.text, {
       chatId,
       replyMarkup: {
         inline_keyboard: [
-          [{ text: '🔄 刷新4路功耗', callback_data: 'ha:jp:power' }, { text: '💨 吹发护闸', callback_data: 'ha:hair:start' }],
+          [{ text: '🔄 刷新6路功耗', callback_data: 'ha:jp:power' }, { text: '💨 吹发护闸', callback_data: 'ha:hair:start' }],
           [{ text: '🏠 智能家居面板', callback_data: 'ha:refresh' }],
         ],
       },
@@ -1974,13 +2164,13 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     return;
   }
 
-  // /hair（含 /hair_done /hair_status）401 室吹头发 40A 护闸模式
+  // /hair（含 /hair_done /hair_status）401 室吹头发动态算载 40A 护闸模式
   if (/^\/hair(?:_(done|status|extend))?(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
     const m = trimmed.match(/^\/hair(?:_(done|status|extend))?(@\w+)?(?:\s+([\s\S]+))?$/i);
     const sub = String((m && m[1]) || '').toLowerCase();
     const arg = String((m && m[3]) || '').trim();
     let act = sub || 'start';
-    let durMin = 10;
+    let durMin = 12;
     if (!sub && /^(?:done|off|stop|end|恢复|结束|完了)$/i.test(arg)) act = 'done';
     else if (!sub && /^(?:status|状态|查看)$/i.test(arg)) act = 'status';
     else if (/^\d{1,2}$/.test(arg)) durMin = Number(arg);
@@ -1992,7 +2182,7 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
   if (getHubTelegramTarget() === 'chat' && !trimmed.startsWith('/')) {
     if (/(?:我要|准备|打算|去|开始|马上)?(?:吹|烘干|烘一下|吹干)(?:个|一下)?头发|开吹风机|吹发护闸/i.test(trimmed)) {
       const minM = trimmed.match(/(\d{1,2})\s*(?:分钟|分)/);
-      await executeHairGuard('start', { durationMin: minM ? Number(minM[1]) : 10, speakLocal: true, chatId, notifier });
+      await executeHairGuard('start', { durationMin: minM ? Number(minM[1]) : 12, speakLocal: true, chatId, notifier });
       return;
     }
     const hgSt = smartHome.getHairGuardStatus();
@@ -2094,7 +2284,25 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
   }
 
   if (/^\/restart(@\w+)?$/i.test(trimmed)) {
-    await notifier.sendTelegramMessage('收到，Mac mini 大肥鱼中枢这就重启，10 秒内自动恢复～', { chatId });
+    try { hubRollbackManager.createSnapshot({ reason: 'telegram' }); } catch {}
+    await notifier.sendTelegramMessage('收到，Mac mini 大肥鱼中枢已建好回滚点，这就重启，10 秒内自动恢复～', { chatId });
+    setTimeout(() => process.exit(0), 700);
+    return;
+  }
+  const rbHubM = trimmed.match(/^\/rollback(?:@\w+)?(?:\s+(.*))?$/i);
+  if (rbHubM) {
+    const arg = String(rbHubM[1] || '').trim();
+    if (!arg || /^(list|ls|状态|列表)$/i.test(arg)) {
+      const card = hubRollbackManager.formatListCard(hubConfig.petName);
+      await notifier.sendTelegramMessage(card.text, { chatId, replyMarkup: card.replyMarkup || undefined });
+      return;
+    }
+    const r = hubRollbackManager.restoreSnapshot(arg);
+    if (!r || !r.ok) {
+      await notifier.sendTelegramMessage(`⚠️ 回滚失败：${(r && r.error) || '未知错误'}`, { chatId });
+      return;
+    }
+    await notifier.sendTelegramMessage(`⏪ 已恢复回滚点「${r.id}」（${r.restoredCount} 个文件），正在热重启 Mac mini 中枢…`, { chatId });
     setTimeout(() => process.exit(0), 700);
     return;
   }
@@ -2224,7 +2432,7 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
   }
 
   // 常驻反重力首席参谋模式：普通文字直达 Mac mini 上的 Antigravity
-  if (getHubTelegramTarget() === 'agy') {
+  if (!_fromAgyBridge && getHubTelegramTarget() === 'agy') {
     await agyBridge.runAndDeliver({
       chatId,
       prompt: trimmed,
@@ -2323,6 +2531,18 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
 }
 
 async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier }) {
+  if (String(data || '').startsWith('rb:')) {
+    const snapId = String(data || '').slice(3).trim();
+    const r = hubRollbackManager.restoreSnapshot(snapId);
+    if (!r || !r.ok) {
+      await notifier.answerCallbackQuery(callbackQueryId, (r && r.error) || '回滚失败');
+      return;
+    }
+    await notifier.answerCallbackQuery(callbackQueryId, `已恢复 ${r.id}，正在重启…`);
+    await notifier.sendTelegramMessage(`⏪ 已一键恢复回滚点「${r.id}」（${r.restoredCount} 个文件），正在热重启 Mac mini 中枢…`, { chatId });
+    setTimeout(() => process.exit(0), 700);
+    return;
+  }
   if (await agyBridge.handleTelegramCallback({
     chatId,
     messageId,
@@ -3084,7 +3304,8 @@ function boot() {
     { command: 'notify', description: '远程开关推送与策略' },
     { command: 'logs', description: '查看最近脱敏运行日志' },
     { command: 'update', description: '远程 git pull 更新并自动重启' },
-    { command: 'restart', description: '重启 Mac mini 大肥鱼中枢' },
+    { command: 'restart', description: '重启 Mac mini 大肥鱼中枢（自动建回滚点）' },
+    { command: 'rollback', description: '查看或回滚最近3次重启快照' },
     { command: 'sleep', description: 'Mac mini 睡眠（需20秒确认）' },
     { command: 'reboot', description: 'Mac mini 重启（需20秒确认）' },
   ];
@@ -3100,7 +3321,7 @@ function boot() {
     + '📅 日程与护理：/today /cal [add 日期时间 标题]；/route 起点 到 终点 [时间/几点前到]；/care [/care_am /care_pm /care_bottles] 护肤护发手册；/game 二游日历\n'
     + '🎓 日语课堂：/lecture [/lecture_books /lecture_finish] M4实时课堂副驾驶（发PDF附言「课本」自动建索引）\n'
     + '⏰ 提醒与备份：/remind /reminders；发图/文件自动备份，/backups /find /backup\n'
-    + '🛠 运维：/status 查状态；/say 音箱播报；/notify 切推送；/logs 查日志；/update 热更新；/restart 重启'
+    + '🛠 运维：/status 查状态；/say 音箱播报；/notify 切推送；/logs 查日志；/update 热更新；/restart 重启（自动建回滚点）；/rollback 查看/回滚最近3次快照'
   );
 
   reminderCenter.start();
@@ -3174,6 +3395,9 @@ function boot() {
   if (mobileNotifier.telegramConfigured()) {
     mobileNotifier.setCommands().catch(() => {});
     mobileNotifier.startPolling();
+    setTimeout(() => {
+      try { agyBridge.resumeDeferredInterjections({ notifier: mobileNotifier }); } catch {}
+    }, 2800);
   } else {
     log('WARN: Telegram botToken not configured yet in ' + path.join(DATA_DIR, 'pet-notify.json'));
   }

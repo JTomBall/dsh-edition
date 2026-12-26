@@ -853,7 +853,7 @@ function createMailParcelManager(options = {}) {
       const uids = allUids.slice(0, maxMessages);
 
       const planItems = [];
-      const counts = { parcel: 0, order: 0, bill: 0, schedule: 0, promo: 0, keep: 0 };
+      const counts = { parcel: 0, order: 0, ticket: 0, bill: 0, schedule: 0, promo: 0, keep: 0 };
       const newParcels = [];
       const importantMailLines = [];
       const newMailReports = [];
@@ -966,7 +966,7 @@ function createMailParcelManager(options = {}) {
           }
         }
 
-        if (cls.category === 'bill' || cls.category === 'schedule') {
+        if (cls.category === 'bill' || cls.category === 'schedule' || cls.category === 'ticket') {
           importantMailLines.push(`⭐ [${acc.alias || acc.email.split('@')[0]} · ${cls.category === 'bill' ? '账单/官方' : '预约日程'}] ${(msg.subject || '(无主题)').slice(0, 44)}`);
         }
 
@@ -1054,7 +1054,7 @@ function createMailParcelManager(options = {}) {
         const flagOnlyGroups = new Map(); // markSeen|star -> { markSeen, star, uids: [] }
         for (const item of newMailReports) {
           const shouldMove = Boolean(item.targetLabel) && (
-            state.config.archiveAllScanned !== false || ['promo', 'parcel', 'order'].includes(item.category)
+            state.config.archiveAllScanned !== false || ['promo', 'parcel', 'order', 'ticket'].includes(item.category)
           );
           if (shouldMove) {
             const gk = `${item.targetLabel}|${item.markSeen ? '1' : '0'}|${item.star ? '1' : '0'}`;
@@ -1539,8 +1539,8 @@ function createMailParcelManager(options = {}) {
     const list = Array.isArray(items) ? items : [];
     if (!list.length) return { title: '', body: '', allPromoOnly: true };
 
-    const catOrder = ['bill', 'schedule', 'parcel', 'order', 'keep', 'promo'];
-    const catNames = { bill: '💳账单/重要', schedule: '📅日程', parcel: '📦快递', order: '🛒订单', keep: '🗂常规', promo: '📢推广' };
+    const catOrder = ['bill', 'ticket', 'schedule', 'parcel', 'order', 'keep', 'promo'];
+    const catNames = { bill: '💳账单/重要', ticket: '🚄车票行程', schedule: '📅日程', parcel: '📦快递', order: '🛒订单', keep: '🗂常规', promo: '📢推广' };
     const counts = {};
     for (const it of list) {
       const c = catNames[it.category] ? it.category : 'keep';

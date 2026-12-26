@@ -49,6 +49,7 @@ const DIRECTIVE_TYPES = Object.freeze([
   'FISH_GUARD',
   'FISH_LEDGER',
   'FISH_PUSH',
+  'FISH_CMD',
 ]);
 const DIRECTIVE_TYPE_SET = new Set(DIRECTIVE_TYPES);
 
@@ -291,6 +292,7 @@ function createAgyBridge(options = {}) {
     turnCount: Number(persisted.turnCount) || 0,
     lastActiveAt: Number(persisted.lastActiveAt) || 0,
     history: Array.isArray(persisted.history) ? persisted.history.slice(0, 8) : [],
+    deferredInterjections: Array.isArray(persisted.deferredInterjections) ? persisted.deferredInterjections.slice(-10) : [],
     usageWatch: {
       enabled: persistedWatch.enabled !== false, // 默认开启额度重置提醒（Telegram + Bark）
       pendingResets: persistedWatch.pendingResets && typeof persistedWatch.pendingResets === 'object' ? persistedWatch.pendingResets : {},
@@ -692,8 +694,8 @@ function createAgyBridge(options = {}) {
       `[参谋→${petName} 隐藏指令协议（已激活 · 含只读安全模式均可用）]`,
       `当主人明确要求或确有必要由${petName}立即执行本地动作时，可在回复末尾附带以下白名单标签（每条独占一行、严格合法 JSON，回复送出前会自动执行并剥离标签，正文中无需展示原始标签）：`,
       `• [[FISH_SAY:{"text":"要播报的事实内容","polish":true}]] — 桌面冒泡并通过外部云端声源 API 用大肥鱼口癖朗读`,
-      `• [[FISH_REMIND:{"time":"YYYY-MM-DD HH:MM 或 +30m 或 每天 08:30","label":"提醒事项","urgent":false}]] — 立即热写入提醒中心（并同步 iCloud）`,
-      `• [[FISH_CAL:{"title":"日程标题","start":"YYYY-MM-DD HH:MM","end":"YYYY-MM-DD HH:MM(可选)","origin":"起点(可选)","destination":"终点(可选)","timeMode":"arrive|depart","notes":"备注(可选)"}]] — 写入 iCloud/本地日历（含起终点时自动生成 Google Maps 精确到达/出发时间路线）`,
+      `• [[FISH_REMIND:{"action":"add|remove|list","time":"YYYY-MM-DD HH:MM 或 +30m 或 每天 08:30","label":"提醒事项或删除关键词","id":"可选ID","urgent":false}]] — 新增/删除/查询提醒（删除时自动同步移除 iCloud 对应日程）`,
+      `• [[FISH_CAL:{"action":"add|delete|update","title":"日程标题或匹配关键词","start":"YYYY-MM-DD HH:MM","end":"YYYY-MM-DD HH:MM(可选)","date":"可选YYYY-MM-DD","newTitle":"修改后标题(可选)","origin":"起点(可选)","destination":"终点(可选)","timeMode":"arrive|depart","notes":"备注(可选)","all":false}]] — 增删改 iCloud/本地日历（删日程自动清关联提醒；含起终点自动生成 Google Maps 精确路线）`,
       `• [[FISH_WATCH_MARKET:{"action":"add|remove|mute|unmute","symbol":"如 1346.T / NVDA / ^N225","name":"可选别名"}]] — 管理自选行情`,
       `• [[FISH_WATCH_PRICE:{"action":"add|remove","url":"海外商品URL或序号/关键词","targetPrice":可选数字}]] — 管理海外商品盯梢`,
       `• [[FISH_PKG:{"action":"list|add|done|refresh","trackingNo":"快递单号","carrier":"yamato|sagawa|japanpost|amazon|auto","itemName":"商品名"}]] — 查询/录入/刷新/签收快递追踪卡片`,
@@ -702,6 +704,7 @@ function createAgyBridge(options = {}) {
       `• [[FISH_GUARD:{"action":"add|pause|rearm|remove","symbol":"如 MX225 / 1346.T","mode":"fixed|trailing","metricType":"pct|pnl|price","armValue":10,"floorValue":9.5,"trailDrop":1.5}]] — 设置/管理达标上膛→回落抛售锁盈哨兵`,
       `• [[FISH_LEDGER:{"action":"set_balance|add_entry","bank":"mufg|smbc","amount":588386,"dir":-1,"merchant":"可选商户说明"}]] — 同步更新 MUFG/SMBC 残高或记一笔收支`,
       `• [[FISH_PUSH:{"title":"推送标题","body":"推送正文","urgent":false,"bark":true}]] — 触发 Bark 强提醒`,
+      `• [[FISH_CMD:{"text":"要转交${petName}本体执行的斜杠命令或自然口语，如 /home、/ac 22、/hair、/cal、/restart、删除日程 买粗大券"}]] — 万能指挥桥：保持当前 /agy 对话模式不切换，直接调度${petName}本体执行其全部已解锁能力（/restart 会在本轮回复送达后再安全热重启；自动屏蔽 /agy 与 /work 防递归）`,
       `克制原则：非必要不乱发标签；纯讨论/脑暴时不要附加任何标签。`,
     ].join('\n');
   }
@@ -1305,7 +1308,7 @@ function createAgyBridge(options = {}) {
       `• 当前会话：${state.conversationId ? `${state.conversationId.slice(0, 8)}…（已聊 ${state.turnCount} 轮）` : '尚未开始（下次发消息自动建立）'}`,
       `• 运行状态：${activeRun ? `🏃 思考/执行中（${Math.round((Date.now() - activeRun.startedAt) / 1000)} 秒${pendingInterjections.length ? ` · 待接插话 ${pendingInterjections.length} 条` : ''}）` : (activeEscalation ? '🚨 后台异动快评中' : '🟢 待命中')}`,
       `• 超时与守护：活跃自动续命上限 ${Math.round(defaultTimeoutSec / 60)} 分钟（无输出 ${Math.round(idleAbortSec / 60)} 分钟自动熔断 · 阶梯静默心跳）`,
-      `• 参谋指令桥：${onDirective ? '✅ 已开通（桌面口癖播报 / 提醒 / 日历路线 / 盯梢 / Bark）' : '⚪ 未挂载'}`,
+      `• 参谋指令桥：${onDirective ? '✅ 已开通（口癖播报 / 提醒与日历增删改 / 盯梢 / 账本 / 万能指挥桥 FISH_CMD）' : '⚪ 未挂载'}`,
       `• 异动反向唤醒：${escOn ? `🚨 已开启（冷却 ${state.escalation.cooldownMinutes} 分钟 · 夜间 ${state.escalation.quietStartHour}:00-${state.escalation.quietEndHour}:00 静默常规事件）` : '🔕 已关闭'}`,
       `• 重置提醒：${state.usageWatch.enabled !== false ? '🔔 已开启（Telegram + Bark）' : '🔕 已关闭'}`,
     ];
@@ -1314,6 +1317,63 @@ function createAgyBridge(options = {}) {
       if (compact) lines.push('• 实时额度：\n' + compact);
     }
     return lines.join('\n');
+  }
+
+  function summarizeInterjectionPreview(rawPrompt) {
+    const s = String(rawPrompt || '').trim();
+    const batchM = s.match(/^\[主人通过 Telegram 组团发来共\s*(\d+)\s*份图片\/附件[\s\S]*?\](?:\s*主人附言：([\s\S]*))?$/);
+    if (batchM) {
+      const cap = String(batchM[2] || '').replace(/\s+/g, ' ').trim();
+      return `📎 ${batchM[1]} 份图片/附件${cap ? `（${cap.slice(0, 30)}${cap.length > 30 ? '…' : ''}）` : ''}`;
+    }
+    const singleM = s.match(/^\[主人通过 Telegram 发来一张\/一份([^，\]]+)[\s\S]*?\](?:\s*主人附言：([\s\S]*))?$/);
+    if (singleM) {
+      const cap = String(singleM[2] || '').replace(/\s+/g, ' ').trim();
+      return `📎 ${singleM[1]}${cap ? `（${cap.slice(0, 30)}${cap.length > 30 ? '…' : ''}）` : ''}`;
+    }
+    const flat = s.replace(/\s+/g, ' ');
+    return flat.slice(0, 44) + (flat.length > 44 ? '…' : '');
+  }
+
+  function resumeDeferredInterjections({ notifier } = {}) {
+    if (!notifier || !Array.isArray(state.deferredInterjections) || !state.deferredInterjections.length) {
+      return false;
+    }
+    const now = Date.now();
+    const fresh = state.deferredInterjections.filter((it) => it && it.prompt && it.chatId && (now - (Number(it.queuedAt) || 0) < 30 * 60 * 1000));
+    state.deferredInterjections = [];
+    saveState();
+    if (!fresh.length) return false;
+    const last = fresh[fresh.length - 1];
+    const mergedPrompt = fresh.length === 1
+      ? `[大肥鱼刚刚热重启完成，继续处理重启前主人的插话]\n${fresh[0].prompt}`
+      : `[大肥鱼刚刚热重启完成，继续处理重启前主人的 ${fresh.length} 条插话]\n`
+        + fresh.map((it, idx) => `${idx + 1}. ${it.prompt}`).join('\n');
+    const includeContext = fresh.some((it) => it.includeContext);
+    const forceNew = fresh.some((it) => it.forceNew);
+    setImmediate(async () => {
+      try {
+        if (typeof notifier.sendTelegramMessage === 'function') {
+          await notifier.sendTelegramMessage(
+            fresh.length > 1
+              ? `🔄 热重启完成，正在自动续接重启前的 ${fresh.length} 条插话…`
+              : `🔄 热重启完成，正在自动续接你的插话：「${summarizeInterjectionPreview(fresh[0].prompt)}」…`,
+            { chatId: last.chatId, silent: true }
+          ).catch(() => {});
+        }
+        await runAndDeliver({
+          chatId: last.chatId,
+          prompt: mergedPrompt,
+          notifier,
+          forceNew,
+          includeContext,
+          isLocked: last.isLocked !== false,
+        });
+      } catch (e) {
+        log('agy_bridge resumeDeferredInterjections err: ' + ((e && e.message) || e));
+      }
+    });
+    return true;
   }
 
   function drainPendingInterjections(wasInterrupted = false) {
@@ -1338,7 +1398,7 @@ function createAgyBridge(options = {}) {
           await last.notifier.sendTelegramMessage(
             batch.length > 1
               ? `💬 上一轮已完成，正在无缝接上你刚才的 ${batch.length} 条插话…`
-              : `💬 上一轮已完成，正在无缝接上你的插话：「${batch[0].prompt.replace(/\s+/g, ' ').slice(0, 28)}」…`,
+              : `💬 上一轮已完成，正在无缝接上你的插话：「${summarizeInterjectionPreview(batch[0].prompt)}」…`,
             { chatId: last.chatId, silent: true }
           ).catch(() => {});
         }
@@ -1386,9 +1446,9 @@ function createAgyBridge(options = {}) {
       });
       const count = pendingInterjections.length;
       const sec = Math.max(1, Math.round((Date.now() - activeRun.startedAt) / 1000));
-      const preview = cleanPrompt.replace(/\s+/g, ' ').slice(0, 48);
+      const preview = summarizeInterjectionPreview(cleanPrompt);
       await notifier.sendTelegramMessage(
-        `💬 收到你的插话（已暂存排队第 ${count} 条 · 当前任务已运行 ${sec}s）：\n「${preview}${cleanPrompt.length > 48 ? '…' : ''}」\n\n`
+        `💬 收到你的插话（已暂存排队第 ${count} 条 · 当前任务已运行 ${sec}s）：\n「${preview}」\n\n`
         + `• 等当前任务跑完会自动无缝接上；\n`
         + `• 如果很急，点下方按钮立刻打断并切到这条 👇`,
         {
@@ -1448,14 +1508,23 @@ function createAgyBridge(options = {}) {
     // 方案 1：解析并执行参谋附带的隐藏白名单指令标签 [[FISH_*:{...}]]
     let deliveryText = res.text;
     const directiveResults = [];
+    const afterDeliverCallbacks = [];
+    let hadExplicitSay = false;
+    let willRestart = false;
     if (onDirective) {
       const extracted = extractDirectives(res.text);
       if (extracted.directives.length) {
         deliveryText = extracted.cleanText;
-        const capped = extracted.directives.slice(0, 6);
+        const MAX_DIRECTIVES_PER_TURN = 12;
+        const capped = extracted.directives.slice(0, MAX_DIRECTIVES_PER_TURN);
         for (const dir of capped) {
+          if (String(dir.type || '').toUpperCase() === 'FISH_SAY') hadExplicitSay = true;
           try {
             const execRes = await onDirective(dir, { chatId, notifier });
+            if (execRes && typeof execRes.afterDeliver === 'function') {
+              afterDeliverCallbacks.push(execRes.afterDeliver);
+              willRestart = true;
+            }
             if (execRes && execRes.ok) {
               directiveResults.push(`✅ ${execRes.summary || dir.type}`);
             } else {
@@ -1466,8 +1535,8 @@ function createAgyBridge(options = {}) {
             directiveResults.push(`⚠️ ${dir.type} 出错：${(e && e.message) || '未知错误'}`);
           }
         }
-        if (extracted.directives.length > 6) {
-          directiveResults.push(`ℹ️ 其余 ${extracted.directives.length - 6} 条指令已限流跳过`);
+        if (extracted.directives.length > MAX_DIRECTIVES_PER_TURN) {
+          directiveResults.push(`ℹ️ 其余 ${extracted.directives.length - MAX_DIRECTIVES_PER_TURN} 条指令已限流跳过`);
         }
       }
     }
@@ -1476,9 +1545,25 @@ function createAgyBridge(options = {}) {
       ? `${res.durationSec.toFixed(1)}s`
       : '';
     const head = `🧠 反重力参谋${res.isNewSession ? '（新会话）' : ''}${durTag ? ` · ${durTag}` : ''}`;
-    const footer = directiveResults.length
-      ? `\n\n🐟 ${petName}已同步执行：\n` + directiveResults.map((l) => `• ${l}`).join('\n')
-      : '';
+    let footer = '';
+    if (directiveResults.length) {
+      const hasWarn = directiveResults.some((l) => l.startsWith('⚠️'));
+      const okLines = [
+        `🐟 ${petName}（立正敬礼）：收到哈基米指挥！这就给你办妥啦～`,
+        `🐟 ${petName}（拍拍鱼鳍）：听从首席参谋调度，任务漂漂亮亮完成！`,
+        `🐟 ${petName}（游过来交差）：哼哼，这点小事包在本鱼身上，搞定啦～`,
+        `🐟 ${petName}（元气报到）：遵命！已按指挥同步办好，请主人检阅～`,
+        `🐟 ${petName}（亮出小本本）：收到指令秒速执行完毕，夸夸我嘛～`,
+        `🐟 ${petName}（甩甩尾巴）：配合默契！后台已经全部同步落地啦～`,
+      ];
+      const warnLines = [
+        `🐟 ${petName}（挠挠头汇报）：听从指挥去办啦，不过有一项卡壳了，汇报如下～`,
+        `🐟 ${petName}（眨眨眼交差）：收到调度已尽力执行，下面这几项请主人看一眼哦～`,
+      ];
+      const pool = hasWarn ? warnLines : okLines;
+      const ackHeader = pool[Math.floor(Math.random() * pool.length)];
+      footer = `\n\n${ackHeader}\n` + directiveResults.map((l) => `• ${l}`).join('\n');
+    }
     const body = (deliveryText || `（已通知${petName}执行完毕）`) + footer;
     await notifier.sendTelegramMessage(`${head}\n\n${body}`, {
       chatId,
@@ -1492,10 +1577,34 @@ function createAgyBridge(options = {}) {
           replyText: deliveryText,
           directiveResults,
           isNewSession: res.isNewSession,
+          durationSec: typeof res.durationSec === 'number' ? res.durationSec : 0,
+          hadExplicitSay,
+          willRestart,
         });
       } catch {}
     }
-    if (pendingInterjections.length > 0) {
+    if (afterDeliverCallbacks.length > 0) {
+      if (pendingInterjections.length > 0) {
+        // 本轮即将热重启：将插话队列持久化落盘，绝不盲目起新进程被重启腰斩，重启回来后自动续接！
+        const toDefer = pendingInterjections.splice(0).map((it) => ({
+          chatId: it.chatId,
+          prompt: it.prompt,
+          forceNew: Boolean(it.forceNew),
+          includeContext: Boolean(it.includeContext),
+          isLocked: it.isLocked !== false,
+          queuedAt: Number(it.queuedAt) || Date.now(),
+        }));
+        state.deferredInterjections = [...(state.deferredInterjections || []), ...toDefer].slice(-10);
+        saveState();
+        await notifier.sendTelegramMessage(
+          `💬 已安全暂存你的 ${toDefer.length} 条插话，等大肥鱼热重启回来（约 4 秒）立刻自动续接执行！`,
+          { chatId, silent: true }
+        ).catch(() => {});
+      }
+      for (const cb of afterDeliverCallbacks) {
+        try { cb(); } catch (e) { log('agy_bridge afterDeliver err: ' + ((e && e.message) || e)); }
+      }
+    } else if (pendingInterjections.length > 0) {
       drainPendingInterjections(false);
     }
     return res;
@@ -1972,6 +2081,7 @@ function createAgyBridge(options = {}) {
     isBusy: () => Boolean(activeRun || activeEscalation),
     getState: () => ({ ...state, modeMeta: MODE_META[state.mode], busy: Boolean(activeRun), escalating: Boolean(activeEscalation) }),
     runAndDeliver,
+    resumeDeferredInterjections,
     handleTelegramCommand,
     handleTelegramCallback,
   };
