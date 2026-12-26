@@ -50,6 +50,7 @@ const { createPriceWatch, parsePriceWatchChatIntent } = require('./price_watch')
 const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, reminderQueryReply, matchReminderAckReply, buildRecentReminderContext } = require('./reminder_center');
 const { createGameCalendarService } = require('./game_calendar');
 const { createBackupVault } = require('./backup_vault');
+const { createRollbackManager } = require('./rollback_manager');
 const { createMegaBackupClient } = require('./mega_backup');
 const { createUpdater } = require('./updater');
 const publicDshStatus = () => ({ dshInstalled: false, dshProfileFound: false, dshPluginInstalled: false, dshNeedsSetup: false, dshSetupState: 'deepseek-direct' });
@@ -5163,6 +5164,33 @@ function refreshTrayMenu() {
 
 const RESTART_PET_PATTERN = /^(?!.*(?:电脑|系统|机器|主机|路由器|网络|手机|服务器|游戏|浏览器|微信|QQ|软件|服务|IDE|VS\s*Code|DSH))(?:(?:大肥鱼|桌宠|小肥鱼|你)[,，\s]*)?(?:请|帮我|麻烦|卡住了|有点卡)?(?:把?(?:桌宠|大肥鱼|小肥鱼|自己|你))?(?:重启|重新启动|重开|刷新)(?:一下|下)?(?:桌宠|大肥鱼|小肥鱼|自己|程序|你)?[吧呀呢哦~～!！。.]*$/i;
 let petRestarting = false;
+let _rollbackManager = null;
+
+function getRollbackManager() {
+  if (!_rollbackManager) {
+    const osMod = require('os');
+    const workRoot = path.join(
+      process.env.LOCALAPPDATA || path.join(osMod.homedir(), 'AppData', 'Local'),
+      'FishPet-Updates',
+    );
+    _rollbackManager = createRollbackManager({
+      rollbackRoot: path.join(workRoot, 'rollbacks'),
+      sourceDirs: [{ key: 'app', dir: __dirname }],
+      maxSnapshots: 3,
+      log,
+    });
+  }
+  return _rollbackManager;
+}
+
+// 启动 8 秒后确认本次启动稳定，将当前版本记为防崩溃兜底回滚点
+setTimeout(() => {
+  try {
+    getRollbackManager().markCurrentBootHealthy();
+  } catch (e) {
+    log('rollback boot-ok mark err: ' + ((e && e.message) || e));
+  }
+}, 8000);
 
 function restartPetApp(reason = 'manual') {
   if (petRestarting) return false;
@@ -5177,11 +5205,22 @@ function restartPetApp(reason = 'manual') {
       'FishPet-Updates',
     );
     fs.mkdirSync(workRoot, { recursive: true });
+    // 每次重启前自动建立回滚快照（最多保留最近 3 次，第 4 次自动清理最早一份）
+    const safeReason = String(reason || 'manual').replace(/[^a-zA-Z0-9_-]/g, '') || 'manual';
+    if (safeReason !== 'rollback') {
+      try {
+        const snap = getRollbackManager().createSnapshot({ reason: safeReason });
+        if (snap && snap.ok) {
+          log(`restart rollback saved id=${snap.id} kept=${snap.keptCount} pruned=${(snap.pruned || []).length}`);
+        }
+      } catch (rbErr) {
+        log('restart rollback snapshot err: ' + ((rbErr && rbErr.message) || rbErr));
+      }
+    }
     const srcScript = path.join(__dirname, 'restart-pet.ps1');
     const dstScript = path.join(workRoot, 'restart-pet.ps1');
     fs.copyFileSync(srcScript, dstScript);
 
-    const safeReason = String(reason || 'manual').replace(/[^a-zA-Z0-9_-]/g, '') || 'manual';
     const psCmd = 'powershell.exe -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "'
       + dstScript + '" -ParentPid ' + String(process.pid)
       + ' -InstallDir "' + installDir + '" -Reason ' + safeReason
@@ -6039,6 +6078,30 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
 
   if (!trimmed) return;
 
+  // A0. 紧急逃生舱：显式 /restart 与 /rollback 永远优先于所有扩展模块，防止扩展抛错时把远程恢复锁死
+  if (/^\/restart(@\w+)?$/i.test(trimmed)) {
+    await notifier.sendTelegramMessage('收到，家里电脑上的大肥鱼已建好回滚点，这就重启，几秒后回来～', { chatId });
+    setTimeout(() => restartPetApp('telegram'), 700);
+    return;
+  }
+  const rbM = trimmed.match(/^\/rollback(?:@\w+)?(?:\s+(.*))?$/i);
+  if (rbM) {
+    const arg = String(rbM[1] || '').trim();
+    if (!arg || /^(list|ls|状态|列表)$/i.test(arg)) {
+      const card = getRollbackManager().formatListCard(getPetName());
+      await notifier.sendTelegramMessage(card.text, { chatId, replyMarkup: card.replyMarkup || undefined });
+      return;
+    }
+    const r = getRollbackManager().restoreSnapshot(arg);
+    if (!r || !r.ok) {
+      await notifier.sendTelegramMessage(`⚠️ 回滚失败：${(r && r.error) || '未知错误'}`, { chatId });
+      return;
+    }
+    await notifier.sendTelegramMessage(`⏪ 已恢复回滚点「${r.id}」（${r.restoredCount} 个文件），正在热重启大肥鱼…`, { chatId });
+    setTimeout(() => restartPetApp('rollback'), 700);
+    return;
+  }
+
   // B. 备份列表查询（/backups / 口语模糊查询）
   if (
     /^\/backups(@\w+)?$/i.test(trimmed)
@@ -6576,7 +6639,7 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
 
   // 4.5 /restart 远程重启家里电脑上的大肥鱼
   if (/^\/restart(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() !== 'work' && RESTART_PET_PATTERN.test(trimmed))) {
-    await notifier.sendTelegramMessage('收到，家里电脑上的大肥鱼这就重启，几秒后回来～', { chatId });
+    await notifier.sendTelegramMessage('收到，家里电脑上的大肥鱼已建好回滚点，这就重启，几秒后回来～', { chatId });
     setTimeout(() => restartPetApp('telegram'), 700);
     return;
   }
@@ -6812,6 +6875,20 @@ const reminderCenter = createReminderCenter({
 });
 
 async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier }) {
+  // -1. 一键回滚按钮（rb:<snapshotId>）
+  if (String(data || '').startsWith('rb:')) {
+    const snapId = String(data || '').slice(3).trim();
+    const r = getRollbackManager().restoreSnapshot(snapId);
+    if (!r || !r.ok) {
+      await notifier.answerCallbackQuery(callbackQueryId, (r && r.error) || '回滚失败');
+      return;
+    }
+    await notifier.answerCallbackQuery(callbackQueryId, `已恢复 ${r.id}，正在重启…`);
+    await notifier.sendTelegramMessage(`⏪ 已一键恢复回滚点「${r.id}」（${r.restoredCount} 个文件），正在热重启大肥鱼…`, { chatId });
+    setTimeout(() => restartPetApp('rollback'), 700);
+    return;
+  }
+
   if (await getTelegramBotExt().handleCallback({ chatId, messageId, text, callbackQueryId, data, notifier })) {
     return;
   }

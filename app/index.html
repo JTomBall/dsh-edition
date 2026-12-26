@@ -4512,53 +4512,84 @@
     .activity-chip-action{display:none}
   }
 
-  /* ---------- 头顶对话气泡：海玻璃与珍珠高光 ---------- */
+  /* ---------- 头顶对话气泡：海玻璃与珍珠柔光（彻底隐藏滚动条 + 完整气泡尖尾） ---------- */
   #speechBubble{
-    --bubble-ink:#17384e;
-    --bubble-accent:#3f8fa1;
-    --bubble-tail:rgba(241,250,248,.985);
+    --bubble-ink:#143347;
+    --bubble-accent:#2e95ad;
+    --bubble-accent-2:#d2ad68;
+    --bubble-tail:#ecf8f9;
     isolation:isolate;
-    padding:11px 22px 12px 17px;
-    border-radius:23px 23px 23px 9px;
-    border:1px solid rgba(255,255,255,.98);
+    overflow:visible!important;
+    scrollbar-width:none!important;
+    -ms-overflow-style:none!important;
+    padding:12px 24px 12px 18px;
+    border-radius:20px 20px 20px 8px;
+    border:1px solid rgba(255,255,255,.95);
     color:var(--bubble-ink);
     font-family:"Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;
-    font-size:13.2px;
-    font-weight:550;
-    line-height:1.68;
-    letter-spacing:.025em;
-    text-shadow:0 1px 0 rgba(255,255,255,.92);
+    font-size:13.4px;
+    font-weight:500;
+    line-height:1.66;
+    letter-spacing:.02em;
+    text-shadow:0 1px 0 rgba(255,255,255,.88);
     background:
-      radial-gradient(circle at 11% 17%,rgba(255,255,255,.96) 0 1.5px,transparent 2.5px),
-      radial-gradient(circle at 19% 25%,rgba(86,164,176,.18) 0 1px,transparent 2px),
-      radial-gradient(ellipse at 102% -12%,rgba(113,194,205,.42),transparent 39%),
-      radial-gradient(ellipse at -12% 112%,rgba(205,174,117,.18),transparent 43%),
-      linear-gradient(145deg,rgba(255,255,252,.985),rgba(241,250,249,.985) 56%,rgba(229,245,244,.98));
+      radial-gradient(ellipse at 96% 0%,rgba(110,204,220,.36),transparent 46%),
+      radial-gradient(ellipse at 0% 100%,rgba(220,192,136,.16),transparent 44%),
+      linear-gradient(148deg,rgba(255,255,255,.97) 0%,rgba(241,251,252,.96) 56%,rgba(227,246,249,.95) 100%);
     box-shadow:
-      0 0 0 1px rgba(66,126,140,.055),
-      0 19px 42px rgba(20,57,77,.17),
-      0 6px 16px rgba(35,91,105,.09),
-      inset 4px 0 0 color-mix(in srgb,var(--bubble-accent) 58%,transparent),
+      0 0 0 1px rgba(64,148,168,.16),
+      0 18px 40px rgba(14,48,68,.20),
+      0 5px 14px rgba(24,104,124,.11),
       inset 0 1px 0 rgba(255,255,255,.99),
-      inset 0 -1px 0 rgba(91,157,166,.10);
-    backdrop-filter:blur(18px) saturate(1.24);
-    -webkit-backdrop-filter:blur(18px) saturate(1.24);
+      inset 0 -1px 0 rgba(86,166,182,.14),
+      inset 3.5px 0 0 color-mix(in srgb,var(--bubble-accent) 70%,transparent);
+    backdrop-filter:blur(20px) saturate(1.28);
+    -webkit-backdrop-filter:blur(20px) saturate(1.28);
     transform:translateY(8px) scale(.94);
     transform-origin:50% 100%;
-    filter:blur(1.5px);
+    filter:blur(1.2px);
     transition:
       opacity .2s ease,
-      transform .34s cubic-bezier(.18,.86,.24,1.12),
-      filter .24s ease,
-      visibility 0s linear .34s;
+      transform .32s cubic-bezier(.18,.88,.24,1.12),
+      filter .22s ease,
+      visibility 0s linear .32s;
+  }
+  #speechBubble::-webkit-scrollbar,
+  #speechBubble *::-webkit-scrollbar{
+    display:none!important;
+    width:0!important;
+    height:0!important;
+  }
+  .speech-bubble-body{
+    display:block;
+    width:100%;
+    overflow-y:auto;
+    overflow-x:hidden;
+    scrollbar-width:none!important;
+    -ms-overflow-style:none!important;
+    white-space:pre-wrap;
+    word-break:break-word;
+    overflow-wrap:anywhere;
+  }
+  #speechBubble.typing .speech-bubble-body::after{
+    content:"";
+    display:inline-block;
+    width:5px;
+    height:5px;
+    margin-left:5px;
+    border-radius:50%;
+    vertical-align:1px;
+    background:var(--bubble-accent);
+    box-shadow:0 0 6px color-mix(in srgb,var(--bubble-accent) 65%,transparent);
+    animation:speechCursorPulse .85s ease-in-out infinite;
   }
   #speechBubble.on{
     opacity:1;
     visibility:visible;
     transform:none;
     filter:none;
-    animation:speechBubbleReveal .34s cubic-bezier(.18,.86,.24,1.12) both;
-    transition:opacity .2s ease,transform .34s cubic-bezier(.18,.86,.24,1.12),filter .24s ease,visibility 0s;
+    animation:speechBubbleReveal .32s cubic-bezier(.18,.88,.24,1.12) both;
+    transition:opacity .2s ease,transform .32s cubic-bezier(.18,.88,.24,1.12),filter .22s ease,visibility 0s;
   }
   #speechBubble.measuring{
     visibility:hidden;
@@ -4569,43 +4600,63 @@
     transition:none;
   }
   #speechBubble::before{
-    width:14px;
-    height:14px;
+    width:13px;
+    height:13px;
     border:1px solid rgba(255,255,255,.94);
+    border-top-color:transparent;
+    border-left-color:transparent;
     border-radius:0 0 4px 0;
     background:var(--bubble-tail);
-    box-shadow:4px 4px 9px rgba(25,65,80,.055);
+    box-shadow:3px 3px 8px rgba(18,62,82,.09);
+    z-index:-1;
+  }
+  #speechBubble[data-tail="left"]::before{
+    border-top-color:transparent;
+    border-right-color:transparent;
+    border-left-color:rgba(255,255,255,.94);
+    border-bottom-color:rgba(255,255,255,.94);
+  }
+  #speechBubble[data-tail="right"]::before{
+    border-left-color:transparent;
+    border-bottom-color:transparent;
+    border-right-color:rgba(255,255,255,.94);
+    border-top-color:rgba(255,255,255,.94);
   }
   #speechBubble::after{
     content:"";
-    right:15px;
-    top:13px;
+    right:12px;
+    top:11px;
     width:5px;
     height:5px;
     border-radius:50%;
     background:var(--bubble-accent);
     box-shadow:
-      -8px 5px 0 rgba(82,160,171,.48),
-      -14px 1px 0 rgba(205,174,117,.48);
-    opacity:.9;
-    animation:speechBubbleOrbs 3.6s ease-in-out infinite;
+      -8px 5px 0 color-mix(in srgb,var(--bubble-accent) 44%,transparent),
+      -13px 0px 0 color-mix(in srgb,var(--bubble-accent-2) 56%,transparent);
+    opacity:.88;
+    pointer-events:none;
+    animation:speechBubbleOrbs 3.4s ease-in-out infinite;
   }
   #speechBubble[data-phase="waiting_approval"]{
-    --bubble-accent:#b1833f;
-    --bubble-tail:rgba(253,249,242,.985);
+    --bubble-accent:#b88435;
+    --bubble-tail:#fdf8ef;
   }
   #speechBubble[data-phase="error"]{
-    --bubble-accent:#a65a69;
-    --bubble-tail:rgba(253,246,246,.985);
+    --bubble-accent:#b55768;
+    --bubble-tail:#fdf4f5;
   }
   @keyframes speechBubbleReveal{
-    0%{opacity:0;transform:translateY(8px) scale(.94);filter:blur(2px)}
+    0%{opacity:0;transform:translateY(8px) scale(.94);filter:blur(1.5px)}
     68%{opacity:1;transform:translateY(-1px) scale(1.012);filter:blur(0)}
     100%{opacity:1;transform:none;filter:none}
   }
   @keyframes speechBubbleOrbs{
     0%,100%{transform:translateY(0) scale(1);opacity:.78}
-    50%{transform:translateY(-2px) scale(1.08);opacity:1}
+    50%{transform:translateY(-2px) scale(1.1);opacity:1}
+  }
+  @keyframes speechCursorPulse{
+    0%,100%{opacity:.28;transform:scale(.82)}
+    50%{opacity:1;transform:scale(1.15)}
   }
   @media (prefers-reduced-motion:reduce){
     #speechBubble,
@@ -4649,6 +4700,199 @@
   .hw-cfg-toggle input{accent-color:#1c8ea2;width:15px;height:15px;cursor:pointer}
   .hw-cfg-foot{margin-top:9px;display:flex;justify-content:flex-end}
   .hw-cfg-foot .fan-preset{padding:4px 10px;font-size:11px}
+
+  /* ---------- 2026-12-27 卡片 UI 精修：海玻璃珍珠 Widget 体系 ---------- */
+  #panel{
+    border:1px solid rgba(255,255,255,.94)!important;
+    box-shadow:
+      0 26px 64px rgba(14,46,68,.24),
+      0 8px 22px rgba(24,84,106,.12),
+      inset 0 1px 0 rgba(255,255,255,.98)!important;
+  }
+  #panel[data-view] .view-tabs{
+    padding:3.5px!important;
+    border-radius:13px!important;
+    border:1px solid rgba(72,138,158,.15)!important;
+    background:rgba(229,243,246,.72)!important;
+    box-shadow:inset 0 1px 2px rgba(22,68,88,.06)!important;
+  }
+  #panel[data-view] .view-tab{
+    border-radius:9.5px!important;
+    color:#4c6e7f!important;
+    font-weight:600!important;
+    transition:background .18s ease,color .18s ease,box-shadow .18s ease,transform .15s ease!important;
+  }
+  #panel[data-view] .view-tab:hover:not(.is-active){
+    color:#1c5268!important;
+    background:rgba(255,255,255,.45)!important;
+  }
+  #panel[data-view] .view-tab.is-active{
+    color:#12445a!important;
+    font-weight:700!important;
+    background:linear-gradient(180deg,#ffffff 0%,#f2fafb 100%)!important;
+    box-shadow:
+      0 2px 8px rgba(20,76,98,.12),
+      0 1px 2px rgba(20,76,98,.07),
+      inset 0 1px 0 #fff!important;
+  }
+  .today-card,
+  .status-card,
+  .hw-cfg-block,
+  .fan-block,
+  .chat-hero,
+  .session-console{
+    position:relative;
+    border-radius:15px!important;
+    border:1px solid rgba(255,255,255,.92)!important;
+    background:
+      radial-gradient(ellipse at 100% 0%,rgba(120,206,220,.14),transparent 52%),
+      linear-gradient(155deg,rgba(255,255,255,.94) 0%,rgba(244,251,252,.89) 62%,rgba(234,246,249,.87) 100%)!important;
+    box-shadow:
+      0 0 0 1px rgba(56,130,150,.08),
+      0 7px 20px rgba(18,58,78,.075),
+      0 2px 5px rgba(18,58,78,.04),
+      inset 0 1px 0 rgba(255,255,255,.98)!important;
+    transition:transform .18s cubic-bezier(.2,.8,.2,1),box-shadow .18s ease,border-color .18s ease!important;
+  }
+  .today-card:hover,
+  .status-card:hover,
+  .hw-cfg-block:hover{
+    transform:translateY(-1.5px);
+    border-color:rgba(130,202,216,.72)!important;
+    box-shadow:
+      0 0 0 1px rgba(56,144,168,.16),
+      0 11px 24px rgba(18,66,88,.11),
+      0 3px 8px rgba(18,66,88,.05),
+      inset 0 1px 0 #fff!important;
+  }
+  .today-card.wide{
+    padding:11px 13px 12px!important;
+    overflow:hidden;
+  }
+  .today-card.wide::before{
+    content:"";
+    position:absolute;
+    left:14px;right:14px;top:0;height:2px;
+    border-radius:0 0 4px 4px;
+    background:linear-gradient(90deg,transparent,rgba(56,162,184,.48),rgba(212,175,108,.42),transparent);
+    pointer-events:none;
+  }
+  .status-grid{gap:8px!important}
+  .today-grid{gap:9px!important}
+  .status-card{
+    padding:10px 12px!important;
+    display:flex;flex-direction:column;gap:3px;
+  }
+  .status-card span,
+  .today-card > span{
+    color:#527284!important;
+    font-size:11px!important;
+    font-weight:650!important;
+    letter-spacing:.03em!important;
+  }
+  .status-card b,
+  .today-card b{
+    color:#12354a!important;
+    font-variant-numeric:tabular-nums!important;
+    letter-spacing:.01em;
+  }
+  .status-card b{font-size:17px!important;font-weight:750!important;line-height:1.25!important}
+  .today-card em{color:#5e7c8b!important;font-size:11px!important;line-height:1.45!important}
+  .fan-block{
+    margin-top:10px!important;
+    padding:11px 12px!important;
+  }
+  .hw-cfg-block{
+    margin-top:9px!important;
+    padding:9px 12px!important;
+  }
+  .hw-sec-head b,
+  .hw-cfg-summary > span{
+    color:#164158!important;
+    font-weight:700!important;
+  }
+  .hw-cfg-summary em{
+    padding:2px 8px;
+    border-radius:999px;
+    background:rgba(46,149,173,.10);
+    color:#1e6f84!important;
+    font-size:10.5px!important;
+    font-weight:650!important;
+  }
+  .rem-item{
+    border-radius:11px!important;
+    border:1px solid rgba(72,140,160,.14)!important;
+    background:rgba(255,255,255,.76)!important;
+    box-shadow:0 2px 6px rgba(18,58,78,.04),inset 0 1px 0 rgba(255,255,255,.95)!important;
+    transition:background .15s ease,border-color .15s ease,transform .15s ease!important;
+  }
+  .rem-item:hover{
+    background:rgba(255,255,255,.96)!important;
+    border-color:rgba(56,154,178,.32)!important;
+  }
+  .fan-preset,
+  .chat-suggestion{
+    border-radius:999px!important;
+    border:1px solid rgba(64,136,158,.22)!important;
+    background:linear-gradient(180deg,rgba(255,255,255,.92),rgba(241,249,251,.86))!important;
+    color:#23556b!important;
+    font-weight:600!important;
+    box-shadow:0 2px 5px rgba(20,68,88,.05),inset 0 1px 0 #fff!important;
+    transition:all .16s ease!important;
+  }
+  .fan-preset:hover,
+  .chat-suggestion:hover{
+    background:#fff!important;
+    border-color:rgba(46,149,173,.48)!important;
+    color:#0f455c!important;
+    transform:translateY(-1px);
+    box-shadow:0 4px 10px rgba(24,96,118,.11)!important;
+  }
+  .fan-preset:active,
+  .chat-suggestion:active{transform:scale(.96)!important}
+  .chat-composer,
+  #send{
+    border-radius:15px!important;
+    border:1px solid rgba(68,142,164,.22)!important;
+    background:rgba(255,255,255,.88)!important;
+    box-shadow:0 4px 14px rgba(18,58,78,.06),inset 0 1px 0 #fff!important;
+    transition:border-color .18s ease,box-shadow .18s ease!important;
+  }
+  .chat-composer:focus-within,
+  #send:focus-within{
+    border-color:rgba(46,149,173,.58)!important;
+    box-shadow:0 0 0 3px rgba(46,149,173,.12),0 6px 18px rgba(18,66,88,.09)!important;
+  }
+  #statusView::-webkit-scrollbar,
+  #todayView::-webkit-scrollbar,
+  #chatLog::-webkit-scrollbar,
+  #log::-webkit-scrollbar,
+  #settingsMenu::-webkit-scrollbar{
+    width:4px!important;
+    height:4px!important;
+  }
+  #statusView::-webkit-scrollbar-track,
+  #todayView::-webkit-scrollbar-track,
+  #chatLog::-webkit-scrollbar-track,
+  #log::-webkit-scrollbar-track,
+  #settingsMenu::-webkit-scrollbar-track{
+    background:transparent!important;
+  }
+  #statusView::-webkit-scrollbar-thumb,
+  #todayView::-webkit-scrollbar-thumb,
+  #chatLog::-webkit-scrollbar-thumb,
+  #log::-webkit-scrollbar-thumb,
+  #settingsMenu::-webkit-scrollbar-thumb{
+    border-radius:999px!important;
+    background:rgba(62,138,158,.24)!important;
+  }
+  #statusView::-webkit-scrollbar-thumb:hover,
+  #todayView::-webkit-scrollbar-thumb:hover,
+  #chatLog::-webkit-scrollbar-thumb:hover,
+  #log::-webkit-scrollbar-thumb:hover,
+  #settingsMenu::-webkit-scrollbar-thumb:hover{
+    background:rgba(46,149,173,.48)!important;
+  }
 </style>
 </head>
 <body>
@@ -4663,7 +4907,7 @@
     </pattern>
   </defs>
 </svg>
-<div id="speechBubble" role="status" aria-live="polite" aria-atomic="true" aria-hidden="true"></div>
+<div id="speechBubble" role="status" aria-live="polite" aria-atomic="true" aria-hidden="true"><div id="speechBubbleBody" class="speech-bubble-body"></div></div>
 <div id="phaseCapsule" role="status" aria-live="polite" aria-atomic="true" aria-hidden="true"></div>
 
 <div id="panel" role="dialog" aria-label="大肥鱼" data-phase="offline" data-view="chat">

@@ -764,7 +764,8 @@ class MobileNotifier {
             { command: 'target', description: '查看当前收发模式与单侧锁定状态' },
             { command: 'sleep', description: '电脑睡眠（需20秒内确认）' },
             { command: 'lock', description: '立即锁屏' },
-            { command: 'restart', description: '重启大肥鱼桌宠' },
+            { command: 'restart', description: '重启大肥鱼桌宠（自动建回滚点）' },
+            { command: 'rollback', description: '查看或一键回滚至最近 3 次重启快照' },
             { command: 'reboot', description: '重启电脑（需20秒内确认）' },
             { command: 'shutdown', description: '关机（需20秒内确认）' },
             { command: 'logoff', description: '注销（需20秒内确认）' },
@@ -926,7 +927,33 @@ class MobileNotifier {
     const text = String(msg.text || '').trim();
     const caption = String(msg.caption || '').trim();
     const photos = Array.isArray(msg.photo) && msg.photo.length ? msg.photo : null;
-    const document = msg.document && msg.document.file_id ? msg.document : null;
+    const rawVideo = msg.video && msg.video.file_id
+      ? {
+          file_id: msg.video.file_id,
+          file_name: msg.video.file_name || `video_${Date.now()}.mp4`,
+          mime_type: msg.video.mime_type || 'video/mp4',
+          file_size: msg.video.file_size || 0,
+        }
+      : null;
+    const rawAnimation = msg.animation && msg.animation.file_id
+      ? {
+          file_id: msg.animation.file_id,
+          file_name: msg.animation.file_name || `anim_${Date.now()}.gif.mp4`,
+          mime_type: msg.animation.mime_type || 'video/mp4',
+          file_size: msg.animation.file_size || 0,
+        }
+      : null;
+    const rawVideoNote = msg.video_note && msg.video_note.file_id
+      ? {
+          file_id: msg.video_note.file_id,
+          file_name: `videonote_${Date.now()}.mp4`,
+          mime_type: 'video/mp4',
+          file_size: msg.video_note.file_size || 0,
+        }
+      : null;
+    const document = (msg.document && msg.document.file_id)
+      ? msg.document
+      : (rawVideo || rawAnimation || rawVideoNote);
     const voice = (msg.voice && msg.voice.file_id) ? msg.voice : ((msg.audio && msg.audio.file_id) ? msg.audio : null);
     if (!text && !photos && !document && !voice) return;
     // 2026-12-07：诊断日志——记录收到的 Telegram 消息
@@ -962,7 +989,7 @@ class MobileNotifier {
           + '⏰ 提醒同步：/remind 18:30 买牛奶 或直接发「明天下午3点提醒我开会」；/reminders 查看/取消\n'
           + '📦 备份保险箱：发图片/文件自动备份到电脑；/backup 文本；/backups 列表；/find 关键词 找回\n'
           + '🖥 电脑与排错：/status 温度硬件；/fan 65 调风扇；/screen 截屏；/uac 查授权；/notify 切推送；/logs 查日志；/say 说话\n'
-          + '⚡ 电源管理：/lock 锁屏；/sleep 睡眠；/restart 重启桌宠；/reboot 重启；/shutdown 关机；/logoff 注销（高危操作需20秒内确认）\n'
+          + '⚡ 电源管理：/lock 锁屏；/sleep 睡眠；/restart 重启桌宠（自动建回滚点）；/rollback 查看/回滚最近3次快照；/reboot 重启；/shutdown 关机；/logoff 注销（高危操作需20秒内确认）\n'
           + '💬 会话模式：/work 主工作区；/chat 陪聊（支持天气/日程/路线/二游/联网智能上下文与原声语音）；/voice 开关语音；/target 查状态');
       await this.sendTelegramMessage(helpText, { chatId });
       return;

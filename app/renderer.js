@@ -10080,13 +10080,26 @@ function scheduleSpeechBubbleClose(run) {
   }, voiceTail + SPEECH_BUBBLE_LINGER_MS);
 }
 
+function getSpeechBubbleBody() {
+  if (!speechBubbleEl) return null;
+  let body = speechBubbleEl.querySelector('.speech-bubble-body');
+  if (!body) {
+    body = document.createElement('div');
+    body.className = 'speech-bubble-body';
+    speechBubbleEl.textContent = '';
+    speechBubbleEl.appendChild(body);
+  }
+  return body;
+}
+
 function hideSpeechBubble(token) {
   const run = speechBubbleRun;
   if (!run || (token != null && token !== run.token)) return;
   clearSpeechBubbleTimers(run);
   if (speechBubbleEl) {
     speechBubbleEl.classList.remove('on', 'typing', 'measuring');
-    speechBubbleEl.textContent = '';
+    const body = getSpeechBubbleBody();
+    if (body) body.textContent = '';
     speechBubbleEl.setAttribute('aria-hidden', 'true');
   }
   speechBubbleRun = null;
@@ -10095,7 +10108,13 @@ function hideSpeechBubble(token) {
 function typeNextSpeechBubbleChar(run) {
   if (!speechBubbleEl || speechBubbleRun !== run) return;
   run.index++;
-  speechBubbleEl.textContent = run.text.slice(0, run.index);
+  const body = getSpeechBubbleBody();
+  if (body) {
+    body.textContent = run.text.slice(0, run.index);
+    if (body.scrollHeight > body.clientHeight + 2) {
+      body.scrollTop = body.scrollHeight;
+    }
+  }
   if (run.index >= run.text.length) {
     run.typingDone = true;
     speechBubbleEl.classList.remove('typing');
@@ -10208,10 +10227,17 @@ function showSpeechBubble(text) {
     height: 0,
   };
   speechBubbleRun = run;
+  const body = getSpeechBubbleBody();
   speechBubbleEl.classList.remove('on', 'typing', 'measuring');
   speechBubbleEl.style.width = '';
   speechBubbleEl.style.minHeight = '';
-  speechBubbleEl.textContent = value;
+  speechBubbleEl.style.maxHeight = '';
+  speechBubbleEl.style.overflow = 'visible';
+  speechBubbleEl.style.overflowY = 'visible';
+  if (body) {
+    body.style.maxHeight = '';
+    body.textContent = value;
+  }
   speechBubbleEl.classList.add('measuring');
   speechBubbleEl.setAttribute('aria-hidden', 'false');
 
@@ -10223,8 +10249,13 @@ function showSpeechBubble(text) {
   speechBubbleEl.style.width = run.width + 'px';
   speechBubbleEl.style.minHeight = run.height + 'px';
   speechBubbleEl.style.maxHeight = maxHeight + 'px';
-  speechBubbleEl.style.overflowY = 'auto';
-  speechBubbleEl.textContent = '';
+  speechBubbleEl.style.overflow = 'visible';
+  speechBubbleEl.style.overflowY = 'visible';
+  if (body) {
+    body.style.maxHeight = Math.max(60, maxHeight - 24) + 'px';
+    body.textContent = '';
+    body.scrollTop = 0;
+  }
   positionSpeechBubble(run);
   speechBubbleEl.classList.remove('measuring');
   speechBubbleEl.classList.add('on', 'typing');

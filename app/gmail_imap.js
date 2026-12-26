@@ -18,6 +18,7 @@ const DEFAULT_ARCHIVE_ROOT = '大肥鱼归档';
 const DEFAULT_LABELS = {
   parcel: `${DEFAULT_ARCHIVE_ROOT}/📦快递物流`,
   order: `${DEFAULT_ARCHIVE_ROOT}/🛒电商订单`,
+  ticket: `${DEFAULT_ARCHIVE_ROOT}/🚄车票行程`,
   bill: `${DEFAULT_ARCHIVE_ROOT}/💳账单缴费`,
   schedule: `${DEFAULT_ARCHIVE_ROOT}/📅预约日程`,
   promo: `${DEFAULT_ARCHIVE_ROOT}/📢促销通知`,
@@ -657,6 +658,20 @@ function classifyEmailRule(msg) {
       markSeen: true,
       star: false,
       reason: '营销/促销/活动推送',
+    };
+  }
+
+  // 2.5. Transit / Train / Flight / Express Tickets (Skyliner, Shinkansen, JAL/ANA, 12306, bus, etc. -> star + archive)
+  const isTicket = /スカイライナー|ライナー券|skyliner\.ec\.keisei|京成電鉄.*ライナー|えきねっと|eki-net|スマートEX|エクスプレス予約|新幹線eチケット|e5489|特急券|乗車券|指定席券|チケットレス(?:特急|ライナー|乗車)|成田エクスプレス|N'EX|高速バス(?:予約)?|航空券|搭乗案内|搭乗手続き|eチケットお客様控|JAL.*予約|ANA.*予約|ZIPAIR|Peach.*予約|Jetstar.*予約|12306|火车票|高铁票|动车票|机票预订|行程单|登机牌|boarding\s*pass|e-ticket|itinerary\s*receipt/i.test(blob);
+  if (isTicket && !/セール|キャンペーン|メルマガ|お知らせメール|会員規約/i.test(subj)) {
+    return {
+      category: 'ticket',
+      label: DEFAULT_LABELS.ticket,
+      isDeliveryDone: false,
+      keepInInbox: false,
+      markSeen: false,
+      star: true,
+      reason: '车票/机票/交通行程凭证（加星归档）',
     };
   }
 
