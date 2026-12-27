@@ -80,10 +80,18 @@ function createAssociativeBrain(options = {}) {
       .join('\n');
   }
 
+  function formatActionsSnippet(recentActions) {
+    const list = Array.isArray(recentActions) ? recentActions.slice(-3) : [];
+    return list
+      .map((a) => `[${a.actionKind || 'tool'}] 主人：${String(a.userText || '').slice(0, 60)} → 结果：${String(a.resultText || '').replace(/\s+/g, ' ').trim().slice(0, 260)}`)
+      .filter(Boolean)
+      .join('\n');
+  }
+
   /**
    * Refresh the 3 dynamic context-aware quick-reply chips after any normal chat turn.
    */
-  async function refreshSuggestions({ recentTurns = [], userText = '', assistantText = '' } = {}) {
+  async function refreshSuggestions({ recentTurns = [], recentActions = [], userText = '', assistantText = '' } = {}) {
     if (!aiService || typeof aiService.completeJson !== 'function') return null;
     const seq = ++suggestionSeq;
     const u = String(userText || '').trim().slice(0, 160);
@@ -91,14 +99,16 @@ function createAssociativeBrain(options = {}) {
     if (!u && !a) return null;
 
     const history = formatHistorySnippet(recentTurns);
+    const actSnap = formatActionsSnippet(recentActions);
     const prompt = [
       `当前时间：${formatNowTag()}`,
       `桌宠已具备的真实能力：${getCapabilities()}`,
+      actSnap ? `刚才执行的本地工具记录：\n${actSnap}` : '',
       history ? `最近对话：\n${history}` : '',
       u ? `主人刚说：${u}` : '',
       a ? `${getPetName()}刚回：${a}` : '',
-      '请结合刚才的对话内容，帮主人联想接下来最可能想点按的 3 条中文快捷回复/下一步操作。',
-      '要求：1) 每条 4~11 个汉字，口语自然像主人直接对桌宠说的话；2) 尽量贴合刚聊到的具体事项（日历/快递/邮箱/记账/路线/提醒/追问），不要泛泛的“好的/谢谢”；3) 3 条彼此角度不同；4) 严格只输出 JSON：{"suggestions":["...","...","..."]}',
+      '请结合刚才的对话与工具记录，帮主人联想接下来最可能想点按的 3 条中文快捷回复/下一步操作。',
+      '要求：1) 每条 4~11 个汉字，口语自然像主人直接对桌宠说的话；2) 必须严格基于已有真实信息且可直接执行（例如查看MUFG账单/查在途快递/确认归档邮件/把某具体日程写日历），绝不生成缺少关键数字导致模型反问的空泛指令；3) 3 条彼此角度不同；4) 严格只输出 JSON：{"suggestions":["...","...","..."]}',
     ].filter(Boolean).join('\n\n');
 
     try {
@@ -131,6 +141,7 @@ function createAssociativeBrain(options = {}) {
     userText = '',
     resultText = '',
     recentTurns = [],
+    recentActions = [],
     allowFollowUp = true,
   } = {}) {
     if (!aiService || typeof aiService.completeJson !== 'function') {
@@ -146,18 +157,20 @@ function createAssociativeBrain(options = {}) {
     const canSpeakFollowUp = allowFollowUp && (now - lastActionFollowUpAt >= 4000);
     const petName = getPetName();
     const history = formatHistorySnippet(recentTurns);
+    const actSnap = formatActionsSnippet(recentActions);
 
     const prompt = [
       `当前时间：${formatNowTag()}`,
       `动作类型：${actionKind}`,
       `桌宠真实能力：${getCapabilities()}`,
+      actSnap ? `稍早的本地工具记录：\n${actSnap}` : '',
       history ? `最近对话背景：\n${history}` : '',
       userText ? `主人刚才的指令：${String(userText).slice(0, 140)}` : '',
       `本地工具刚刚返回的真实结果：\n${cleanResult.slice(0, 1200)}`,
       '',
       '请你作为大肥鱼的「联想思维大脑」，根据上面真实结果一次性完成两件事：',
-      '1) followUp：用大肥鱼活泼自然、贴心简短的口吻（1~2句，不超过65字，纯中文口语无Markdown/无星号），顺着刚才的结果给出 1 个真正有价值的「下一步联想建议」或提醒（例如：扫邮箱看到预约/车票/账单→问要不要写日历或对账；查快递看到今天上午/晚上派送→提醒留意收件或改时间；改完日历→问要不要同步查路线或改提醒；记完账→提醒本月消费节奏）。严禁编造结果里没出现的单号/邮件/金额；如果结果为空/报错或确实没什么可联想的，followUp 必须返回空字符串 ""。',
-      '2) suggestions：结合刚才结果生成 3 条给主人一键点按的下一步快捷话术（每条 4~11 字，彼此不同、具体可执行）。',
+      '1) followUp：用大肥鱼活泼自然、贴心简短的口吻（1~2句，不超过65字，纯中文口语无Markdown/无星号），顺着刚才的结果给出 1 个真正有价值的「下一步联想建议」或提醒。严禁编造结果里没出现的单号/邮件/金额；注意邮箱探针已经会自动同步 JCB/SMBC 消费到账本，如看到银行消费邮件可提示「顺手看看 MUFG/SMBC 账本有没有自动记上」而非瞎编金额；如果结果为空/报错或确实没什么可联想的，followUp 必须返回空字符串 ""。',
+      '2) suggestions：结合刚才结果生成 3 条给主人一键点按的下一步快捷话术（每条 4~11 字，彼此不同，必须是点击后桌宠能直接查或直接办的具体指令，如「看看本月MUFG账单」「刷新全部在途快递」「把预约写进日历」「确认归档刚才邮件」，绝不生成缺少金额/信息会导致追问的空指令）。',
       '严格只输出 JSON：{"followUp":"...","suggestions":["...","...","..."]}',
     ].filter(Boolean).join('\n');
 

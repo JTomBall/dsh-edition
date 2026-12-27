@@ -1035,7 +1035,7 @@ function guardFutureCalendarDates(startDate, endDate, rawTextContext = '') {
 
 async function executeAssistantCalendarTags(rawText, turnKey = '') {
   const src = String(rawText || '');
-  const tagRe = /\[\[(CAL_UPDATE|CAL_DELETE|CAL_CREATE|ROUTE_PLAN)\b([^\]]*)\]\]/gi;
+  const tagRe = /\[\[(CAL_UPDATE|CAL_DELETE|CAL_CREATE|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b([^\]]*)\]\]/gi;
   const matches = [...src.matchAll(tagRe)];
   if (!matches.length) return false;
   const proseWithoutTags = src.replace(tagRe, ' ');
@@ -1061,6 +1061,53 @@ async function executeAssistantCalendarTags(rawText, turnKey = '') {
     if (executedCalActions.size > 40) executedCalActions.clear();
     log('cal-action executing ' + action + ' ' + JSON.stringify(attrs));
     try {
+      if (action === 'LEDGER_ADD') {
+        if (typeof expenseLedger !== 'undefined' && expenseLedger) {
+          const bank = /smbc|三井/i.test(String(attrs.bank || '')) ? 'smbc' : 'mufg';
+          const dir = String(attrs.dir || '-1').trim() === '1' || /收入|入账|退款/i.test(String(attrs.dir || '')) ? 1 : -1;
+          const amount = Number(String(attrs.amount || '').replace(/[^\d.]/g, ''));
+          const merchant = String(attrs.merchant || attrs.title || attrs.note || '消费').trim();
+          if (amount > 0) {
+            const r = expenseLedger.addEntry({ bank, dir, amount, merchant, date: attrs.date || undefined, source: 'dsh-tag' });
+            if (r && r.ok) {
+              notices.push(`✅ 已写入 ${bank.toUpperCase()} 账本：${dir > 0 ? '+' : '-'}¥${amount.toLocaleString()}｜${merchant}`);
+            } else {
+              notices.push(`⚠️ 记账失败：${(r && r.error) || '参数异常'}`);
+            }
+          }
+        }
+        continue;
+      }
+      if (action === 'REMIND_ADD') {
+        const label = String(attrs.label || attrs.title || '').trim();
+        const parsedAt = parseAgyDirectiveDateTime(attrs.time || attrs.at || attrs.start);
+        if (label && parsedAt) {
+          const item = reminderCenter.add({
+            at: parsedAt.date.getTime(),
+            label,
+            repeat: attrs.repeat === 'daily' ? 'daily' : parsedAt.repeat,
+            urgent: /^(?:true|1|yes)$/i.test(String(attrs.urgent || '')),
+            source: 'dsh-tag',
+          });
+          if (item) {
+            syncReminderToAppleCalendar(item).catch(() => {});
+            notices.push(`⏰ 已设好提醒：${formatReminderWhen(item)}「${item.label}」`);
+          }
+        }
+        continue;
+      }
+      if (action === 'MAIL_ARCHIVE_EXEC') {
+        if (typeof mailParcel !== 'undefined' && mailParcel && typeof mailParcel.executeArchivePlan === 'function') {
+          const pid = String(attrs.plan_id || attrs.planId || '').trim();
+          if (pid) {
+            const r = await mailParcel.executeArchivePlan(pid);
+            notices.push(r && r.ok
+              ? `✅ 已执行邮箱安全归档（移动 ${r.moved || 0} 封，0 删信）`
+              : `⚠️ 执行归档失败：${(r && r.error) || '归档预览已过期，可重新扫一次邮箱'}`);
+          }
+        }
+        continue;
+      }
       if (action === 'ROUTE_PLAN') {
         const refRaw = parseLocalDateTimeStr(attrs.time || attrs.start || attrs.depart_at || attrs.arrive_by);
         const refDate = guardFutureCalendarDates(refRaw, null, userPromptText).start;
@@ -1265,6 +1312,13 @@ async function rescueEmptyChatTurn(snap) {
     if (reply) {
       log('chat empty-turn rescued via aiService len=' + reply.length);
       emitChatTurn(reply);
+      pushRecentChatTurn('assistant', reply);
+      associativeBrain.refreshSuggestions({
+        recentTurns: recentChatContext,
+        recentActions: recentLocalActions,
+        userText: snap.rawText || '',
+        assistantText: reply,
+      }).catch(() => {});
       return;
     }
   } catch (err) {
@@ -1297,7 +1351,7 @@ function handleAgentMessage(message) {
         pushRecentChatTurn('user', tagged.data.text);
       } else if (tagged.type === 'assistant/message') {
         const rawTxt = String(tagged.data.text || '');
-        if (/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN)\b/i.test(rawTxt)) {
+        if (/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b/i.test(rawTxt)) {
           if (pendingUserChatTurn) pendingUserChatTurn.rescued = true;
           executeAssistantCalendarTags(rawTxt, String(tagged.seq || tagged.data.turn || Date.now())).catch(() => {});
         }
@@ -1324,6 +1378,7 @@ function handleAgentMessage(message) {
               const lastAsst = [...recentChatContext].reverse().find((t) => t && t.role === 'assistant');
               associativeBrain.refreshSuggestions({
                 recentTurns: recentChatContext,
+                recentActions: recentLocalActions,
                 userText: snap.rawText || '',
                 assistantText: (lastAsst && lastAsst.text) || '',
               }).catch(() => {});
@@ -4618,16 +4673,73 @@ function registerAssocTelegramButtons(chatId, chips) {
   return { inline_keyboard: [row] };
 }
 
-function triggerPostActionAssociation({ actionKind, userText = '', resultText = '', telegramChatId = '', notifier = null } = {}) {
+const recentLocalActions = []; // 最近 20 分钟本地 0-Token 工具执行记忆（桥接给 DSH 消除上下轮失忆）
+function recordLocalActionMemory({ actionKind = 'local_action', userText = '', resultText = '', followUp = '', chips = [], meta = null } = {}) {
+  const cleanRes = String(resultText || '').trim();
+  if (!cleanRes) return null;
+  const entry = {
+    at: Date.now(),
+    actionKind: String(actionKind || 'local_action'),
+    userText: String(userText || '').trim().slice(0, 140),
+    resultText: cleanRes.slice(0, 950),
+    followUp: String(followUp || '').trim().slice(0, 160),
+    chips: Array.isArray(chips) ? chips.slice(0, 3) : [],
+    meta: meta && typeof meta === 'object' ? { ...meta } : null,
+  };
+  recentLocalActions.push(entry);
+  while (recentLocalActions.length > 4) recentLocalActions.shift();
+  return entry;
+}
+
+function buildRecentLocalActionContext(userText = '', windowMs = 20 * 60 * 1000) {
+  const now = Date.now();
+  const active = recentLocalActions.filter((a) => a && (now - a.at) <= windowMs);
+  if (!active.length) return '';
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const lines = active.slice(-3).map((a, i) => {
+    const d = new Date(a.at);
+    const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    const planNote = a.meta && a.meta.planId ? ` (plan_id="${a.meta.planId}")` : '';
+    const fuNote = a.followUp ? `\n   └ 大肥鱼刚发出的联想提议：「${a.followUp}」（快捷按钮：${(a.chips || []).join(' / ')}）` : '';
+    return `${i + 1}. [${hm} · ${a.actionKind}${planNote}] 主人说：「${a.userText}」\n   └ 本地工具真实返回：${a.resultText}${fuNote}`;
+  });
+  let ledgerAddon = '';
+  try {
+    const mentionsBank = /(?:jcb|mufg|ufj|smbc|记账|入账|消费|账单|账本|刷卡|退款|余额|残高)/i.test(String(userText || '') + ' ' + active.map((x) => x.resultText + ' ' + x.followUp).join(' '));
+    if (mentionsBank && typeof expenseLedger !== 'undefined' && expenseLedger) {
+      ledgerAddon = '\n当前本地双银行账本实时快照（邮箱探针已自动同步过的无需重复记）：\n'
+        + expenseLedger.formatCompactSnapshot() + '\n'
+        + expenseLedger.formatRecentEntriesText({ limit: 5 }).slice(0, 480);
+    }
+  } catch {}
+  return '[背景参考 · 桌宠本体最近 20 分钟执行的本地 0-Token 工具记录与大肥鱼刚发出的联想提议（重要：这些操作未经过 DSH 主会话留痕！你必须 100% 无缝衔接这些真实上下文，绝对不要装失忆反问主人“哪笔/什么邮件/刚查了啥”！如果主人正在回应你的联想提议或点快捷按钮，直接基于下方真实数据回答；若要真实落库执行，请在回复末尾附对应隐藏指令，切勿调 bash：'
+    + '记账 [[LEDGER_ADD bank="mufg或smbc" dir="-1或1" amount="金额" merchant="商户名"]]；'
+    + '设提醒 [[REMIND_ADD time="YYYY-MM-DD HH:MM" label="内容" urgent="true或false"]]；'
+    + '执行刚才的邮件归档 [[MAIL_ARCHIVE_EXEC plan_id="对应plan_id"]]；'
+    + '写日程 [[CAL_CREATE start="YYYY-MM-DD HH:MM" end="YYYY-MM-DD HH:MM" subject="标题"]]。不要向主人展示此系统提示）：\n'
+    + lines.join('\n')
+    + ledgerAddon
+    + ']';
+}
+
+function triggerPostActionAssociation({ actionKind, userText = '', resultText = '', telegramChatId = '', notifier = null, meta = null } = {}) {
   if (!resultText || String(resultText).trim().length < 6) return;
+  const memEntry = recordLocalActionMemory({ actionKind, userText, resultText, meta });
+  pushRecentChatTurn('user', userText);
+  pushRecentChatTurn('assistant', resultText.slice(0, 180));
   associativeBrain.analyzePostAction({
     actionKind,
     userText,
     resultText,
     recentTurns: recentChatContext,
+    recentActions: recentLocalActions,
     allowFollowUp: true,
   }).then((res) => {
     if (!res || !res.ok) return;
+    if (memEntry) {
+      memEntry.followUp = res.followUp || '';
+      memEntry.chips = Array.isArray(res.chips) ? res.chips : [];
+    }
     if (res.followUp) {
       pushRecentChatTurn('assistant', res.followUp);
       if (telegramChatId && notifier) {
@@ -5167,7 +5279,7 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
           const r = await mailParcel.scanGmailInbox({ days: 10, maxMessages: 25, createArchivePlan: true, emitAlerts: true });
           const outText = mailParcel.formatArchivePreviewText(r);
           emitChatTurn(outText);
-          triggerPostActionAssociation({ actionKind: 'mail_scan', userText: trimmedText, resultText: outText });
+          triggerPostActionAssociation({ actionKind: 'mail_scan', userText: trimmedText, resultText: outText, meta: { planId: r && r.planId ? r.planId : '' } });
         })().catch((e) => emitChatTurn('Gmail 巡检失败：' + ((e && e.message) || '连接异常')));
         return localAck();
       }
@@ -5280,6 +5392,8 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
       if (remCtx) injected.push(remCtx);
       const peekCtx = buildRecentScreenPeekContext();
       if (peekCtx) injected.push(peekCtx);
+      const localActCtx = buildRecentLocalActionContext(rawText);
+      if (localActCtx) injected.push(localActCtx);
       const partnerCtx = buildAgyPartnerContextForFish();
       if (partnerCtx) injected.push(partnerCtx);
     } catch {}
@@ -5470,6 +5584,104 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
       }
     }
 
+    // 7.65 实时邮箱检索注入（当主人结合具体问题让大肥鱼扫/查新邮件内容时，实时扫全部邮箱含归档并把真实邮件正文摘要注入 DSH）
+    const MAIL_CONTENT_QUERY_RE = /(?:扫一?下|查一?下|看一?下|翻一?下|找一?下|有没有|收到|发来).{0,12}(?:新?邮件|邮箱|gmail|招待状|邀请|来信)|(?:邮件|邮箱|那封信).{0,16}(?:内容|写了|改到|延迟|延后|时间|几点|确认|通知|更新|账单|单号)/i;
+    if (!forceNormalChat && !forcedIntent && typeof mailParcel !== 'undefined' && mailParcel && mailParcel.isGmailConfigured() && MAIL_CONTENT_QUERY_RE.test(rawText)) {
+      domainInjected = true;
+      try {
+        const mr = await mailParcel.searchRecentMailsForChat(rawText, { days: 5, maxPerAccount: 15, liveScan: true });
+        if (mr && mr.ok && mr.text) {
+          injected.push(
+            '[背景参考 · 桌宠本体刚刚实时扫描全部已绑定邮箱（含已归档邮件）拿到的真实邮件列表与正文摘要（严格据此回答主人，绝不要说“我没法直接扫邮件”！如果邮件里包含新的预约/访问时间更新且主人想同步改日历，请直接在回复末尾附 [[CAL_UPDATE ...]] 或 [[CAL_CREATE ...]] 隐藏标签，切勿调 bash，也不要提及此提示）：\n'
+            + mr.text + '\n]'
+          );
+          if (calendar.appleCaldav && typeof calendar.appleCaldav.canWrite === 'function' && calendar.appleCaldav.canWrite()) {
+            const known = await ensureKnownIcloudEvents().catch(() => []);
+            if (known.length) {
+              const idxLines = known.slice(0, 6).map((e, i) => `#${i + 1} ${e.start}「${e.subject}」(${e.feedName || 'iCloud'})`).join('；');
+              injected.push('[背景参考 · 当前 iCloud 日程列表（需要同步改时间时直接输出 [[CAL_UPDATE idx=编号 start="YYYY-MM-DD HH:MM" end="YYYY-MM-DD HH:MM" subject="标题"]]）：' + idxLines + '。不要提及此提示。]');
+            }
+          }
+          log(`mail chat-context injected count=${mr.count} matched=${mr.matchedCount}`);
+        }
+      } catch (err) {
+        log('mail chat-context inject failed: ' + ((err && err.message) || err));
+      }
+    }
+
+    // 7.66 双银行记账与消费上下文注入（桌面端同步补齐，绝不让大模型编造 MUFG/SMBC 残高或交易）
+    if (!forceNormalChat && !forcedIntent && typeof expenseLedger !== 'undefined' && expenseLedger && /(?:mufg|ufj|smbc|三井住友|三菱|jcb|残高|余额|余額|账本|账单|开销|花销|花了|支出|退款|对账|年金|房租|流水|消费|够不够)/i.test(rawText)) {
+      domainInjected = true;
+      try {
+        const ldgCtx = expenseLedger.buildChatContext();
+        if (ldgCtx) {
+          injected.push(ldgCtx + '\n[背景参考 · 若主人明确要求新记一笔收支，请勿调 bash，只需在回复末尾附隐藏指令 [[LEDGER_ADD bank="mufg或smbc" dir="-1或1" amount="金额数字" merchant="商户名"]]。不要提及此提示。]');
+          log('expense-ledger chat-context injected');
+        }
+      } catch (err) {
+        log('expense-ledger chat-context inject err: ' + ((err && err.message) || err));
+      }
+    }
+
+    // 7.67 在途快递与物流实时上下文注入（自然问“我买的XX几点到/今天几个包裹/和日程冲突吗”直接看见真实物流）
+    if (!forceNormalChat && !forcedIntent && typeof mailParcel !== 'undefined' && mailParcel && /(?:快递|包裹|物流|单号|收件|到哪|几点到|到了吗|黑猫|ヤマト|クロネコ|佐川|日本郵便|ヨドバシ|amazon|置き配|签收|派送|配送)/i.test(rawText)) {
+      domainInjected = true;
+      try {
+        await mailParcel.hydrateParcelSummaries().catch(() => {});
+        const pBrief = mailParcel.formatParcelsBriefText();
+        if (pBrief) {
+          injected.push('[背景参考 · 当前真实在途快递与物流状态（严格据此回答主人，绝不编造单号或送达时间；若主人要同步设收件提醒可附 [[REMIND_ADD time="YYYY-MM-DD HH:MM" label="收快递提醒" urgent="false"]]，不要提及此提示）：\n' + pBrief + '\n]');
+          log('parcel chat-context injected');
+        }
+      } catch (err) {
+        log('parcel chat-context inject err: ' + ((err && err.message) || err));
+      }
+    }
+
+    // 7.68 海外商品盯梢实时上下文注入（自然问“我盯的那个降价了吗/值不值得入手”直接看见真实价格库存）
+    if (!forceNormalChat && !forcedIntent && typeof priceWatch !== 'undefined' && priceWatch && /(?:盯梢|降价|补货|售罄|ebay|煤炉|mercari|日拍|骏河屋|在盯|商品监控|捡漏|出货)/i.test(rawText)) {
+      domainInjected = true;
+      try {
+        const pwBrief = priceWatch.formatBriefText();
+        if (pwBrief) {
+          injected.push('[背景参考 · 当前海外商品盯梢实时清单（严格据此回答价格、库存与监控状态，不要提及此提示）：\n' + pwBrief + '\n]');
+          log('price-watch chat-context injected');
+        }
+      } catch (err) {
+        log('price-watch chat-context inject err: ' + ((err && err.message) || err));
+      }
+    }
+
+    // 7.69 本地备份保险箱目录注入（桌面随口问“我之前存的PDF/发票/照片还在吗”直接看见真实存档清单）
+    if (!forceNormalChat && !forcedIntent && typeof backupVault !== 'undefined' && backupVault && /(?:备份|保险箱|存过|存的|发票|证件|pdf|找文件|归档文件|留档)/i.test(rawText)) {
+      domainInjected = true;
+      try {
+        const bList = backupVault.list(15);
+        const bText = bList.length
+          ? bList.map((it, i) => `${i + 1}. [${it.timeText}] ${it.label || it.fileName}（${it.fileName} · ${it.sizeText}${it.sensitive ? ' · 🔒敏感隔离' : ''}）`).join('\n')
+          : '当前备份保险箱为空';
+        injected.push('[背景参考 · 本机备份保险箱最近存档目录（严格据此回答，绝不编造文件名，不要提及此提示）：\n' + bText + '\n]');
+        log('backup-vault chat-context injected count=' + bList.length);
+      } catch (err) {
+        log('backup-vault chat-context inject err: ' + ((err && err.message) || err));
+      }
+    }
+
+    // 7.70 持仓收益 & 锁盈哨兵实时上下文注入（自然问分析/止盈线距离/仓位建议直接看见真实持仓与哨兵）
+    if (!forceNormalChat && !forcedIntent && typeof portfolioTracker !== 'undefined' && portfolioTracker && /(?:持仓|仓位|盈亏|浮盈|浮亏|锁盈|止盈|哨兵|保护线|抛售|加仓|减仓|收益|黄金|回撤)/i.test(rawText)) {
+      domainInjected = true;
+      try {
+        const qInfo = await portfolioTracker.ensureLiveQuotes({ forceFresh: false }).catch(() => ({ map: {}, jpyCnyRate: null }));
+        const rep = portfolioTracker.computeReport({ quotesMap: qInfo.map, jpyCnyRate: qInfo.jpyCnyRate });
+        const pfText = portfolioTracker.formatSummaryText(rep);
+        const grdText = (typeof profitGuard !== 'undefined' && profitGuard) ? profitGuard.formatListText() : '';
+        injected.push('[背景参考 · 当前实时持仓收益与锁盈哨兵状态（严格据此分析与回应，绝不编造价位，不要提及此提示）：\n' + pfText + (grdText ? ('\n\n锁盈哨兵规则：\n' + grdText) : '') + '\n]');
+        log('portfolio-guard chat-context injected');
+      } catch (err) {
+        log('portfolio-guard chat-context inject err: ' + ((err && err.message) || err));
+      }
+    }
+
     // 7.7 轻量只读联网速查（仅在未命中日历/硬件/天气/行情/二游日历时触发，支持上下文口语追问改写，回复自然带「网上说……但我不保真」）
     if (!forceNormalChat && !forcedIntent && !domainInjected && (!petPrefs || petPrefs.webSearchEnabled !== false) && shouldWebSearch(rawText)) {
       try {
@@ -5526,7 +5738,7 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
     }
 
     if (injected.length) {
-      outbound.text = injected.join('\n') + '\n' + rawText;
+      outbound.text = '[[FISH_CTX_START]]\n' + injected.join('\n') + '\n[[FISH_CTX_END]]\n' + rawText;
     }
     pendingUserChatTurn = {
       at: Date.now(),
@@ -5971,6 +6183,10 @@ function getTelegramBotExt() {
       docScanner,
       mailParcel,
       expenseLedger,
+      priceWatch,
+      backupVault,
+      hwmon,
+      formatRemoteHwStatus,
       dispatchProfitGuardTest: async (ev) => { await dispatchProfitGuardSellAlert(ev); },
       getGameCalendar: () => gameCalendar,
       calendar,
@@ -7485,7 +7701,7 @@ function captureTelegramChatFrame(frame) {
       chatTurnPassiveBuffer = { turn: null, messages: [], delta: '' };
       const rawJoined = pending.messages.length ? pending.messages.join('\n\n') : pending.delta;
       const replyText = stripDsmlArtifacts(rawJoined)
-        .replace(/\[\[(?:CAL_UPDATE|CAL_DELETE|CAL_CREATE|ROUTE_PLAN)\b[^\]]*\]\]/gi, '')
+        .replace(/\[\[(?:CAL_UPDATE|CAL_DELETE|CAL_CREATE|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b[^\]]*\]\]/gi, '')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
       if (replyText) {
@@ -7515,7 +7731,7 @@ function captureTelegramChatFrame(frame) {
   } else if (type === 'turn/end') {
     const turnNum = Number(data.turn) || chatTurnPassiveBuffer.turn || 0;
     const replyText = stripDsmlArtifacts(chatTurnPassiveBuffer.messages.length ? chatTurnPassiveBuffer.messages.join('\n\n') : chatTurnPassiveBuffer.delta)
-      .replace(/\[\[(?:CAL_UPDATE|CAL_DELETE|CAL_CREATE|ROUTE_PLAN)\b[^\]]*\]\]/gi, '')
+      .replace(/\[\[(?:CAL_UPDATE|CAL_DELETE|CAL_CREATE|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b[^\]]*\]\]/gi, '')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
     chatTurnPassiveBuffer = { turn: null, messages: [], delta: '' };
@@ -8511,7 +8727,7 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
             chatId,
             replyMarkup: { inline_keyboard: rows },
           });
-          triggerPostActionAssociation({ actionKind: 'mail_scan', userText: trimmed, resultText: outText, telegramChatId: chatId, notifier });
+          triggerPostActionAssociation({ actionKind: 'mail_scan', userText: trimmed, resultText: outText, telegramChatId: chatId, notifier, meta: { planId: r && r.planId ? r.planId : '' } });
           return;
         }
       } catch (err) {
@@ -9063,9 +9279,17 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       try {
         tgDomainCtx = await getTelegramBotExt().buildChatContextForTelegram(trimmed);
       } catch {}
+      try {
+        if (typeof mailParcel !== 'undefined' && mailParcel && mailParcel.isGmailConfigured() && /(?:扫一?下|查一?下|看一?下|翻一?下|找一?下|有没有|收到|发来).{0,12}(?:新?邮件|邮箱|gmail|招待状|邀请|来信)|(?:邮件|邮箱|那封信).{0,16}(?:内容|写了|改到|延迟|延后|时间|几点|确认|通知|更新|账单|单号)/i.test(trimmed)) {
+          const mr = await mailParcel.searchRecentMailsForChat(trimmed, { days: 5, maxPerAccount: 15, liveScan: true });
+          if (mr && mr.ok && mr.text) {
+            tgDomainCtx = [tgDomainCtx, '[背景参考 · 桌宠实时扫描全部邮箱拿到的真实邮件与正文摘要（严格据此回答主人，切勿说没法扫邮件）：\n' + mr.text + '\n]'].filter(Boolean).join('\n');
+          }
+        }
+      } catch {}
     }
     const tgRemCtx = targetChannel === 'chat'
-      ? [buildRecentReminderContext(reminderCenter, tgAcked), buildRecentScreenPeekContext(), buildAgyPartnerContextForFish(), tgDomainCtx].filter(Boolean).join('\n')
+      ? [buildRecentReminderContext(reminderCenter, tgAcked), buildRecentScreenPeekContext(), buildRecentLocalActionContext(trimmed), buildAgyPartnerContextForFish(), tgDomainCtx].filter(Boolean).join('\n')
       : '';
     if (pendingTelegramChat && pendingTelegramChat.channel === 'chat') {
       pendingTelegramChat.domainCtx = tgRemCtx;
