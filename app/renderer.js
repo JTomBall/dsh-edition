@@ -7234,7 +7234,9 @@ function createChatEntry(role, text, options = {}) {
 
 function sanitizeUserBubbleText(value) {
   let text = String(value == null ? '' : value);
+  text = text.replace(/^\u200B?\[\[FISH_CTX_START\]\][\s\S]*?\[\[FISH_CTX_END\]\]\u200B?\s*\r?\n?/g, '');
   text = text.replace(/^(?:\[(?:背景参考|当前本机时间|日程参考|硬件参考|天气参考|屏幕参考)[^\]]*\]\s*\r?\n?)+/g, '');
+  text = text.replace(/^[\s\S]{0,600}?(?:切勿生硬复述本提示。|不要向主人展示此提示。|不要提及此提示。)[）)]?\]\s*\r?\n?/g, '');
   return text.trim();
 }
 
@@ -7269,8 +7271,8 @@ function humanizeAssistantVoice(value, options = {}) {
   let text = typeof value === 'string' ? value : '';
   if (!text) return '';
   text = text
-    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN)\b[^\]]*\]\]/gi, '')
-    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN)\b[^\]]*$/gi, '')
+    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b[^\]]*\]\]/gi, '')
+    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b[^\]]*$/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+(?:function_)?calls>/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[\s\S]*$/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+invoke\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+invoke>/gi, '')
@@ -10310,7 +10312,7 @@ function holdSpeechBubbleForVoice(token, voicePromise) {
 
 function speakChatReply(text) {
   const cleaned = String(text || '')
-    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN)\b[^\]]*\]\]/gi, '')
+    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b[^\]]*\]\]/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+(?:function_)?calls>/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[\s\S]*$/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+invoke\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+invoke>/gi, '')

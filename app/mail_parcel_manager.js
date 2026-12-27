@@ -1687,6 +1687,100 @@ function createMailParcelManager(options = {}) {
     if (parcelTimer.unref) parcelTimer.unref();
   }
 
+  async function searchRecentMailsForChat(userQuery = '', { days = 5, maxPerAccount = 15, liveScan = true } = {}) {
+    const qStr = String(userQuery || '').trim();
+    const stopRe = /^(?:你|我|帮我|请|扫|扫一下|查|查一下|看看|看|一下|新邮件|邮件|邮箱|好像|是不是|有没有|刚才|今天|昨天|最近|发来|那封|里|的|了|吗|呢|吧|又|时间|内容|写了|啥|什么)$/i;
+    const rawTokens = qStr
+      .replace(/[，。！？、；：""''「」『』（）()\[\].,!?;:\s]+/g, ' ')
+      .split(' ')
+      .flatMap((seg) => {
+        const out = [seg];
+        const mAscii = seg.match(/[A-Za-z0-9]{2,}/g);
+        if (mAscii) out.push(...mAscii);
+        const stripped = seg.replace(/(?:你|我|帮我|请|扫一下|查一下|看看|新邮件|邮件|邮箱|好像|是不是|有没有|刚才|今天|发来的|那封|延迟|改时间|改到几点|时间了|的|了|吗|呢|吧)/g, ' ').trim();
+        if (stripped) out.push(...stripped.split(/\s+/));
+        return out;
+      })
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 2 && !stopRe.test(t));
+    const keywords = [...new Set(rawTokens)].slice(0, 8);
+
+    const collected = [];
+    const seenKeys = new Set();
+    const pushItem = (it) => {
+      const k = `${it.account || ''}|${it.uid || ''}|${(it.subject || '').slice(0, 48)}`;
+      if (seenKeys.has(k)) return;
+      seenKeys.add(k);
+      collected.push(it);
+    };
+
+    const accounts = getActiveAccounts();
+    if (liveScan && accounts.length) {
+      for (const acc of accounts) {
+        try {
+          const res = await fetchRecentGmail({
+            email: acc.email,
+            appPassword: acc.appPassword,
+            imapHost: acc.imapHost,
+            imapPort: acc.imapPort,
+            days,
+            maxMessages: maxPerAccount,
+            includeAllMail: keywords.length > 0,
+          });
+          if (res && res.ok && Array.isArray(res.messages)) {
+            for (const m of res.messages) {
+              const cleanBody = String(m.text || '').replace(/\r/g, '').replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').trim();
+              pushItem({
+                ts: m.date ? (Date.parse(m.date) || Date.now()) : Date.now(),
+                dateText: String(m.date || '').slice(0, 25),
+                account: acc.alias || acc.email.split('@')[0],
+                uid: m.uid || '',
+                from: String(m.from || '').replace(/<[^>]+>/g, '').replace(/"/g, '').trim().slice(0, 40),
+                subject: String(m.subject || '(无主题)').trim().slice(0, 110),
+                snippet: cleanBody.slice(0, 360),
+              });
+            }
+          }
+        } catch (err) {
+          log('searchRecentMailsForChat fetch err: ' + ((err && err.message) || err));
+        }
+      }
+    }
+
+    const pending = Array.isArray(state.pendingMailDigest) ? state.pendingMailDigest : [];
+    for (const p of pending.slice(-30).reverse()) {
+      pushItem({
+        ts: Number(p.ts) || 0,
+        dateText: p.ts ? new Date(p.ts).toLocaleString('zh-CN', { hour12: false }) : '',
+        account: p.alias || (p.email ? p.email.split('@')[0] : ''),
+        uid: p.uid || '',
+        from: String(p.from || '').slice(0, 40),
+        subject: String(p.subject || '(无主题)').slice(0, 110),
+        snippet: String(p.snippet || '').slice(0, 260),
+      });
+    }
+
+    if (!collected.length) return { ok: false, text: '', count: 0 };
+
+    const scored = collected.map((it) => {
+      const hay = `${it.from} ${it.subject} ${it.snippet}`.toLowerCase();
+      let hits = 0;
+      for (const kw of keywords) {
+        if (hay.includes(kw.toLowerCase())) hits += 1;
+      }
+      return { it, hits };
+    });
+    scored.sort((a, b) => (b.hits - a.hits) || ((b.it.ts || 0) - (a.it.ts || 0)));
+
+    const matched = scored.filter((x) => x.hits > 0).slice(0, 5).map((x) => x.it);
+    const recentFallback = scored.filter((x) => x.hits === 0).slice(0, matched.length ? 3 : 6).map((x) => x.it);
+    const finalItems = [...matched, ...recentFallback];
+    const lines = finalItems.map((it, idx) => (
+      `${idx + 1}. [${it.account}${it.dateText ? ' · ' + it.dateText : ''}] 发件人：${it.from || '未知'}｜主题：${it.subject}\n   正文摘要：${it.snippet.replace(/\n+/g, ' ')}`
+    ));
+    return { ok: true, count: finalItems.length, matchedCount: matched.length, keywords, text: lines.join('\n') };
+  }
+
   function start() {
     scheduleTimers();
     log(`mail-parcel started accounts=${getActiveAccounts().length} activeParcels=${state.parcels.filter((p) => !p.done).length} digestTimes=${(state.config.digestTimes || []).join(',')}`);
@@ -1709,6 +1803,7 @@ function createMailParcelManager(options = {}) {
     isGmailConfigured,
     testGmailConnection,
     scanGmailInbox,
+    searchRecentMailsForChat,
     flushMailDigestNow,
     checkScheduledMailDigest,
     executeArchivePlan,

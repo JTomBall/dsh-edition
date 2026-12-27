@@ -701,8 +701,8 @@ function classifyEmailRule(msg) {
     };
   }
 
-  // 5. Appointments / schedules / reservations (keep in inbox + star)
-  if (/予約確認|予約完了|ご予約ありがとう|予約内容|来院|診療予約|粗大ごみ|受付番号|搭乗|航空券|新幹線|ホテル予約|行程单|机票预订|火车票|12306|酒店预订|面试通知|会议邀请/i.test(blob)) {
+  // 5. Appointments / schedules / reservations / calendar invite updates (keep in inbox + star)
+  if (/予約確認|予約完了|ご予約ありがとう|予約内容|予約変更|日時変更|招待状の更新|予定は更新されました|変更あり:\s*時間|PC訪問|来院|診療予約|粗大ごみ|受付番号|搭乗|航空券|新幹線|ホテル予約|行程单|机票预订|火车票|12306|酒店预订|面试通知|会议邀请/i.test(blob)) {
     return {
       category: 'schedule',
       label: DEFAULT_LABELS.schedule,
