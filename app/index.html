@@ -4968,6 +4968,19 @@
   .mkt-mini-btn:active,
   .fan-preset:active,
   .chat-suggestion:active{transform:scale(.96)!important}
+  .chat-suggestion{
+    max-width:100%;
+    overflow:hidden;
+    text-overflow:ellipsis;
+    white-space:nowrap;
+  }
+  .chat-suggestion.is-fresh{
+    animation:chatChipPop .32s cubic-bezier(.18,.88,.24,1.12) both;
+  }
+  @keyframes chatChipPop{
+    0%{opacity:.35;transform:translateY(3px) scale(.95)}
+    100%{opacity:1;transform:none}
+  }
 
   /* 聊天输入框与卡片消息微润 */
   .chat-composer,

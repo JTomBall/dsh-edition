@@ -1,25 +1,38 @@
 'use strict';
 
-// Unified Free GLM AI Service
-// Encapsulates the built-in free Zhipu GLM API (text + vision) and exposes a clean,
-// reusable interface for core features, future components, cloud addons, renderer IPC,
-// and loopback HTTP (/api/ai/*).
-// Priority: user's personal GLM key (if configured) -> built-in free distribution key.
+// Unified Smart AI Service (DeepSeek-first for text reasoning & associative thinking + Free GLM fallback & vision)
+// Priority for text (`complete` / `completeJson`):
+//   1. User's DeepSeek API quota (configured via getDeepSeekCredentials or user-accounts/deepseek-balance.json)
+//      - Automatic low-balance guard (default floor CNY 1.50) & HTTP 402/401 cooldown fallback
+//   2. Personal Zhipu GLM key (if configured)
+//   3. Built-in free Zhipu GLM distribution key (`glm-4.5-flash` -> `glm-4-flash-250414` -> `glm-4-flash`)
+// Vision (`vision`) always uses built-in free `glm-4v-flash` (since `deepseek-chat` is text-only).
 
 const fs = require('fs');
 const path = require('path');
 const glmDefaults = require('./glm_defaults');
 
 const OFFICIAL_ENDPOINT = glmDefaults.officialEndpoint;
+const DEEPSEEK_DEFAULT_ENDPOINT = 'https://api.deepseek.com/v1/chat/completions';
+const DEEPSEEK_DEFAULT_MODEL = 'deepseek-chat';
 const DEFAULT_TEXT_MODELS = Object.freeze(['glm-4.5-flash', 'glm-4-flash-250414', 'glm-4-flash']);
 const DEFAULT_VISION_MODEL = 'glm-4v-flash';
+const DEFAULT_LOW_BALANCE_FLOOR_CNY = 1.5;
 
 let activeUserDataDir = '';
 let activeModeGetter = () => 'glm';
+let deepSeekCredsProvider = null;
+let lowBalanceFloorCny = DEFAULT_LOW_BALANCE_FLOOR_CNY;
+let deepSeekCooldownUntil = 0;
+let deepSeekCooldownReason = '';
 
-function configure({ userDataDir, getActiveMode } = {}) {
+function configure({ userDataDir, getActiveMode, getDeepSeekCredentials, lowBalanceFloor } = {}) {
   if (userDataDir) activeUserDataDir = String(userDataDir);
   if (typeof getActiveMode === 'function') activeModeGetter = getActiveMode;
+  if (typeof getDeepSeekCredentials === 'function') deepSeekCredsProvider = getDeepSeekCredentials;
+  if (Number.isFinite(Number(lowBalanceFloor)) && Number(lowBalanceFloor) >= 0) {
+    lowBalanceFloorCny = Number(lowBalanceFloor);
+  }
 }
 
 function readJsonSafe(file) {
@@ -35,12 +48,114 @@ function candidateDataDirs() {
   const dirs = [
     activeUserDataDir,
     process.env.PET_USER_DATA || '',
+    appData ? path.join(appData, 'fishpet') : '',
+    appData ? path.join(appData, 'FishPet') : '',
     appData ? path.join(appData, 'FishPet-Unified') : '',
     appData ? path.join(appData, 'FishPet-GLM') : '',
-    appData ? path.join(appData, 'FishPet') : '',
-    appData ? path.join(appData, 'fishpet') : '',
   ].filter(Boolean);
   return [...new Set(dirs)];
+}
+
+function normalizeDeepSeekEndpoint(ep) {
+  const raw = String(ep || '').trim();
+  if (!raw) return DEEPSEEK_DEFAULT_ENDPOINT;
+  if (/\/chat\/completions\/?$/i.test(raw)) return raw;
+  return raw.replace(/\/+$/, '') + '/chat/completions';
+}
+
+function resolveDeepSeekCredentials() {
+  const now = Date.now();
+  const inCooldown = deepSeekCooldownUntil > now;
+
+  // 1. Explicit provider hook from main.js (supports both DPAPI vault in fu edition & deepseek-balance in asus edition)
+  if (typeof deepSeekCredsProvider === 'function') {
+    try {
+      const provided = deepSeekCredsProvider();
+      if (provided && typeof provided === 'object') {
+        const apiKey = String(provided.apiKey || '').trim();
+        if (apiKey) {
+          const endpoint = normalizeDeepSeekEndpoint(provided.endpoint);
+          const model = String(provided.model || DEEPSEEK_DEFAULT_MODEL).trim() || DEEPSEEK_DEFAULT_MODEL;
+          const balanceCny = Number.isFinite(Number(provided.balanceCny)) ? Number(provided.balanceCny) : null;
+          const lowBalance = provided.lowBalance === true
+            || (balanceCny !== null && balanceCny < lowBalanceFloorCny);
+          return {
+            available: !inCooldown && !lowBalance,
+            hasKey: true,
+            lowBalance,
+            inCooldown,
+            cooldownReason: inCooldown ? deepSeekCooldownReason : '',
+            provider: 'deepseek',
+            endpoint,
+            apiKey,
+            model,
+            balanceCny,
+          };
+        }
+      }
+    } catch {}
+  }
+
+  // 2. Fallback: read local user-accounts/deepseek-balance.json or agent-bridge.json pointing to api.deepseek.com
+  for (const dir of candidateDataDirs()) {
+    const balCfg = readJsonSafe(path.join(dir, 'user-accounts', 'deepseek-balance.json'));
+    if (balCfg && typeof balCfg.apiKey === 'string' && balCfg.apiKey.trim().startsWith('sk-')) {
+      const cnyTotal = balCfg.lastBalance && balCfg.lastBalance.cny && Number.isFinite(Number(balCfg.lastBalance.cny.total))
+        ? Number(balCfg.lastBalance.cny.total)
+        : null;
+      const usdTotal = balCfg.lastBalance && balCfg.lastBalance.usd && Number.isFinite(Number(balCfg.lastBalance.usd.total))
+        ? Number(balCfg.lastBalance.usd.total)
+        : null;
+      const isExplicitlyUnavailable = balCfg.lastBalance && balCfg.lastBalance.isAvailable === false;
+      const lowBalance = isExplicitlyUnavailable
+        || (cnyTotal !== null && cnyTotal < lowBalanceFloorCny && (usdTotal === null || usdTotal < 0.25));
+      return {
+        available: !inCooldown && !lowBalance,
+        hasKey: true,
+        lowBalance,
+        inCooldown,
+        cooldownReason: inCooldown ? deepSeekCooldownReason : '',
+        provider: 'deepseek',
+        endpoint: DEEPSEEK_DEFAULT_ENDPOINT,
+        apiKey: balCfg.apiKey.trim(),
+        model: DEEPSEEK_DEFAULT_MODEL,
+        balanceCny: cnyTotal,
+      };
+    }
+
+    const bridgeCfg = readJsonSafe(path.join(dir, 'agent-bridge.json'));
+    if (bridgeCfg && bridgeCfg.glm && typeof bridgeCfg.glm === 'object') {
+      const ep = String(bridgeCfg.glm.endpoint || '').trim();
+      const key = String(bridgeCfg.glm.apiKey || '').trim();
+      if (key && /deepseek\.com/i.test(ep)) {
+        return {
+          available: !inCooldown,
+          hasKey: true,
+          lowBalance: false,
+          inCooldown,
+          cooldownReason: inCooldown ? deepSeekCooldownReason : '',
+          provider: 'deepseek',
+          endpoint: normalizeDeepSeekEndpoint(ep),
+          apiKey: key,
+          model: String(bridgeCfg.glm.model || DEEPSEEK_DEFAULT_MODEL).trim() || DEEPSEEK_DEFAULT_MODEL,
+          balanceCny: null,
+        };
+      }
+    }
+  }
+
+  return {
+    available: false,
+    hasKey: false,
+    lowBalance: false,
+    inCooldown,
+    cooldownReason: '',
+    provider: 'deepseek',
+    endpoint: DEEPSEEK_DEFAULT_ENDPOINT,
+    apiKey: '',
+    model: DEEPSEEK_DEFAULT_MODEL,
+    balanceCny: null,
+  };
 }
 
 function resolveGlmCredentials({ forceGlm = true } = {}) {
@@ -112,27 +227,77 @@ function resolveGlmCredentials({ forceGlm = true } = {}) {
 }
 
 function status() {
-  const creds = resolveGlmCredentials({ forceGlm: true });
+  const ds = resolveDeepSeekCredentials();
+  const glm = resolveGlmCredentials({ forceGlm: true });
   return {
     ok: true,
-    available: Boolean(creds.apiKey),
-    provider: creds.provider,
-    endpoint: creds.endpoint,
-    models: creds.models,
+    available: Boolean(ds.available || glm.apiKey),
+    primaryTextProvider: ds.available ? 'deepseek' : glm.provider,
+    deepSeekAvailable: ds.available,
+    deepSeekHasKey: ds.hasKey,
+    deepSeekLowBalance: ds.lowBalance,
+    deepSeekModel: ds.model,
+    provider: ds.available ? 'deepseek' : glm.provider,
+    endpoint: ds.available ? ds.endpoint : glm.endpoint,
+    models: ds.available ? [ds.model, ...glm.models] : glm.models,
     visionModel: DEFAULT_VISION_MODEL,
-    usingBuiltinFreeKey: creds.usingBuiltinFreeKey,
+    usingBuiltinFreeKey: !ds.available && glm.usingBuiltinFreeKey,
     activeChatMode: (() => { try { return activeModeGetter(); } catch { return 'glm'; } })(),
   };
 }
 
+async function completeWithDeepSeek({ dsCreds, messages, maxTokens, temperature, timeoutMs, modelOverride }) {
+  const model = String(modelOverride || dsCreds.model || DEEPSEEK_DEFAULT_MODEL).trim() || DEEPSEEK_DEFAULT_MODEL;
+  const started = Date.now();
+  try {
+    const res = await fetch(dsCreds.endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + dsCreds.apiKey,
+      },
+      body: JSON.stringify({
+        model,
+        messages,
+        stream: false,
+        max_tokens: maxTokens,
+        temperature,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const latencyMs = Date.now() - started;
+    if (!res.ok) {
+      if (res.status === 402 || res.status === 401 || res.status === 403) {
+        deepSeekCooldownUntil = Date.now() + 15 * 60 * 1000;
+        deepSeekCooldownReason = `http-${res.status}`;
+      }
+      return { ok: false, error: `deepseek-http-${res.status}`, text: '', latencyMs };
+    }
+    const data = await res.json();
+    const content = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+    const text = String(content || '').trim();
+    if (!text) return { ok: false, error: 'deepseek-empty-content', text: '', latencyMs };
+    return {
+      ok: true,
+      text,
+      model,
+      provider: 'deepseek',
+      usingDeepSeekQuota: true,
+      usingBuiltinFreeKey: false,
+      latencyMs,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: 'deepseek-' + ((err && err.message) || 'fetch-error'),
+      text: '',
+      latencyMs: Date.now() - started,
+    };
+  }
+}
+
 async function complete(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
-  const forceGlm = opts.forceGlm !== false; // default true: expose free GLM reliably to all components
-  const creds = resolveGlmCredentials({ forceGlm });
-  if (!creds.apiKey) {
-    return { ok: false, error: 'glm-api-key-unavailable', text: '' };
-  }
-
   const messages = [];
   if (opts.systemPrompt) {
     messages.push({ role: 'system', content: String(opts.systemPrompt) });
@@ -148,12 +313,37 @@ async function complete(options = {}) {
     return { ok: false, error: 'empty-prompt', text: '' };
   }
 
-  const modelChain = opts.model
-    ? [...new Set([String(opts.model).trim(), ...creds.models].filter(Boolean))]
-    : creds.models;
   const maxTokens = Math.max(16, Math.min(4096, Number(opts.maxTokens) || 512));
   const temperature = Number.isFinite(Number(opts.temperature)) ? Number(opts.temperature) : 0.7;
   const timeoutMs = Math.max(5000, Math.min(90000, Number(opts.timeoutMs) || 30000));
+
+  // 1. DeepSeek-first for all text reasoning / associative thinking unless caller explicitly pins GLM
+  const preferGlm = opts.preferGlm === true;
+  if (!preferGlm) {
+    const dsCreds = resolveDeepSeekCredentials();
+    if (dsCreds.available) {
+      const dsRes = await completeWithDeepSeek({
+        dsCreds,
+        messages,
+        maxTokens,
+        temperature,
+        timeoutMs: Math.min(timeoutMs, 22000),
+        modelOverride: opts.deepSeekModel || (opts.model && /deepseek/i.test(opts.model) ? opts.model : ''),
+      });
+      if (dsRes.ok) return dsRes;
+    }
+  }
+
+  // 2. Seamless fallback to built-in free GLM chain
+  const forceGlm = opts.forceGlm !== false;
+  const creds = resolveGlmCredentials({ forceGlm });
+  if (!creds.apiKey) {
+    return { ok: false, error: 'glm-api-key-unavailable', text: '' };
+  }
+
+  const modelChain = (opts.model && !/deepseek/i.test(opts.model))
+    ? [...new Set([String(opts.model).trim(), ...creds.models].filter(Boolean))]
+    : creds.models;
 
   let lastError = 'glm-request-failed';
   for (const model of modelChain) {
@@ -191,6 +381,7 @@ async function complete(options = {}) {
           text,
           model,
           provider: creds.provider,
+          usingDeepSeekQuota: false,
           usingBuiltinFreeKey: creds.usingBuiltinFreeKey,
           latencyMs,
         };
@@ -269,10 +460,13 @@ async function vision(options = {}) {
 module.exports = {
   configure,
   status,
+  resolveDeepSeekCredentials,
   complete,
   completeJson,
   vision,
   OFFICIAL_ENDPOINT,
+  DEEPSEEK_DEFAULT_ENDPOINT,
+  DEEPSEEK_DEFAULT_MODEL,
   DEFAULT_TEXT_MODELS,
   DEFAULT_VISION_MODEL,
 };

@@ -8073,8 +8073,28 @@ async function commitChatSessionPick() {
   }
 }
 
+const DEFAULT_CHAT_SUGGESTIONS = ['你在干嘛', '看看今天日程', '陪我聊会儿'];
+function applyChatSuggestions(list) {
+  const buttons = [...document.querySelectorAll('.chat-suggestion')];
+  if (!buttons.length) return;
+  const items = Array.isArray(list) && list.length ? list : DEFAULT_CHAT_SUGGESTIONS;
+  buttons.forEach((btn, idx) => {
+    const nextText = String(items[idx] || DEFAULT_CHAT_SUGGESTIONS[idx] || '').trim();
+    if (!nextText) return;
+    if (btn.textContent !== nextText || btn.dataset.chatPrompt !== nextText) {
+      btn.textContent = nextText;
+      btn.dataset.chatPrompt = nextText;
+      btn.title = nextText;
+      btn.classList.remove('is-fresh');
+      void btn.offsetWidth;
+      btn.classList.add('is-fresh');
+    }
+  });
+}
+
 async function startNewChat() {
   if (!chatCanStartNewSession()) return;
+  applyChatSuggestions(DEFAULT_CHAT_SUGGESTIONS);
   const previousTitle = chatSessionTitle();
   chatNewSessionBusy = true;
   chatBindingEpoch += 1;
@@ -8136,6 +8156,10 @@ function beginProactiveReply(message) {
 function handleChatAgentEvent(message) {
   if (!message || typeof message !== 'object') return;
   const kind = String(message.kind || '');
+  if (kind === 'chat_suggestions') {
+    applyChatSuggestions(message.suggestions);
+    return;
+  }
   if (kind === 'connection') {
     chatStreamSeen = true;
     chatIdlePolls = 0;

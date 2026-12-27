@@ -72,6 +72,7 @@ function getCarrierInfo(carrierId) {
 function statusLabel(st) {
   if (st === 'delivered') return '已送达/签收';
   if (st === 'out_for_delivery') return '派送中(配達中)';
+  if (st === 'scheduled_hold') return '指定时间待派送';
   if (st === 'in_transit') return '运输中';
   if (st === 'exception') return '投递异常/不在';
   return '待发货/待更新';
@@ -376,7 +377,9 @@ function mapJapaneseStatus(text) {
   const s = String(text || '');
   if (/配達完了|お届け済み|投函完了|宅配ボックス.*完了|引渡完了/.test(s)) return 'delivered';
   if (/配達中|持ち出し中|持出中/.test(s)) return 'out_for_delivery';
-  if (/ご不在|持ち戻り|持戻|調査中|住所不明|保管中/.test(s)) return 'exception';
+  if (/配達日.*指定|時間帯.*指定|ご指定.*保管|日時指定|営業所(?:止め|受取)|店頭受取|窓口受取/.test(s)) return 'scheduled_hold';
+  if (/ご不在|持ち戻り|持戻|調査中|住所不明|宛所不明|返送/.test(s)) return 'exception';
+  if (/保管中/.test(s)) return 'scheduled_hold';
   if (/発送|作業店通過|荷物受付|集荷|引受|通過|到着|輸送中/.test(s)) return 'in_transit';
   return 'pending';
 }
