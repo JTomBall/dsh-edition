@@ -8993,27 +8993,36 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       const sendBtnText = isBatch ? `🧠 全部直接发（${items.length} 份）` : '🧠 直接发给哈基米';
       const noteBtnText = isBatch ? `✍️ 补备注再发（${items.length} 份）` : '✍️ 添加备注再发';
       const backupBtnText = isBatch ? `📦 全部交给大肥鱼存档（${items.length} 份）` : '📦 交给大肥鱼上传存档';
+      const attKeyboard = {
+        inline_keyboard: [
+          [
+            { text: sendBtnText, callback_data: 'agyfile:send:' + token },
+            { text: noteBtnText, callback_data: 'agyfile:note:' + token },
+          ],
+          ...(!isDoc ? [[{ text: isBatch ? '📄 识别首张生活单据入日历' : '📄 识别生活单据入日历/提醒', callback_data: 'agyfile:scan:' + token }]] : []),
+          [
+            { text: backupBtnText, callback_data: 'agyfile:backup:' + token },
+            { text: isBatch ? '❌ 全部取消' : '❌ 取消丢弃', callback_data: 'agyfile:cancel:' + token },
+          ],
+        ],
+      };
       await notifier.sendTelegramMessage(
         `📎 已隔离自动存档（当前正与反重力参谋对话，未写入备份箱也未传给 AI）\n`
         + `• 附件：${kindLabel}${sizePart ? `（${sizePart}）` : ''}${capLine}\n\n`
-        + `请问要怎么处理${isBatch ? '这组附件' : '这份附件'}？（10 分钟内有效，只需确认一次）`,
-        {
-          chatId,
-          replyMarkup: {
-            inline_keyboard: [
-              [
-                { text: sendBtnText, callback_data: 'agyfile:send:' + token },
-                { text: noteBtnText, callback_data: 'agyfile:note:' + token },
-              ],
-              ...(!isDoc ? [[{ text: isBatch ? '📄 识别首张生活单据入日历' : '📄 识别生活单据入日历/提醒', callback_data: 'agyfile:scan:' + token }]] : []),
-              [
-                { text: backupBtnText, callback_data: 'agyfile:backup:' + token },
-                { text: isBatch ? '❌ 全部取消' : '❌ 取消丢弃', callback_data: 'agyfile:cancel:' + token },
-              ],
-            ],
-          },
-        }
+        + `请问要怎么处理${isBatch ? '这组附件' : '这份附件'}？（10 分钟内有效，90 秒未点选会轻轻提醒你一次）`,
+        { chatId, replyMarkup: attKeyboard }
       );
+      // 90s gentle reminder if user forgot to click an action button
+      setTimeout(() => {
+        const still = pendingAgyAttachments.get(token);
+        if (!still || still.expiresAt <= Date.now()) return;
+        const waitingNote = pendingAgyAttachmentNote.get(String(chatId));
+        if (waitingNote && waitingNote.token === token) return;
+        notifier.sendTelegramMessage(
+          `⏰ 轻提醒一下：你刚才发来的「${kindLabel}」还没点选去向哦（已等待 90 秒），要发给哈基米还是存备份箱？点下方按钮即可 👇`,
+          { chatId, replyMarkup: attKeyboard }
+        ).catch(() => {});
+      }, 90_000).unref?.();
       return;
     }
 

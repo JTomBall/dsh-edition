@@ -2095,24 +2095,32 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
       });
       const kindLabel = isBatch ? `一组共 ${items.length} 份图片/附件` : (isDoc ? `文件「${first.originalName}」` : '图片');
       const capLine = capText ? `\n• 附言：${capText.slice(0, 120)}` : '';
+      const hubAttKeyboard = {
+        inline_keyboard: [
+          [
+            { text: isBatch ? `🧠 全部直接发（${items.length} 份）` : '🧠 直接发给哈基米', callback_data: 'hubagyfile:send:' + token },
+            { text: isBatch ? `✍️ 补备注再发（${items.length} 份）` : '✍️ 添加备注再发', callback_data: 'hubagyfile:note:' + token },
+          ],
+          [
+            { text: isBatch ? `📦 全部交给大肥鱼存档（${items.length} 份）` : '📦 交给大肥鱼上传存档', callback_data: 'hubagyfile:backup:' + token },
+            { text: '❌ 取消丢弃', callback_data: 'hubagyfile:cancel:' + token },
+          ],
+        ],
+      };
       await notifier.sendTelegramMessage(
-        `📎 已隔离自动存档（当前正与反重力参谋对话，未写入备份箱也未传给 AI）\n• 附件：${kindLabel}${capLine}\n\n请问要怎么处理？（只需确认一次，10 分钟内有效）`,
-        {
-          chatId,
-          replyMarkup: {
-            inline_keyboard: [
-              [
-                { text: isBatch ? `🧠 全部直接发（${items.length} 份）` : '🧠 直接发给哈基米', callback_data: 'hubagyfile:send:' + token },
-                { text: isBatch ? `✍️ 补备注再发（${items.length} 份）` : '✍️ 添加备注再发', callback_data: 'hubagyfile:note:' + token },
-              ],
-              [
-                { text: isBatch ? `📦 全部交给大肥鱼存档（${items.length} 份）` : '📦 交给大肥鱼上传存档', callback_data: 'hubagyfile:backup:' + token },
-                { text: '❌ 取消丢弃', callback_data: 'hubagyfile:cancel:' + token },
-              ],
-            ],
-          },
-        }
+        `📎 已隔离自动存档（当前正与反重力参谋对话，未写入备份箱也未传给 AI）\n• 附件：${kindLabel}${capLine}\n\n请问要怎么处理？（10 分钟内有效，90 秒未点选会轻轻提醒你一次）`,
+        { chatId, replyMarkup: hubAttKeyboard }
       );
+      setTimeout(() => {
+        const still = hubPendingAgyAttachments.get(token);
+        if (!still || still.expiresAt <= Date.now()) return;
+        const waitingNote = hubPendingAgyAttachmentNote.get(String(chatId));
+        if (waitingNote && waitingNote.token === token) return;
+        notifier.sendTelegramMessage(
+          `⏰ 轻提醒一下：你刚才发来的「${kindLabel}」还没点选去向哦（已等待 90 秒），要发给哈基米还是存备份箱？点下方按钮即可 👇`,
+          { chatId, replyMarkup: hubAttKeyboard }
+        ).catch(() => {});
+      }, 90_000).unref?.();
       return;
     }
 

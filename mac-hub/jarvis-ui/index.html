@@ -2096,7 +2096,7 @@ function renderJarvisGameDaily(data) {
   const d = data.daily;
   const pass = data.pass || { mpList: [], bpList: [], alerts: [] };
   if (badge) {
-    badge.textContent = `${d.doneCount}/${d.totalCount}${d.allDone ? ' 🎉 全清' : ''}`;
+    badge.textContent = `已清 ${d.doneCount}/${d.totalCount} 款${d.allDone ? ' 🎉 全清' : ''}`;
     badge.className = 'tag ' + (d.allDone ? 'tag-green' : 'tag-cyan');
   }
   const bar = document.getElementById('jgdProgBar');

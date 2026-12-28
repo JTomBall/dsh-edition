@@ -12879,7 +12879,7 @@ function initMarketWatchUi() {
     const d = payload.daily;
     const pass = payload.pass || { mpList: [], bpList: [], alerts: [] };
     if (progEl) {
-      progEl.textContent = `${d.doneCount}/${d.totalCount}${d.allDone ? ' 🎉' : ''}`;
+      progEl.textContent = `已清 ${d.doneCount}/${d.totalCount} 款${d.allDone ? ' 🎉' : ''}`;
       progEl.style.color = d.allDone ? '#059669' : '#2563eb';
     }
     if (!d.games || !d.games.length) {
