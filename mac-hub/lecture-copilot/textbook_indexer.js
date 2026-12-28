@@ -398,14 +398,14 @@ function createTextbookStore({ booksDir, aiService, pythonBin = 'python3', log =
 
   function extractChapterHeading(text) {
     const head = String(text || '').slice(0, 260);
+    if (/[…・\.]{4,}|目次/.test(head)) return '';
     const lines = head.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 6);
     const joined = lines.join(' ');
-    const m = joined.match(/第\s*[０-９0-9]{1,2}\s*章[^\n。]{0,28}/);
+    const m = joined.match(/第\s*[０-９0-9]{1,2}\s*章[^\n。…]{0,24}/);
     if (m) {
       const ch = toHalfWidthDigits(m[0]).replace(/\s+/g, ' ').trim();
-      // Grab adjacent topic name if "第X章" stood alone after the topic line (Ohara chapter cover layout)
       if (ch.length <= 5 && lines.length >= 2) {
-        const topic = lines.find((l) => l.length >= 2 && l.length <= 24 && !/^第\s*[０-９0-9]+\s*章/.test(l) && !/^[－\-0-9]+$/.test(l));
+        const topic = lines.find((l) => l.length >= 2 && l.length <= 24 && !/^第\s*[０-９0-9]+\s*章/.test(l) && !/^[－\-0-9]+$/.test(l) && !/[…\.]{3,}/.test(l));
         if (topic) return `${ch} ${toHalfWidthDigits(topic)}`;
       }
       return ch;
@@ -677,12 +677,12 @@ function createTextbookStore({ booksDir, aiService, pythonBin = 'python3', log =
       const dispPage = meta.dispPage;
 
       // Sub-book intent bias (keeps textbook lectures locked to textbook sub-books unless teacher explicitly asks for 問題集/過去問)
-      if (exMention.wantProblem && meta.subBookKind === 'problem') score += 14;
-      else if (exMention.wantPastExam && meta.subBookKind === 'past_exam') score += 14;
-      else if (wantTheory && /理論テキスト/.test(meta.subBook)) score += 14;
-      else if (wantCheckNote && /要点チェック/.test(meta.subBook)) score += 14;
-      else if (!exMention.wantProblem && !exMention.wantPastExam && meta.subBookKind === 'textbook') score += 7;
-      else if (wantTextbook && meta.subBookKind === 'textbook') score += 10;
+      if (wantTheory && /理論テキスト/.test(meta.subBook)) score += 28;
+      else if (wantCheckNote && /要点チェック/.test(meta.subBook)) score += 28;
+      else if (wantTextbook && meta.subBookKind === 'textbook') score += 26;
+      else if (exMention.wantProblem && meta.subBookKind === 'problem') score += 16;
+      else if (exMention.wantPastExam && meta.subBookKind === 'past_exam') score += 16;
+      else if (!exMention.wantProblem && !exMention.wantPastExam && meta.subBookKind === 'textbook') score += 18;
 
       // Active sub-book & chapter continuity (chapter lock!)
       if (prevSubBook && meta.subBook === prevSubBook) score += 7;
