@@ -1782,7 +1782,7 @@ function renderOverview(d) {
         <a href="${esc(topUpUrl)}" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;font-weight:700;font-size:11px;">💳 充值 ↗</a>
       </div>
       <div class="stat-v" style="color:${dsInfo.color}">${esc(dsInfo.text)}</div>
-      <div class="stat-s">🐱 哈基米 ${q5 ? q5.lastPct + '%' : '--'} · 周 ${qw ? qw.lastPct + '%' : '--'}</div>
+      <div class="stat-s">🐱 哈基米 5h剩 ${q5 && Number.isFinite(Number(q5.lastPct)) ? Number(q5.lastPct).toFixed(1).replace(/\.0$/, '') + '%' : (d.system.agyQuota ? '100%' : '--')} · 周剩 ${qw && Number.isFinite(Number(qw.lastPct)) ? Number(qw.lastPct).toFixed(1).replace(/\.0$/, '') + '%' : (d.system.agyQuota ? '100%' : '--')}</div>
     </div>
     <div class="stat">
       <div class="stat-k">Mac mini / Windows</div>
