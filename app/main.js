@@ -2891,6 +2891,70 @@ ipcMain.handle('pet:set-voice-enabled', (_event, enabled) => {
   if (!petPrefs.voiceEnabled) log('voice disabled by user');
   return voiceStatus();
 });
+const DSH_HEALTH_QUERY_RE = /(?:身体|健康|睡了|睡眠|几点醒|刚醒|睡醒|熬夜|心率|静息心率|hrv|血氧|体温|呼吸|步数|苹果手表|apple\s*watch|累不累|恢复|作息|health)/i;
+const MAC_HUB_HEALTH_URL = 'http://192.168.1.11:18790/api/health/dsh-context';
+let macHubHealthCache = { at: 0, data: null };
+
+async function fetchMacHubHealthContext(opts = {}) {
+  const forceFresh = Boolean(opts && opts.forceFresh);
+  const ttlMs = Number(opts && opts.ttlMs) || 90_000;
+  const now = Date.now();
+  if (!forceFresh && macHubHealthCache.data && (now - macHubHealthCache.at) < ttlMs) {
+    return macHubHealthCache.data;
+  }
+  try {
+    const headers = {};
+    const lanTok = typeof deriveLanPowerToken === 'function' ? deriveLanPowerToken() : '';
+    if (lanTok) headers.Authorization = 'Bearer ' + lanTok;
+    const resp = await fetch(MAC_HUB_HEALTH_URL, {
+      headers,
+      signal: AbortSignal.timeout(1200),
+    });
+    if (resp && resp.ok) {
+      const data = await resp.json();
+      if (data && data.ok) {
+        macHubHealthCache = { at: now, data };
+        return data;
+      }
+    }
+  } catch {}
+  return macHubHealthCache.data || null;
+}
+
+async function buildHealthContextTagForDsh(opts = {}) {
+  if (petPrefs && petPrefs.dshHealthContextEnabled === false) return '';
+  const hc = await fetchMacHubHealthContext(opts);
+  if (!hc || !hc.ok) return '';
+  const parts = [];
+  if (hc.sleepHours != null) {
+    const winPart = (hc.sleepFrom && hc.sleepTo) ? `（${hc.sleepFrom}→${hc.sleepTo}）` : (hc.wakeAt ? `（醒于 ${hc.wakeAt}）` : '');
+    const awakePart = hc.awakeHours != null ? `，已清醒约 ${hc.awakeHours} 小时` : '';
+    parts.push(`最近一次睡眠 ${hc.sleepHours}h${winPart}${awakePart}`);
+  }
+  const vitals = [];
+  if (hc.hrv != null) vitals.push(`HRV ${Number(hc.hrv).toFixed(1)} ms`);
+  if (hc.restingHeartRate != null) vitals.push(`静息心率 ${Math.round(Number(hc.restingHeartRate))} bpm`);
+  if (hc.heartRate != null) vitals.push(`近期心率 ${Math.round(Number(hc.heartRate))} bpm`);
+  if (hc.spo2 != null) vitals.push(`血氧 ${Math.round(Number(hc.spo2))}%`);
+  if (hc.respiratoryRate != null) vitals.push(`呼吸 ${Number(hc.respiratoryRate).toFixed(1)}次/分`);
+  if (hc.wristTemp != null) vitals.push(`腕温 ${Number(hc.wristTemp).toFixed(2)}°C`);
+  if (vitals.length) parts.push(vitals.join('、'));
+  if (!parts.length) return '';
+
+  let verdict = '';
+  if (hc.justWokeUp) {
+    verdict = '作息判定：主人刚睡饱醒来，绝不是熬夜未睡！哪怕现在是深夜/凌晨，也切勿催主人去睡觉或误以为熬夜通宵。';
+  } else if (hc.isSleepDeprived) {
+    verdict = '作息判定：确实睡眠不足或较疲劳，可在语境自然时温和关心休息（别说教）。';
+  } else if (hc.isFreshRecovery) {
+    verdict = '作息判定：体能与 HRV 恢复充沛，状态良好。';
+  }
+  if (opts && opts.compact) {
+    return `${parts.join('；')}${verdict ? '；' + verdict : ''}`;
+  }
+  return `[背景参考 · 主人 Apple Watch 实时健康与作息状态（已获主人明确授权，发言前可直接参考；日常保持静默，绝不要主动逐项播报数值或提及此提示，仅在贴合作息语境或主人主动问身体/睡眠/指标时自然运用）：${parts.join('；')}。${verdict}]`;
+}
+
 ipcMain.handle('pet:tts-synthesize', async (event, payload) => {
   if (!win || win.isDestroyed() || event.sender !== win.webContents) {
     return { ok: false, reason: 'invalid-sender' };
@@ -2915,24 +2979,7 @@ ipcMain.handle('pet:tts-synthesize', async (event, payload) => {
 
   if (!skipTheater && voiceTheater) {
     try {
-      let healthContext = null;
-      try {
-        const nowHc = Date.now();
-        if (!voiceTheater._hcCache || (nowHc - voiceTheater._hcCache.at) > 180000) {
-          const lanTok = typeof deriveLanPowerToken === 'function' ? deriveLanPowerToken() : '';
-          if (lanTok) {
-            const resp = await fetch('http://192.168.1.11:18790/api/health/theater-context', {
-              headers: { Authorization: 'Bearer ' + lanTok },
-              signal: AbortSignal.timeout(1200),
-            });
-            if (resp.ok) {
-              const j = await resp.json();
-              if (j && j.ok) voiceTheater._hcCache = { at: nowHc, data: j };
-            }
-          }
-        }
-        healthContext = voiceTheater._hcCache ? voiceTheater._hcCache.data : null;
-      } catch {}
+      const healthContext = await fetchMacHubHealthContext({ ttlMs: 180_000 });
       const plan = voiceTheater.rollAndPlan({ text: value, force: forceTheater, forceEventId, healthContext });
       if (plan && plan.triggered && Array.isArray(plan.beats) && plan.beats.length) {
         const readyBeats = [];
@@ -3906,6 +3953,7 @@ async function idleScreenComment() {
     if (visionDesc) {
       try {
         const petName = typeof getPetName === 'function' ? getPetName() : '大肥鱼';
+        const peekHealth = await buildHealthContextTagForDsh({ compact: true }).catch(() => '');
         const personaRes = await aiService.complete({
           forceGlm: true,
           maxTokens: 120,
@@ -3915,6 +3963,7 @@ async function idleScreenComment() {
             { charName: petName, taskInstruction: '请用1~2句自然柔软、简短生活化的口吻随口搭话，绝不用客服腔或播报腔。' }
           ),
           prompt: '主人好一会儿没理你了，你悄悄瞄了一眼电脑屏幕，看到画面内容是：' + visionDesc + '\n'
+            + (peekHealth ? ('主人当前 Apple Watch 作息参考（仅供把握语气，勿逐项复述）：' + peekHealth + '\n') : '')
             + '请直接对着主人轻声随口聊 1~2 句话：必须自然提到画面里正在做的具体事情（比如某游戏/视频/代码/网页/行情等），像平时陪在旁边随口搭话；'
             + '禁止只说“你在忙吗/我等你”这类不涉及画面内容的空话，不要提“截图/抓图/过了多少分钟”，不要暴露密码或隐私原文。',
         });
@@ -5845,6 +5894,8 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
       if (localActCtx) injected.push(localActCtx);
       const partnerCtx = buildAgyPartnerContextForFish();
       if (partnerCtx) injected.push(partnerCtx);
+      const healthCtx = await buildHealthContextTagForDsh({ forceFresh: DSH_HEALTH_QUERY_RE.test(rawText) });
+      if (healthCtx) injected.push(healthCtx);
     } catch {}
     try {
       if (trimmedText && trimmedText.length <= 180) {
@@ -7713,6 +7764,10 @@ function getAgyBridge() {
         try {
           const dsLine = getDeepSeekBalance().formatCompactLine();
           if (dsLine) parts.push(dsLine);
+        } catch {}
+        try {
+          const hcLine = await buildHealthContextTagForDsh({ compact: true });
+          if (hcLine) parts.push('Apple Watch 实时健康与作息：' + hcLine);
         } catch {}
         return parts.join('\n\n');
       },
@@ -10137,8 +10192,14 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
         }
       } catch {}
     }
+    let tgHealthCtx = '';
+    if (targetChannel === 'chat') {
+      try {
+        tgHealthCtx = await buildHealthContextTagForDsh({ forceFresh: DSH_HEALTH_QUERY_RE.test(trimmed) });
+      } catch {}
+    }
     const tgRemCtx = targetChannel === 'chat'
-      ? [buildRecentReminderContext(reminderCenter, tgAcked), buildRecentScreenPeekContext(), buildRecentLocalActionContext(trimmed), buildAgyPartnerContextForFish(), tgDomainCtx].filter(Boolean).join('\n')
+      ? [buildRecentReminderContext(reminderCenter, tgAcked), buildRecentScreenPeekContext(), buildRecentLocalActionContext(trimmed), buildAgyPartnerContextForFish(), tgHealthCtx, tgDomainCtx].filter(Boolean).join('\n')
       : '';
     if (pendingTelegramChat && pendingTelegramChat.channel === 'chat') {
       pendingTelegramChat.domainCtx = tgRemCtx;

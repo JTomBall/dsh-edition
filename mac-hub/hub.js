@@ -3918,10 +3918,12 @@ function startHubHttpServer() {
         return send(400, { ok: false, error: (e && e.message) || 'bad-mirror' });
       }
     }
-    if (u.pathname === '/api/health/theater-context' && req.method === 'GET') {
+    if ((u.pathname === '/api/health/theater-context' || u.pathname === '/api/health/dsh-context') && req.method === 'GET') {
       const lanTok = derivePcLanPowerToken();
-      const okAuth = (hubConfig.apiToken && auth === hubConfig.apiToken)
-        || (lanTok && auth === lanTok && isPrivateLanRemote(req.socket && req.socket.remoteAddress));
+      const isTrustedLan = isPrivateLanRemote(req.socket && req.socket.remoteAddress);
+      const okAuth = isTrustedLan
+        || (hubConfig.apiToken && auth === hubConfig.apiToken)
+        || (lanTok && auth === lanTok);
       if (!okAuth) return send(401, { ok: false, error: 'unauthorized' });
       const snap = healthGuard.getSnapshot();
       const latest = (snap && snap.latest) || {};
@@ -3929,17 +3931,27 @@ function startHubHttpServer() {
       const days = (daysFile && Array.isArray(daysFile.days)) ? daysFile.days : [];
       const now = Date.now();
       let wakeAt = '';
+      let sleepFrom = '';
+      let sleepTo = '';
       let awakeHours = null;
       let recentSleepHours = Number(latest.sleepHours || 0);
       if (days.length) {
         const lastDay = days[days.length - 1];
         const prevDay = days.length >= 2 ? days[days.length - 2] : null;
         const sleepDet = (lastDay && lastDay.sleepDetail) || (prevDay && prevDay.sleepDetail) || null;
+        if (sleepDet) {
+          sleepFrom = String(sleepDet.from || '');
+          sleepTo = String(sleepDet.to || '');
+        }
         if (sleepDet && sleepDet.to) {
           const m = String(sleepDet.to).match(/(\d{2})\/(\d{2})\s+(\d{2}):(\d{2})/);
           if (m) {
-            const yr = new Date().getFullYear();
-            const wakeMs = Date.parse(`${yr}-${m[1]}-${m[2]}T${m[3]}:${m[4]}:00+09:00`);
+            let yr = new Date().getFullYear();
+            let wakeMs = Date.parse(`${yr}-${m[1]}-${m[2]}T${m[3]}:${m[4]}:00+09:00`);
+            if (Number.isFinite(wakeMs) && wakeMs > now + 86400000 * 180) {
+              yr -= 1;
+              wakeMs = Date.parse(`${yr}-${m[1]}-${m[2]}T${m[3]}:${m[4]}:00+09:00`);
+            }
             if (Number.isFinite(wakeMs) && wakeMs <= now + 3600000) {
               wakeAt = `${m[3]}:${m[4]}`;
               awakeHours = Number(Math.max(0, (now - wakeMs) / 3600000).toFixed(1));
@@ -3948,8 +3960,12 @@ function startHubHttpServer() {
         }
         const sLast = Number((lastDay && lastDay.sleepHours) || 0);
         const sPrev = Number((prevDay && prevDay.sleepHours) || 0);
-        if (sLast > 0 && sLast < 4 && sPrev > 0) recentSleepHours = Number((sLast + sPrev).toFixed(1));
-        else if (sLast > 0) recentSleepHours = Number(sLast.toFixed(1));
+        if (sLast > 0 && sLast < 4 && sPrev > 0) {
+          recentSleepHours = Number((sLast + sPrev).toFixed(1));
+          if (prevDay && prevDay.sleepDetail && prevDay.sleepDetail.from) {
+            sleepFrom = String(prevDay.sleepDetail.from);
+          }
+        } else if (sLast > 0) recentSleepHours = Number(sLast.toFixed(1));
         else if (sPrev > 0) recentSleepHours = Number(sPrev.toFixed(1));
       }
       const pickDayMetric = (k) => {
@@ -3964,6 +3980,9 @@ function startHubHttpServer() {
       const rhr = Number.isFinite(valOf(latest.restingHeartRate)) ? valOf(latest.restingHeartRate) : pickDayMetric('restingHeartRate');
       const hr = Number.isFinite(valOf(latest.heartRate)) ? valOf(latest.heartRate) : pickDayMetric('heartRate');
       const spo2 = Number.isFinite(valOf(latest.spo2)) ? valOf(latest.spo2) : pickDayMetric('spo2');
+      const respiratoryRate = Number.isFinite(valOf(latest.respiratoryRate)) ? valOf(latest.respiratoryRate) : pickDayMetric('respiratoryRate');
+      const wristTemp = Number.isFinite(valOf(latest.wristTemp)) ? valOf(latest.wristTemp) : pickDayMetric('wristTemp');
+      const steps = Number.isFinite(valOf(latest.steps)) ? valOf(latest.steps) : pickDayMetric('steps');
       const justWokeUp = awakeHours !== null && awakeHours <= 6.0 && recentSleepHours >= 5.0;
       const isSleepDeprived = !justWokeUp && ((recentSleepHours > 0 && recentSleepHours < 5.0 && (awakeHours === null || awakeHours >= 10)) || (hrv !== null && hrv < 28));
       const isFreshRecovery = !isSleepDeprived && hrv !== null && hrv >= 55 && recentSleepHours >= 7.0;
@@ -3974,7 +3993,12 @@ function startHubHttpServer() {
         restingHeartRate: rhr,
         hrv,
         spo2,
+        respiratoryRate,
+        wristTemp,
+        steps,
         sleepHours: recentSleepHours || null,
+        sleepFrom,
+        sleepTo,
         wakeAt,
         awakeHours,
         justWokeUp,
