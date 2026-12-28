@@ -10256,15 +10256,21 @@ async function playVoicePayload(payload, requestSerial) {
         if (beat.emotion && typeof applyChatEmotion === 'function') {
           applyChatEmotion({ face: beat.emotion, at: Date.now() });
         }
-        const bubbleText = String(beat.bubblePrefix || '') + String(beat.text || '');
-        if (bubbleText && speechBubbleEl) {
-          const body = getSpeechBubbleBody();
-          if (body) body.textContent = bubbleText;
-          speechBubbleEl.classList.add('on');
-          speechBubbleEl.setAttribute('aria-hidden', 'false');
+        const rawText = String(beat.text || '');
+        const rawPrefix = String(beat.bubblePrefix || '');
+        const spk = beat.speaker === 'hakimi' || /哈基米/.test(rawPrefix)
+          ? 'hakimi'
+          : (beat.speaker === 'mystery' || /神秘/.test(rawPrefix) ? 'mystery' : 'fishpet');
+        const badgeLabel = spk === 'hakimi'
+          ? (rawPrefix.replace(/[：:]\s*$/, '').replace(/（御姐音）/g, '').trim() || '🐱 哈基米')
+          : (spk === 'mystery'
+            ? (rawPrefix.replace(/[：:]\s*$/, '').trim() || '✨ 神秘声线')
+            : (rawPrefix.replace(/[：:]\s*$/, '').trim() || '🐟 大肥鱼'));
+        if (rawText && speechBubbleEl) {
+          showSpeechBubble(rawText, { speaker: spk, speakerBadge: badgeLabel, instant: true });
         }
         if (speechBubbleRun) {
-          const estTailMs = Math.max(2500, (Number(beat.durationEstimate) || 2.5) * 1000 + 2500);
+          const estTailMs = Math.max(2800, (Number(beat.durationEstimate) || 2.5) * 1000 + 2600);
           speechBubbleRun.voiceEndsAt = Math.max(speechBubbleRun.voiceEndsAt || 0, performance.now() + estTailMs);
         }
       } catch (e) {}
@@ -10394,6 +10400,36 @@ function scheduleSpeechBubbleClose(run) {
   }, voiceTail + SPEECH_BUBBLE_LINGER_MS);
 }
 
+function getSpeechBubbleSpeaker() {
+  if (!speechBubbleEl) return null;
+  let badge = speechBubbleEl.querySelector('.speech-bubble-speaker');
+  if (!badge) {
+    badge = document.createElement('div');
+    badge.className = 'speech-bubble-speaker';
+    speechBubbleEl.insertBefore(badge, speechBubbleEl.firstChild);
+  }
+  return badge;
+}
+
+function parseBubbleSpeakerAndText(rawValue, opts = {}) {
+  let text = String(rawValue || '').trim();
+  let speaker = String(opts.speaker || '').trim();
+  let badge = String(opts.speakerBadge || '').trim();
+  if (!badge) {
+    const m = text.match(/^(🐱\s*哈基米[^：:]{0,10}|🐟\s*大肥鱼[^：:]{0,10}|🎭\s*神秘[^：:]{0,10}|✨\s*神秘[^：:]{0,10})[：:]\s*([\s\S]+)$/);
+    if (m) {
+      badge = m[1].replace(/（御姐音）/g, '').trim();
+      text = m[2].trim();
+      if (!speaker) {
+        if (/哈基米/.test(badge)) speaker = 'hakimi';
+        else if (/神秘/.test(badge)) speaker = 'mystery';
+        else speaker = 'fishpet';
+      }
+    }
+  }
+  return { speaker: speaker || 'fishpet', badge, text };
+}
+
 function getSpeechBubbleBody() {
   if (!speechBubbleEl) return null;
   let body = speechBubbleEl.querySelector('.speech-bubble-body');
@@ -10464,8 +10500,8 @@ function positionSpeechBubble(run = speechBubbleRun) {
   const info = overlayDisplayInfo;
   const bounds = (info && info.bounds) || fallbackBounds;
   const workArea = (info && info.workArea) || fallbackArea;
-  const margin = 10;
-  const gap = 11;
+  const margin = 12;
+  const gap = 18;
   const leftLimit = Math.max(bounds.x, workArea.x) + margin;
   const rightLimit = Math.min(bounds.x + window.innerWidth, workArea.x + workArea.width) - margin;
   const topLimit = Math.max(bounds.y, workArea.y) + margin;
@@ -10523,16 +10559,20 @@ function refreshSpeechBubblePlacement() {
   }).catch(() => {});
 }
 
-function showSpeechBubble(text) {
-  const value = stripMarkdownForBubble(text);
-  if (!speechBubbleEl || !value.trim()) return 0;
+function showSpeechBubble(text, opts = {}) {
+  const rawCleaned = stripMarkdownForBubble(text);
+  if (!speechBubbleEl || !rawCleaned.trim()) return 0;
+  const parsed = parseBubbleSpeakerAndText(rawCleaned, opts);
+  const value = parsed.text;
+  if (!value) return 0;
   if (speechBubbleRun) clearSpeechBubbleTimers(speechBubbleRun);
 
+  const instant = Boolean(opts && opts.instant);
   const run = {
     token: ++speechBubbleSerial,
     text: value,
-    index: 0,
-    typingDone: false,
+    index: instant ? value.length : 0,
+    typingDone: instant,
     voicePending: false,
     voiceEndsAt: 0,
     typeTimer: null,
@@ -10542,8 +10582,25 @@ function showSpeechBubble(text) {
   };
   speechBubbleRun = run;
   const body = getSpeechBubbleBody();
+  const speakerEl = getSpeechBubbleSpeaker();
+  speechBubbleEl.dataset.speaker = parsed.speaker;
+  if (speakerEl) {
+    if (parsed.badge) {
+      speakerEl.textContent = parsed.badge;
+      speakerEl.classList.add('show');
+    } else {
+      speakerEl.textContent = '';
+      speakerEl.classList.remove('show');
+    }
+  }
+
   speechBubbleEl.classList.remove('on', 'typing', 'measuring');
-  speechBubbleEl.style.width = '';
+  // 测量前先重置位置到左上角，防止 left:50% 贴边把气泡挤成窄长条
+  speechBubbleEl.style.left = '12px';
+  speechBubbleEl.style.top = '12px';
+  speechBubbleEl.style.right = 'auto';
+  speechBubbleEl.style.bottom = 'auto';
+  speechBubbleEl.style.width = 'max-content';
   speechBubbleEl.style.minHeight = '';
   speechBubbleEl.style.maxHeight = '';
   speechBubbleEl.style.overflow = 'visible';
@@ -10556,26 +10613,31 @@ function showSpeechBubble(text) {
   speechBubbleEl.setAttribute('aria-hidden', 'false');
 
   const measured = speechBubbleEl.getBoundingClientRect();
-  const maxWidth = Math.max(58, Math.min(356, window.innerWidth - 20));
-  const maxHeight = Math.max(120, Math.min(340, Math.round(window.innerHeight * 0.46)));
-  run.width = Math.max(58, Math.min(maxWidth, Math.ceil((measured && measured.width) || 260)));
-  run.height = Math.max(38, Math.min(maxHeight, Math.ceil((measured && measured.height) || 48)));
+  const maxWidth = Math.max(180, Math.min(336, window.innerWidth - 24));
+  const minWidth = value.length >= 14 ? Math.min(248, maxWidth) : 92;
+  const maxHeight = Math.max(120, Math.min(320, Math.round(window.innerHeight * 0.44)));
+  run.width = Math.max(minWidth, Math.min(maxWidth, Math.ceil((measured && measured.width) || 260) + 4));
   speechBubbleEl.style.width = run.width + 'px';
+  const measuredAfterWidth = speechBubbleEl.getBoundingClientRect();
+  run.height = Math.max(44, Math.min(maxHeight, Math.ceil((measuredAfterWidth && measuredAfterWidth.height) || 52)));
   speechBubbleEl.style.minHeight = run.height + 'px';
   speechBubbleEl.style.maxHeight = maxHeight + 'px';
   speechBubbleEl.style.overflow = 'visible';
   speechBubbleEl.style.overflowY = 'visible';
   if (body) {
-    body.style.maxHeight = Math.max(60, maxHeight - 24) + 'px';
-    body.textContent = '';
+    body.style.maxHeight = Math.max(60, maxHeight - (parsed.badge ? 46 : 24)) + 'px';
+    body.textContent = instant ? value : '';
     body.scrollTop = 0;
   }
   positionSpeechBubble(run);
   speechBubbleEl.classList.remove('measuring');
-  speechBubbleEl.classList.add('on', 'typing');
+  speechBubbleEl.classList.add('on');
+  if (!instant) speechBubbleEl.classList.add('typing');
 
   refreshSpeechBubblePlacement();
-  run.typeTimer = setTimeout(() => typeNextSpeechBubbleChar(run), 54);
+  if (!instant) {
+    run.typeTimer = setTimeout(() => typeNextSpeechBubbleChar(run), 48);
+  }
   return run.token;
 }
 

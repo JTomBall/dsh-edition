@@ -4601,53 +4601,92 @@
     .activity-chip-action{display:none}
   }
 
-  /* ---------- 头顶对话气泡：海玻璃与珍珠柔光（彻底隐藏滚动条 + 完整气泡尖尾） ---------- */
+  /* ---------- 头顶对话气泡 2.0：轻透浮空玻璃卡 + 双声线角色主题 ---------- */
   #speechBubble{
-    --bubble-ink:#143347;
-    --bubble-accent:#2e95ad;
-    --bubble-accent-2:#d2ad68;
-    --bubble-tail:#ecf8f9;
+    --bubble-ink:#142f44;
+    --bubble-accent:#0ea5e9;
+    --bubble-border:rgba(125,211,252,.48);
+    --bubble-bg:linear-gradient(155deg,rgba(255,255,255,.96) 0%,rgba(240,249,255,.95) 100%);
+    --bubble-tail-bg:#f2faff;
+    --bubble-shadow:0 16px 36px rgba(15,43,66,.18),0 4px 12px rgba(14,165,233,.10);
     isolation:isolate;
     overflow:visible!important;
     scrollbar-width:none!important;
     -ms-overflow-style:none!important;
-    padding:12px 24px 12px 18px;
-    border-radius:20px 20px 20px 8px;
-    border:1px solid rgba(255,255,255,.95);
+    min-width:92px;
+    max-width:min(336px,calc(100vw - 24px));
+    padding:11px 16px 12px;
+    border-radius:18px;
+    border:1.2px solid var(--bubble-border);
     color:var(--bubble-ink);
-    font-family:"Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;
-    font-size:13.4px;
+    font-family:"Microsoft YaHei UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
+    font-size:13.5px;
     font-weight:500;
-    line-height:1.66;
-    letter-spacing:.02em;
-    text-shadow:0 1px 0 rgba(255,255,255,.88);
-    background:
-      radial-gradient(ellipse at 96% 0%,rgba(110,204,220,.36),transparent 46%),
-      radial-gradient(ellipse at 0% 100%,rgba(220,192,136,.16),transparent 44%),
-      linear-gradient(148deg,rgba(255,255,255,.97) 0%,rgba(241,251,252,.96) 56%,rgba(227,246,249,.95) 100%);
-    box-shadow:
-      0 0 0 1px rgba(64,148,168,.16),
-      0 18px 40px rgba(14,48,68,.20),
-      0 5px 14px rgba(24,104,124,.11),
-      inset 0 1px 0 rgba(255,255,255,.99),
-      inset 0 -1px 0 rgba(86,166,182,.14),
-      inset 3.5px 0 0 color-mix(in srgb,var(--bubble-accent) 70%,transparent);
-    backdrop-filter:blur(20px) saturate(1.28);
-    -webkit-backdrop-filter:blur(20px) saturate(1.28);
-    transform:translateY(8px) scale(.94);
+    line-height:1.62;
+    letter-spacing:.015em;
+    text-shadow:none;
+    background:var(--bubble-bg);
+    box-shadow:var(--bubble-shadow),inset 0 1px 0 rgba(255,255,255,.85);
+    backdrop-filter:blur(22px) saturate(1.35);
+    -webkit-backdrop-filter:blur(22px) saturate(1.35);
+    transform:translateY(8px) scale(.95);
     transform-origin:50% 100%;
-    filter:blur(1.2px);
+    filter:none;
     transition:
-      opacity .2s ease,
-      transform .32s cubic-bezier(.18,.88,.24,1.12),
-      filter .22s ease,
-      visibility 0s linear .32s;
+      opacity .18s ease,
+      transform .26s cubic-bezier(.18,.88,.24,1.12),
+      visibility 0s linear .26s;
+  }
+  #speechBubble[data-speaker="hakimi"]{
+    --bubble-ink:#f5f3ff;
+    --bubble-accent:#c084fc;
+    --bubble-border:rgba(192,132,252,.58);
+    --bubble-bg:linear-gradient(150deg,rgba(28,20,52,.94) 0%,rgba(44,28,78,.93) 100%);
+    --bubble-tail-bg:#2a1b4d;
+    --bubble-shadow:0 18px 40px rgba(17,10,38,.42),0 4px 14px rgba(168,85,247,.24);
+    box-shadow:var(--bubble-shadow),inset 0 1px 0 rgba(233,213,255,.22);
+  }
+  #speechBubble[data-speaker="mystery"]{
+    --bubble-ink:#fef3c7;
+    --bubble-accent:#fbbf24;
+    --bubble-border:rgba(251,191,36,.52);
+    --bubble-bg:linear-gradient(150deg,rgba(36,27,18,.94) 0%,rgba(55,40,22,.93) 100%);
+    --bubble-tail-bg:#332516;
+    --bubble-shadow:0 18px 40px rgba(24,16,8,.40),0 4px 14px rgba(245,158,11,.20);
+    box-shadow:var(--bubble-shadow),inset 0 1px 0 rgba(254,243,199,.18);
   }
   #speechBubble::-webkit-scrollbar,
   #speechBubble *::-webkit-scrollbar{
     display:none!important;
     width:0!important;
     height:0!important;
+  }
+  .speech-bubble-speaker{
+    display:none;
+    align-items:center;
+    gap:5px;
+    width:fit-content;
+    margin-bottom:6px;
+    padding:2px 9px;
+    border-radius:999px;
+    font-size:11.5px;
+    font-weight:700;
+    letter-spacing:.03em;
+    line-height:1.4;
+    background:rgba(14,165,233,.13);
+    color:#0369a1;
+    border:1px solid rgba(14,165,233,.26);
+  }
+  .speech-bubble-speaker.show{display:inline-flex}
+  #speechBubble[data-speaker="hakimi"] .speech-bubble-speaker{
+    background:rgba(192,132,252,.22);
+    color:#e9d5ff;
+    border-color:rgba(216,180,254,.42);
+  }
+  #speechBubble[data-speaker="mystery"] .speech-bubble-speaker{
+    background:rgba(251,191,36,.20);
+    color:#fde68a;
+    border-color:rgba(253,230,138,.38);
   }
   .speech-bubble-body{
     display:block;
@@ -4669,7 +4708,7 @@
     border-radius:50%;
     vertical-align:1px;
     background:var(--bubble-accent);
-    box-shadow:0 0 6px color-mix(in srgb,var(--bubble-accent) 65%,transparent);
+    box-shadow:0 0 8px color-mix(in srgb,var(--bubble-accent) 72%,transparent);
     animation:speechCursorPulse .85s ease-in-out infinite;
   }
   #speechBubble.on{
@@ -4677,8 +4716,8 @@
     visibility:visible;
     transform:none;
     filter:none;
-    animation:speechBubbleReveal .32s cubic-bezier(.18,.88,.24,1.12) both;
-    transition:opacity .2s ease,transform .32s cubic-bezier(.18,.88,.24,1.12),filter .22s ease,visibility 0s;
+    animation:speechBubbleReveal .26s cubic-bezier(.18,.88,.24,1.12) both;
+    transition:opacity .18s ease,transform .26s cubic-bezier(.18,.88,.24,1.12),visibility 0s;
   }
   #speechBubble.measuring{
     visibility:hidden;
@@ -4689,50 +4728,41 @@
     transition:none;
   }
   #speechBubble::before{
-    width:13px;
-    height:13px;
-    border:1px solid rgba(255,255,255,.94);
+    width:11px;
+    height:11px;
+    border:1.2px solid var(--bubble-border);
     border-top-color:transparent;
     border-left-color:transparent;
-    border-radius:0 0 4px 0;
-    background:var(--bubble-tail);
-    box-shadow:3px 3px 8px rgba(18,62,82,.09);
+    border-radius:0 0 3px 0;
+    background:var(--bubble-tail-bg);
+    box-shadow:2px 2px 6px rgba(15,35,55,.10);
     z-index:-1;
   }
   #speechBubble[data-tail="left"]::before{
     border-top-color:transparent;
     border-right-color:transparent;
-    border-left-color:rgba(255,255,255,.94);
-    border-bottom-color:rgba(255,255,255,.94);
+    border-left-color:var(--bubble-border);
+    border-bottom-color:var(--bubble-border);
   }
   #speechBubble[data-tail="right"]::before{
     border-left-color:transparent;
     border-bottom-color:transparent;
-    border-right-color:rgba(255,255,255,.94);
-    border-top-color:rgba(255,255,255,.94);
+    border-right-color:var(--bubble-border);
+    border-top-color:var(--bubble-border);
   }
   #speechBubble::after{
-    content:"";
-    right:12px;
-    top:11px;
-    width:5px;
-    height:5px;
-    border-radius:50%;
-    background:var(--bubble-accent);
-    box-shadow:
-      -8px 5px 0 color-mix(in srgb,var(--bubble-accent) 44%,transparent),
-      -13px 0px 0 color-mix(in srgb,var(--bubble-accent-2) 56%,transparent);
-    opacity:.88;
-    pointer-events:none;
-    animation:speechBubbleOrbs 3.4s ease-in-out infinite;
+    display:none!important;
+    content:none!important;
   }
   #speechBubble[data-phase="waiting_approval"]{
-    --bubble-accent:#b88435;
-    --bubble-tail:#fdf8ef;
+    --bubble-accent:#d97706;
+    --bubble-border:rgba(245,158,11,.55);
+    --bubble-tail-bg:#fffbeb;
   }
   #speechBubble[data-phase="error"]{
-    --bubble-accent:#b55768;
-    --bubble-tail:#fdf4f5;
+    --bubble-accent:#e11d48;
+    --bubble-border:rgba(244,63,94,.52);
+    --bubble-tail-bg:#fff1f2;
   }
   @keyframes speechBubbleReveal{
     0%{opacity:0;transform:translateY(8px) scale(.94);filter:blur(1.5px)}
@@ -5042,7 +5072,7 @@
     </pattern>
   </defs>
 </svg>
-<div id="speechBubble" role="status" aria-live="polite" aria-atomic="true" aria-hidden="true"><div id="speechBubbleBody" class="speech-bubble-body"></div></div>
+<div id="speechBubble" role="status" aria-live="polite" aria-atomic="true" aria-hidden="true"><div id="speechBubbleSpeaker" class="speech-bubble-speaker"></div><div id="speechBubbleBody" class="speech-bubble-body"></div></div>
 <div id="phaseCapsule" role="status" aria-live="polite" aria-atomic="true" aria-hidden="true"></div>
 
 <div id="panel" role="dialog" aria-label="大肥鱼" data-phase="offline" data-view="chat">
