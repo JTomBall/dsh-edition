@@ -1005,11 +1005,11 @@ async function fetchBlueArchive(region, bounds) {
   return out.filter(Boolean);
 }
 
-// 13. 蓝色星原：旅谣 Azur Promilia（国服 cn / 台服 tw 可选，2026-11-26 刚公测）
+// 13. 蓝色星原：旅谣 Azur Promilia（国服 cn / 亚服 asia / 台服 tw 可选，2026-11-26 公测）
 async function fetchAzurPromilia(region, bounds) {
   const out = [];
   const launch = parseDateStr('2026-11-26');
-  const regLabel = region === 'tw' ? '台服' : '国服';
+  const regLabel = region === 'asia' ? '亚服' : (region === 'tw' ? '台服' : '国服');
   out.push(makeEvent('azurpromilia', region, {
     title: `1.0版本（${regLabel}）公测开启`,
     date: launch,
@@ -1151,9 +1151,10 @@ const GAME_CATALOG = [
     id: 'azurpromilia', name: '蓝色星原：旅谣', shortName: '蓝色旅谣', color: '#0EA5E9', regionMode: 'selectable',
     regions: [
       { id: 'cn', label: '国服' },
+      { id: 'asia', label: '亚服' },
       { id: 'tw', label: '台服' },
     ],
-    defaultRegion: 'cn', defaultEnabled: true, hasPeriodic: false, status: 'anchored', fetch: fetchAzurPromilia,
+    defaultRegion: 'asia', defaultEnabled: true, hasPeriodic: false, status: 'anchored', fetch: fetchAzurPromilia,
   },
   {
     id: 'bluearchive', name: '蔚蓝档案', shortName: '蔚蓝档案', color: '#0091EA', regionMode: 'selectable',
