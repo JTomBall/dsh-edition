@@ -486,6 +486,30 @@ function todayKey(nowMs = Date.now()) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
+function getVisiblePriceDecimals(val) {
+  const n = Math.abs(Number(val));
+  if (!Number.isFinite(n)) return 2;
+  if (n >= 10) return 2;
+  if (n >= 1) return 3;
+  if (n >= 0.1) return 4;
+  return 5;
+}
+
+function getPriceSensitivityEpsilon(val) {
+  // Permanent precision gate: only report when price moves at or before (visibleDecimals + 2)
+  // e.g. JPY/CNY shows 5 decimals (0.04114) -> sensitive to 7th decimal (1e-7) and above
+  return Math.pow(10, -(getVisiblePriceDecimals(val) + 2));
+}
+
+function hasReportablePriceChange(currPrice, lastPrice) {
+  const c = Number(currPrice);
+  const p = Number(lastPrice);
+  if (!Number.isFinite(c) || c <= 0) return false;
+  if (!Number.isFinite(p) || p <= 0) return true;
+  const eps = getPriceSensitivityEpsilon(c);
+  return Math.abs(c - p) >= eps * (1 - 1e-9);
+}
+
 function formatPrice(val) {
   const n = Number(val);
   if (!Number.isFinite(n)) return '—';
@@ -1230,13 +1254,16 @@ function analyzeBars(bars, cfg, symbol = '') {
 class MarketWatchService {
   constructor(options = {}) {
     this.storageFile = String(options.storageFile || '').trim();
+    this.alertStateFile = this.storageFile
+      ? path.join(path.dirname(this.storageFile), 'market-watch-alert-state.json')
+      : '';
     this.log = typeof options.log === 'function' ? options.log : () => {};
     this.onAlert = typeof options.onAlert === 'function' ? options.onAlert : () => {};
     this.onUpdate = typeof options.onUpdate === 'function' ? options.onUpdate : () => {};
     this.fetchQuoteFn = typeof options.fetchQuote === 'function' ? options.fetchQuote : fetchQuote;
     this.config = this.loadConfig();
     this.quotes = new Map(); // symbol -> quote + analytics
-    this.stateBySymbol = new Map(); // symbol -> { day, dailyTier, lastFlashAt, lastTrendAt, mutedDay }
+    this.stateBySymbol = this.loadAlertState(); // symbol -> persisted daily alert state across restarts
     this.lastMarketPhase = new Map(); // marketId -> { phase, tradingDay }
     this.emittedBells = new Set(); // "marketId:tradingDay:open|close"
     this.timer = null;
@@ -1321,11 +1348,62 @@ class MarketWatchService {
     return st;
   }
 
+  loadAlertState(nowMs = Date.now()) {
+    const map = new Map();
+    if (!this.alertStateFile || !fs.existsSync(this.alertStateFile)) return map;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.alertStateFile, 'utf8'));
+      const today = todayKey(nowMs);
+      if (raw && typeof raw === 'object') {
+        for (const [sym, st] of Object.entries(raw)) {
+          if (st && typeof st === 'object' && st.day === today) {
+            map.set(sym, {
+              day: today,
+              dailyTier: Number(st.dailyTier) || 0,
+              maxUpTier: Number(st.maxUpTier) || 0,
+              maxDownTier: Number(st.maxDownTier) || 0,
+              lastAnyAlertAt: Number(st.lastAnyAlertAt) || 0,
+              lastDailyAt: Number(st.lastDailyAt) || 0,
+              lastFlashAt: Number(st.lastFlashAt) || 0,
+              lastTrendAt: Number(st.lastTrendAt) || 0,
+              lastSlowTrendAt: Number(st.lastSlowTrendAt) || 0,
+              alertBaselineAt: Number(st.alertBaselineAt) || 0,
+              lastAlertPrice: Number(st.lastAlertPrice) || 0,
+              lastAlertDir: String(st.lastAlertDir || ''),
+              mutedDay: String(st.mutedDay || ''),
+            });
+          }
+        }
+      }
+    } catch (e) {
+      this.log('market-watch load alert state failed: ' + ((e && e.message) || e));
+    }
+    return map;
+  }
+
+  saveAlertState() {
+    if (!this.alertStateFile) return;
+    try {
+      const today = todayKey();
+      const out = {};
+      for (const [sym, st] of this.stateBySymbol.entries()) {
+        if (st && st.day === today) out[sym] = st;
+      }
+      fs.mkdirSync(path.dirname(this.alertStateFile), { recursive: true });
+      const tmp = this.alertStateFile + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(out, null, 2) + '\n', 'utf8');
+      fs.renameSync(tmp, this.alertStateFile);
+    } catch (e) {
+      this.log('market-watch save alert state failed: ' + ((e && e.message) || e));
+    }
+  }
+
   muteSymbolToday(symbol) {
     const sym = String(symbol || '').trim().toUpperCase();
     if (!sym) return false;
     const st = this.getSymbolState(sym);
     st.mutedDay = todayKey();
+    this.saveAlertState();
     this.log('market-watch muted today: ' + sym);
     return true;
   }
@@ -1340,12 +1418,14 @@ class MarketWatchService {
           count++;
         }
       }
+      if (count > 0) this.saveAlertState();
       this.log('market-watch unmuted all today count=' + count);
       return count;
     }
     const st = this.stateBySymbol.get(sym);
     if (st && st.mutedDay) {
       st.mutedDay = '';
+      this.saveAlertState();
       this.log('market-watch unmuted today: ' + sym);
       return 1;
     }
@@ -1502,6 +1582,12 @@ class MarketWatchService {
     const st = this.getSymbolState(item.symbol, nowMs);
     if (st.mutedDay === st.day) return alerts;
 
+    // Permanent precision sensitivity floor: suppress repeat alerts unless price actually changed
+    // at or before (visibleDecimals + 2) decimal places (e.g. 5 visible decimals -> >= 1e-7)
+    if (st.lastAlertPrice > 0 && !hasReportablePriceChange(quote.price, st.lastAlertPrice)) {
+      return alerts;
+    }
+
     const cooldownMs = Math.max(5, this.config.cooldownMinutes) * 60 * 1000;
     const pct = Number(quote.changePct) || 0;
     const absPct = Math.abs(pct);
@@ -1553,6 +1639,7 @@ class MarketWatchService {
         pushBody: `最新 ${formatPrice(quote.price)}（较昨收 ${formatSignedPct(pct)}，触发 ${Math.abs(signedTier)} 档阈值 ±${(tierStep * Math.abs(signedTier)).toFixed(2)}%）`,
       });
       // Do not stack flash/trend on top of a daily alert in the same poll cycle
+      this.saveAlertState();
       return alerts;
     }
 
@@ -1606,6 +1693,7 @@ class MarketWatchService {
         pushTitle: `${arrow} ${item.name} ${analysis.flashSpanMin}分钟${verb} ${formatSignedPct(analysis.flashPct)}`,
         pushBody: `最新 ${formatPrice(quote.price)}（日内 ${formatSignedPct(pct)}，阈值 ±${th.flashPct}%）`,
       });
+      this.saveAlertState();
       return alerts;
     }
 
@@ -1635,6 +1723,7 @@ class MarketWatchService {
         pushTitle: `${arrow} ${item.name} 持续${isUp ? '上涨' : '下跌'} ${analysis.trendSpanMin} 分钟`,
         pushBody: `近 ${analysis.trendSpanMin} 分钟单边 ${formatSignedPct(analysis.trendPct)} · 最新 ${formatPrice(quote.price)}（日内 ${formatSignedPct(pct)}）`,
       });
+      this.saveAlertState();
       return alerts;
     }
 
@@ -1664,6 +1753,7 @@ class MarketWatchService {
         pushTitle: `${arrow} ${item.name} ${verb} ${analysis.slowTrendSpanMin} 分钟`,
         pushBody: `近 ${analysis.slowTrendSpanMin} 分钟累计 ${formatSignedPct(analysis.slowTrendPct)} · 最新 ${formatPrice(quote.price)}（日内 ${formatSignedPct(pct)}）`,
       });
+      this.saveAlertState();
     }
 
     return alerts;
@@ -2054,6 +2144,9 @@ module.exports = {
   analyzeBars,
   fetchQuote,
   formatPrice,
+  getVisiblePriceDecimals,
+  getPriceSensitivityEpsilon,
+  hasReportablePriceChange,
   formatSignedPct,
   DEFAULT_CONFIG,
   DEFAULT_SYMBOLS,
