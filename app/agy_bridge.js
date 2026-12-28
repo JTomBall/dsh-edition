@@ -1202,11 +1202,11 @@ function createAgyBridge(options = {}) {
           const now = Date.now();
           const elapsedStr = formatElapsedLabel(now - activeRun.startedAt);
           const idleSec = Math.round((now - lastActivityAt) / 1000);
-          const stepInfo = stepCount > 0 ? ` · 已推进 ${stepCount} 步（${lastStepLabel}）` : ` · ${lastStepLabel}`;
-          const aliveHint = idleSec <= 30 ? '持续活跃中' : `距上次输出 ${idleSec}s`;
+          const stepInfo = stepCount > 0 ? ` · ${stepCount}步` : '';
+          const idleInfo = idleSec > 45 ? ` · 静默${idleSec}s` : '';
           emitProgress(
-            `🧠 反重力参谋仍在执行（已用 ${elapsedStr}${stepInfo} · ${aliveHint}，上限 ${Math.round(timeoutSec / 60)} 分钟）`,
-            { showStopButton: true }
+            `🐱 思考中 · ${elapsedStr}${stepInfo}${idleInfo}`,
+            { showStopButton: true, replaceable: true }
           );
           scheduleNextHeartbeat();
         }, delaySec * 1000);
@@ -1486,7 +1486,10 @@ function createAgyBridge(options = {}) {
 
   function buildBusyMarkup() {
     return {
-      inline_keyboard: [[{ text: '⏹ 中断当前反重力任务', callback_data: 'agy:stop' }]],
+      inline_keyboard: [[
+        { text: '⏹ 中断', callback_data: 'agy:stop' },
+        { text: '⚡ J.A.R.V.I.S. ↗', url: 'https://ajaymac-mini.tail0429d3.ts.net/' },
+      ]],
     };
   }
 
@@ -1688,20 +1691,37 @@ function createAgyBridge(options = {}) {
     if (typingTimer && typeof typingTimer.unref === 'function') typingTimer.unref();
 
     let res;
+    let progressMsgId = null;
+    let progressPending = false;
     try {
       res = await ask(cleanPrompt, {
         forceNew,
         includeContext,
         onProgress: (note, extra = {}) => {
+          const markup = extra.showStopButton ? buildBusyMarkup() : undefined;
+          if (extra.replaceable && progressMsgId && typeof notifier.editTelegramMessageText === 'function') {
+            notifier.editTelegramMessageText(chatId, progressMsgId, note, markup).catch(() => {});
+            return;
+          }
+          if (extra.replaceable && progressPending) return;
+          if (extra.replaceable) progressPending = true;
           notifier.sendTelegramMessage(note, {
             chatId,
             silent: true,
-            replyMarkup: extra.showStopButton ? buildBusyMarkup() : undefined,
-          }).catch(() => {});
+            replyMarkup: markup,
+          }).then((r) => {
+            if (extra.replaceable) {
+              progressPending = false;
+              if (r && r.ok && r.messageId) progressMsgId = r.messageId;
+            }
+          }).catch(() => { if (extra.replaceable) progressPending = false; });
         },
       });
     } finally {
       if (typingTimer) clearInterval(typingTimer);
+      if (progressMsgId && typeof notifier.deleteTelegramMessage === 'function') {
+        notifier.deleteTelegramMessage(chatId, progressMsgId).catch(() => {});
+      }
     }
 
     if (!res.ok) {

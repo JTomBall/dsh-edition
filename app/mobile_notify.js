@@ -606,6 +606,22 @@ class MobileNotifier {
     }
   }
 
+  async deleteTelegramMessage(chatId, messageId) {
+    const cid = str(chatId) || this.config.telegram.chatId;
+    if (!this.telegramConfigured() || !cid || !messageId) return { ok: false };
+    try {
+      const res = await fetch(this.tgApiUrl('deleteMessage'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({ chat_id: cid, message_id: Number(messageId) }),
+        signal: AbortSignal.timeout(8000),
+      });
+      return { ok: res.ok };
+    } catch {
+      return { ok: false };
+    }
+  }
+
   async sendTelegramPhoto(bufferOrBase64, caption = '', options = {}) {
     const chatId = str(options.chatId) || this.config.telegram.chatId;
     if (!this.telegramConfigured() || !chatId) {
