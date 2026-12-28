@@ -115,22 +115,30 @@ class KabuGatewayService {
     }
   }
 
-  _getApiPassword() {
-    if (process.env.KABU_API_PASSWORD) return String(process.env.KABU_API_PASSWORD).trim();
-    if (this._cachedApiPass) return this._cachedApiPass;
+  _getApiPassword(env = 'live') {
+    const isSim = env === 'sim';
+    if (isSim && process.env.KABU_SIM_API_PASSWORD) return String(process.env.KABU_SIM_API_PASSWORD).trim();
+    if (!isSim && process.env.KABU_API_PASSWORD) return String(process.env.KABU_API_PASSWORD).trim();
+    const cacheKey = isSim ? '_cachedSimApiPass' : '_cachedApiPass';
+    if (this[cacheKey]) return this[cacheKey];
     const storageDir = this.storageFile ? path.dirname(this.storageFile) : '';
     const appData = process.env.APPDATA || '';
-    const candidates = Array.from(new Set([
-      this.secretDir ? path.join(this.secretDir, 'kabu-secret.dpapi') : '',
-      storageDir ? path.join(storageDir, 'kabu-secret.dpapi') : '',
-      appData ? path.join(appData, 'fishpet', 'user-accounts', 'kabu-secret.dpapi') : '',
-      appData ? path.join(appData, 'fishpet', 'kabu-secret.dpapi') : '',
-      appData ? path.join(appData, 'FishPet', 'kabu-secret.dpapi') : '',
-    ].filter(Boolean)));
-    for (const p of candidates) {
+    const fileNames = isSim ? ['kabu-sim-secret.dpapi', 'kabu-secret.dpapi'] : ['kabu-secret.dpapi'];
+    const dirs = [
+      this.secretDir,
+      storageDir,
+      appData ? path.join(appData, 'fishpet', 'user-accounts') : '',
+      appData ? path.join(appData, 'fishpet') : '',
+      appData ? path.join(appData, 'FishPet') : '',
+    ].filter(Boolean);
+    const candidates = [];
+    for (const fn of fileNames) {
+      for (const d of dirs) candidates.push(path.join(d, fn));
+    }
+    for (const p of Array.from(new Set(candidates))) {
       const val = loadWindowsDpapiFile(p);
       if (val) {
-        this._cachedApiPass = val;
+        this[cacheKey] = val;
         return val;
       }
     }
@@ -216,7 +224,7 @@ class KabuGatewayService {
     if (!forceFresh && cached && cached.token && (Date.now() - cached.at < 30 * 60 * 1000)) {
       return { ok: true, token: cached.token };
     }
-    const apiPassword = this._getApiPassword();
+    const apiPassword = this._getApiPassword(bucket);
     if (!apiPassword) {
       return { ok: false, error: '尚未保存 kabuステーション API 密码（请先在电脑运行 kabu_smoke_test.js --save-secret）' };
     }
