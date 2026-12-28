@@ -283,7 +283,15 @@ function createLectureServer(overrides = {}) {
     return next;
   }
 
+  function isTrustedLanOrTailnet(rawAddr) {
+    const ip = String(rawAddr || '').replace(/^::ffff:/, '');
+    if (!ip) return false;
+    if (ip === '127.0.0.1' || ip === '::1') return true;
+    return /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(ip);
+  }
+
   function isAuthorized(req, urlObj) {
+    if (isTrustedLanOrTailnet(req.socket && req.socket.remoteAddress)) return true;
     const auth = String(req.headers.authorization || '');
     if (auth === `Bearer ${config.apiToken}`) return true;
     const qToken = urlObj.searchParams.get('token') || '';

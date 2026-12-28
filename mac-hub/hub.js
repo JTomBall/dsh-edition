@@ -3982,7 +3982,8 @@ function startHubHttpServer() {
         isFreshRecovery,
       });
     }
-    if (!hubConfig.apiToken || auth !== hubConfig.apiToken) {
+    const isTrustedClient = isPrivateLanRemote(req.socket && req.socket.remoteAddress);
+    if (!isTrustedClient && (!hubConfig.apiToken || auth !== hubConfig.apiToken)) {
       return send(401, { ok: false, error: 'unauthorized' });
     }
     try {

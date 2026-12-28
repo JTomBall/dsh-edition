@@ -1932,8 +1932,6 @@ async function refreshAll() {
 async function initConnection() {
   await resolveBaseUrl();
   updateNetPill();
-  const cfg = getCfg();
-  if (!cfg.token) { openSettings(); return; }
   await refreshAll();
 }
 function getTheme() {
