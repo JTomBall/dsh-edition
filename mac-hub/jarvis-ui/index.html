@@ -295,6 +295,20 @@
   .att-strip { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
   .att-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   .att-chip button { border: none; background: transparent; color: inherit; cursor: pointer; font-weight: 800; padding: 0 2px; }
+  .jgd-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 7px; margin-top: 8px; }
+  .jgd-pill {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--panel-2); color: var(--text); font-size: 12.6px; font-weight: 700;
+    cursor: pointer; transition: all 0.14s ease; text-align: left;
+  }
+  .jgd-pill:hover { border-color: var(--accent); transform: translateY(-1px); }
+  .jgd-pill.done { background: rgba(16,185,129,0.14); border-color: rgba(16,185,129,0.42); color: #10b981; text-decoration: line-through; opacity: 0.85; }
+  .jgd-pill .jgd-sub { font-size: 10.5px; opacity: 0.78; text-decoration: none; font-weight: 600; }
+  .jgd-pass-box { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); display: flex; flex-direction: column; gap: 6px; }
+  .jgd-pass-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.4px; color: var(--sub); flex-wrap: wrap; }
+  .jgd-form { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+  .jgd-form select, .jgd-form input { padding: 6px 9px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2); color: var(--text); font-size: 12.2px; }
 
   .iframe-wrap { width: 100%; height: 72vh; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); background: var(--panel-2); }
   .iframe-wrap iframe { width: 100%; height: 100%; border: none; display: block; }
@@ -437,6 +451,35 @@
         <button class="cmd-btn" onclick="printDailyReceipt()"><span class="em">🧾</span><span>今日行动小票</span><span class="sub">58mm 热敏打印</span></button>
         <button class="cmd-btn" onclick="runXbox('on')"><span class="em">🎮</span><span>唤醒 Xbox</span><span class="sub">影院/游戏直启</span></button>
         <button class="cmd-btn" onclick="runPcPower('sleep')"><span class="em">💤</span><span>台式机休眠</span><span class="sub">远程一键省电</span></button>
+      </div>
+    </div>
+
+    <!-- Game Daily & Monthly/Battle Pass Card (Synced 1:1 with Game Calendar Card & Windows Today Card) -->
+    <div class="card" id="jarvisGameDailyCard">
+      <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <div class="card-title">🎮 二游今日日课 & 月卡/战令 <span class="tag tag-cyan" id="jgdProgBadge">加载中…</span></div>
+          <div class="card-meta" id="jgdMeta">自动跟随二游日历卡片勾选 · 05:00 JST 刷新 · 双端实时同步</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn-ghost" onclick="jgdAllDone()">✅ 一键全清</button>
+          <button class="btn-ghost" onclick="refreshGameDaily()">🔄 刷新</button>
+        </div>
+      </div>
+      <div id="jgdGrid" class="jgd-grid">
+        <div class="row-sub">正在读取二游日课清单…</div>
+      </div>
+      <div class="jgd-pass-box">
+        <div id="jgdPassList" style="display:flex;flex-direction:column;gap:5px;"></div>
+        <div class="jgd-form">
+          <select id="jgdGameSel"></select>
+          <select id="jgdKindSel">
+            <option value="mp">🌙 小月卡（30天滚动）</option>
+            <option value="bp">🎫 大月卡 / 战令</option>
+          </select>
+          <input id="jgdDaysIn" type="number" min="1" max="365" value="30" style="width:74px;" placeholder="天数" />
+          <button class="btn-primary" style="padding:6px 12px;font-size:12px;" onclick="jgdSavePass()">＋ 登记月卡/战令</button>
+        </div>
       </div>
     </div>
 
@@ -1962,7 +2005,98 @@ async function refreshAll() {
     if (d && d.ok) renderOverview(d);
     else showToast('刷新失败：' + (d && d.error || '未知错误'));
     refreshScenarios();
+    refreshGameDaily();
   } catch (e) { showToast(e.message || '连接中枢失败'); }
+}
+
+function renderJarvisGameDaily(data) {
+  const grid = document.getElementById('jgdGrid');
+  const badge = document.getElementById('jgdProgBadge');
+  const meta = document.getElementById('jgdMeta');
+  const passList = document.getElementById('jgdPassList');
+  const sel = document.getElementById('jgdGameSel');
+  if (!grid || !data || !data.daily) return;
+  const d = data.daily;
+  const pass = data.pass || { mpList: [], bpList: [], alerts: [] };
+  if (badge) {
+    badge.textContent = `${d.doneCount}/${d.totalCount}${d.allDone ? ' 🎉 全清' : ''}`;
+    badge.className = 'tag ' + (d.allDone ? 'tag-green' : 'tag-cyan');
+  }
+  if (meta) {
+    meta.textContent = `游戏日 ${d.dayKey}（05:00 JST 刷新）· 同步二游日历卡片勾选 · 点击游戏名即双向打卡`;
+  }
+  if (!d.games || !d.games.length) {
+    grid.innerHTML = '<div class="row-sub">二游日历卡片里暂未勾选游戏</div>';
+  } else {
+    grid.innerHTML = d.games.map((g) => {
+      const shortName = String(g.name || g.id).replace(/^崩坏：|^重返未来：|^少女前线2：|^明日方舟：/, '');
+      const sub = g.done && g.by === 'auto-proc' ? '🤖自动' : (g.billingRegion !== 'cn' ? g.billingCurrency : '');
+      return `<button class="jgd-pill ${g.done ? 'done' : ''}" onclick="jgdToggle('${esc(g.id)}')">
+        <span>${g.done ? '✅' : '⬜'} ${esc(shortName)}</span>
+        ${sub ? `<span class="jgd-sub">${esc(sub)}</span>` : ''}
+      </button>`;
+    }).join('');
+  }
+  if (sel) {
+    const prev = sel.value;
+    const opts = [...(d.games || []), { id: 'silverpalace', name: '白银之城（国际服 JPY/USD）' }];
+    const seen = new Set();
+    const html = [];
+    for (const g of opts) {
+      if (!g || !g.id || seen.has(g.id)) continue;
+      seen.add(g.id);
+      html.push(`<option value="${esc(g.id)}">${esc(g.name)}</option>`);
+    }
+    sel.innerHTML = html.join('');
+    if (prev && seen.has(prev)) sel.value = prev;
+  }
+  if (passList) {
+    const rows = [];
+    for (const m of (pass.mpList || [])) {
+      const icon = m.remainingDays <= 0 ? '🔴' : (m.remainingDays <= 3 ? '🟠' : '🌙');
+      rows.push(`<div class="jgd-pass-row">
+        <span>${icon} <b>${esc(m.gameName)}</b> · ${esc(m.mpName)}：剩 <b>${m.remainingDays} 天</b>（到期 ${esc(m.expiresOn)} · ${esc(m.billingCurrency)}）</span>
+        <button class="btn-ghost" style="padding:3px 9px;font-size:11.5px;" onclick="jgdExtendMp('${esc(m.gameId)}')">🔄 +30天</button>
+      </div>`);
+    }
+    for (const b of (pass.bpList || [])) {
+      const icon = b.remainingDays <= 5 ? '🟠' : '🎫';
+      rows.push(`<div class="jgd-pass-row">
+        <span>${icon} <b>${esc(b.gameName)}</b> · ${esc(b.bpName)}：剩 <b>${b.remainingDays} 天</b>（截止 ${esc(b.endsOn)} · ${esc(b.billingCurrency)}）</span>
+      </div>`);
+    }
+    passList.innerHTML = rows.length
+      ? rows.join('')
+      : '<div class="row-sub">💳 尚未登记小月卡/大月卡战令（白银之城已自动绑定国际服 JPY/USD 结算，下方可直接登记）</div>';
+  }
+}
+
+async function refreshGameDaily() {
+  try {
+    const r = await apiFetch('/api/games/daily', { timeoutMs: 6000 });
+    if (r && r.ok) renderJarvisGameDaily(r);
+  } catch {}
+}
+async function jgdToggle(gameId) {
+  const r = await apiFetch('/api/games/daily/action', { method: 'POST', body: JSON.stringify({ action: 'toggle', gameId }) });
+  if (r && r.ok) { renderJarvisGameDaily(r); showToast(`${r.done ? '✅ 已打卡' : '⬜ 已取消'} ${r.gameName || gameId}`); }
+}
+async function jgdAllDone() {
+  const r = await apiFetch('/api/games/daily/action', { method: 'POST', body: JSON.stringify({ action: 'all_done' }) });
+  if (r && r.ok) { renderJarvisGameDaily(r); showToast('🎉 今日二游日课全部清完（已同步桌面）'); }
+}
+async function jgdExtendMp(gameId) {
+  const r = await apiFetch('/api/games/daily/action', { method: 'POST', body: JSON.stringify({ action: 'mp_ext', gameId }) });
+  if (r && r.ok) { renderJarvisGameDaily(r); showToast(`🔄 月卡续费 +30天（剩 ${r.remainingDays} 天）`); }
+}
+async function jgdSavePass() {
+  const gameId = document.getElementById('jgdGameSel').value;
+  const kind = document.getElementById('jgdKindSel').value;
+  const days = Number(document.getElementById('jgdDaysIn').value) || 30;
+  if (!gameId) return;
+  const r = await apiFetch('/api/games/daily/action', { method: 'POST', body: JSON.stringify({ action: kind, gameId, days }) });
+  if (r && r.ok) { renderJarvisGameDaily(r); showToast('✅ 已登记并同步双端'); }
+  else showToast('登记失败：' + ((r && r.error) || '请重试'));
 }
 async function initConnection() {
   await resolveBaseUrl();

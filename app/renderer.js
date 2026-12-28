@@ -12868,6 +12868,131 @@ function initMarketWatchUi() {
       refreshPortfolioAndGuardsUi(false);
     });
   }
+
+  // ── 今日分页：二游每日日课 & 月卡/战令卡片（与二游日历卡片唯一数据源同步）──
+  function renderTodayGameDailyCard(payload) {
+    const chipsEl = el('tdGdChips');
+    const progEl = el('tdGdProg');
+    const passStrip = el('tdGdPassStrip');
+    const gameSel = el('tdGdGameSel');
+    if (!chipsEl || !payload || !payload.daily) return;
+    const d = payload.daily;
+    const pass = payload.pass || { mpList: [], bpList: [], alerts: [] };
+    if (progEl) {
+      progEl.textContent = `${d.doneCount}/${d.totalCount}${d.allDone ? ' 🎉' : ''}`;
+      progEl.style.color = d.allDone ? '#059669' : '#2563eb';
+    }
+    if (!d.games || !d.games.length) {
+      chipsEl.innerHTML = '<em style="grid-column:1/-1;font-size:10.5px;color:#64748b">二游日历卡片尚未勾选游戏</em>';
+    } else {
+      chipsEl.innerHTML = '';
+      for (const g of d.games) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'gd-chip' + (g.done ? ' is-done' : '');
+        const shortName = String(g.name || g.id).replace(/^崩坏：|^重返未来：|^少女前线2：|^明日方舟：/, '');
+        const tag = g.done && g.by === 'auto-proc' ? '🤖' : (g.billingRegion !== 'cn' ? g.billingCurrency : '');
+        btn.title = `${g.name}（${g.done ? '已完成 · 点击取消' : '未完成 · 点击打卡'}）`;
+        btn.innerHTML = `<span>${g.done ? '✅' : '⬜'}</span><span class="gd-name"></span>${tag ? `<span class="gd-tag">${tag}</span>` : ''}`;
+        btn.querySelector('.gd-name').textContent = shortName;
+        btn.addEventListener('click', async () => {
+          if (!window.pet || typeof window.pet.toggleGameDaily !== 'function') return;
+          btn.disabled = true;
+          try {
+            const next = await window.pet.toggleGameDaily(g.id);
+            renderTodayGameDailyCard(next);
+          } finally { btn.disabled = false; }
+        });
+        chipsEl.appendChild(btn);
+      }
+    }
+    if (gameSel) {
+      const prevVal = gameSel.value;
+      const opts = [...(d.games || []), { id: 'silverpalace', name: '白银之城(国际服)' }];
+      const seen = new Set();
+      gameSel.innerHTML = '';
+      for (const g of opts) {
+        if (!g || !g.id || seen.has(g.id)) continue;
+        seen.add(g.id);
+        const o = document.createElement('option');
+        o.value = g.id;
+        o.textContent = String(g.name || g.id).replace(/^崩坏：|^重返未来：|^少女前线2：|^明日方舟：/, '');
+        gameSel.appendChild(o);
+      }
+      if (prevVal && seen.has(prevVal)) gameSel.value = prevVal;
+    }
+    if (passStrip) {
+      const rows = [];
+      for (const m of (pass.mpList || []).slice(0, 4)) {
+        const icon = m.remainingDays <= 3 ? '🟠' : '🌙';
+        rows.push(`<div class="gd-pass-row"><span>${icon} ${m.gameName} 月卡 · 剩 ${m.remainingDays} 天 (${m.billingCurrency})</span><button type="button" class="mkt-mini-btn" data-mp-ext="${m.gameId}">+30天</button></div>`);
+      }
+      for (const b of (pass.bpList || []).slice(0, 3)) {
+        const icon = b.remainingDays <= 5 ? '🟠' : '🎫';
+        rows.push(`<div class="gd-pass-row"><span>${icon} ${b.gameName} 战令 · 剩 ${b.remainingDays} 天 (${b.endsOn})</span></div>`);
+      }
+      if (rows.length) {
+        passStrip.hidden = false;
+        passStrip.innerHTML = rows.join('');
+        passStrip.querySelectorAll('[data-mp-ext]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const gid = btn.getAttribute('data-mp-ext');
+            if (!gid || !window.pet || typeof window.pet.setGameMonthlyPass !== 'function') return;
+            const next = await window.pet.setGameMonthlyPass({ gameId: gid, days: 30, extend: true });
+            renderTodayGameDailyCard(next);
+          });
+        });
+      } else {
+        passStrip.hidden = true;
+        passStrip.innerHTML = '';
+      }
+    }
+  }
+
+  async function refreshTodayGameDailyCard() {
+    if (!window.pet || typeof window.pet.getGameDaily !== 'function') return;
+    try {
+      const data = await window.pet.getGameDaily();
+      renderTodayGameDailyCard(data);
+    } catch {}
+  }
+
+  const gdAllBtn = el('tdGdAllDoneBtn');
+  if (gdAllBtn) {
+    gdAllBtn.addEventListener('click', async () => {
+      if (!window.pet || typeof window.pet.markAllGameDaily !== 'function') return;
+      const next = await window.pet.markAllGameDaily();
+      renderTodayGameDailyCard(next);
+    });
+  }
+  const gdPassToggleBtn = el('tdGdPassToggleBtn');
+  const gdPassForm = el('tdGdPassForm');
+  if (gdPassToggleBtn && gdPassForm) {
+    gdPassToggleBtn.addEventListener('click', () => gdPassForm.classList.toggle('open'));
+  }
+  const gdPassSaveBtn = el('tdGdPassSaveBtn');
+  if (gdPassSaveBtn) {
+    gdPassSaveBtn.addEventListener('click', async () => {
+      const gid = el('tdGdGameSel') ? el('tdGdGameSel').value : '';
+      const kind = el('tdGdKindSel') ? el('tdGdKindSel').value : 'mp';
+      const days = Number(el('tdGdDaysIn') ? el('tdGdDaysIn').value : 30) || 30;
+      if (!gid || !window.pet) return;
+      const next = kind === 'bp'
+        ? await window.pet.setGameBattlePass({ gameId: gid, days })
+        : await window.pet.setGameMonthlyPass({ gameId: gid, days });
+      renderTodayGameDailyCard(next);
+      if (gdPassForm) gdPassForm.classList.remove('open');
+    });
+  }
+  if (window.pet && typeof window.pet.onGameDailyUpdate === 'function') {
+    window.pet.onGameDailyUpdate((data) => renderTodayGameDailyCard(data));
+  }
+  if (window.pet && typeof window.pet.onGameCalendarUpdate === 'function') {
+    window.pet.onGameCalendarUpdate(() => refreshTodayGameDailyCard());
+  }
+  const tdRefForGd = el('todayRefreshBtn');
+  if (tdRefForGd) tdRefForGd.addEventListener('click', () => refreshTodayGameDailyCard());
+  refreshTodayGameDailyCard();
   const pgRefBtn = el('tdPgRefreshBtn');
   if (pgRefBtn) pgRefBtn.addEventListener('click', () => refreshPortfolioAndGuardsUi(true));
   const pgToggleBtn = el('tdPgAddToggleBtn');

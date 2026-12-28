@@ -1368,6 +1368,23 @@
   .rem-more{font-size:10.5px;color:var(--ink-2);margin-top:1px}
   .rem-note{font-size:10.5px;color:#b4573a;margin-top:2px}
   .rem-goto{font-size:10.5px;color:#3b7fbd;cursor:pointer;text-decoration:underline}
+  /* 二游今日日课与月卡卡片 */
+  .gd-chips{display:grid;grid-template-columns:1fr 1fr;gap:5px;margin-top:6px;width:100%}
+  .gd-chip{
+    display:flex;align-items:center;gap:4px;padding:4px 7px;border-radius:8px;
+    border:1px solid rgba(43,82,96,.14);background:rgba(255,255,255,.86);
+    color:var(--abyss);font-size:11px;font-weight:600;cursor:pointer;text-align:left;
+    transition:all .14s ease;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;
+  }
+  .gd-chip:hover{background:#fff;border-color:rgba(59,130,246,.38)}
+  .gd-chip.is-done{background:rgba(16,185,129,.13);border-color:rgba(16,185,129,.38);color:#047857;text-decoration:line-through;opacity:.82}
+  .gd-chip .gd-name{flex:1;overflow:hidden;text-overflow:ellipsis}
+  .gd-chip .gd-tag{font-size:9.5px;opacity:.72;text-decoration:none;flex:none}
+  .gd-pass-strip{margin-top:6px;padding-top:5px;border-top:1px dashed rgba(43,82,96,.12);font-size:10.5px;color:var(--ink-2);display:flex;flex-direction:column;gap:3px}
+  .gd-pass-row{display:flex;align-items:center;justify-content:space-between;gap:5px}
+  .gd-pass-form{display:none;margin-top:6px;padding-top:6px;border-top:1px solid rgba(43,82,96,.1);gap:4px;flex-wrap:wrap;align-items:center}
+  .gd-pass-form.open{display:flex}
+  .gd-pass-form select,.gd-pass-form input{height:23px;border-radius:6px;border:1px solid rgba(43,82,96,.18);background:#fff;color:var(--abyss);font-size:10.5px;padding:0 5px}
   .sw-buttons{display:flex;gap:6px;margin-top:5px}
   .sw-buttons button{
     flex:1;height:27px;padding:0;border-radius:9px;cursor:pointer;
@@ -5447,6 +5464,28 @@
         </div>
         <b id="tdGameCalNext" style="font-size:12px">同步二游日程中…</b>
         <em id="tdGameCalSub">点击查看倒计时与日历</em>
+      </div>
+      <div class="today-card wide" id="tdGameDailyCard">
+        <div class="mkt-head">
+          <span>📋 二游今日日课 <small id="tdGdProg" style="font-weight:700;color:#2563eb;margin-left:3px;">0/0</small></span>
+          <span class="mkt-head-acts">
+            <button id="tdGdAllDoneBtn" class="mkt-mini-btn" type="button" title="一键标记今日全部清完">✅ 全清</button>
+            <button id="tdGdPassToggleBtn" class="mkt-mini-btn" type="button" title="登记小月卡/大月卡战令">💳 月卡</button>
+          </span>
+        </div>
+        <div id="tdGdChips" class="gd-chips">
+          <em style="grid-column:1/-1;font-size:10.5px;color:#64748b">同步卡片勾选游戏中…</em>
+        </div>
+        <div id="tdGdPassStrip" class="gd-pass-strip" hidden></div>
+        <div id="tdGdPassForm" class="gd-pass-form">
+          <select id="tdGdGameSel" aria-label="游戏"></select>
+          <select id="tdGdKindSel" aria-label="类型">
+            <option value="mp">小月卡</option>
+            <option value="bp">大月卡/战令</option>
+          </select>
+          <input id="tdGdDaysIn" type="number" min="1" max="365" value="30" style="width:52px" title="剩余天数" />
+          <button id="tdGdPassSaveBtn" class="mkt-mini-btn" type="button">保存</button>
+        </div>
       </div>
       <div class="today-card wide" id="tdMarketCard" data-mkt-scheme="cn-jp">
         <div class="mkt-head">

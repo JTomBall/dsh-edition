@@ -237,6 +237,16 @@ contextBridge.exposeInMainWorld('pet', {
   updateGameCalendarConfig: (patch) => ipcRenderer.invoke('pet:game-cal-config', patch),
   speakGameCalendarSummary: () => ipcRenderer.invoke('pet:game-cal-speak'),
   addGameCalendarReminder: (payload) => ipcRenderer.invoke('pet:game-cal-remind-add', payload),
+  getGameDaily: () => ipcRenderer.invoke('pet:game-daily-get'),
+  toggleGameDaily: (gameId) => ipcRenderer.invoke('pet:game-daily-toggle', gameId),
+  markAllGameDaily: () => ipcRenderer.invoke('pet:game-daily-all-done'),
+  setGameMonthlyPass: (payload) => ipcRenderer.invoke('pet:game-daily-mp', payload),
+  setGameBattlePass: (payload) => ipcRenderer.invoke('pet:game-daily-bp', payload),
+  onGameDailyUpdate: (cb) => {
+    const fn = (_e, data) => cb(data);
+    ipcRenderer.on('pet:game-daily-update', fn);
+    return () => ipcRenderer.removeListener('pet:game-daily-update', fn);
+  },
   onGameCalendarUpdate: (cb) => {
     const fn = (_e, snap) => { try { cb(snap); } catch {} };
     ipcRenderer.on('pet:game-cal-update', fn);

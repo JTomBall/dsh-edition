@@ -4908,6 +4908,33 @@ function startLanPowerBridge() {
         });
         return;
       }
+      if (req.url === '/api/pc/game-daily/action' && req.method === 'POST') {
+        const expected = deriveLanPowerToken();
+        const auth = String(req.headers.authorization || '');
+        if (!expected || auth !== 'Bearer ' + expected) {
+          return send(401, { ok: false, error: 'unauthorized' });
+        }
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            const act = String(body.action || '').toLowerCase();
+            let r = { ok: false, error: 'unknown-action' };
+            if (act === 'toggle' && body.gameId) r = gameDailyTracker.toggleDone(body.gameId);
+            else if (act === 'mark' && body.gameId) r = gameDailyTracker.markDone(body.gameId, { done: body.done !== false, by: body.by || 'manual' });
+            else if (act === 'all_done') r = gameDailyTracker.markDone('all', { done: true, by: 'manual' });
+            else if (act === 'mp' && body.gameId) r = gameDailyTracker.setMonthlyPass(body.gameId, Number(body.days) || 30, { extend: Boolean(body.extend), billingCurrency: body.billingCurrency || '' });
+            else if (act === 'mp_ext' && body.gameId) r = gameDailyTracker.setMonthlyPass(body.gameId, 30, { extend: true });
+            else if (act === 'bp' && body.gameId) r = gameDailyTracker.setBattlePass(body.gameId, { endsOn: body.endsOn || '', daysLeft: body.days != null ? Number(body.days) : null, purchased: body.purchased !== false, billingCurrency: body.billingCurrency || '' });
+            emitGameDailyUpdateToWin();
+            return send(r && r.ok ? 200 : 400, { ...r, daily: gameDailyTracker.getDailyStatus(), pass: gameDailyTracker.getPassSummary() });
+          } catch (err) {
+            return send(400, { ok: false, error: (err && err.message) || 'bad-json' });
+          }
+        });
+        return;
+      }
       if (req.url === '/api/pc/activity' && req.method === 'GET') {
         const expected = deriveLanPowerToken();
         const auth = String(req.headers.authorization || '');
@@ -11231,6 +11258,66 @@ const gameDailyTracker = createGameDailyTracker({
   log: (line) => log('game-daily ' + line),
 });
 
+function getGameDailyPayload() {
+  return {
+    ok: true,
+    daily: gameDailyTracker.getDailyStatus(),
+    pass: gameDailyTracker.getPassSummary(),
+  };
+}
+
+function emitGameDailyUpdateToWin() {
+  if (win && !win.isDestroyed()) {
+    try { win.webContents.send('pet:game-daily-update', getGameDailyPayload()); } catch {}
+  }
+}
+
+function mirrorGameDailyActionToMac(payload) {
+  try {
+    const lanTok = deriveLanPowerToken();
+    fetch('http://192.168.1.11:18790/api/games/daily/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(lanTok ? { Authorization: 'Bearer ' + lanTok } : {}) },
+      body: JSON.stringify({ ...payload, fromPc: true }),
+      signal: AbortSignal.timeout(3000),
+    }).catch(() => {});
+  } catch {}
+}
+
+ipcMain.handle('pet:game-daily-get', () => getGameDailyPayload());
+ipcMain.handle('pet:game-daily-toggle', (_e, gameId) => {
+  const r = gameDailyTracker.toggleDone(gameId);
+  if (r && r.ok) mirrorGameDailyActionToMac({ action: 'mark', gameId: r.gameId, done: r.done });
+  emitGameDailyUpdateToWin();
+  return { ...r, ...getGameDailyPayload() };
+});
+ipcMain.handle('pet:game-daily-all-done', () => {
+  const r = gameDailyTracker.markDone('all', { done: true, by: 'manual' });
+  if (r && r.ok) mirrorGameDailyActionToMac({ action: 'all_done' });
+  emitGameDailyUpdateToWin();
+  return { ...r, ...getGameDailyPayload() };
+});
+ipcMain.handle('pet:game-daily-mp', (_e, payload = {}) => {
+  const r = gameDailyTracker.setMonthlyPass(payload.gameId, Number(payload.days) || 30, {
+    extend: Boolean(payload.extend),
+    billingCurrency: payload.billingCurrency || '',
+  });
+  if (r && r.ok) mirrorGameDailyActionToMac({ action: 'mp', ...payload });
+  emitGameDailyUpdateToWin();
+  return { ...r, ...getGameDailyPayload() };
+});
+ipcMain.handle('pet:game-daily-bp', (_e, payload = {}) => {
+  const r = gameDailyTracker.setBattlePass(payload.gameId, {
+    endsOn: payload.endsOn || '',
+    daysLeft: payload.days != null ? Number(payload.days) : null,
+    purchased: payload.purchased !== false,
+    billingCurrency: payload.billingCurrency || '',
+  });
+  if (r && r.ok) mirrorGameDailyActionToMac({ action: 'bp', ...payload });
+  emitGameDailyUpdateToWin();
+  return { ...r, ...getGameDailyPayload() };
+});
+
 function triggerGameDailyCheck(reason = 'pc_boot', opts = {}) {
   try {
     const res = gameDailyTracker.evaluateTrigger(reason, opts);
@@ -11268,6 +11355,8 @@ setInterval(() => {
       const autoDone = gameDailyTracker.recordProcessTick([procName], 30);
       if (autoDone && autoDone.length) {
         log('game-daily auto-checked via process: ' + autoDone.map((g) => g.name).join(','));
+        for (const g of autoDone) mirrorGameDailyActionToMac({ action: 'mark', gameId: g.id, done: true, by: 'auto-proc' });
+        emitGameDailyUpdateToWin();
       }
     }
   } catch {}

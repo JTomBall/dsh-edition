@@ -5040,6 +5040,44 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
           pass: gameDailyTracker.getPassSummary(),
         });
       }
+      if (u.pathname === '/api/games/daily/action' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const act = String((body && body.action) || '').toLowerCase();
+        let res = { ok: false, error: 'unknown-action' };
+        if (act === 'toggle' && body.gameId) {
+          res = gameDailyTracker.toggleDone(body.gameId);
+        } else if (act === 'mark' && body.gameId) {
+          res = gameDailyTracker.markDone(body.gameId, { done: body.done !== false, by: body.by || 'manual' });
+        } else if (act === 'all_done') {
+          res = gameDailyTracker.markDone('all', { done: true, by: 'manual' });
+        } else if (act === 'mp' && body.gameId) {
+          res = gameDailyTracker.setMonthlyPass(body.gameId, Number(body.days) || 30, {
+            extend: Boolean(body.extend),
+            billingCurrency: body.billingCurrency || '',
+          });
+        } else if (act === 'mp_ext' && body.gameId) {
+          res = gameDailyTracker.setMonthlyPass(body.gameId, 30, { extend: true });
+        } else if (act === 'bp' && body.gameId) {
+          res = gameDailyTracker.setBattlePass(body.gameId, {
+            endsOn: body.endsOn || '',
+            daysLeft: body.days != null ? Number(body.days) : null,
+            purchased: body.purchased !== false,
+            billingCurrency: body.billingCurrency || '',
+          });
+        }
+        if (res && res.ok && !body.fromPc) {
+          // Two-way mirror to Windows Desktop FishPet (non-blocking)
+          const mirrorPayload = act === 'toggle'
+            ? { action: 'mark', gameId: res.gameId, done: res.done, fromMac: true }
+            : { ...body, fromMac: true };
+          proxyPcEndpoint('/api/pc/game-daily/action', 'POST', mirrorPayload, 2500).catch(() => {});
+        }
+        return send(res && res.ok ? 200 : 400, {
+          ...res,
+          daily: gameDailyTracker.getDailyStatus(),
+          pass: gameDailyTracker.getPassSummary(),
+        });
+      }
       if (u.pathname === '/api/games/daily/trigger' && req.method === 'POST') {
         const body = await readJsonBody(req);
         const reason = String((body && body.reason) || 'desk_presence');
