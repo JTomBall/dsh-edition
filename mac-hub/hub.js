@@ -5038,11 +5038,30 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         const todayStr = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
         const endStr = new Date(Date.now() + 9 * 3600 * 1000 + 21 * 86400000).toISOString().slice(0, 10);
         const enabledGames = (snap && snap.config && snap.config.enabledGames) || {};
-        const upcomingEvents = (Array.isArray(snap && snap.events) ? snap.events : [])
-          .filter((e) => e && enabledGames[e.gameId] && e.date && e.date >= todayStr && e.date <= endStr)
-          .sort((a, b) => String(a.date).localeCompare(String(b.date)))
-          .slice(0, 24);
-        const catalog = (Array.isArray(snap && snap.catalog) ? snap.catalog : []).map((g) => ({
+        const catalogRaw = Array.isArray(snap && snap.catalog) ? snap.catalog : [];
+        const catMap = new Map(catalogRaw.map((g) => [g.id, g]));
+        const allEnabledEvents = (Array.isArray(snap && snap.events) ? snap.events : [])
+          .filter((e) => e && enabledGames[e.gameId] && e.date)
+          .map((e) => {
+            const g = catMap.get(e.gameId) || {};
+            return {
+              id: e.id,
+              gameId: e.gameId,
+              gameName: g.shortName || g.name || e.gameId,
+              color: g.color || '#3b82f6',
+              date: e.date,
+              endDate: e.endDate || null,
+              title: e.title,
+              category: e.category || 'event',
+              estimated: Boolean(e.estimated),
+              url: e.url || '',
+            };
+          })
+          .sort((a, b) => String(a.date).localeCompare(String(b.date)));
+        const upcomingEvents = allEnabledEvents
+          .filter((e) => e.date >= todayStr && e.date <= endStr)
+          .slice(0, 30);
+        const catalog = catalogRaw.map((g) => ({
           id: g.id,
           name: g.name,
           shortName: g.shortName || g.name,
@@ -5053,9 +5072,11 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         }));
         return send(200, {
           ok: true,
+          todayJst: todayStr,
           daily: gameDailyTracker.getDailyStatus(),
           pass: gameDailyTracker.getPassSummary(),
           upcomingEvents,
+          calendarEvents: allEnabledEvents,
           catalog,
         });
       }

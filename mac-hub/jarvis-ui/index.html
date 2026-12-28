@@ -309,6 +309,36 @@
   .jgd-pass-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.4px; color: var(--sub); flex-wrap: wrap; }
   .jgd-form { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
   .jgd-form select, .jgd-form input { padding: 6px 9px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2); color: var(--text); font-size: 12.2px; }
+  /* Visual Monthly Game Calendar */
+  .gcal-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  .gcal-nav { display: inline-flex; align-items: center; gap: 6px; }
+  .gcal-month-title { font-size: 15px; font-weight: 800; color: var(--text); min-width: 108px; text-align: center; }
+  .gcal-wk { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; margin-bottom: 4px; }
+  .gcal-wk span { text-align: center; font-size: 11px; font-weight: 700; color: var(--muted); padding: 4px 0; }
+  .gcal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+  .gcal-cell {
+    min-height: 76px; padding: 5px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--panel-2); display: flex; flex-direction: column; gap: 3px;
+    cursor: pointer; transition: border-color 0.14s, background 0.14s; overflow: hidden;
+  }
+  .gcal-cell:hover { border-color: var(--accent); }
+  .gcal-cell.other-month { opacity: 0.36; }
+  .gcal-cell.is-today { border-color: var(--accent); box-shadow: inset 0 0 0 1.5px var(--accent); background: var(--accent-soft); }
+  .gcal-cell.is-selected { border-color: var(--purple); box-shadow: 0 0 0 2px rgba(139,92,246,0.32); }
+  .gcal-day-num { font-size: 11.5px; font-weight: 800; color: var(--text); display: flex; justify-content: space-between; align-items: center; }
+  .gcal-day-num .today-dot { font-size: 9.5px; padding: 1px 5px; border-radius: 999px; background: var(--accent); color: #fff; font-weight: 700; }
+  .gcal-ev {
+    font-size: 10px; line-height: 1.28; padding: 2px 5px; border-radius: 5px;
+    color: #fff; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .gcal-more { font-size: 10px; color: var(--sub); font-weight: 700; padding-left: 2px; }
+  .gcal-detail { margin-top: 10px; padding: 10px 12px; border-radius: 12px; background: var(--panel-2); border: 1px solid var(--line); }
+  .gcal-detail-hd { font-size: 13px; font-weight: 800; color: var(--text); margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }
+  .gcal-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+  @media (max-width: 600px) {
+    .gcal-cell { min-height: 58px; padding: 3px; }
+    .gcal-ev { font-size: 9px; padding: 1px 3px; }
+  }
 
   .iframe-wrap { width: 100%; height: 72vh; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); background: var(--panel-2); }
   .iframe-wrap iframe { width: 100%; height: 100%; border: none; display: block; }
@@ -863,16 +893,35 @@
     </div>
 
     <div class="card">
-      <div class="card-hd">
+      <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
         <div>
-          <div class="card-title">📅 近 21 天二游更新日历 & 卡片游戏开关</div>
-          <div class="card-meta">勾选或取消下方游戏会同步更新日历与今日日课</div>
+          <div class="card-title">📅 二游更新月历 & 卡片游戏开关</div>
+          <div class="card-meta">含版本更新 / 卡池 / 前瞻 / 维护 + 月卡战令到期日（点击日期查看详情）</div>
+        </div>
+        <div class="seg">
+          <button id="gcalViewCalBtn" class="active" onclick="setGcalView('cal')">📅 月历</button>
+          <button id="gcalViewListBtn" onclick="setGcalView('list')">📋 近21天列表</button>
         </div>
       </div>
-      <div id="jgdEventsList" class="row-list" style="margin-bottom:12px;">
+
+      <div id="gcalCalendarWrap">
+        <div class="gcal-bar">
+          <div class="gcal-nav">
+            <button class="btn-ghost" style="padding:4px 10px;font-size:12px;" onclick="shiftGcalMonth(-1)">◀ 上月</button>
+            <span class="gcal-month-title" id="gcalMonthTitle">2026年12月</span>
+            <button class="btn-ghost" style="padding:4px 10px;font-size:12px;" onclick="shiftGcalMonth(1)">下月 ▶</button>
+          </div>
+          <button class="btn-ghost" style="padding:4px 10px;font-size:12px;" onclick="jumpGcalToday()">🎯 回到今天</button>
+        </div>
+        <div class="gcal-wk"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+        <div id="gcalGrid" class="gcal-grid"></div>
+        <div id="gcalDayDetail" class="gcal-detail" style="display:none;"></div>
+      </div>
+
+      <div id="jgdEventsList" class="row-list" style="display:none;margin-bottom:12px;">
         <div class="row-sub">正在同步近 21 天版本/卡池日程…</div>
       </div>
-      <details>
+      <details style="margin-top:12px;">
         <summary style="cursor:pointer;font-size:12.6px;font-weight:700;color:var(--sub);">⚙️ 管理二游卡片勾选（16 款）</summary>
         <div id="jgdCatalogGrid" class="jgd-grid" style="margin-top:8px;"></div>
       </details>
@@ -2103,19 +2152,134 @@ function renderJarvisGameDaily(data) {
       ? rows.join('')
       : '<div class="row-sub">💳 尚未登记小月卡/大月卡战令（白银之城已自动绑定国际服 JPY/USD 结算，下方可直接登记）</div>';
   }
+  const catLabelMap = { version: '版本更新', banner: '卡池', preview: '前瞻', maint: '维护', endgame: '深渊/周期', event: '活动', mp: '月卡到期', bp: '战令截止' };
   const evList = document.getElementById('jgdEventsList');
   if (evList && Array.isArray(data.upcomingEvents)) {
     const evs = data.upcomingEvents;
     evList.innerHTML = evs.length
-      ? evs.map((e) => `<div class="row"><div class="row-main"><div class="row-title">${esc(e.date)} · ${esc(e.title)}</div><div class="row-sub">${esc(e.gameId)} · ${esc(e.category || 'event')}${e.estimated ? ' · 推算' : ''}</div></div></div>`).join('')
+      ? evs.map((e) => `<div class="row"><div class="row-main"><div class="row-title"><span class="gcal-dot" style="background:${esc(e.color || '#3b82f6')};"></span>${esc(e.date)} · ${esc(e.gameName || e.gameId)} · ${esc(e.title)}</div><div class="row-sub">${esc(catLabelMap[e.category] || e.category || '日程')}${e.estimated ? ' · 推算' : ''}${e.url ? ` · <a href="${esc(e.url)}" target="_blank" rel="noopener">公告↗</a>` : ''}</div></div></div>`).join('')
       : '<div class="row-sub">近 21 天暂无已抓取的二游重大更新/维护事件</div>';
   }
+  window.__gcalDataCache = data;
+  renderGcalMonth(data);
   const catGrid = document.getElementById('jgdCatalogGrid');
   if (catGrid && Array.isArray(data.catalog)) {
     catGrid.innerHTML = data.catalog.map((g) => `<button class="jgd-pill ${g.enabled ? 'done' : ''}" style="text-decoration:none;" onclick="jgdToggleCatalog('${esc(g.id)}', ${g.enabled ? 'false' : 'true'})">
       <span>${g.enabled ? '✅' : '⬜'} ${esc(g.shortName || g.name)}</span>
       <span class="jgd-sub">${esc(g.region)}</span>
     </button>`).join('');
+  }
+}
+
+let gcalYear = 0;
+let gcalMonth = 0; // 1..12
+let gcalSelectedDate = '';
+let gcalViewMode = 'cal';
+
+function setGcalView(mode) {
+  gcalViewMode = mode;
+  const calW = document.getElementById('gcalCalendarWrap');
+  const listW = document.getElementById('jgdEventsList');
+  const b1 = document.getElementById('gcalViewCalBtn');
+  const b2 = document.getElementById('gcalViewListBtn');
+  if (b1) b1.classList.toggle('active', mode === 'cal');
+  if (b2) b2.classList.toggle('active', mode === 'list');
+  if (calW) calW.style.display = mode === 'cal' ? 'block' : 'none';
+  if (listW) listW.style.display = mode === 'list' ? 'flex' : 'none';
+}
+
+function shiftGcalMonth(delta) {
+  if (!gcalYear || !gcalMonth) jumpGcalToday();
+  const d = new Date(Date.UTC(gcalYear, gcalMonth - 1 + delta, 1));
+  gcalYear = d.getUTCFullYear();
+  gcalMonth = d.getUTCMonth() + 1;
+  if (window.__gcalDataCache) renderGcalMonth(window.__gcalDataCache);
+}
+
+function jumpGcalToday() {
+  const todayStr = (window.__gcalDataCache && window.__gcalDataCache.todayJst) || new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+  const [y, m] = todayStr.split('-').map(Number);
+  gcalYear = y;
+  gcalMonth = m;
+  gcalSelectedDate = todayStr;
+  if (window.__gcalDataCache) renderGcalMonth(window.__gcalDataCache);
+}
+
+function selectGcalDate(dateStr) {
+  gcalSelectedDate = dateStr;
+  if (window.__gcalDataCache) renderGcalMonth(window.__gcalDataCache);
+}
+
+function renderGcalMonth(data) {
+  const grid = document.getElementById('gcalGrid');
+  const titleEl = document.getElementById('gcalMonthTitle');
+  const detailEl = document.getElementById('gcalDayDetail');
+  if (!grid || !data) return;
+  const todayStr = data.todayJst || new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+  if (!gcalYear || !gcalMonth) {
+    // If today is near end of month (>= 27) and no more events left this month, default to next month? Keep current month so Today ring is visible!
+    const [ty, tm] = todayStr.split('-').map(Number);
+    gcalYear = ty;
+    gcalMonth = tm;
+    if (!gcalSelectedDate) gcalSelectedDate = todayStr;
+  }
+  if (titleEl) titleEl.textContent = `${gcalYear}年${String(gcalMonth).padStart(2, '0')}月`;
+
+  // Group all calendarEvents + MonthlyPass/BattlePass dates by YYYY-MM-DD
+  const byDate = new Map();
+  const pushEv = (ev) => {
+    if (!ev || !ev.date) return;
+    if (!byDate.has(ev.date)) byDate.set(ev.date, []);
+    byDate.get(ev.date).push(ev);
+  };
+  for (const e of (data.calendarEvents || data.upcomingEvents || [])) pushEv(e);
+  const pass = data.pass || {};
+  for (const m of (pass.mpList || [])) {
+    if (m.expiresOn) pushEv({ date: m.expiresOn, gameName: m.gameName, title: `💳 ${m.mpName}到期 (${m.billingCurrency})`, color: '#f59e0b', category: 'mp' });
+  }
+  for (const b of (pass.bpList || [])) {
+    if (b.endsOn) pushEv({ date: b.endsOn, gameName: b.gameName, title: `🎫 ${b.bpName}截止`, color: '#ec4899', category: 'bp' });
+  }
+
+  // Monday-first grid covering the full month
+  const firstDow = (new Date(Date.UTC(gcalYear, gcalMonth - 1, 1)).getUTCDay() + 6) % 7; // 0=Mon..6=Sun
+  const daysInMonth = new Date(Date.UTC(gcalYear, gcalMonth, 0)).getUTCDate();
+  const totalCells = Math.ceil((firstDow + daysInMonth) / 7) * 7;
+  const cells = [];
+  for (let i = 0; i < totalCells; i++) {
+    const dt = new Date(Date.UTC(gcalYear, gcalMonth - 1, 1 - firstDow + i));
+    const ymd = dt.toISOString().slice(0, 10);
+    const inCur = (dt.getUTCMonth() + 1) === gcalMonth;
+    const isToday = ymd === todayStr;
+    const isSel = ymd === gcalSelectedDate;
+    const evs = byDate.get(ymd) || [];
+    const pills = evs.slice(0, 3).map((ev) => {
+      const shortT = `${ev.gameName || ''} ${String(ev.title || '').replace(/^【.*?】/, '')}`.trim();
+      return `<div class="gcal-ev" style="background:${esc(ev.color || '#3b82f6')};" title="${esc(shortT)}">${esc(shortT)}</div>`;
+    }).join('');
+    const more = evs.length > 3 ? `<div class="gcal-more">+${evs.length - 3} 项</div>` : '';
+    cells.push(`<div class="gcal-cell ${inCur ? '' : 'other-month'} ${isToday ? 'is-today' : ''} ${isSel ? 'is-selected' : ''}" onclick="selectGcalDate('${ymd}')">
+      <div class="gcal-day-num"><span>${dt.getUTCDate()}</span>${isToday ? '<span class="today-dot">今</span>' : ''}</div>
+      ${pills}${more}
+    </div>`);
+  }
+  grid.innerHTML = cells.join('');
+
+  if (detailEl && gcalSelectedDate) {
+    const selEvs = byDate.get(gcalSelectedDate) || [];
+    const catLabelMap = { version: '版本更新', banner: '卡池', preview: '前瞻', maint: '维护', endgame: '周期', event: '活动', mp: '月卡到期', bp: '战令截止' };
+    detailEl.style.display = 'block';
+    if (!selEvs.length) {
+      detailEl.innerHTML = `<div class="gcal-detail-hd"><span>📌 ${esc(gcalSelectedDate)}</span><span class="tag tag-cyan">0 项日程</span></div><div class="row-sub">当天暂无二游更新或月卡到期安排（点上方「下月 ▶」可看 2027年1月 全部排期）</div>`;
+    } else {
+      detailEl.innerHTML = `<div class="gcal-detail-hd"><span>📌 ${esc(gcalSelectedDate)}</span><span class="tag tag-green">${selEvs.length} 项日程</span></div>`
+        + selEvs.map((e) => `<div style="padding:5px 0;border-top:1px dashed var(--line);font-size:12.5px;">
+          <span class="gcal-dot" style="background:${esc(e.color || '#3b82f6')};"></span>
+          <b>${esc(e.gameName || e.gameId)}</b> · ${esc(e.title)}
+          <span style="color:var(--muted);font-size:11.5px;margin-left:6px;">[${esc(catLabelMap[e.category] || e.category || '日程')}${e.estimated ? '·推算' : ''}]</span>
+          ${e.url ? `<a href="${esc(e.url)}" target="_blank" rel="noopener" style="margin-left:6px;font-size:11.5px;color:var(--accent);">官网公告↗</a>` : ''}
+        </div>`).join('');
+    }
   }
 }
 
