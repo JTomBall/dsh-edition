@@ -4685,25 +4685,93 @@ function loadMergedHakimiLog(extraItems = []) {
   return items;
 }
 
+      const macJarvisQueue = global.__macJarvisQueue || (global.__macJarvisQueue = []);
+      const isExplicitMacBackupIntent = (rawText) => {
+        const t = String(rawText || '').trim();
+        if (!t) return false;
+        if (/(?:不要|不用|别|无需|不需要)\s*(?:备份|归档|留档|存保险箱)/i.test(t)) return false;
+        return /(?:备份|存进?保险箱|放进?保险箱|归档留档|留档|存个?档|存个?备份|大肥鱼备份|交给大肥鱼|backup)/i.test(t);
+      };
+      const runMacJarvisJob = (job) => {
+        if (!agyBridge || !job) return;
+        if (typeof agyBridge.setLiveRunMeta === 'function') {
+          agyBridge.setLiveRunMeta({
+            runId: job.id,
+            source: 'jarvis-mac',
+            prompt: job.displayPrompt,
+            attachments: job.attNames || [],
+            startedAt: Date.now(),
+          });
+        }
+        agyBridge.ask(job.promptForAgy, {
+          source: 'jarvis-mac',
+          displayPrompt: job.displayPrompt,
+          attachments: job.attNames || [],
+          includeContext: Boolean(job.includeContext),
+        }).then((res) => {
+          if (typeof agyBridge.setLiveRunMeta === 'function') agyBridge.setLiveRunMeta(null);
+          if (res && !res.ok && typeof agyBridge.appendChatLog === 'function') {
+            agyBridge.appendChatLog({
+              source: 'jarvis-mac',
+              prompt: job.displayPrompt,
+              reply: res.error || '⚠️ 执行失败',
+              attachments: job.attNames || [],
+              ok: false,
+            });
+          }
+          loadMergedHakimiLog(agyBridge.getChatLog(80).items);
+        }).catch(() => {
+          if (typeof agyBridge.setLiveRunMeta === 'function') agyBridge.setLiveRunMeta(null);
+        }).finally(() => {
+          setTimeout(() => {
+            if (macJarvisQueue.length && agyBridge && !agyBridge.isBusy()) {
+              runMacJarvisJob(macJarvisQueue.shift());
+            }
+          }, 220);
+        });
+      };
+
       if (u.pathname === '/api/hakimi/chat' && req.method === 'GET') {
         const pcRes = await proxyPcEndpoint('/api/pc/agy/history', 'GET', null, 2600);
         const pcOnline = Boolean(pcRes && pcRes.ok);
         const items = loadMergedHakimiLog(pcOnline ? (pcRes.items || []) : []);
-        const macState = agyBridge && typeof agyBridge.getChatLog === 'function' ? agyBridge.getChatLog(10) : { busy: false };
+        const macState = agyBridge && typeof agyBridge.getChatLog === 'function' ? agyBridge.getChatLog(10) : { busy: false, workState: 'idle' };
         const accFile = path.join(USER_ACCOUNTS_DIR, 'hakimi-accomplishments.json');
         const accomplishments = readJsonSafe(accFile, null);
+        const pcQueueItems = (pcOnline && Array.isArray(pcRes.queueItems)) ? pcRes.queueItems : [];
+        const macQItems = macJarvisQueue.map((q) => ({
+          id: q.id,
+          source: 'jarvis-mac',
+          prompt: String(q.displayPrompt || '').slice(0, 48),
+          attachments: q.attNames || [],
+          queuedAt: q.queuedAt,
+        }));
+        const queueItems = [...pcQueueItems, ...macQItems];
+        const busy = Boolean((pcOnline && pcRes.busy) || macState.busy);
+        const workState = (pcOnline && pcRes.busy)
+          ? (pcRes.workState || 'working')
+          : (macState.busy ? (macState.workState || 'working') : 'idle');
         return send(200, {
           ok: true,
           pcOnline,
           backend: pcOnline ? 'windows-pc' : 'mac-mini',
-          busy: Boolean((pcOnline && pcRes.busy) || macState.busy),
+          workState,
+          busy,
           liveRun: (pcOnline && pcRes.liveRun) || macState.liveRun || null,
+          queueCount: queueItems.length,
+          queueItems,
           conversationId: (pcOnline && pcRes.conversationId) || macState.conversationId || '',
           mode: (pcOnline && pcRes.mode) || macState.mode || 'advisor',
           total: items.length,
           items,
           accomplishments,
         });
+      }
+      if (u.pathname === '/api/hakimi/queue/clear' && req.method === 'POST') {
+        const pcRes = await proxyPcEndpoint('/api/pc/agy/queue/clear', 'POST', {}, 2500);
+        const macCleared = macJarvisQueue.length;
+        macJarvisQueue.length = 0;
+        return send(200, { ok: true, cleared: Number((pcRes && pcRes.cleared) || 0) + macCleared, queueCount: 0 });
       }
       if (u.pathname === '/api/hakimi/abort' && req.method === 'POST') {
         const pcRes = await proxyPcEndpoint('/api/pc/agy/abort', 'POST', {}, 2500);
@@ -4717,7 +4785,7 @@ function loadMergedHakimiLog(extraItems = []) {
         const atts = Array.isArray(body.attachments) ? body.attachments : [];
         if (!rawText && !atts.length) return send(400, { ok: false, error: 'empty-text' });
 
-        // Prefer Windows PC active Hakimi session when PC bridge is online & upgraded
+        // Prefer Windows PC active Hakimi session when PC bridge is online
         const pcRes = await proxyPcEndpoint('/api/pc/agy/send', 'POST', {
           text: rawText,
           attachments: atts,
@@ -4730,9 +4798,34 @@ function loadMergedHakimiLog(extraItems = []) {
           return send(409, pcRes);
         }
 
-        // Seamless fallback to Mac mini local agyBridge (works 24/7 even when PC is off or before tray restart!)
+        // Mac mini offline fallback: honor explicit backup routing first
+        if (atts.length > 0 && isExplicitMacBackupIntent(rawText)) {
+          const vaultDir = path.join(USER_ACCOUNTS_DIR, 'backup-vault');
+          fs.mkdirSync(vaultDir, { recursive: true });
+          const savedNames = [];
+          for (const a of atts.slice(0, 6)) {
+            if (!a || !a.base64) continue;
+            const safeName = String(a.name || 'backup.bin').replace(/[^\w.\-\u4e00-\u9fff]/g, '_').slice(0, 80);
+            const fullPath = path.join(vaultDir, `${Date.now()}-${safeName}`);
+            const b64 = String(a.base64).replace(/^data:[^;]+;base64,/, '');
+            fs.writeFileSync(fullPath, Buffer.from(b64, 'base64'));
+            savedNames.push(safeName);
+          }
+          if (agyBridge && typeof agyBridge.appendChatLog === 'function') {
+            agyBridge.appendChatLog({
+              source: 'jarvis-backup',
+              prompt: rawText,
+              reply: `🐟 Windows 主机当前离线，已由 Mac mini 大肥鱼备份库暂存归档（${savedNames.length} 份）：${savedNames.join('、')}`,
+              attachments: savedNames,
+              ok: true,
+            });
+            loadMergedHakimiLog(agyBridge.getChatLog(80).items);
+          }
+          return send(200, { ok: true, routedTo: 'fishpet-backup', savedCount: savedNames.length, savedNames, backend: 'mac-mini' });
+        }
+
+        // Seamless fallback to Mac mini local agyBridge (with queue support)
         if (!agyBridge) return send(503, { ok: false, error: 'agy-unavailable' });
-        if (agyBridge.isBusy()) return send(409, { ok: false, error: 'busy', message: 'Mac mini 哈基米正在执行中，请稍候或先点中断' });
         const savedPaths = [];
         const attNames = [];
         if (atts.length) {
@@ -4754,37 +4847,21 @@ function loadMergedHakimiLog(extraItems = []) {
         } else if (savedPaths.length > 1) {
           promptForAgy = `[主人通过 J.A.R.V.I.S. 网页端发来 ${savedPaths.length} 份图片/附件，已保存在 Mac mini 路径：\n${savedPaths.map((p, i) => `${i + 1}. ${p}`).join('\n')}${rawText ? '\n主人附言：' + rawText : ''}`;
         }
-        const runId = 'macjarvis_' + Date.now().toString(36);
-        if (typeof agyBridge.setLiveRunMeta === 'function') {
-          agyBridge.setLiveRunMeta({
-            runId,
-            source: 'jarvis-mac',
-            prompt: rawText || `[附件: ${attNames.join(', ')}]`,
-            attachments: attNames,
-            startedAt: Date.now(),
-          });
-        }
-        send(200, { ok: true, accepted: true, runId, backend: 'mac-mini' });
-        agyBridge.ask(promptForAgy, {
-          source: 'jarvis-mac',
+        const job = {
+          id: 'macjarvis_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 5),
+          promptForAgy,
           displayPrompt: rawText || `[附件: ${attNames.join(', ')}]`,
-          attachments: attNames,
+          attNames,
           includeContext: Boolean(body.includeContext),
-        }).then((res) => {
-          if (typeof agyBridge.setLiveRunMeta === 'function') agyBridge.setLiveRunMeta(null);
-          if (res && !res.ok && typeof agyBridge.appendChatLog === 'function') {
-            agyBridge.appendChatLog({
-              source: 'jarvis-mac',
-              prompt: rawText || `[附件: ${attNames.join(', ')}]`,
-              reply: res.error || '⚠️ 执行失败',
-              attachments: attNames,
-              ok: false,
-            });
-          }
-          loadMergedHakimiLog(agyBridge.getChatLog(80).items);
-        }).catch(() => {
-          if (typeof agyBridge.setLiveRunMeta === 'function') agyBridge.setLiveRunMeta(null);
-        });
+          queuedAt: Date.now(),
+        };
+        if (agyBridge.isBusy() || macJarvisQueue.length > 0) {
+          if (macJarvisQueue.length >= 12) macJarvisQueue.shift();
+          macJarvisQueue.push(job);
+          return send(200, { ok: true, accepted: true, queued: true, runId: job.id, queuePosition: macJarvisQueue.length, queueCount: macJarvisQueue.length, backend: 'mac-mini' });
+        }
+        send(200, { ok: true, accepted: true, queued: false, runId: job.id, queueCount: 0, backend: 'mac-mini' });
+        runMacJarvisJob(job);
         return;
       }
 

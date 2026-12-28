@@ -401,16 +401,67 @@ function createAgyBridge(options = {}) {
     }
   }
 
+  function formatStepStage(stepType) {
+    const s = String(stepType || '').trim();
+    if (!s) return '思考执行中';
+    if (s === '整理回复' || s === 'agent_response') return '整理回复中';
+    if (/think|thought/i.test(s)) return '深度思考中';
+    if (/read_file|view_file/i.test(s)) return '读取文件中';
+    if (/edit_file|write_file|replace/i.test(s)) return '修改代码中';
+    if (/run_command|bash|shell|exec/i.test(s)) return '执行命令中';
+    if (/search|grep|find/i.test(s)) return '检索信息中';
+    if (/tool/i.test(s)) return '调用工具中';
+    return s.length <= 16 ? s : '执行步骤中';
+  }
+
+  const runIdleCallbacks = [];
+  function onRunIdle(fn) {
+    if (typeof fn === 'function' && !runIdleCallbacks.includes(fn)) {
+      runIdleCallbacks.push(fn);
+    }
+  }
+  function notifyRunIdle() {
+    for (const fn of runIdleCallbacks) {
+      try { fn(); } catch {}
+    }
+  }
+
   function getChatLog(limit = 60) {
     const items = loadChatLog();
+    const now = Date.now();
+    const busy = Boolean(activeRun || activeEscalation);
+    const workState = activeRun ? 'working' : (activeEscalation ? 'escalating' : 'idle');
+    let liveRun = null;
+    if (activeRun || liveRunMeta) {
+      const base = liveRunMeta || {};
+      const startedAt = (activeRun && activeRun.startedAt) || base.startedAt || now;
+      const lastAct = (activeRun && activeRun.lastActivityAt) || startedAt;
+      liveRun = {
+        runId: base.runId || ('run_' + startedAt.toString(36)),
+        source: base.source || (activeRun && activeRun.source) || 'telegram',
+        prompt: base.prompt || (activeRun && activeRun.promptPreview) || '当前任务',
+        attachments: Array.isArray(base.attachments) ? base.attachments : [],
+        startedAt,
+        elapsedSec: Math.max(0, Math.round((now - startedAt) / 1000)),
+        stepCount: Number((activeRun && activeRun.stepCount) || 0),
+        stage: formatStepStage((activeRun && activeRun.lastStepLabel) || ''),
+        lastActivitySec: Math.max(0, Math.round((now - lastAct) / 1000)),
+      };
+    }
+    const tgQueueItems = pendingInterjections.map((q, idx) => ({
+      id: 'tgq_' + idx + '_' + (q.queuedAt || now),
+      source: 'telegram',
+      prompt: summarizeInterjectionPreview(q.prompt || ''),
+      queuedAt: q.queuedAt || now,
+    }));
     return {
       conversationId: state.conversationId || '',
       mode: state.mode || 'advisor',
-      busy: Boolean(activeRun || activeEscalation),
-      liveRun: liveRunMeta ? {
-        ...liveRunMeta,
-        elapsedSec: Math.round((Date.now() - (liveRunMeta.startedAt || Date.now())) / 1000),
-      } : null,
+      workState,
+      busy,
+      liveRun,
+      telegramQueueCount: tgQueueItems.length,
+      telegramQueueItems: tgQueueItems,
       total: items.length,
       items: items.slice(-Math.max(1, Math.min(120, Number(limit) || 60))),
     };
@@ -1238,12 +1289,19 @@ function createAgyBridge(options = {}) {
         clearTimers();
         if (activeRun && activeRun.child === child) activeRun = null;
         resolve(payload);
+        setTimeout(() => {
+          if (!activeRun && !pendingInterjections.length) notifyRunIdle();
+        }, 120);
       };
 
       activeRun = {
         child,
         startedAt: Date.now(),
-        promptPreview: cleanPrompt.replace(/\s+/g, ' ').slice(0, 26),
+        lastActivityAt: Date.now(),
+        stepCount: 0,
+        lastStepLabel: '准备启动',
+        source: String(opts.source || 'telegram'),
+        promptPreview: String(opts.displayPrompt || cleanPrompt).replace(/\s+/g, ' ').slice(0, 36),
         aborted: false,
         forceAbort: () => finish({ ok: false, aborted: true, error: '⏹ 已中断当前反重力任务。' }),
       };
@@ -1295,6 +1353,9 @@ function createAgyBridge(options = {}) {
         // 只要收到合法事件即刷新活跃时间，自动续命并重置失活预警
         lastActivityAt = Date.now();
         idleWarnStage = 0;
+        if (activeRun && activeRun.child === child) {
+          activeRun.lastActivityAt = lastActivityAt;
+        }
         if (obj.conversation_id) detectedConvId = String(obj.conversation_id);
         if (obj.event === 'step_update' && obj.step_update) {
           const su = obj.step_update;
@@ -1302,9 +1363,14 @@ function createAgyBridge(options = {}) {
           if (su.step_type === 'agent_response' && typeof su.text_delta === 'string') {
             deltaAccum += su.text_delta;
             lastStepLabel = '整理回复';
+            if (activeRun && activeRun.child === child) activeRun.lastStepLabel = lastStepLabel;
           } else if (su.step_type && su.step_type !== 'user_input' && su.step_type !== 'agent_response' && su.step_type !== 'checkpoint') {
             stepCount += 1;
             lastStepLabel = String(su.step_type);
+            if (activeRun && activeRun.child === child) {
+              activeRun.stepCount = stepCount;
+              activeRun.lastStepLabel = lastStepLabel;
+            }
           }
         } else if (obj.event === 'result' && obj.result) {
           finalEnvelope = obj.result;
@@ -2319,6 +2385,7 @@ function createAgyBridge(options = {}) {
     getChatLog,
     appendChatLog,
     setLiveRunMeta: (m) => { liveRunMeta = m; },
+    onRunIdle,
     isBusy: () => Boolean(activeRun || activeEscalation),
     getState: () => ({ ...state, modeMeta: MODE_META[state.mode], busy: Boolean(activeRun), escalating: Boolean(activeEscalation) }),
     runAndDeliver,

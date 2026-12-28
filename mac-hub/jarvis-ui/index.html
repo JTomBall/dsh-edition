@@ -252,7 +252,22 @@
     white-space: pre-wrap; margin-top: 10px; max-height: 280px; overflow-y: auto; display: none;
   }
 
-  .chat-box { max-height: 62vh; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding: 8px 4px 14px; }
+  .chat-wrap { position: relative; }
+  .chat-box { max-height: 62vh; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; display: flex; flex-direction: column; gap: 12px; padding: 8px 4px 14px; }
+  .hk-jump-bottom { position: absolute; right: 14px; bottom: 14px; z-index: 6; display: none; align-items: center; gap: 5px; padding: 6px 12px; border-radius: 999px; border: 1px solid rgba(124,58,237,0.45); background: var(--panel); color: var(--text); font-size: 12px; font-weight: 700; box-shadow: 0 6px 18px rgba(0,0,0,0.22); cursor: pointer; }
+  .hk-jump-bottom.show { display: inline-flex; }
+  .hk-work-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; font-size: 11.8px; font-weight: 700; border: 1px solid var(--line); background: var(--panel-2); color: var(--sub); }
+  .hk-work-pill.idle { border-color: rgba(16,185,129,0.35); background: rgba(16,185,129,0.10); color: #10b981; }
+  .hk-work-pill.working { border-color: rgba(139,92,246,0.45); background: rgba(139,92,246,0.14); color: #a78bfa; }
+  .hk-work-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; }
+  .hk-work-pill.working .hk-work-dot { animation: hkPulse 1.2s ease-in-out infinite; }
+  @keyframes hkPulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.75); } }
+  .hk-queue-pill { display: inline-flex; align-items: center; gap: 5px; padding: 3px 10px; border-radius: 999px; font-size: 11.8px; font-weight: 700; border: 1px solid rgba(245,158,11,0.42); background: rgba(245,158,11,0.14); color: #f59e0b; }
+  .hk-queue-strip { display: none; margin-bottom: 8px; padding: 8px 11px; border-radius: 10px; background: rgba(245,158,11,0.09); border: 1px solid rgba(245,158,11,0.30); font-size: 12px; color: var(--text); }
+  .hk-queue-strip.show { display: block; }
+  .hk-queue-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-weight: 700; color: #f59e0b; margin-bottom: 4px; }
+  .hk-queue-list { margin: 0; padding-left: 16px; color: var(--sub); line-height: 1.5; }
+  .att-hint { font-size: 11.3px; color: var(--sub); margin-top: 5px; opacity: 0.85; }
   .msg { max-width: 94%; padding: 11px 14px; border-radius: 14px; font-size: 13.5px; line-height: 1.62; word-break: break-word; }
   .msg.user { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 4px; white-space: pre-wrap; }
   .msg.bot  { align-self: flex-start; background: var(--panel-2); border: 1px solid var(--line); color: var(--text); border-bottom-left-radius: 4px; width: 100%; }
@@ -805,7 +820,11 @@
     <div class="card">
       <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
         <div>
-          <div class="card-title">🐱 哈基米参谋 · 对话与回复汇总</div>
+          <div class="card-title" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span>🐱 哈基米参谋 · 对话与回复汇总</span>
+            <span id="hkWorkBadge" class="hk-work-pill idle"><i class="hk-work-dot"></i><span id="hkWorkText">待命空闲</span></span>
+            <span id="hkQueueBadge" class="hk-queue-pill" style="display:none;">📥 排队 0</span>
+          </div>
           <div class="card-meta" id="hkStatusMeta">正在同步历史记录…</div>
         </div>
         <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
@@ -823,7 +842,7 @@
           <button id="hkViewAllBtn" class="active" onclick="setHakimiView('all')">💬 完整对话</button>
           <button id="hkViewRepliesBtn" onclick="setHakimiView('replies')">📋 仅看回复汇总</button>
         </div>
-        <input id="hkSearchInput" placeholder="🔍 搜索历史回复关键词（如：银联 / 小太阳 / 门磁 / kabu）…" style="flex:1;min-width:180px;" oninput="renderHakimiChat()" />
+        <input id="hkSearchInput" placeholder="🔍 搜索历史回复关键词（如：银联 / 小太阳 / 门磁 / kabu）…" style="flex:1;min-width:180px;" oninput="renderHakimiChat({ forceRender: true })" />
       </div>
 
       <div id="hkLiveBanner" style="display:none;padding:9px 12px;border-radius:10px;background:rgba(124,58,237,0.12);border:1px solid rgba(124,58,237,0.35);color:var(--text);font-size:12.8px;margin-bottom:8px;justify-content:space-between;align-items:center;gap:8px;">
@@ -831,17 +850,29 @@
         <button class="btn-danger" style="padding:4px 10px;font-size:11.5px;" onclick="abortHakimiRun()">⏹ 中断</button>
       </div>
 
-      <div class="chat-box" id="chatBox">
-        <div class="msg bot">正在加载哈基米历史回复汇总…</div>
+      <div id="hkQueueStrip" class="hk-queue-strip">
+        <div class="hk-queue-head">
+          <span id="hkQueueHeadText">📥 当前排队 0 条</span>
+          <button class="btn-ghost" style="padding:2px 8px;font-size:11px;" onclick="clearHakimiQueue()">🗑 清空排队</button>
+        </div>
+        <ol id="hkQueueList" class="hk-queue-list"></ol>
+      </div>
+
+      <div class="chat-wrap">
+        <div class="chat-box" id="chatBox">
+          <div class="msg bot">正在加载哈基米历史回复汇总…</div>
+        </div>
+        <button id="hkJumpBottomBtn" class="hk-jump-bottom" onclick="jumpHakimiToBottom()">⬇ 回到底部</button>
       </div>
 
       <div id="hkAttStrip" class="att-strip"></div>
       <div class="input-row" style="align-items:flex-end;">
         <input id="hkFileInput" type="file" multiple accept="image/*,.pdf,.csv,.txt,.json,.md" style="display:none;" onchange="onHakimiFilesPicked(this.files)" />
-        <button class="btn-ghost" title="上传图片 / PDF / CSV（也支持在输入框直接 Ctrl+V / Cmd+V 粘贴截图）" onclick="document.getElementById('hkFileInput').click()">📎</button>
-        <textarea id="chatInput" rows="2" placeholder="直接给哈基米发消息（支持 Ctrl+V 粘贴截图 · Enter 发送 / Shift+Enter 换行）…" style="resize:vertical;min-height:42px;max-height:140px;" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat();}" onpaste="onHakimiPaste(event)"></textarea>
+        <button class="btn-ghost" title="上传图片 / PDF / CSV（默认发给哈基米；附言写「备份」则交大肥鱼存保险箱）" onclick="document.getElementById('hkFileInput').click()">📎</button>
+        <textarea id="chatInput" rows="2" placeholder="发给哈基米（忙时自动排队 · 图片默认发哈基米，写「备份」交大肥鱼 · Ctrl+V 贴图）…" style="resize:vertical;min-height:42px;max-height:140px;" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat();}" onpaste="onHakimiPaste(event)"></textarea>
         <button class="btn-primary" id="chatSendBtn" onclick="sendChat()">发送</button>
       </div>
+      <div class="att-hint">📎 图片/文件默认发给 🐱 哈基米分析；附言含「备份 / 存保险箱 / 留档」则自动转交 🐟 大肥鱼备份流程。</div>
     </div>
   </section>
 </main>
@@ -2039,15 +2070,15 @@ function setAiMode(m) {
   document.getElementById('aiHakiBtn').classList.toggle('active', m === 'hakimi');
   const tb = document.getElementById('hkToolbar');
   if (tb) tb.style.display = m === 'hakimi' ? 'flex' : 'none';
-  if (m === 'hakimi') renderHakimiChat();
-  else renderFishChat();
+  if (m === 'hakimi') renderHakimiChat({ forceRender: true });
+  else { renderFishChat(); updateJumpBottomBtn(); }
 }
 
 function setHakimiView(mode) {
   hkViewMode = mode;
   document.getElementById('hkViewAllBtn').classList.toggle('active', mode === 'all');
   document.getElementById('hkViewRepliesBtn').classList.toggle('active', mode === 'replies');
-  renderHakimiChat();
+  renderHakimiChat({ forceRender: true });
 }
 
 function renderRichMd(raw) {
@@ -2119,7 +2150,61 @@ function copyHakimiReply(idx) {
   navigator.clipboard.writeText(it.reply || '').then(() => showToast('📋 已复制哈基米回复')).catch(() => showToast('复制失败'));
 }
 
-function renderHakimiChat() {
+let hkUserScrolledUp = false;
+let hkInitialScrolled = false;
+let hkLastRenderSig = '';
+let hkLastItemCount = 0;
+let hkHasUnreadBelow = false;
+let hkPollIntervalMs = 0;
+
+function updateJumpBottomBtn() {
+  const btn = document.getElementById('hkJumpBottomBtn');
+  if (!btn) return;
+  if (aiMode !== 'hakimi' || !hkUserScrolledUp) {
+    btn.classList.remove('show');
+    hkHasUnreadBelow = false;
+    return;
+  }
+  btn.textContent = hkHasUnreadBelow ? '⬇ 有新回复 · 回到底部' : '⬇ 回到底部';
+  btn.classList.add('show');
+}
+
+function jumpHakimiToBottom() {
+  const box = document.getElementById('chatBox');
+  if (!box) return;
+  hkUserScrolledUp = false;
+  hkHasUnreadBelow = false;
+  box.scrollTop = box.scrollHeight;
+  updateJumpBottomBtn();
+}
+
+(function bindChatScrollGuard() {
+  const box = document.getElementById('chatBox');
+  if (!box || box.__hkScrollBound) return;
+  box.__hkScrollBound = true;
+  box.addEventListener('scroll', () => {
+    if (aiMode !== 'hakimi') return;
+    const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
+    hkUserScrolledUp = dist > 72;
+    if (!hkUserScrolledUp) hkHasUnreadBelow = false;
+    updateJumpBottomBtn();
+  }, { passive: true });
+})();
+
+function scheduleHakimiPoll(fast) {
+  const targetMs = fast ? 2500 : 8000;
+  if (hkPollTimer && hkPollIntervalMs === targetMs) return;
+  if (hkPollTimer) clearInterval(hkPollTimer);
+  hkPollIntervalMs = targetMs;
+  hkPollTimer = setInterval(() => {
+    const pane = document.getElementById('tab-ai');
+    if (pane && pane.classList.contains('active')) {
+      refreshHakimiChat(false);
+    }
+  }, targetMs);
+}
+
+function renderHakimiChat(opts = {}) {
   const box = document.getElementById('chatBox');
   if (!box) return;
   if (!hkChatCache) {
@@ -2131,6 +2216,16 @@ function renderHakimiChat() {
     if (!q) return true;
     return String(it.prompt || '').toLowerCase().includes(q) || String(it.reply || '').toLowerCase().includes(q);
   });
+  const lastIt = items.length ? items[items.length - 1] : null;
+  const sig = `${hkViewMode}|${q}|${items.length}|${lastIt ? (lastIt.id || '') + ':' + String(lastIt.reply || '').length : ''}`;
+  if (!opts.forceRender && sig === hkLastRenderSig) {
+    return;
+  }
+  const prevScrollTop = box.scrollTop;
+  const hadMoreItems = items.length > hkLastItemCount && hkLastItemCount > 0;
+  hkLastRenderSig = sig;
+  hkLastItemCount = items.length;
+
   if (!items.length) {
     box.innerHTML = `<div class="msg bot">${q ? '没有匹配该关键词的历史回复。' : '还没有对话记录，直接发一句试试～'}</div>`;
     return;
@@ -2138,27 +2233,36 @@ function renderHakimiChat() {
   const html = [];
   for (const it of items) {
     const timeStr = it.at ? new Date(it.at).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : '';
-    const srcTag = it.source === 'telegram' ? 'Telegram' : (it.source === 'summary' ? '工作总览' : 'J.A.R.V.I.S.');
+    const srcTag = it.source === 'telegram' ? 'Telegram' : (it.source === 'jarvis-backup' ? '🐟 备份保险箱' : (it.source === 'summary' ? '工作总览' : 'J.A.R.V.I.S.'));
     if (hkViewMode === 'all' && it.prompt) {
       const attBadge = (it.attachments && it.attachments.length) ? `\n📎 ${it.attachments.join(', ')}` : '';
       html.push(`<div class="msg user">${esc(it.prompt + attBadge)}</div>`);
     }
     html.push(`<div class="msg bot hakimi-card">
       <div class="msg-hd">
-        <span><b style="color:var(--purple);">🐱 哈基米</b> · ${esc(timeStr)} · <span class="tag tag-purp">${esc(srcTag)}</span>${hkViewMode === 'replies' && it.prompt ? ` · <span style="opacity:.8;">问：${esc(it.prompt.slice(0, 34))}${it.prompt.length > 34 ? '…' : ''}</span>` : ''}</span>
+        <span><b style="color:var(--purple);">${it.source === 'jarvis-backup' ? '🐟 大肥鱼备份' : '🐱 哈基米'}</b> · ${esc(timeStr)} · <span class="tag tag-purp">${esc(srcTag)}</span>${hkViewMode === 'replies' && it.prompt ? ` · <span style="opacity:.8;">问：${esc(it.prompt.slice(0, 34))}${it.prompt.length > 34 ? '…' : ''}</span>` : ''}</span>
         <button class="btn-ghost" style="padding:2px 8px;font-size:11px;" onclick="copyHakimiReply(${it._idx})">📋 复制</button>
       </div>
       <div class="msg-body">${renderRichMd(it.reply || '')}</div>
     </div>`);
   }
-  const atBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 80;
   box.innerHTML = html.join('');
-  if (atBottom || !q) box.scrollTop = box.scrollHeight;
+  if (!hkInitialScrolled || opts.forceScrollBottom || (!hkUserScrolledUp && !q)) {
+    hkInitialScrolled = true;
+    hkUserScrolledUp = false;
+    hkHasUnreadBelow = false;
+    box.scrollTop = box.scrollHeight;
+  } else {
+    box.scrollTop = prevScrollTop;
+    if (hadMoreItems) hkHasUnreadBelow = true;
+  }
+  updateJumpBottomBtn();
 }
 
 function renderFishChat() {
   const box = document.getElementById('chatBox');
   if (!box) return;
+  hkLastRenderSig = '';
   if (!fishTempMsgs.length) {
     box.innerHTML = '<div class="msg bot">🐟 大肥鱼（日常快答 / 0 Token 本地家居与账单）已就绪。点上方切回「🐱 哈基米」可查看完整历史回复汇总。</div>';
     return;
@@ -2167,16 +2271,64 @@ function renderFishChat() {
   box.scrollTop = box.scrollHeight;
 }
 
+async function clearHakimiQueue() {
+  try {
+    const r = await apiFetch('/api/hakimi/queue/clear', { method: 'POST', body: '{}' });
+    showToast(r && r.cleared ? `🗑 已清空 ${r.cleared} 条排队消息` : '当前队列为空');
+    refreshHakimiChat(false);
+  } catch (e) {
+    showToast('清空失败：' + (e.message || e));
+  }
+}
+
 async function refreshHakimiChat(showNotice = false) {
   try {
     const r = await apiFetch('/api/hakimi/chat', { timeoutMs: 8000 });
     if (!r || !r.ok) return;
     hkChatCache = r;
+    const qCount = Number(r.queueCount || 0);
+    const qItems = Array.isArray(r.queueItems) ? r.queueItems : [];
+    const lr = r.liveRun || {};
     const meta = document.getElementById('hkStatusMeta');
     if (meta) {
       const linkText = r.pcOnline ? '🟢 Windows 主机实时直连' : '🟣 Mac mini 24h 永续接力（离线可读全部汇总）';
-      meta.textContent = `${linkText} · 已归档 ${r.total || 0} 条回复`;
+      const qMeta = qCount > 0 ? ` · 排队 ${qCount} 条` : '';
+      meta.textContent = `${linkText} · 已归档 ${r.total || 0} 条回复${qMeta}`;
     }
+
+    const workBadge = document.getElementById('hkWorkBadge');
+    const workText = document.getElementById('hkWorkText');
+    if (workBadge && workText) {
+      if (r.busy) {
+        workBadge.className = 'hk-work-pill working';
+        const stepPart = lr.stepCount ? ` · ${lr.stepCount}步` : '';
+        const stagePart = lr.stage ? `（${lr.stage}）` : '';
+        workText.textContent = `工作中 · ${lr.elapsedSec || 0}s${stepPart}${stagePart}`;
+      } else {
+        workBadge.className = 'hk-work-pill idle';
+        workText.textContent = '待命空闲';
+      }
+    }
+
+    const qBadge = document.getElementById('hkQueueBadge');
+    const qStrip = document.getElementById('hkQueueStrip');
+    const qHead = document.getElementById('hkQueueHeadText');
+    const qList = document.getElementById('hkQueueList');
+    if (qBadge) {
+      qBadge.style.display = qCount > 0 ? 'inline-flex' : 'none';
+      qBadge.textContent = `📥 排队 ${qCount}`;
+    }
+    if (qStrip && qHead && qList) {
+      if (qCount > 0) {
+        qStrip.classList.add('show');
+        qHead.textContent = `📥 当前排队 ${qCount} 条（当前任务完成后自动按序执行）`;
+        qList.innerHTML = qItems.map((it) => `<li>[${esc(it.source === 'telegram' ? 'TG' : 'Web')}] ${esc(it.prompt || '(附件)')}</li>`).join('');
+      } else {
+        qStrip.classList.remove('show');
+        qList.innerHTML = '';
+      }
+    }
+
     const abortBtn = document.getElementById('hkAbortBtn');
     const liveBanner = document.getElementById('hkLiveBanner');
     const liveText = document.getElementById('hkLiveText');
@@ -2184,18 +2336,20 @@ async function refreshHakimiChat(showNotice = false) {
       if (abortBtn) abortBtn.style.display = '';
       if (liveBanner) liveBanner.style.display = 'flex';
       if (liveText) {
-        const lr = r.liveRun || {};
-        liveText.textContent = `⏳ 哈基米正在处理「${String(lr.prompt || '当前任务').slice(0, 28)}」（已运行 ${lr.elapsedSec || 0}s）…`;
+        const stageStr = lr.stage ? ` · ${lr.stage}` : '';
+        const stepStr = lr.stepCount ? ` · ${lr.stepCount}步` : '';
+        const qStr = qCount > 0 ? ` · 后方排队 ${qCount} 条` : '';
+        liveText.textContent = `⏳ 哈基米执行中「${String(lr.prompt || '当前任务').slice(0, 28)}」（${lr.elapsedSec || 0}s${stepStr}${stageStr}${qStr}）`;
       }
-      if (!hkPollTimer) hkPollTimer = setInterval(() => refreshHakimiChat(false), 2500);
+      scheduleHakimiPoll(true);
     } else {
       if (abortBtn) abortBtn.style.display = 'none';
       if (liveBanner) liveBanner.style.display = 'none';
-      if (hkPollTimer) { clearInterval(hkPollTimer); hkPollTimer = null; }
+      scheduleHakimiPoll(qCount > 0);
     }
     if (r.accomplishments) renderAccomplishments(r.accomplishments);
     if (aiMode === 'hakimi') renderHakimiChat();
-    if (showNotice) showToast('🔄 已同步最新回复汇总');
+    if (showNotice) showToast('🔄 已同步最新回复与状态');
   } catch (e) {
     if (showNotice) showToast('同步失败：' + (e.message || e));
   }
@@ -2283,9 +2437,16 @@ async function sendChat() {
       timeoutMs: 15000,
     });
     if (r && r.ok) {
-      showToast(`🐱 已发给哈基米（${r.backend === 'windows-pc' ? 'Windows 主机' : 'Mac mini'}）`);
+      if (r.routedTo === 'fishpet-backup') {
+        showToast(`🐟 已转交大肥鱼备份保险箱（${r.savedCount || atts.length} 份）`);
+      } else if (r.queued) {
+        showToast(`📥 已加入排队（第 ${r.queuePosition || r.queueCount || 1} 条），当前任务完成后自动执行`);
+      } else {
+        showToast(`🐱 已发给哈基米（${r.backend === 'windows-pc' ? 'Windows 主机' : 'Mac mini'}）`);
+      }
       await refreshHakimiChat(false);
-      if (!hkPollTimer) hkPollTimer = setInterval(() => refreshHakimiChat(false), 2500);
+      if (r.routedTo === 'fishpet-backup') renderHakimiChat({ forceRender: true, forceScrollBottom: true });
+      scheduleHakimiPoll(true);
     } else {
       showToast('发送失败：' + ((r && (r.message || r.error)) || '请稍后重试'));
     }

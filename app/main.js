@@ -4731,6 +4731,80 @@ function pollPcNetAdapterStatsOnce() {
   });
 }
 
+const jarvisAgyQueue = [];
+
+function isExplicitJarvisBackupIntent(rawText) {
+  const t = String(rawText || '').trim();
+  if (!t) return false;
+  if (/(?:不要|不用|别|无需|不需要)\s*(?:备份|归档|留档|存保险箱)/i.test(t)) return false;
+  return /(?:备份|存进?保险箱|放进?保险箱|归档留档|留档|存个?档|存个?备份|大肥鱼备份|交给大肥鱼|backup)/i.test(t);
+}
+
+async function syncHakimiMirrorToMac(bridge) {
+  try {
+    const lanTok = deriveLanPowerToken();
+    if (lanTok && bridge && typeof bridge.getChatLog === 'function') {
+      await fetch('http://192.168.1.11:18790/api/hakimi/mirror', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + lanTok },
+        body: JSON.stringify(bridge.getChatLog(80)),
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => {});
+    }
+  } catch {}
+}
+
+function executeJarvisAgyJob(bridge, job) {
+  if (!bridge || !job) return;
+  if (typeof bridge.setLiveRunMeta === 'function') {
+    bridge.setLiveRunMeta({
+      runId: job.id,
+      source: 'jarvis',
+      prompt: job.displayPrompt,
+      attachments: job.attNames || [],
+      startedAt: Date.now(),
+    });
+  }
+  bridge.ask(job.promptForAgy, {
+    source: 'jarvis',
+    displayPrompt: job.displayPrompt,
+    attachments: job.attNames || [],
+    includeContext: Boolean(job.includeContext),
+  }).then(async (res) => {
+    if (typeof bridge.setLiveRunMeta === 'function') bridge.setLiveRunMeta(null);
+    if (res && res.ok && res.text && typeof extractDirectives === 'function') {
+      try {
+        const { directives } = extractDirectives(res.text);
+        for (const dir of (directives || [])) {
+          await handleAgyDirective(dir, { source: 'jarvis' });
+        }
+      } catch {}
+    } else if (res && !res.ok && typeof bridge.appendChatLog === 'function') {
+      bridge.appendChatLog({
+        source: 'jarvis',
+        prompt: job.displayPrompt,
+        reply: res.error || '⚠️ 执行失败',
+        attachments: job.attNames || [],
+        ok: false,
+      });
+    }
+    await syncHakimiMirrorToMac(bridge);
+  }).catch((err) => {
+    if (typeof bridge.setLiveRunMeta === 'function') bridge.setLiveRunMeta(null);
+    log('jarvis agy/send err: ' + ((err && err.message) || err));
+  }).finally(() => {
+    setTimeout(() => drainJarvisAgyQueue(), 220);
+  });
+}
+
+function drainJarvisAgyQueue() {
+  if (!jarvisAgyQueue.length) return;
+  const bridge = getAgyBridge();
+  if (!bridge || bridge.isBusy()) return;
+  const nextJob = jarvisAgyQueue.shift();
+  if (nextJob) executeJarvisAgyJob(bridge, nextJob);
+}
+
 function getPcNetworkActivitySnapshot() {
   const recent = pcNetStats.samples.filter((s) => Date.now() - s.at < 90 * 1000);
   if (!recent.length) {
@@ -4812,11 +4886,34 @@ function startLanPowerBridge() {
           return send(401, { ok: false, error: 'unauthorized' });
         }
         const bridge = getAgyBridge();
+        const base = (bridge && typeof bridge.getChatLog === 'function')
+          ? bridge.getChatLog(80)
+          : { items: [], busy: false, workState: 'idle', telegramQueueCount: 0, telegramQueueItems: [] };
+        const jQueueItems = jarvisAgyQueue.map((q) => ({
+          id: q.id,
+          source: 'jarvis',
+          prompt: String(q.displayPrompt || '').slice(0, 48),
+          attachments: q.attNames || [],
+          queuedAt: q.queuedAt,
+        }));
+        const allQueueItems = [...(base.telegramQueueItems || []), ...jQueueItems];
         return send(200, {
           ok: true,
           host: os.hostname(),
-          ...(bridge && typeof bridge.getChatLog === 'function' ? bridge.getChatLog(80) : { items: [], busy: false }),
+          ...base,
+          queueCount: allQueueItems.length,
+          queueItems: allQueueItems,
         });
+      }
+      if (req.url === '/api/pc/agy/queue/clear' && req.method === 'POST') {
+        const expected = deriveLanPowerToken();
+        const auth = String(req.headers.authorization || '');
+        if (!expected || auth !== 'Bearer ' + expected) {
+          return send(401, { ok: false, error: 'unauthorized' });
+        }
+        const cleared = jarvisAgyQueue.length;
+        jarvisAgyQueue.length = 0;
+        return send(200, { ok: true, cleared, queueCount: 0 });
       }
       if (req.url === '/api/pc/agy/abort' && req.method === 'POST') {
         const expected = deriveLanPowerToken();
@@ -4827,7 +4924,7 @@ function startLanPowerBridge() {
         const bridge = getAgyBridge();
         const stopped = bridge && typeof bridge.stop === 'function' ? bridge.stop() : false;
         if (bridge && typeof bridge.setLiveRunMeta === 'function') bridge.setLiveRunMeta(null);
-        return send(200, { ok: true, stopped: Boolean(stopped) });
+        return send(200, { ok: true, stopped: Boolean(stopped), queueCount: jarvisAgyQueue.length });
       }
       if (req.url === '/api/pc/agy/send' && req.method === 'POST') {
         const expected = deriveLanPowerToken();
@@ -4849,7 +4946,50 @@ function startLanPowerBridge() {
             if (!rawText && !atts.length) return send(400, { ok: false, error: 'empty-text' });
             const bridge = getAgyBridge();
             if (!bridge) return send(503, { ok: false, error: 'agy-bridge-unavailable' });
-            if (bridge.isBusy()) return send(409, { ok: false, error: 'busy', message: '哈基米上一轮还在执行中，请稍候或先点中断' });
+
+            // Rule: Images/files sent from J.A.R.V.I.S. Hakimi chat go to Hakimi by default;
+            // ONLY when user explicitly asks to backup/archive -> route to FishPet backup vault.
+            const wantBackup = atts.length > 0 && isExplicitJarvisBackupIntent(rawText);
+            if (wantBackup && typeof backupVault !== 'undefined' && backupVault && typeof backupVault.saveBuffer === 'function') {
+              const savedItems = [];
+              for (const a of atts.slice(0, 6)) {
+                if (!a || !a.base64) continue;
+                const safeName = String(a.name || 'backup.bin').replace(/[^\w.\-\u4e00-\u9fff]/g, '_').slice(0, 80);
+                const mime = String(a.mime || 'application/octet-stream');
+                const b64 = String(a.base64).replace(/^data:[^;]+;base64,/, '');
+                const buf = Buffer.from(b64, 'base64');
+                const ext = path.extname(safeName) || (mime.includes('png') ? '.png' : mime.includes('jpeg') || mime.includes('jpg') ? '.jpg' : mime.includes('pdf') ? '.pdf' : '');
+                const item = backupVault.saveBuffer({
+                  buffer: buf,
+                  kind: mime.startsWith('image/') ? 'photo' : 'file',
+                  label: rawText,
+                  originalName: safeName,
+                  ext,
+                  mime,
+                  caption: rawText,
+                });
+                savedItems.push(item);
+              }
+              const summaryLines = savedItems.map((it, idx) => `${idx + 1}. **${it.label || it.fileName}**（\`${it.fileName}\` · ${it.sizeText}${it.sensitive ? ' · 🔒敏感隔离' : ''}）`);
+              const replyText = `🐟 已按你的备份指令转交大肥鱼本地备份保险箱归档（共 ${savedItems.length} 份）：\n${summaryLines.join('\n')}`;
+              if (typeof bridge.appendChatLog === 'function') {
+                bridge.appendChatLog({
+                  source: 'jarvis-backup',
+                  prompt: rawText || `[备份附件: ${savedItems.map((x) => x.fileName).join(', ')}]`,
+                  reply: replyText,
+                  attachments: savedItems.map((x) => x.fileName),
+                  ok: true,
+                });
+              }
+              syncHakimiMirrorToMac(bridge).catch(() => {});
+              return send(200, {
+                ok: true,
+                routedTo: 'fishpet-backup',
+                savedCount: savedItems.length,
+                savedNames: savedItems.map((x) => x.fileName),
+                message: `已转交大肥鱼备份保险箱（${savedItems.length} 份）`,
+              });
+            }
 
             const savedPaths = [];
             const attNames = [];
@@ -4874,57 +5014,36 @@ function startLanPowerBridge() {
               promptForAgy = `[主人通过 J.A.R.V.I.S. 网页端组团发来共 ${savedPaths.length} 份图片/附件，已全部临时保存在以下本机路径，请并行用 read_file 一次性读取全部文件并统一分析回复]\n${savedPaths.map((p, i) => `${i + 1}. ${p}`).join('\n')}${rawText ? '\n主人附言：' + rawText : ''}`;
             }
 
-            const runId = 'jarvis_' + Date.now().toString(36);
-            if (typeof bridge.setLiveRunMeta === 'function') {
-              bridge.setLiveRunMeta({
-                runId,
-                source: 'jarvis',
-                prompt: rawText || `[附件: ${attNames.join(', ')}]`,
-                attachments: attNames,
-                startedAt: Date.now(),
+            const job = {
+              id: 'jarvis_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 5),
+              promptForAgy,
+              displayPrompt: rawText || `[附件: ${attNames.join(', ')}]`,
+              attNames,
+              includeContext: Boolean(body.includeContext),
+              queuedAt: Date.now(),
+            };
+
+            if (typeof bridge.onRunIdle === 'function' && !bridge.__jarvisQueueHooked) {
+              bridge.__jarvisQueueHooked = true;
+              bridge.onRunIdle(() => setTimeout(() => drainJarvisAgyQueue(), 200));
+            }
+
+            if (bridge.isBusy() || jarvisAgyQueue.length > 0) {
+              if (jarvisAgyQueue.length >= 12) jarvisAgyQueue.shift();
+              jarvisAgyQueue.push(job);
+              const qPos = jarvisAgyQueue.length;
+              return send(200, {
+                ok: true,
+                accepted: true,
+                queued: true,
+                runId: job.id,
+                queuePosition: qPos,
+                queueCount: qPos,
               });
             }
-            send(200, { ok: true, accepted: true, runId });
 
-            bridge.ask(promptForAgy, {
-              source: 'jarvis',
-              displayPrompt: rawText || `[附件: ${attNames.join(', ')}]`,
-              attachments: attNames,
-              includeContext: Boolean(body.includeContext),
-            }).then(async (res) => {
-              if (typeof bridge.setLiveRunMeta === 'function') bridge.setLiveRunMeta(null);
-              if (res && res.ok && res.text && typeof extractDirectives === 'function') {
-                try {
-                  const { directives } = extractDirectives(res.text);
-                  for (const dir of (directives || [])) {
-                    await handleAgyDirective(dir, { source: 'jarvis' });
-                  }
-                } catch {}
-              } else if (res && !res.ok && typeof bridge.appendChatLog === 'function') {
-                bridge.appendChatLog({
-                  source: 'jarvis',
-                  prompt: rawText || `[附件: ${attNames.join(', ')}]`,
-                  reply: res.error || '⚠️ 执行失败',
-                  attachments: attNames,
-                  ok: false,
-                });
-              }
-              // Sync mirror to Mac mini hub so offline/mobile reading stays instant
-              try {
-                const lanTok = deriveLanPowerToken();
-                if (lanTok && typeof bridge.getChatLog === 'function') {
-                  await fetch('http://192.168.1.11:18790/api/hakimi/mirror', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + lanTok },
-                    body: JSON.stringify(bridge.getChatLog(80)),
-                    signal: AbortSignal.timeout(4000),
-                  }).catch(() => {});
-                }
-              } catch {}
-            }).catch((err) => {
-              if (typeof bridge.setLiveRunMeta === 'function') bridge.setLiveRunMeta(null);
-              log('jarvis agy/send err: ' + ((err && err.message) || err));
-            });
+            send(200, { ok: true, accepted: true, queued: false, runId: job.id, queueCount: 0 });
+            executeJarvisAgyJob(bridge, job);
           } catch (err) {
             return send(400, { ok: false, error: (err && err.message) || 'bad-json' });
           }
