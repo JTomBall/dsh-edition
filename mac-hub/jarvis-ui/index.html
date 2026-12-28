@@ -744,15 +744,20 @@
 
     <div class="card">
       <div class="card-hd">
-        <div class="card-title">💳 SMBC × MUFG 双账本</div>
+        <div class="card-title">💳 MUFG × SMBC × PayPay 三账本</div>
         <div class="card-meta" id="ledgerMonth">--</div>
       </div>
       <div class="stats-grid" id="ledgerTotals" style="margin-bottom:10px;"></div>
       <div class="input-row" style="flex-wrap:wrap;">
-        <select id="lgBank" style="width:88px;"><option value="mufg">MUFG</option><option value="smbc">SMBC</option></select>
+        <select id="lgBank" style="width:94px;"><option value="mufg">MUFG</option><option value="smbc">SMBC</option><option value="paypay">PayPay</option></select>
         <input id="lgAmount" type="number" placeholder="金额(円)" style="width:105px;" />
         <input id="lgMerchant" placeholder="商户 / 备注" style="flex:1;min-width:120px;" />
         <button class="btn-primary" onclick="addQuickLedger()">记账</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);">
+        <input id="paypayCsvInput" type="file" accept=".csv,text/csv" style="display:none;" onchange="uploadPayPayCsv(this.files && this.files[0])" />
+        <button class="btn-ghost" onclick="document.getElementById('paypayCsvInput').click()">📤 导入 PayPay 取引履歴 CSV</button>
+        <span id="paypayCsvMsg" style="font-size:.76rem;color:var(--muted);">自动按取引番号去重 & 跳过チャージ防双重记账</span>
       </div>
       <div class="row-list" id="ledgerList" style="margin-top:10px;"></div>
     </div>
@@ -1827,6 +1832,32 @@ async function toggleTheaterEnabled() {
     showToast(r.theater.enabled ? '▶️ 已开启双声线抢麦剧场' : '⏸ 已暂停双声线抢麦剧场');
   } else {
     showToast('切换失败：' + ((r && r.error) || '台式机未连接'));
+  }
+}
+
+async function uploadPayPayCsv(file) {
+  if (!file) return;
+  const msg = document.getElementById('paypayCsvMsg');
+  if (msg) msg.textContent = '⏳ 正在解析并去重入账：' + file.name + '…';
+  try {
+    const csvText = await file.text();
+    const r = await apiFetch('/api/jarvis/ledger/paypay-csv', {
+      method: 'POST',
+      body: JSON.stringify({ fileName: file.name, csvText }),
+    });
+    if (r && r.ok) {
+      if (msg) msg.textContent = `✅ 新增 ${r.addedCount} 笔（支出 ¥${Number(r.totalSpend || 0).toLocaleString()}），去重 ${r.duplicateCount} 笔`;
+      showToast(`💳 PayPay CSV 导入完成：新增 ${r.addedCount} 笔！`);
+      refreshAll();
+    } else {
+      if (msg) msg.textContent = '❌ ' + ((r && r.error) || '导入失败');
+      showToast('PayPay CSV 导入失败：' + ((r && r.error) || ''));
+    }
+  } catch (e) {
+    if (msg) msg.textContent = '❌ ' + (e.message || e);
+  } finally {
+    const inp = document.getElementById('paypayCsvInput');
+    if (inp) inp.value = '';
   }
 }
 

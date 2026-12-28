@@ -18,6 +18,7 @@
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
+const { parsePayPayCsvBuffer, isPayPayCsvText, decodeCsvBuffer } = require('./paypay_csv');
 const os = require('os');
 const { execFileSync } = require('child_process');
 
@@ -247,12 +248,14 @@ function normalizeBankId(raw) {
   const s = toHalfWidth(String(raw || '')).toLowerCase().trim();
   if (/mufg|ufj|三菱|jcbデビット|eco通帳/i.test(s)) return 'mufg';
   if (/smbc|三井住友|住友|olive|オリーブ|vpass/i.test(s)) return 'smbc';
+  if (/paypay|ペイペイ/i.test(s)) return 'paypay';
   return '';
 }
 
 function bankDisplayName(bankId) {
   if (bankId === 'mufg') return '三菱UFJ銀行 (MUFG)';
   if (bankId === 'smbc') return '三井住友銀行 (SMBC)';
+  if (bankId === 'paypay') return 'PayPay（残高/クレジット）';
   return bankId || '未知账户';
 }
 
@@ -264,11 +267,12 @@ function classifyMerchant(merchant, kind = 'debit') {
   if (/トシサイセイ|UR都市|家賃|管理費/i.test(m)) return '🏠 房租/居住';
   if (/ウニードス|ウニ-ドス|自動車学校|教習/i.test(m)) return '🚗 驾校/学费';
   if (/eスマート|イ-スマ-ト|証券|カブコム|sbi/i.test(m)) return '📈 证券投资';
+  if (/整骨院|病院|クリニック|薬局|歯科|医院|医療/i.test(m)) return '🏥 医疗/整骨/医药';
   if (/アツプルジヤパン|アップル|apple\s*store|ビツクカメラ|ビックカメラ|ヨドバシ|シヤオミ|サンワ|ジヤンパラ|じゃんぱら|corsair|mac\s*mini|nintendo|任天堂/i.test(m)) return '💻 数码/电脑/大件家电';
   if (/アツプルドツト|apple\.com|icloud|netflix|ネツトフリツクス|spotify|openai|deepseek|google/i.test(m)) return '📱 订阅/应用服务';
   if (/カイガイ|海外利用/i.test(m)) return '🌐 海外外币刷卡';
-  if (/アマゾン|amazon|ラクテン|楽天|ネルカ|ベンリセイカツ|デンデン|ベルツリ|ニユ-ワン|ヒストリア|ザツカ|ニトリ|無印/i.test(m)) return '🛒 网购/家居日用';
-  if (/セブン|ローソン|ロ-ソン|ファミマ|タイラヤ|マツヤ|ソバ|サンドラツグ|ドラッグ|スーパー|マクド|スタバ|飲食|カフェ|午饭|晚饭|早饭|外卖|吃饭/i.test(m)) return '🍱 餐饮/超市/便利店/药妆';
+  if (/アマゾン|amazon|ラクテン|楽天|ネルカ|ベンリセイカツ|デンデン|ベルツリ|ニユ-ワン|ヒストリア|ザツカ|ニトリ|無印|ダイソー|セリア|キャンドゥ|ドンキ/i.test(m)) return '🛒 网购/家居日用';
+  if (/セブン|ローソン|ロ-ソン|ファミマ|ファミリーマート|ヤオコー|マルエツ|イオン|業務スーパー|タイラヤ|マツヤ|松屋|すき家|吉野家|サイゼ|ガスト|ソバ|サンドラツグ|マツモトキヨシ|ウエルシア|ドラッグ|スーパー|マクド|スタバ|飲食|カフェ|午饭|晚饭|早饭|外卖|吃饭/i.test(m)) return '🍱 餐饮/超市/便利店/药妆';
   if (/パスモ|pasmo|suica|スイカ|トウホクドウ|高速|jr|電車|タクシー|交通/i.test(m)) return '🚃 交通出行';
   if (/atm|セブンギンコウ|mics|手数料/i.test(m)) return '💵 ATM现金/手续费';
   if (/外為送金|送金|振込/i.test(m)) return '🏦 银行转账/汇款';
@@ -607,6 +611,13 @@ class ExpenseLedger {
           balanceUpdatedAt: '',
           balanceHistory: [],
         },
+        paypay: {
+          label: 'PayPay（残高/クレジット）',
+          currency: 'JPY',
+          balance: null,
+          balanceUpdatedAt: '',
+          balanceHistory: [],
+        },
       },
       entries: [],
       recurringBills: [],
@@ -631,6 +642,7 @@ class ExpenseLedger {
           accounts: {
             mufg: { ...def.accounts.mufg, ...((parsed.accounts && parsed.accounts.mufg) || {}) },
             smbc: { ...def.accounts.smbc, ...((parsed.accounts && parsed.accounts.smbc) || {}) },
+            paypay: { ...def.accounts.paypay, ...((parsed.accounts && parsed.accounts.paypay) || {}) },
           },
           entries: Array.isArray(parsed.entries) ? parsed.entries : [],
           recurringBills: Array.isArray(parsed.recurringBills) ? parsed.recurringBills : [],
@@ -1088,11 +1100,121 @@ class ExpenseLedger {
     if (this.data.monthlyReconcileRule && Array.isArray(this.data.monthlyReconcileRule.upcomingDates)) {
       const nextRec = this.data.monthlyReconcileRule.upcomingDates.find((x) => x.date >= todayStr);
       if (nextRec) {
-        lines.push(`• 🧾 月末银行明细对账：下次 ${nextRec.date} 21:00 提醒上传 MUFG / SMBC 明细 PDF`);
+        lines.push(`• 🧾 月末账单对账：下次 ${nextRec.date} 21:00 提醒上传 MUFG / SMBC 明细 PDF + PayPay 取引履歴 CSV`);
       }
     }
     if (lines.length <= 2) {
       lines.push('暂无待办固定账单。');
+    }
+    return lines.join('\n');
+  }
+
+  importPayPayCsvBuffer(buffer, opts = {}) {
+    this.reloadIfDiskChanged();
+    const parsed = parsePayPayCsvBuffer(buffer);
+    if (!parsed.ok) return parsed;
+
+    const existingExt = new Set(
+      (this.data.entries || [])
+        .map((e) => String(e.externalId || '').trim())
+        .filter(Boolean)
+    );
+    const existingFallback = new Set(
+      (this.data.entries || [])
+        .filter((e) => e.bank === 'paypay')
+        .map((e) => `${e.at}|${e.dir}|${e.amount}|${e.merchant}`)
+    );
+
+    const added = [];
+    let duplicateCount = 0;
+    let totalSpend = 0;
+    let totalRefund = 0;
+    const catTotals = new Map();
+
+    for (const tx of parsed.transactions) {
+      const fbKey = `${tx.at}|${tx.dir}|${tx.amount}|${tx.merchant}`;
+      if ((tx.externalId && existingExt.has(tx.externalId)) || existingFallback.has(fbKey)) {
+        duplicateCount += 1;
+        continue;
+      }
+      const category = classifyMerchant(tx.merchant, tx.kind);
+      const entry = {
+        bank: 'paypay',
+        kind: tx.kind,
+        dir: tx.dir,
+        at: tx.at,
+        amount: tx.amount,
+        merchant: tx.merchant,
+        category,
+        method: tx.method || '',
+        txType: tx.txType || '',
+        externalId: tx.externalId,
+        source: 'PayPay CSV',
+        importedAt: new Date().toISOString(),
+      };
+      this.data.entries.push(entry);
+      if (tx.externalId) existingExt.add(tx.externalId);
+      existingFallback.add(fbKey);
+      added.push(entry);
+      if (tx.dir < 0) {
+        totalSpend += tx.amount;
+        catTotals.set(category, (catTotals.get(category) || 0) + tx.amount);
+      } else {
+        totalRefund += tx.amount;
+      }
+    }
+
+    if (added.length) {
+      this.data.entries.sort((a, b) => String(a.at || '').localeCompare(String(b.at || '')));
+      this.data.updatedAt = Date.now();
+      this.save();
+    }
+
+    const topCategories = [...catTotals.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([category, amount]) => ({ category, amount }));
+
+    return {
+      ok: true,
+      fileName: String(opts.fileName || 'paypay.csv'),
+      addedCount: added.length,
+      duplicateCount,
+      totalSpend,
+      totalRefund,
+      topCategories,
+      sampleAdded: added.slice(-5).reverse(),
+      stats: parsed.stats,
+    };
+  }
+
+  formatPayPayImportReport(res) {
+    if (!res || !res.ok) {
+      return `⚠️ PayPay CSV 导入失败：${(res && res.error) || '未知错误'}`;
+    }
+    const st = res.stats || {};
+    const lines = [
+      `💳 PayPay 取引履歴 CSV 导入完成！（${res.fileName}）`,
+      `• 新增入账：${res.addedCount} 笔（支出 ¥${Number(res.totalSpend || 0).toLocaleString()}${res.totalRefund ? ` ｜ 返金/收款 +¥${Number(res.totalRefund).toLocaleString()}` : ''}）`,
+      `• 自动去重跳过：${res.duplicateCount} 笔`,
+    ];
+    if (st.skippedCharges) {
+      lines.push(`• 🛡️ 防双重记账已跳过「チャージ充值」：${st.skippedCharges} 笔（¥${Number(st.skippedChargeAmount || 0).toLocaleString()}，避免与银行卡扣款重复）`);
+    }
+    if (st.pointsEarned) {
+      lines.push(`• 🎁 期间 PayPay 返点：${st.pointsCount} 笔（+¥${Number(st.pointsEarned).toLocaleString()}）`);
+    }
+    if (res.topCategories && res.topCategories.length) {
+      lines.push('\n📊 本次分类支出：');
+      for (const c of res.topCategories) {
+        lines.push(`  • ${c.category}：¥${Number(c.amount).toLocaleString()}`);
+      }
+    }
+    if (res.sampleAdded && res.sampleAdded.length) {
+      lines.push('\n🧾 最近入账明细（前 5 笔）：');
+      for (const e of res.sampleAdded) {
+        lines.push(`  • ${String(e.at || '').slice(5)} ${e.dir > 0 ? '+' : '-'}¥${Number(e.amount).toLocaleString()}｜${e.merchant}`);
+      }
     }
     return lines.join('\n');
   }
@@ -1124,6 +1246,9 @@ module.exports = {
   parseMufgEcoStatementText,
   parseBankEmailTransaction,
   parseExpenseLedgerChatIntent,
+  parsePayPayCsvBuffer,
+  isPayPayCsvText,
+  decodeCsvBuffer,
   normalizeBankId,
   classifyMerchant,
 };

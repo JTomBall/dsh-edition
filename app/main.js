@@ -8642,6 +8642,17 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     const originalName = isDoc ? String(document.file_name || '') : path.basename(dl.filePath || 'photo.jpg');
     const ext = path.extname(originalName) || path.extname(dl.filePath || '') || (isDoc ? '.bin' : '.jpg');
     const isPdfDoc = isDoc && (/\.pdf$/i.test(ext) || /application\/pdf/i.test(mime));
+    const isCsvDoc = isDoc && (/\.csv$/i.test(ext) || /text\/csv/i.test(mime));
+    if (isCsvDoc && typeof expenseLedger !== 'undefined' && expenseLedger) {
+      const csvMod = require('./paypay_csv');
+      const looksPayPay = /(?:paypay|ペイペイ|取引履歴|明细|账单|记账|对账)/i.test(originalName + ' ' + capText)
+        || csvMod.isPayPayCsvText(csvMod.decodeCsvBuffer(dl.buffer));
+      if (looksPayPay) {
+        const ppRes = expenseLedger.importPayPayCsvBuffer(dl.buffer, { fileName: originalName || 'paypay.csv' });
+        await notifier.sendTelegramMessage(expenseLedger.formatPayPayImportReport(ppRes), { chatId });
+        return;
+      }
+    }
     // 若用户直接发来银行入出金明细 PDF（或附言说「对账/账单/理账」），直接本地 0-Token 自动平账对账！
     if (isPdfDoc && (/(?:入出金|明細|明细|通帳|通帐|三菱|mufg|ufj|smbc|三井住友|statement|bank)/i.test(originalName) || /(?:对账|理账|平账|记账|账单|明细|入出金|mufg|ufj|smbc)/i.test(capText))) {
       await getTelegramBotExt().handleBankPdfMessage({

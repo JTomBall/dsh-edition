@@ -2036,6 +2036,17 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
       return;
     }
     const isPdfDoc = isDoc && (/\.pdf$/i.test(originalName) || /application\/pdf/i.test(mime));
+    const isCsvDoc = isDoc && (/\.csv$/i.test(originalName) || /text\/csv/i.test(mime));
+    if (isCsvDoc && expenseLedger) {
+      const csvMod = require(path.join(APP_DIR, 'paypay_csv'));
+      const looksPayPay = /(?:paypay|ペイペイ|取引履歴|明细|账单|记账|对账)/i.test(originalName + ' ' + capText)
+        || csvMod.isPayPayCsvText(csvMod.decodeCsvBuffer(dl.buffer));
+      if (looksPayPay) {
+        const ppRes = expenseLedger.importPayPayCsvBuffer(dl.buffer, { fileName: originalName || 'paypay.csv' });
+        await notifier.sendTelegramMessage(expenseLedger.formatPayPayImportReport(ppRes), { chatId });
+        return;
+      }
+    }
     if (isPdfDoc && (/(?:入出金|明細|明细|通帳|通帐|三菱|mufg|ufj|smbc|三井住友|statement|bank)/i.test(originalName) || /(?:对账|理账|平账|记账|账单|明细|入出金|mufg|ufj|smbc)/i.test(capText))) {
       await telegramBotExt.handleBankPdfMessage({
         chatId,
@@ -4489,6 +4500,14 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         const body = await readJsonBody(req);
         const r = await proxyPcTheater('POST', body);
         return send(r && r.ok ? 200 : 503, r || { ok: false, error: 'pc-offline' });
+      }
+      if (u.pathname === '/api/jarvis/ledger/paypay-csv' && req.method === 'POST') {
+        const body = await readJsonBody(req, 10 * 1024 * 1024);
+        const rawB64 = String(body.csvBase64 || '').replace(/^data:[^;]+;base64,/, '');
+        const buf = rawB64 ? Buffer.from(rawB64, 'base64') : Buffer.from(String(body.csvText || ''), 'utf8');
+        if (!buf.length) return send(400, { ok: false, error: 'empty-csv' });
+        const ppRes = expenseLedger.importPayPayCsvBuffer(buf, { fileName: String(body.fileName || 'paypay.csv') });
+        return send(ppRes && ppRes.ok ? 200 : 400, { ...ppRes, report: expenseLedger.formatPayPayImportReport(ppRes) });
       }
       // Authoritative state sync bundle for Windows desktop FishPet (strictly excludes credentials/tokens)
       if (u.pathname === '/api/sync/bundle' && req.method === 'GET') {
