@@ -309,6 +309,29 @@
       </div>
     </section>
 
+    <section class="card" id="profitGuardCard" style="border-color:rgba(56,189,248,0.34);">
+      <div class="card-hd">
+        <div class="card-title">🛡️ 持仓锁盈抛售哨兵 <span class="card-meta" id="pgCardMeta">与桌面大肥鱼双向实时同步</span></div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn" onclick="togglePgAddForm()">＋ 设哨兵</button>
+          <button class="btn" onclick="loadProfitGuards(true)">⟳ 刷新哨兵</button>
+        </div>
+      </div>
+      <div id="pgAddForm" style="display:none;gap:6px;flex-wrap:wrap;align-items:center;padding:8px 10px;border-radius:10px;background:rgba(15,23,42,0.7);border:1px solid var(--line);">
+        <input id="pgSymIn" value="MX225" placeholder="标的如 MX225" style="width:92px;background:#0b101b;border:1px solid var(--line);color:var(--ink);border-radius:7px;padding:5px 7px;font:600 12px var(--mono);" />
+        <select id="pgModeIn" style="background:#0b101b;border:1px solid var(--line);color:var(--ink);border-radius:7px;padding:5px 7px;font:600 12px var(--sans);">
+          <option value="trailing">追踪止盈</option>
+          <option value="fixed">固定锁盈</option>
+        </select>
+        <input id="pgArmIn" type="number" step="0.5" value="7" placeholder="激活%" style="width:74px;background:#0b101b;border:1px solid var(--line);color:var(--ink);border-radius:7px;padding:5px 7px;font:600 12px var(--mono);" title="达到此收益率%上膛激活" />
+        <input id="pgDropIn" type="number" step="0.1" value="1.5" placeholder="回撤/保护%" style="width:82px;background:#0b101b;border:1px solid var(--line);color:var(--ink);border-radius:7px;padding:5px 7px;font:600 12px var(--mono);" title="追踪模式填回撤%，固定模式填保底%" />
+        <button class="btn primary" onclick="addProfitGuardRule()">💾 保存哨兵</button>
+      </div>
+      <div id="pgListBox" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="card-meta">正在读取锁盈抛售哨兵进度滑条…</div>
+      </div>
+    </section>
+
     <section class="card" id="advisorCard" style="border-color:rgba(167,139,250,0.32);">
       <div class="card-hd">
         <div class="card-title">🎯 半自动策略顾问 & 做空对冲收件箱 <span class="pill lock">🔒 只给建议 · 绝不自动发单</span> <span class="card-meta" id="advMeta">检测时段中…</span></div>
@@ -861,6 +884,79 @@
   async function dismissAdvice(id) {
     renderAdvisor(await window.pet.dismissKabuAdvice({ id }));
   }
+
+  // 持仓锁盈抛售哨兵进度滑条
+  function togglePgAddForm() {
+    const f = $('pgAddForm');
+    if (f) f.style.display = f.style.display === 'flex' ? 'none' : 'flex';
+  }
+  function renderProfitGuards(snap) {
+    const box = $('pgListBox');
+    const guards = (snap && Array.isArray(snap.guards)) ? snap.guards : [];
+    $('pgCardMeta').textContent = guards.length ? `共 ${guards.length} 条哨兵运行中 · 双向同步` : '暂未设置哨兵（点右侧「＋ 设哨兵」）';
+    if (!guards.length) {
+      box.innerHTML = '<div class="card-meta">暂无锁盈哨兵，点右上角「＋ 设哨兵」添加一条即可看到实时渐变进度滑条。</div>';
+      return;
+    }
+    const stMap = { watching: '蹲守中', armed: '已上膛', confirm: '确认跌破', triggered: '已报警', paused: '已暂停' };
+    box.innerHTML = guards.map((g) => {
+      const pct = Math.max(4, Math.min(100, Number(g.progressPct) || 0));
+      const fillBg = g.state === 'triggered'
+        ? 'linear-gradient(90deg,#f43f5e,#fb7185)'
+        : (g.state === 'armed' ? 'linear-gradient(90deg,#f59e0b,#10b981)' : 'linear-gradient(90deg,#38bdf8,#6366f1)');
+      const pillCls = g.state === 'triggered' ? 'danger' : (g.state === 'armed' ? 'warn' : (g.state === 'paused' ? '' : 'lock'));
+      return `<div style="background:rgba(15,23,42,0.7);border:1px solid var(--line);border-radius:11px;padding:10px 12px;display:flex;flex-direction:column;gap:7px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:6px;">
+            <b>🛡️ ${esc(g.name || g.symbol)} (${g.mode === 'trailing' ? '追踪' : '固定'})</b>
+            <span class="pill ${pillCls}">${esc(stMap[g.state] || g.state)}</span>
+          </div>
+          <div style="font:700 12px var(--mono);color:#e2e8f0;">${esc(g.curText)} / 激活 ${esc(g.armText)} · 保护 ${esc(g.floorText)}</div>
+        </div>
+        <div style="height:8px;width:100%;border-radius:999px;background:rgba(148,163,184,0.18);overflow:hidden;">
+          <div style="height:100%;width:${pct}%;border-radius:999px;background:${fillBg};transition:width .35s ease;"></div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn" style="padding:3px 9px;font-size:11px;" onclick="pgAct('rearm','${esc(g.id)}')">${g.state === 'paused' ? '▶ 恢复' : '🔄 重防'}</button>
+          ${g.state !== 'paused' ? `<button class="btn" style="padding:3px 9px;font-size:11px;" onclick="pgAct('pause','${esc(g.id)}')">⏸ 暂停</button>` : ''}
+          <button class="btn" style="padding:3px 9px;font-size:11px;" onclick="pgAct('test','${esc(g.id)}')">🚨 演练</button>
+          <button class="btn danger" style="padding:3px 9px;font-size:11px;" onclick="pgAct('del','${esc(g.id)}')">🗑 删</button>
+        </div>
+      </div>`;
+    }).join('');
+  }
+  async function loadProfitGuards(forceFresh) {
+    try {
+      const snap = window.pet && window.pet.getPortfolioGuards
+        ? await window.pet.getPortfolioGuards(Boolean(forceFresh))
+        : await fetch('/api/kabu/guards' + (forceFresh ? '?fresh=1' : '')).then((r) => r.json());
+      renderProfitGuards(snap);
+    } catch {}
+  }
+  async function addProfitGuardRule() {
+    const mode = $('pgModeIn').value;
+    const armValue = Number($('pgArmIn').value);
+    const secondVal = Number($('pgDropIn').value);
+    const spec = {
+      symbol: ($('pgSymIn').value || 'MX225').trim(),
+      mode,
+      metricType: 'pct',
+      armValue,
+      ...(mode === 'trailing' ? { trailDrop: secondVal } : { floorValue: secondVal }),
+    };
+    const r = window.pet && window.pet.addProfitGuard
+      ? await window.pet.addProfitGuard(spec)
+      : await fetch('/api/kabu/guards/add', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(spec) }).then((x) => x.json());
+    if (r && r.ok) { showToast('🛡️ 已新增锁盈哨兵'); $('pgAddForm').style.display = 'none'; loadProfitGuards(true); }
+    else showToast((r && r.error) || '添加失败');
+  }
+  async function pgAct(action, id) {
+    const r = window.pet && window.pet.profitGuardAction
+      ? await window.pet.profitGuardAction({ action, id })
+      : await fetch('/api/kabu/guards/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, id }) }).then((x) => x.json());
+    showToast(action === 'test' ? '🚨 已触发演练警报' : (r && r.ok ? '✅ 哨兵状态已更新' : '操作失败'));
+    loadProfitGuards(false);
+  }
   async function confirmProp(token) {
     const r = await window.pet.confirmKabuProposal(token);
     if (r && r.ok) {
@@ -914,6 +1010,7 @@
 
   refreshAll(false);
   loadAdvisor();
+  loadProfitGuards(false);
   scheduleAuto();
 </script>
 </body>

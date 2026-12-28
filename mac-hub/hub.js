@@ -5245,6 +5245,60 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         const pcRes = await proxyPcEndpoint('/api/pc/kabu/advisor/draft', 'POST', body || {}, 6000);
         return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
       }
+      if (u.pathname === '/api/kabu/guards' && req.method === 'GET') {
+        const fresh = u.searchParams.get('fresh') === '1' ? '?fresh=1' : '';
+        const pcRes = await proxyPcEndpoint('/api/pc/kabu/guards' + fresh, 'GET', null, 6000);
+        if (pcRes && pcRes.ok && Array.isArray(pcRes.guards)) {
+          return send(200, { ...pcRes, backend: 'windows-pc' });
+        }
+        // Fallback to Mac mini local profitGuard if PC offline
+        const qInfo = portfolioTracker.getQuotesMap();
+        const rep = portfolioTracker.computeReport({ quotesMap: qInfo.map, jpyCnyRate: qInfo.jpyCnyRate });
+        const guards = profitGuard.listRules().map((r) => {
+          const pos = rep.positions.find((p) => p.symbol === r.symbol && p.qty > 0) || null;
+          const quote = qInfo.map.get(r.symbol) || null;
+          const livePrice = quote && Number(quote.price) > 0 ? Number(quote.price) : r.lastPrice;
+          const curMetric = livePrice ? profitGuard._computeCurrentMetric(r, livePrice, pos) : r.lastMetric;
+          const floor = profitGuard.computeEffectiveFloor(r);
+          let progressPct = 0;
+          if (r.state === 'armed' || r.state === 'confirm' || r.state === 'triggered') progressPct = 100;
+          else if (Number.isFinite(curMetric) && Number.isFinite(r.armValue) && r.armValue > 0) {
+            progressPct = Math.max(0, Math.min(100, (curMetric / r.armValue) * 100));
+          }
+          return {
+            id: r.id, symbol: r.symbol, name: r.name, mode: r.mode, state: r.state,
+            curText: formatGuardMetric(curMetric, r.metricType, r.currency),
+            armText: formatGuardMetric(r.armValue, r.metricType, r.currency),
+            floorText: formatGuardMetric(floor, r.metricType, r.currency),
+            progressPct: Math.round(progressPct),
+          };
+        });
+        return send(200, { ok: true, backend: 'mac-mini', guards, positions: rep.positions });
+      }
+      if (u.pathname === '/api/kabu/guards/add' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const pcRes = await proxyPcEndpoint('/api/pc/kabu/guards/add', 'POST', body || {}, 6000);
+        try { profitGuard.addRule(body || {}); } catch {}
+        if (pcRes && pcRes.ok) return send(200, pcRes);
+        return send(200, { ok: true, backend: 'mac-mini' });
+      }
+      if (u.pathname === '/api/kabu/guards/action' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const pcRes = await proxyPcEndpoint('/api/pc/kabu/guards/action', 'POST', body || {}, 7000);
+        if (pcRes && pcRes.ok) return send(200, pcRes);
+        const act = String((body && body.action) || '').toLowerCase();
+        const id = body && body.id;
+        let r = { ok: false };
+        if (act === 'rearm') r = profitGuard.rearmRule(id);
+        else if (act === 'pause') r = profitGuard.pauseRule(id);
+        else if (act === 'del') r = profitGuard.removeRule(id);
+        else if (act === 'test') {
+          const ev = profitGuard.buildTestAlert(id);
+          if (ev) await dispatchHubProfitGuardSellAlert(ev);
+          r = { ok: Boolean(ev) };
+        }
+        return send(r && r.ok ? 200 : 400, r);
+      }
       if (u.pathname === '/api/health/fitness/dashboard' && req.method === 'GET') {
         const icloudData = readJsonSafe(path.join(USER_ACCOUNTS_DIR, 'health-icloud-days.json'), null);
         const hmLatest = (healthGuard && healthGuard.state && healthGuard.state.latest) || {};

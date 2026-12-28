@@ -989,6 +989,32 @@
       </div>
     </div>
 
+    <div class="card" style="border-color:rgba(56,189,248,0.35);">
+      <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <div class="card-title">🛡️ 持仓锁盈抛售哨兵 <span class="tag tag-cyan" id="kbPgCount">同步中…</span></div>
+          <div class="card-meta">与桌面大肥鱼实时双向同步 · 渐变进度滑条一目了然（蹲守中 → 已上膛 → 保护触发）</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn-ghost" style="padding:4px 9px;font-size:11.5px;" onclick="kbTogglePgForm()">＋ 设哨兵</button>
+          <button class="btn-ghost" style="padding:4px 9px;font-size:11.5px;" onclick="refreshKabuGuards(true)">⟳ 刷新</button>
+        </div>
+      </div>
+      <div id="kbPgAddForm" style="display:none;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;padding:8px 10px;border-radius:10px;background:var(--panel-2);border:1px solid var(--line);">
+        <input id="kbPgSym" value="MX225" placeholder="标的如 MX225" style="width:92px;padding:5px 7px;font-size:12px;" />
+        <select id="kbPgMode" style="padding:5px 7px;font-size:12px;">
+          <option value="trailing">追踪止盈</option>
+          <option value="fixed">固定锁盈</option>
+        </select>
+        <input id="kbPgArm" type="number" step="0.5" value="7" placeholder="激活%" style="width:72px;padding:5px 7px;font-size:12px;" />
+        <input id="kbPgDrop" type="number" step="0.1" value="1.5" placeholder="回撤/保护%" style="width:82px;padding:5px 7px;font-size:12px;" />
+        <button class="btn-primary" style="padding:5px 10px;font-size:11.5px;" onclick="kbAddGuard()">💾 保存</button>
+      </div>
+      <div id="kbPgList" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="row-sub">正在同步锁盈哨兵滑条…</div>
+      </div>
+    </div>
+
     <div class="card" style="border-color:rgba(167,139,250,0.35);">
       <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
         <div>
@@ -2624,7 +2650,7 @@ function openTab(name) {
   if (safe === 'study') loadLectureFrame();
   if (safe === 'tools') refreshDownloads();
   if (safe === 'games') refreshGameDaily();
-  if (safe === 'kabu') { refreshKabuDesk(false); refreshKabuAdvisor(); }
+  if (safe === 'kabu') { refreshKabuDesk(false); refreshKabuAdvisor(); refreshKabuGuards(false); }
   if (safe === 'health') refreshHealthTab(false);
   if (safe === 'ai') refreshHakimiChat(false);
 }
@@ -3195,6 +3221,76 @@ async function kbDraftFromAdvice(adviceId, routeKey, env) {
 }
 async function kbDismissAdvice(id) {
   try { renderKabuAdvisor(await apiFetch('/api/kabu/advisor/dismiss', { method: 'POST', body: JSON.stringify({ id }), timeoutMs: 6000 })); } catch {}
+}
+function kbTogglePgForm() {
+  const f = document.getElementById('kbPgAddForm');
+  if (f) f.style.display = f.style.display === 'flex' ? 'none' : 'flex';
+}
+function renderKabuGuards(snap) {
+  const box = document.getElementById('kbPgList');
+  const badge = document.getElementById('kbPgCount');
+  const guards = (snap && Array.isArray(snap.guards)) ? snap.guards : [];
+  if (badge) badge.textContent = `${guards.length} 条运行中`;
+  if (!box) return;
+  if (!guards.length) {
+    box.innerHTML = '<div class="row-sub">暂无锁盈哨兵，点右上角「＋ 设哨兵」添加即可显示实时渐变滑条。</div>';
+    return;
+  }
+  const stMap = { watching: '蹲守中', armed: '已上膛', confirm: '确认跌破', triggered: '已报警', paused: '已暂停' };
+  box.innerHTML = guards.map((g) => {
+    const pct = Math.max(4, Math.min(100, Number(g.progressPct) || 0));
+    const fillBg = g.state === 'triggered'
+      ? 'linear-gradient(90deg,#f43f5e,#fb7185)'
+      : (g.state === 'armed' ? 'linear-gradient(90deg,#f59e0b,#10b981)' : 'linear-gradient(90deg,#38bdf8,#6366f1)');
+    const tagCls = g.state === 'triggered' ? 'tag-red' : (g.state === 'armed' ? 'tag-warn' : 'tag-cyan');
+    return `<div style="background:var(--panel-2);border:1px solid var(--line);border-radius:11px;padding:10px 12px;display:flex;flex-direction:column;gap:7px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:6px;">
+          <b>🛡️ ${esc(g.name || g.symbol)} (${g.mode === 'trailing' ? '追踪' : '固定'})</b>
+          <span class="tag ${tagCls}">${esc(stMap[g.state] || g.state)}</span>
+        </div>
+        <div style="font:700 12.2px ui-monospace,Consolas,monospace;">${esc(g.curText)} / 激活 ${esc(g.armText)} · 保护 ${esc(g.floorText)}</div>
+      </div>
+      <div style="height:8px;width:100%;border-radius:999px;background:rgba(148,163,184,0.2);overflow:hidden;">
+        <div style="height:100%;width:${pct}%;border-radius:999px;background:${fillBg};transition:width .35s ease;"></div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button class="btn-ghost" style="padding:3px 9px;font-size:11.5px;" onclick="kbPgAct('rearm','${esc(g.id)}')">${g.state === 'paused' ? '▶ 恢复' : '🔄 重防'}</button>
+        ${g.state !== 'paused' ? `<button class="btn-ghost" style="padding:3px 9px;font-size:11.5px;" onclick="kbPgAct('pause','${esc(g.id)}')">⏸ 暂停</button>` : ''}
+        <button class="btn-ghost" style="padding:3px 9px;font-size:11.5px;" onclick="kbPgAct('test','${esc(g.id)}')">🚨 演练</button>
+        <button class="btn-ghost" style="padding:3px 9px;font-size:11.5px;color:#f43f5e;" onclick="kbPgAct('del','${esc(g.id)}')">🗑 删</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+async function refreshKabuGuards(forceFresh) {
+  try {
+    const snap = await apiFetch('/api/kabu/guards' + (forceFresh ? '?fresh=1' : ''), { timeoutMs: 7000 });
+    if (snap && snap.ok) renderKabuGuards(snap);
+  } catch {}
+}
+async function kbAddGuard() {
+  const mode = (document.getElementById('kbPgMode') || {}).value || 'trailing';
+  const armValue = Number((document.getElementById('kbPgArm') || {}).value);
+  const secondVal = Number((document.getElementById('kbPgDrop') || {}).value);
+  const spec = {
+    symbol: ((document.getElementById('kbPgSym') || {}).value || 'MX225').trim(),
+    mode,
+    metricType: 'pct',
+    armValue,
+    ...(mode === 'trailing' ? { trailDrop: secondVal } : { floorValue: secondVal }),
+  };
+  const r = await apiFetch('/api/kabu/guards/add', { method: 'POST', body: JSON.stringify(spec), timeoutMs: 7000 });
+  if (r && r.ok) {
+    showToast('🛡️ 已新增锁盈哨兵');
+    const f = document.getElementById('kbPgAddForm'); if (f) f.style.display = 'none';
+    refreshKabuGuards(true);
+  } else showToast((r && r.error) || '添加失败');
+}
+async function kbPgAct(action, id) {
+  const r = await apiFetch('/api/kabu/guards/action', { method: 'POST', body: JSON.stringify({ action, id }), timeoutMs: 8000 });
+  showToast(action === 'test' ? '🚨 已触发锁盈演练警报' : (r && r.ok ? '✅ 哨兵状态已更新' : '操作失败'));
+  refreshKabuGuards(false);
 }
 async function kbConfirmProposal(token) {
   try {

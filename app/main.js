@@ -5283,12 +5283,39 @@ function startLanPowerBridge() {
           if (typeof kabuAdvisor === 'undefined' || !kabuAdvisor) return send(503, { ok: false, error: 'kabu-advisor-unavailable' });
           return send(200, kabuAdvisor.getState());
         }
+        if (pName === '/api/pc/kabu/guards' && req.method === 'GET') {
+          const force = parsedUrl.searchParams.get('fresh') === '1';
+          buildDesktopPortfolioGuardSnapshot(force)
+            .then((d) => send(200, { ok: true, ...d }))
+            .catch((e) => send(500, { ok: false, error: (e && e.message) || String(e) }));
+          return;
+        }
         if (req.method === 'POST') {
           const chunks = [];
           req.on('data', (c) => chunks.push(c));
           req.on('end', async () => {
             try {
               const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+              if (pName === '/api/pc/kabu/guards/add') {
+                const r = profitGuard.addRule(body || {});
+                const snap = await buildDesktopPortfolioGuardSnapshot(false);
+                return send(r && r.ok ? 200 : 400, { ...r, ...snap });
+              }
+              if (pName === '/api/pc/kabu/guards/action') {
+                const act = String((body && body.action) || '').toLowerCase();
+                const id = body && body.id;
+                let r = { ok: false, error: 'unsupported-action' };
+                if (act === 'rearm') r = profitGuard.rearmRule(id);
+                else if (act === 'pause') r = profitGuard.pauseRule(id);
+                else if (act === 'del') r = profitGuard.removeRule(id);
+                else if (act === 'test') {
+                  const ev = profitGuard.buildTestAlert(id);
+                  if (ev) await dispatchProfitGuardSellAlert(ev);
+                  r = { ok: Boolean(ev) };
+                }
+                const snap = await buildDesktopPortfolioGuardSnapshot(false);
+                return send(r && r.ok ? 200 : 400, { ...r, ...snap });
+              }
               if (pName === '/api/pc/kabu/advisor/scan') {
                 if (typeof kabuAdvisor === 'undefined' || !kabuAdvisor) return send(503, { ok: false, error: 'kabu-advisor-unavailable' });
                 const r = await kabuAdvisor.runScan({ env: body && body.env === 'sim' ? 'sim' : 'live', manual: true, includeDrill: true });
