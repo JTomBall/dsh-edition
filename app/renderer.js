@@ -12411,6 +12411,166 @@ function applyPetNameUi(rawName) {
       }
     });
   }
+
+  // ── 今日分页：二游每日日课 & 月卡/战令卡片 ──
+  function renderTodayGameDailyCard(payload) {
+    const chipsEl = document.getElementById('tdGdChips');
+    const progEl = document.getElementById('tdGdProg');
+    const passStrip = document.getElementById('tdGdPassStrip');
+    const gameSel = document.getElementById('tdGdGameSel');
+    if (!chipsEl || !payload || !payload.daily) return;
+    const d = payload.daily;
+    const pass = payload.pass || { mpList: [], bpList: [], alerts: [] };
+    if (progEl) {
+      progEl.textContent = `已清 ${d.doneCount}/${d.totalCount} 款${d.allDone ? ' 🎉' : ''}`;
+      progEl.style.color = d.allDone ? '#059669' : '#2563eb';
+    }
+    if (!d.games || !d.games.length) {
+      chipsEl.innerHTML = '<em style="grid-column:1/-1;font-size:10.5px;color:#64748b">二游日历卡片尚未勾选游戏</em>';
+    } else {
+      chipsEl.innerHTML = '';
+      for (const g of d.games) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'gd-chip' + (g.done ? ' is-done' : '');
+        const shortName = String(g.name || g.id).replace(/^崩坏：|^重返未来：|^少女前线2：|^明日方舟：/, '');
+        const tag = g.done && g.by === 'auto-proc' ? '🤖' : (g.billingRegion !== 'cn' ? g.billingCurrency : '');
+        btn.title = `${g.name}（${g.done ? '已完成 · 点击取消' : '未完成 · 点击打卡'}）`;
+        btn.innerHTML = `<span>${g.done ? '✅' : '⬜'}</span><span class="gd-name"></span>${tag ? `<span class="gd-tag">${tag}</span>` : ''}`;
+        btn.querySelector('.gd-name').textContent = shortName;
+        btn.addEventListener('click', async () => {
+          if (!window.pet || typeof window.pet.toggleGameDaily !== 'function') return;
+          btn.disabled = true;
+          try { renderTodayGameDailyCard(await window.pet.toggleGameDaily(g.id)); } finally { btn.disabled = false; }
+        });
+        chipsEl.appendChild(btn);
+      }
+    }
+    if (gameSel) {
+      const prevVal = gameSel.value;
+      const opts = [...(d.games || []), { id: 'silverpalace', name: '白银之城(国际服)' }];
+      const seen = new Set();
+      gameSel.innerHTML = '';
+      for (const g of opts) {
+        if (!g || !g.id || seen.has(g.id)) continue;
+        seen.add(g.id);
+        const o = document.createElement('option');
+        o.value = g.id;
+        o.textContent = String(g.name || g.id).replace(/^崩坏：|^重返未来：|^少女前线2：|^明日方舟：/, '');
+        gameSel.appendChild(o);
+      }
+      if (prevVal && seen.has(prevVal)) gameSel.value = prevVal;
+    }
+    if (passStrip) {
+      const rows = [];
+      for (const m of (pass.mpList || []).slice(0, 4)) {
+        const icon = m.remainingDays <= 3 ? '🟠' : '🌙';
+        rows.push(`<div class="gd-pass-row"><span>${icon} ${m.gameName} 月卡 · 剩 ${m.remainingDays} 天 (${m.billingCurrency})</span><button type="button" class="mkt-mini-btn" data-mp-ext="${m.gameId}">+30天</button></div>`);
+      }
+      for (const b of (pass.bpList || []).slice(0, 3)) {
+        const icon = b.remainingDays <= 5 ? '🟠' : '🎫';
+        rows.push(`<div class="gd-pass-row"><span>${icon} ${b.gameName} 战令 · 剩 ${b.remainingDays} 天 (${b.endsOn})</span></div>`);
+      }
+      if (rows.length) {
+        passStrip.hidden = false;
+        passStrip.innerHTML = rows.join('');
+        passStrip.querySelectorAll('[data-mp-ext]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const gid = btn.getAttribute('data-mp-ext');
+            if (!gid || !window.pet || typeof window.pet.setGameMonthlyPass !== 'function') return;
+            renderTodayGameDailyCard(await window.pet.setGameMonthlyPass({ gameId: gid, days: 30, extend: true }));
+          });
+        });
+      } else {
+        passStrip.hidden = true;
+        passStrip.innerHTML = '';
+      }
+    }
+  }
+  const refreshTodayGameDailyCard = () => {
+    if (window.pet && typeof window.pet.getGameDaily === 'function') {
+      window.pet.getGameDaily().then(renderTodayGameDailyCard).catch(() => {});
+    }
+  };
+  const gdAllBtn = document.getElementById('tdGdAllDoneBtn');
+  if (gdAllBtn) gdAllBtn.addEventListener('click', async () => {
+    if (window.pet && typeof window.pet.markAllGameDaily === 'function') renderTodayGameDailyCard(await window.pet.markAllGameDaily());
+  });
+  const gdPassToggleBtn = document.getElementById('tdGdPassToggleBtn');
+  const gdPassForm = document.getElementById('tdGdPassForm');
+  if (gdPassToggleBtn && gdPassForm) gdPassToggleBtn.addEventListener('click', () => gdPassForm.classList.toggle('open'));
+  const gdPassSaveBtn = document.getElementById('tdGdPassSaveBtn');
+  if (gdPassSaveBtn) gdPassSaveBtn.addEventListener('click', async () => {
+    const gid = document.getElementById('tdGdGameSel')?.value || '';
+    const kind = document.getElementById('tdGdKindSel')?.value || 'mp';
+    const days = Number(document.getElementById('tdGdDaysIn')?.value || 30) || 30;
+    if (!gid || !window.pet) return;
+    const next = kind === 'bp'
+      ? await window.pet.setGameBattlePass({ gameId: gid, days })
+      : await window.pet.setGameMonthlyPass({ gameId: gid, days });
+    renderTodayGameDailyCard(next);
+    if (gdPassForm) gdPassForm.classList.remove('open');
+  });
+  if (window.pet && typeof window.pet.onGameDailyUpdate === 'function') window.pet.onGameDailyUpdate(renderTodayGameDailyCard);
+  if (window.pet && typeof window.pet.onGameCalendarUpdate === 'function') window.pet.onGameCalendarUpdate(refreshTodayGameDailyCard);
+  refreshTodayGameDailyCard();
+
+  // ── 今日分页：本机饮食算热量与体重记录卡片（走 DSH 额度）──
+  if (typeof window.pet.getHealthFitness === 'function') {
+    const hfBadge = document.getElementById('tdHfBadge');
+    const hfIntake = document.getElementById('tdHfIntake');
+    const hfWeight = document.getElementById('tdHfWeight');
+    const hfWorkouts = document.getElementById('tdHfWorkouts');
+    const hfMealsPrev = document.getElementById('tdHfMealsPreview');
+    const hfForm = document.getElementById('tdHfQuickForm');
+    const hfToggle = document.getElementById('tdHfLogToggleBtn');
+    const hfRef = document.getElementById('tdHfRefreshBtn');
+    const hfMealIn = document.getElementById('tdHfMealIn');
+    const hfMealSave = document.getElementById('tdHfMealSaveBtn');
+    const hfWtIn = document.getElementById('tdHfWtIn');
+    const hfWtSave = document.getElementById('tdHfWtSaveBtn');
+
+    function renderDesktopHealthFitness(d) {
+      if (!d || !d.ok) return;
+      const ts = d.todaySummary || {};
+      const ws = d.weightSummary || {};
+      if (hfBadge) hfBadge.textContent = `今日 ${ts.mealCount || 0} 餐`;
+      if (hfIntake) hfIntake.textContent = `${ts.intakeKcal || 0} kcal`;
+      if (hfWeight) hfWeight.textContent = ws.latestKg != null ? `${ws.latestKg} kg` : '未录入';
+      if (hfWorkouts) hfWorkouts.textContent = `${ts.exerciseMin || 0} 分钟`;
+      if (hfMealsPrev) {
+        const meals = Array.isArray(d.todayMeals) ? d.todayMeals : [];
+        hfMealsPrev.textContent = meals.length
+          ? '今日已记：' + meals.slice(0, 3).map((m) => `${m.dishName}(${m.caloriesKcal}kcal)`).join(' · ')
+          : '暂无今日饮食（发食物照到 Telegram 或点「＋记餐/体重」录入）';
+      }
+    }
+    const refreshHf = () => window.pet.getHealthFitness().then(renderDesktopHealthFitness).catch(() => {});
+    if (hfToggle && hfForm) hfToggle.addEventListener('click', (e) => { e.stopPropagation(); hfForm.style.display = hfForm.style.display === 'flex' ? 'none' : 'flex'; });
+    if (hfRef) hfRef.addEventListener('click', (e) => { e.stopPropagation(); refreshHf(); });
+    if (hfMealSave && hfMealIn) hfMealSave.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const txt = String(hfMealIn.value || '').trim();
+      if (!txt) return;
+      hfMealSave.disabled = true;
+      try {
+        const r = await window.pet.logHealthMealText({ text: txt });
+        if (r && r.ok) { hfMealIn.value = ''; renderDesktopHealthFitness(r.snapshot || await window.pet.getHealthFitness()); }
+      } finally { hfMealSave.disabled = false; }
+    });
+    if (hfWtSave && hfWtIn) hfWtSave.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const kg = Number(hfWtIn.value);
+      if (!Number.isFinite(kg) || kg < 25) return;
+      hfWtSave.disabled = true;
+      try {
+        const r = await window.pet.logHealthWeight({ kg });
+        if (r && r.ok) { hfWtIn.value = ''; renderDesktopHealthFitness(r.snapshot || await window.pet.getHealthFitness()); }
+      } finally { hfWtSave.disabled = false; }
+    });
+    if (typeof window.pet.onHealthFitnessUpdate === 'function') window.pet.onHealthFitnessUpdate(renderDesktopHealthFitness);
+    refreshHf();
+  }
 })();
 
 (function initMailParcelUi() {

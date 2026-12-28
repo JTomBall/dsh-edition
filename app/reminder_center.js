@@ -75,8 +75,76 @@ function stripReminderAddress(text, petName) {
   return s;
 }
 
+function normalizeRepeat(repeat) {
+  if (repeat === 'daily' || repeat === 'monthly_last_day' || repeat === 'monthly_last_workday' || repeat === 'yearly') return repeat;
+  return 'none';
+}
+
+function isRecurringRepeat(repeat) {
+  return repeat === 'daily' || repeat === 'monthly_last_day' || repeat === 'monthly_last_workday' || repeat === 'yearly';
+}
+
+function lastWorkdayOfMonth(year, month, hour, min, sec) {
+  const d = new Date(year, month + 1, 0, hour, min, sec, 0);
+  while (d.getDay() === 0 || d.getDay() === 6) {
+    d.setDate(d.getDate() - 1);
+  }
+  return d;
+}
+
+function advanceRepeatAt(atMs, repeat, nowMs) {
+  const nextDate = new Date(atMs);
+  const hour = nextDate.getHours();
+  const min = nextDate.getMinutes();
+  const sec = nextDate.getSeconds();
+  if (repeat === 'daily') {
+    while (nextDate.getTime() <= nowMs) {
+      nextDate.setDate(nextDate.getDate() + 1);
+    }
+    return nextDate.getTime();
+  }
+  if (repeat === 'monthly_last_day') {
+    let year = nextDate.getFullYear();
+    let month = nextDate.getMonth();
+    let candidate = new Date(year, month + 1, 0, hour, min, sec, 0);
+    while (candidate.getTime() <= nowMs) {
+      month += 1;
+      candidate = new Date(year, month + 1, 0, hour, min, sec, 0);
+    }
+    return candidate.getTime();
+  }
+  if (repeat === 'monthly_last_workday') {
+    let year = nextDate.getFullYear();
+    let month = nextDate.getMonth();
+    let candidate = lastWorkdayOfMonth(year, month, hour, min, sec);
+    while (candidate.getTime() <= nowMs) {
+      month += 1;
+      candidate = lastWorkdayOfMonth(year, month, hour, min, sec);
+    }
+    return candidate.getTime();
+  }
+  if (repeat === 'yearly') {
+    let year = nextDate.getFullYear();
+    const month = nextDate.getMonth();
+    const day = nextDate.getDate();
+    let candidate = new Date(year, month, day, hour, min, sec, 0);
+    while (candidate.getTime() <= nowMs) {
+      year += 1;
+      candidate = new Date(year, month, day, hour, min, sec, 0);
+    }
+    return candidate.getTime();
+  }
+  return atMs;
+}
+
 function formatReminderWhen(item) {
-  return item.repeat === 'daily' ? '每天 ' + formatHm(item.at) : formatDateTime(item.at);
+  if (item.repeat === 'daily') return '每天 ' + formatHm(item.at);
+  if (item.repeat === 'monthly_last_day') return '每月末 ' + formatHm(item.at);
+  if (item.repeat === 'yearly') {
+    const d = new Date(item.at);
+    return `每年 ${d.getMonth() + 1}月${d.getDate()}日 ${formatHm(item.at)}`;
+  }
+  return formatDateTime(item.at);
 }
 
 // Read the same scheduled records as the Today card. Queries never create or reschedule items.
@@ -350,7 +418,7 @@ class ReminderCenter {
             id: String(it.id),
             at: Number(it.at),
             label: String(it.label || '大肥鱼的提醒'),
-            repeat: it.repeat === 'daily' ? 'daily' : 'none',
+            repeat: normalizeRepeat(it.repeat),
             urgent: it.urgent === true,
             source: String(it.source || 'chat'),
             icloudEventUrl: String(it.icloudEventUrl || ''),
@@ -397,7 +465,7 @@ class ReminderCenter {
       id,
       at: ts,
       label: cleanLabel(label),
-      repeat: repeat === 'daily' ? 'daily' : 'none',
+      repeat: normalizeRepeat(repeat),
       urgent: urgent === true,
       source: String(source || 'chat'),
       icloudEventUrl: '',
@@ -452,7 +520,7 @@ class ReminderCenter {
       }
     }
     if (patch.repeat != null) {
-      const repeat = patch.repeat === 'daily' ? 'daily' : 'none';
+      const repeat = normalizeRepeat(patch.repeat);
       if (repeat !== rec.repeat) {
         rec.repeat = repeat;
         changed = true;
@@ -640,7 +708,7 @@ class ReminderCenter {
     const CONFIRM_WINDOW_MS = 10 * 60 * 1000;
 
     for (const [id, item] of Array.from(this.items.entries())) {
-      if (item.repeat !== 'daily' && item.firedAt && now - item.firedAt > CONFIRM_WINDOW_MS) {
+      if (!isRecurringRepeat(item.repeat) && item.firedAt && now - item.firedAt > CONFIRM_WINDOW_MS) {
         this.items.delete(id);
         changed = true;
         continue;
@@ -650,12 +718,8 @@ class ReminderCenter {
       const lateMs = now - item.at;
       const missed = isStartup && lateMs > 2 * 60 * 1000;
 
-      if (item.repeat === 'daily') {
-        const nextDate = new Date(item.at);
-        while (nextDate.getTime() <= now) {
-          nextDate.setDate(nextDate.getDate() + 1);
-        }
-        item.at = nextDate.getTime();
+      if (isRecurringRepeat(item.repeat)) {
+        item.at = advanceRepeatAt(item.at, item.repeat, now);
         changed = true;
       } else {
         // 2026-12-06：不再到点即删，改成打 firedAt 保留待确认窗口（今日卡片可确认）
@@ -664,10 +728,10 @@ class ReminderCenter {
       }
 
       // 超过 12 小时前的陈旧过期条目不再补发打扰：
-      // - 每日重复提醒（repeat === 'daily'）：绝不删除！已顺延到下一轮次，直接跳过补发保留；
-      // - 仅单次过期提醒（repeat !== 'daily'）才清理删除。
+      // - 循环重复提醒（daily / monthly_last_day / yearly）：绝不删除！已顺延到下一轮次，直接跳过补发保留；
+      // - 仅单次过期提醒才清理删除。
       if (missed && lateMs > 12 * 3600 * 1000) {
-        if (item.repeat !== 'daily') {
+        if (!isRecurringRepeat(item.repeat)) {
           this.items.delete(id);
         }
         changed = true;

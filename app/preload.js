@@ -230,4 +230,24 @@ contextBridge.exposeInMainWorld('pet', {
     ipcRenderer.on('pet:game-cal-alert', fn);
     return () => { ipcRenderer.removeListener('pet:game-cal-alert', fn); };
   },
+  getGameDaily: () => ipcRenderer.invoke('pet:game-daily-get'),
+  toggleGameDaily: (gameId) => ipcRenderer.invoke('pet:game-daily-toggle', gameId),
+  markAllGameDaily: () => ipcRenderer.invoke('pet:game-daily-all-done'),
+  setGameMonthlyPass: (payload) => ipcRenderer.invoke('pet:game-daily-mp', payload),
+  setGameBattlePass: (payload) => ipcRenderer.invoke('pet:game-daily-bp', payload),
+  onGameDailyUpdate: (cb) => {
+    const fn = (_e, payload) => { try { cb(payload); } catch {} };
+    ipcRenderer.on('pet:game-daily-update', fn);
+    return () => { ipcRenderer.removeListener('pet:game-daily-update', fn); };
+  },
+  getHealthFitness: () => ipcRenderer.invoke('pet:health-fitness-get'),
+  logHealthMealText: (payload) => ipcRenderer.invoke('pet:health-fitness-meal-text', payload),
+  logHealthWeight: (payload) => ipcRenderer.invoke('pet:health-fitness-weight', payload),
+  reviseHealthMeal: (payload) => ipcRenderer.invoke('pet:health-fitness-revise', payload),
+  deleteHealthMeal: (mealId) => ipcRenderer.invoke('pet:health-fitness-del', mealId),
+  onHealthFitnessUpdate: (cb) => {
+    const fn = (_e, payload) => { try { cb(payload); } catch {} };
+    ipcRenderer.on('pet:health-fitness-update', fn);
+    return () => { ipcRenderer.removeListener('pet:health-fitness-update', fn); };
+  },
 });

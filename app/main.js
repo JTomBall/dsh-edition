@@ -49,6 +49,8 @@ const { createExpenseLedger, parseExpenseLedgerChatIntent } = require('./expense
 const { createPriceWatch, parsePriceWatchChatIntent } = require('./price_watch');
 const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, reminderQueryReply, matchReminderAckReply, buildRecentReminderContext } = require('./reminder_center');
 const { createGameCalendarService } = require('./game_calendar');
+const { createGameDailyTracker } = require('./game_daily_tracker');
+const { createHealthFitnessTracker } = require('./health_fitness_tracker');
 const { createBackupVault } = require('./backup_vault');
 const { createRollbackManager } = require('./rollback_manager');
 const { createMegaBackupClient } = require('./mega_backup');
@@ -6269,6 +6271,33 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       const ext = path.extname(originalName) || path.extname(dl.filePath || '') || (isDoc ? '.bin' : '.jpg');
       const mime = isDoc ? String(document.mime_type || '') : 'image/jpeg';
       const isPdfDoc = isDoc && (/\.pdf$/i.test(ext) || /application\/pdf/i.test(mime));
+      const isCsvDoc = isDoc && (/\.csv$/i.test(ext) || /text\/csv/i.test(mime));
+      if (isCsvDoc && typeof expenseLedger !== 'undefined' && expenseLedger) {
+        const csvMod = require('./paypay_csv');
+        const looksPayPay = /(?:paypay|ペイペイ|取引履歴|明细|账单|记账|对账)/i.test(originalName + ' ' + capText)
+          || csvMod.isPayPayCsvText(csvMod.decodeCsvBuffer(dl.buffer));
+        if (looksPayPay) {
+          const ppRes = expenseLedger.importPayPayCsvBuffer(dl.buffer, { fileName: originalName || 'paypay.csv' });
+          await notifier.sendTelegramMessage(expenseLedger.formatPayPayImportReport(ppRes), { chatId });
+          return;
+        }
+      }
+      if (!isDoc && capText && /(?:饮食|热量|卡路里|算热量|减脂|吃了|早饭|午饭|晚饭|宵夜|奶茶|咖啡|\/meal|\/diet|\/eat)/i.test(capText)) {
+        await notifier.sendTelegramMessage('🍱 收到食物照片！正在用 DSH 多模态模型帮你识别菜品与估算卡路里…', { chatId });
+        const mr = await healthFitnessTracker.estimateMealFromPhoto({
+          imageBase64: dl.buffer.toString('base64'),
+          mime,
+          caption: capText,
+          aiService,
+        });
+        if (mr && mr.ok && mr.meal) {
+          emitHealthFitnessUpdateToWin();
+          await notifier.sendTelegramMessage(formatMealCardText(mr.meal), { chatId, replyMarkup: buildMealCardMarkup(mr.meal.id) });
+        } else {
+          await notifier.sendTelegramMessage('识别饮食失败：' + ((mr && mr.error) || '请附上菜品名重试'), { chatId });
+        }
+        return;
+      }
       if (isPdfDoc && (/(?:入出金|明細|明细|通帳|通帐|三菱|mufg|ufj|smbc|三井住友|statement|bank)/i.test(originalName) || /(?:对账|理账|平账|记账|账单|明细|入出金|mufg|ufj|smbc)/i.test(capText))) {
         await getTelegramBotExt().handleBankPdfMessage({
           chatId,
@@ -6333,11 +6362,17 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       );
       if (!isDoc) {
         const scanTok = getTelegramBotExt().registerPendingScanBuffer({ chatId, buffer: dl.buffer, mime, caption: capText });
+        const mealTok = registerPendingMealPhoto({ chatId, buffer: dl.buffer, mime, caption: capText });
         if (scanTok) {
-          await notifier.sendTelegramMessage('💡 如果这张是生活单据/不在票，或快递员拍的置き配照片，可点下方一键视觉识别：', {
+          await notifier.sendTelegramMessage('💡 如果这张是生活单据/不在票、快递置き配照片，或食物热量照片，可点下方一键识别：', {
             chatId,
             silent: true,
-            replyMarkup: { inline_keyboard: [[{ text: '📄 识别单据入日历', callback_data: 'scan:run:' + scanTok }, { text: '📦 识别快递放哪了', callback_data: 'pkg:photo:' + scanTok }]] },
+            replyMarkup: {
+              inline_keyboard: [
+                [{ text: '📄 识别单据入日历', callback_data: 'scan:run:' + scanTok }, { text: '📦 识别快递放哪了', callback_data: 'pkg:photo:' + scanTok }],
+                [{ text: '🍱 记饮食 / 估算卡路里', callback_data: 'healthmeal:analyze:' + mealTok }],
+              ],
+            },
           });
         }
       } else if (isPdfDoc) {
@@ -6358,6 +6393,95 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
   }
 
   if (!trimmed) return;
+
+  // A-0.5 饮食热量打字修正等待会话（点击「✏️ 打字修正热量 / 口味重算」后直接回文字即可）
+  const waitMealRev = pendingMealRevision.get(String(chatId));
+  if (waitMealRev) {
+    if (waitMealRev.expiresAt < Date.now()) {
+      pendingMealRevision.delete(String(chatId));
+    } else if (!trimmed.startsWith('/')) {
+      pendingMealRevision.delete(String(chatId));
+      await notifier.sendTelegramMessage(`🧠 收到修正说明「${trimmed.slice(0, 50)}」，正在结合原菜品与口味重新核算卡路里…`, { chatId });
+      const rev = await healthFitnessTracker.reviseMeal({
+        mealId: waitMealRev.mealId,
+        userNote: trimmed,
+        aiService,
+      });
+      if (rev && rev.ok && rev.meal) {
+        emitHealthFitnessUpdateToWin();
+        await notifier.sendTelegramMessage(formatMealCardText(rev.meal, '✅ 已按你的说明重新核算热量'), {
+          chatId,
+          replyMarkup: buildMealCardMarkup(rev.meal.id),
+        });
+      } else {
+        await notifier.sendTelegramMessage('修正失败：' + ((rev && rev.error) || '未知错误'), { chatId });
+      }
+      return;
+    }
+  }
+
+  // A-0.6 二游日课 & 月卡/战令命令（/daily /pass /mp /bp）
+  if (typeof gameDailyTracker !== 'undefined' && gameDailyTracker) {
+    if (await gameDailyTracker.handleTelegramCommand({ chatId, text: trimmed, notifier })) {
+      emitGameDailyUpdateToWin();
+      return;
+    }
+  }
+
+  // A-0.7 饮食热量与体重快捷命令（/meal /diet /eat /weight /体重 /workout /运动）
+  const mealCmdM = trimmed.match(/^\/(?:meal|diet|eat|饮食)(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+  if (mealCmdM) {
+    const desc = String(mealCmdM[1] || '').trim();
+    if (!desc) {
+      const snap = healthFitnessTracker.getDashboardSnapshot();
+      const ts = snap.todaySummary || {};
+      const meals = snap.todayMeals || [];
+      const lines = [
+        `🍱 今日饮食与热量记录（${snap.today}）`,
+        `• 今日摄入：${ts.intakeKcal || 0} kcal（共 ${ts.mealCount || 0} 餐）`,
+        `• 最新体重：${snap.weightSummary && snap.weightSummary.latestKg != null ? snap.weightSummary.latestKg + ' kg' : '未录入'}`,
+        ...(meals.length ? ['', ...meals.map((m, i) => `${i + 1}. ${m.dishName} · ${m.caloriesKcal} kcal`)] : ['\n暂无记录：直接发食物照片附言「算热量」，或发 `/meal 鸡胸肉便当少油`']),
+      ];
+      await notifier.sendTelegramMessage(lines.join('\n'), { chatId });
+      return;
+    }
+    const r = await healthFitnessTracker.estimateMealFromText({ text: desc, aiService });
+    if (r && r.ok && r.meal) {
+      emitHealthFitnessUpdateToWin();
+      await notifier.sendTelegramMessage(formatMealCardText(r.meal), { chatId, replyMarkup: buildMealCardMarkup(r.meal.id) });
+    } else {
+      await notifier.sendTelegramMessage('记录饮食失败：' + ((r && r.error) || '未知错误'), { chatId });
+    }
+    return;
+  }
+  const wtCmdM = trimmed.match(/^\/(?:weight|体重)(?:@\w+)?\s+([0-9.]+)(?:\s+([\s\S]+))?$/i);
+  if (wtCmdM) {
+    const kg = Number(wtCmdM[1]);
+    const note = String(wtCmdM[2] || '').trim();
+    const r = healthFitnessTracker.logWeight({ kg, note, source: 'telegram' });
+    if (r && r.ok) {
+      emitHealthFitnessUpdateToWin();
+      await notifier.sendTelegramMessage(`⚖️ 已记录今日体重：${r.entry.kg} kg${note ? '（' + note + '）' : ''}`, { chatId });
+    } else {
+      await notifier.sendTelegramMessage('记录体重失败：' + ((r && r.error) || '请输入合理数值如 /weight 54.2'), { chatId });
+    }
+    return;
+  }
+  const woCmdM = trimmed.match(/^\/(?:workout|运动)(?:@\w+)?\s+([\s\S]+)$/i);
+  if (woCmdM) {
+    const raw = String(woCmdM[1] || '').trim();
+    const minM = raw.match(/(\d{1,3})\s*(?:分|分钟|min|m)\b/i);
+    const minutes = minM ? Number(minM[1]) : 30;
+    const title = raw.replace(/(\d{1,3})\s*(?:分|分钟|min|m)\b/i, '').trim() || '日常运动';
+    const r = healthFitnessTracker.logWorkout({ title, minutes, source: 'telegram' });
+    if (r && r.ok) {
+      emitHealthFitnessUpdateToWin();
+      await notifier.sendTelegramMessage(`🏃 已记录运动：${r.entry.title}（${r.entry.minutes} 分钟）`, { chatId });
+    } else {
+      await notifier.sendTelegramMessage('记录运动失败：' + ((r && r.error) || '未知错误'), { chatId });
+    }
+    return;
+  }
 
   // A0. 紧急逃生舱：显式 /restart 与 /rollback 永远优先于所有扩展模块，防止扩展抛错时把远程恢复锁死
   if (/^\/restart(@\w+)?$/i.test(trimmed)) {
@@ -7201,6 +7325,52 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
     return;
   }
 
+  if (typeof gameDailyTracker !== 'undefined' && gameDailyTracker) {
+    if (await gameDailyTracker.handleTelegramCallback({ chatId, messageId, callbackQueryId, data, notifier })) {
+      emitGameDailyUpdateToWin();
+      return;
+    }
+  }
+  if (String(data || '').startsWith('healthmeal:')) {
+    const hmParts = String(data || '').split(':');
+    const act = hmParts[1] || '';
+    const refId = hmParts[2] || '';
+    if (act === 'analyze') {
+      const entry = pendingMealPhotos.get(refId);
+      if (!entry || entry.expiresAt < Date.now()) {
+        await notifier.answerCallbackQuery(callbackQueryId, '该照片已过期，请重发一张 ⌛');
+        return;
+      }
+      pendingMealPhotos.delete(refId);
+      await notifier.answerCallbackQuery(callbackQueryId, '正在用 DSH 视觉模型估算热量…');
+      const mr = await healthFitnessTracker.estimateMealFromPhoto({
+        imageBase64: entry.buffer.toString('base64'),
+        mime: entry.mime,
+        caption: entry.caption,
+        aiService,
+      });
+      if (mr && mr.ok && mr.meal) {
+        emitHealthFitnessUpdateToWin();
+        await notifier.sendTelegramMessage(formatMealCardText(mr.meal), { chatId, replyMarkup: buildMealCardMarkup(mr.meal.id) });
+      } else {
+        await notifier.sendTelegramMessage('食物热量识别失败：' + ((mr && mr.error) || '请附上一句菜名重试'), { chatId });
+      }
+      return;
+    }
+    if (act === 'revise') {
+      pendingMealRevision.set(String(chatId), { mealId: refId, expiresAt: Date.now() + 10 * 60 * 1000 });
+      await notifier.answerCallbackQuery(callbackQueryId, '请直接打字回复新热量或口味修正');
+      await notifier.sendTelegramMessage('✏️ 请直接回复这条消息：\n• 改数字：直接发 `520` 或 `520大卡`\n• 按口味/份量重算：比如「汤没喝、米饭只吃一半、偏少油」\n大肥鱼会自动结合原菜品重新帮你核算卡路里！', { chatId });
+      return;
+    }
+    if (act === 'del') {
+      const dr = healthFitnessTracker.deleteMeal(refId);
+      emitHealthFitnessUpdateToWin();
+      await notifier.answerCallbackQuery(callbackQueryId, dr && dr.ok ? '已删除该条饮食记录' : '记录不存在');
+      return;
+    }
+  }
+
   if (await getTelegramBotExt().handleCallback({ chatId, messageId, text, callbackQueryId, data, notifier })) {
     return;
   }
@@ -7651,6 +7821,142 @@ const gameCalendar = createGameCalendarService({
       });
     }
   },
+});
+
+// ── 二游每日日课 & 月卡/战令追踪（严格以二游日历卡片勾选为唯一数据源）──
+const gameDailyTracker = createGameDailyTracker({
+  stateFile: path.join(USER_ACCOUNTS_DIR, 'game-daily-tracker.json'),
+  gameCalendarConfigFile: path.join(USER_ACCOUNTS_DIR, 'game-calendar-config.json'),
+  gameCalendarService: gameCalendar,
+  log: (line) => log('game-daily ' + line),
+});
+function getGameDailyPayload() {
+  return { ok: true, daily: gameDailyTracker.getDailyStatus(), pass: gameDailyTracker.getPassSummary() };
+}
+function emitGameDailyUpdateToWin() {
+  if (win && !win.isDestroyed()) {
+    try { win.webContents.send('pet:game-daily-update', getGameDailyPayload()); } catch {}
+  }
+}
+ipcMain.handle('pet:game-daily-get', () => getGameDailyPayload());
+ipcMain.handle('pet:game-daily-toggle', (_e, gameId) => {
+  const r = gameDailyTracker.toggleDone(gameId);
+  emitGameDailyUpdateToWin();
+  return { ...r, ...getGameDailyPayload() };
+});
+ipcMain.handle('pet:game-daily-all-done', () => {
+  const r = gameDailyTracker.markDone('all', { done: true, by: 'manual' });
+  emitGameDailyUpdateToWin();
+  return { ...r, ...getGameDailyPayload() };
+});
+ipcMain.handle('pet:game-daily-mp', (_e, payload = {}) => {
+  const r = gameDailyTracker.setMonthlyPass(payload.gameId, Number(payload.days) || 30, {
+    extend: Boolean(payload.extend),
+    billingCurrency: payload.billingCurrency || '',
+  });
+  emitGameDailyUpdateToWin();
+  return { ...r, ...getGameDailyPayload() };
+});
+ipcMain.handle('pet:game-daily-bp', (_e, payload = {}) => {
+  const r = gameDailyTracker.setBattlePass(payload.gameId, {
+    endsOn: payload.endsOn || '',
+    daysLeft: payload.days != null ? Number(payload.days) : null,
+    purchased: payload.purchased !== false,
+    billingCurrency: payload.billingCurrency || '',
+  });
+  emitGameDailyUpdateToWin();
+  return { ...r, ...getGameDailyPayload() };
+});
+setTimeout(() => {
+  try {
+    const res = gameDailyTracker.evaluateTrigger('pc_boot');
+    if (res && res.shouldNotify) {
+      if (res.voiceLine) { try { emitChatTurn(res.voiceLine); } catch {} }
+      pushMobileNotification({
+        event: 'gameCalendar',
+        title: '🎮 二游每日日课 & 月卡提醒',
+        body: res.cardText,
+        priority: 'normal',
+        barkCall: false,
+        replyMarkup: res.replyMarkup,
+      });
+    }
+  } catch {}
+}, 35_000).unref?.();
+setInterval(() => {
+  try {
+    const act = activityMonitor && typeof activityMonitor.agentActivity === 'function' ? activityMonitor.agentActivity() : null;
+    const procName = act && (act.processName || act.app || act.label || '');
+    if (procName) {
+      const autoDone = gameDailyTracker.recordProcessTick([procName], 30);
+      if (autoDone && autoDone.length) emitGameDailyUpdateToWin();
+    }
+  } catch {}
+}, 30_000).unref?.();
+
+// ── 本机饮食拍照算热量 & 口味修正 + 体重/运动记录（走 DSH / aiService 额度）──
+const healthFitnessTracker = createHealthFitnessTracker({
+  storageFile: path.join(USER_ACCOUNTS_DIR, 'health-fitness.json'),
+  log: (line) => log('health-fitness ' + line),
+});
+const pendingMealPhotos = new Map();
+const pendingMealRevision = new Map();
+function registerPendingMealPhoto({ chatId, buffer, mime, caption }) {
+  const tok = crypto.randomBytes(6).toString('hex');
+  pendingMealPhotos.set(tok, { chatId: String(chatId), buffer, mime, caption, expiresAt: Date.now() + 15 * 60 * 1000 });
+  if (pendingMealPhotos.size > 20) {
+    const oldest = pendingMealPhotos.keys().next().value;
+    pendingMealPhotos.delete(oldest);
+  }
+  return tok;
+}
+function formatMealCardText(meal, prefix = '🍱 已识别并记录这顿饮食') {
+  const itemsStr = Array.isArray(meal.items) && meal.items.length
+    ? '\n• 拆解：' + meal.items.slice(0, 6).map((it) => `${it.name}${it.portion ? `(${it.portion})` : ''}≈${it.kcal}kcal`).join('、')
+    : '';
+  const revStr = Array.isArray(meal.revisions) && meal.revisions.length
+    ? `\n• ✏️ 修正记录：${meal.initialKcal} → ${meal.caloriesKcal} kcal（${meal.revisions[meal.revisions.length - 1].reason || '已修正'}）`
+    : '';
+  return [
+    `${prefix}：${meal.dishName}`,
+    `• 🔥 预估热量：${meal.caloriesKcal} kcal（蛋白 ${meal.proteinG}g · 碳水 ${meal.carbsG}g · 脂肪 ${meal.fatG}g）`,
+    meal.tasteNotes ? `• 👅 口味/油脂判断：${meal.tasteNotes}` : '',
+    meal.reasoning ? `• 🧠 AI 依据：${meal.reasoning}` : '',
+  ].filter(Boolean).join('\n') + itemsStr + revStr;
+}
+function buildMealCardMarkup(mealId) {
+  return {
+    inline_keyboard: [[
+      { text: '✏️ 打字修正热量 / 口味重算', callback_data: 'healthmeal:revise:' + mealId },
+      { text: '🗑 删除', callback_data: 'healthmeal:del:' + mealId },
+    ]],
+  };
+}
+function emitHealthFitnessUpdateToWin() {
+  if (win && !win.isDestroyed()) {
+    try { win.webContents.send('pet:health-fitness-update', healthFitnessTracker.getDashboardSnapshot()); } catch {}
+  }
+}
+ipcMain.handle('pet:health-fitness-get', () => healthFitnessTracker.getDashboardSnapshot());
+ipcMain.handle('pet:health-fitness-meal-text', async (_e, payload = {}) => {
+  const r = await healthFitnessTracker.estimateMealFromText({ text: payload.text || '', aiService });
+  if (r && r.ok) emitHealthFitnessUpdateToWin();
+  return { ...r, snapshot: healthFitnessTracker.getDashboardSnapshot() };
+});
+ipcMain.handle('pet:health-fitness-weight', (_e, payload = {}) => {
+  const r = healthFitnessTracker.logWeight({ kg: Number(payload.kg), note: payload.note || '', source: 'desktop' });
+  if (r && r.ok) emitHealthFitnessUpdateToWin();
+  return { ...r, snapshot: healthFitnessTracker.getDashboardSnapshot() };
+});
+ipcMain.handle('pet:health-fitness-revise', async (_e, payload = {}) => {
+  const r = await healthFitnessTracker.reviseMeal({ mealId: payload.mealId, userNote: payload.userNote || '', manualKcal: Number(payload.manualKcal) || 0, aiService });
+  if (r && r.ok) emitHealthFitnessUpdateToWin();
+  return { ...r, snapshot: healthFitnessTracker.getDashboardSnapshot() };
+});
+ipcMain.handle('pet:health-fitness-del', (_e, mealId) => {
+  const r = healthFitnessTracker.deleteMeal(mealId);
+  emitHealthFitnessUpdateToWin();
+  return { ...r, snapshot: healthFitnessTracker.getDashboardSnapshot() };
 });
 
 function calcGameCalendarBounds(w = 470, h = 690) {

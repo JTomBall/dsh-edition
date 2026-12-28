@@ -1,4 +1,4 @@
-/* ===========================================================================
+﻿/* ===========================================================================
  * 大肥鱼桌宠 —— 非官方个人实验分支
  * ---------------------------------------------------------------------------
  * 源码来源：https://github.com/ygc06/fishpet-release
@@ -61,9 +61,15 @@ const DEFAULT_CONFIG = Object.freeze({
     endpoint: 'https://api.breeze.blue',
     apiKey: '',
     voiceId: 'voc_8yud7hz7c9q2',
+    voiceName: '默认云端声线',
     languageCode: 'zh',
     modelId: '',
     speed: 1.2,
+    advisorVoiceId: 'voc_2msv3gywnwjj',
+    advisorVoiceName: '哈基米参谋（小恶魔古灵精怪版）',
+    advisorSpeed: 1.08,
+    voicePresets: [],
+    advisorPresets: [],
   },
 });
 
@@ -186,6 +192,10 @@ function normalizeConfig(rawValue, envValue = process.env) {
         rawBreeze.voiceId || raw.voice,
         DEFAULT_CONFIG.breeze.voiceId
       ),
+      voiceName: text(
+        rawBreeze.voiceName,
+        DEFAULT_CONFIG.breeze.voiceName
+      ),
       languageCode: text(
         rawBreeze.languageCode,
         DEFAULT_CONFIG.breeze.languageCode
@@ -196,6 +206,21 @@ function normalizeConfig(rawValue, envValue = process.env) {
         if (!Number.isFinite(value)) return DEFAULT_CONFIG.breeze.speed;
         return Math.max(0.5, Math.min(2, value));
       })(),
+      advisorVoiceId: text(
+        rawBreeze.advisorVoiceId,
+        DEFAULT_CONFIG.breeze.advisorVoiceId
+      ),
+      advisorVoiceName: text(
+        rawBreeze.advisorVoiceName,
+        DEFAULT_CONFIG.breeze.advisorVoiceName
+      ),
+      advisorSpeed: (() => {
+        const value = Number(rawBreeze.advisorSpeed);
+        if (!Number.isFinite(value)) return DEFAULT_CONFIG.breeze.advisorSpeed;
+        return Math.max(0.5, Math.min(2, value));
+      })(),
+      voicePresets: Array.isArray(rawBreeze.voicePresets) ? rawBreeze.voicePresets : [],
+      advisorPresets: Array.isArray(rawBreeze.advisorPresets) ? rawBreeze.advisorPresets : [],
     },
   };
 }
@@ -672,8 +697,8 @@ const JP_OVERRIDE_READINGS = [
   ['不在票', 'ふざいひょう'],
 ];
 
-// 无假名也明确属于日语专有词的列表（地名/车站/铁路/快递/日本机构等），用于在中日混排中准确划入 ja 段
-const JP_UNAMBIGUOUS_KANJI_WORDS = [
+// 严格日语专属词（含日式汉字/假名/日本机构专称，即便句子其余部分为中文也明确归入 ja 段）
+const JP_STRICT_KANJI_WORDS = [
   '東京スカイツリー', '東京ディズニー', '千葉ニュータウン中央', '印旛日本医大',
   '上野東京ライン', '湘南新宿ライン', '京成押上線', '都営浅草線', '総武快速',
   '北総鉄道', '北総線', '山手線', '中央線', '京葉線', '総武線', '浅草線',
@@ -687,6 +712,11 @@ const JP_UNAMBIGUOUS_KANJI_WORDS = [
   'ヤマト運輸', '佐川急便', '日本郵便', '宅急便', '乗換案内', '乗り換え',
   '配達日・時間帯指定', '時間帯指定', '配達完了', '配達中', '不在票', '置き配',
   '宅配ボックス', '郵便受け', '玄関ドア前', '粗大ごみ',
+].sort((a, b) => b.length - a.length);
+
+// 中日共用汉字地名：仅当整句已处于日语/中日混排语境（含假名或严格日语专词）且后面未紧跟简体中文机构词（如「白井邮局」）时才归入 ja 段，
+// 防止纯中文播报（如「白井邮局今天上午签收的」）被腰斩成孤立 3 字日语「しろい」+ 中文「邮局」导致云端语音割裂抽搐！
+const JP_SHARED_PLACE_WORDS = [
   '東村山市', '東村山', '西船橋', '東船橋', '東松戸', '大手町', '秋葉原',
   '表参道', '六本木', '高田馬場', '新鎌ヶ谷', '京成高砂', '押上', '青砥',
   '新宿', '渋谷', '池袋', '品川', '上野', '横浜', '大宮', '千葉', '船橋', '白井',
@@ -700,10 +730,18 @@ const ZH_BOUNDARY_CHAR_CLASS = '的了吗呢吧哦喔呀啦哈嘛啊在去到是
 const ZH_QUOTE_BLOCK_RE = /[这那们么什没给把被很请帮您咱哪谁怎吗呢吧哦喔呀啦哈嘛的了和跟与或个件封条块买订收扫记设]/;
 
 const JP_KANJI_NO_BOUNDARY = `(?:(?![${ZH_BOUNDARY_CHAR_CLASS}])[\\u4E00-\\u9FFF々ヶ])`;
+const JP_STRICT_KANJI_RE = new RegExp(
+  '(?:' +
+  JP_STRICT_KANJI_WORDS.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') +
+  `|${JP_KANJI_NO_BOUNDARY}{1,5}(?:営業所|営業支店|郵便局|駅|線|空港|新幹線|宅急便|運輸|急便)` +
+  ')',
+  'g'
+);
 const JP_UNAMBIGUOUS_KANJI_RE = new RegExp(
   '(?:' +
-  JP_UNAMBIGUOUS_KANJI_WORDS.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') +
+  JP_STRICT_KANJI_WORDS.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') +
   `|${JP_KANJI_NO_BOUNDARY}{1,5}(?:営業所|営業支店|郵便局|駅|線|空港|新幹線|宅急便|運輸|急便)` +
+  '|(?:' + JP_SHARED_PLACE_WORDS.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')(?![邮站市县区省的寄发到这那])' +
   ')',
   'g'
 );
@@ -807,6 +845,9 @@ function splitBreezeMixedSegments(speech) {
     if (cur < sub.length) rawSegs.push({ lang: 'zh', text: sub.slice(cur) });
   };
 
+  const hasJaContext = KANA_CHAR_RE.test(raw) || (JP_STRICT_KANJI_RE.lastIndex = 0, JP_STRICT_KANJI_RE.test(raw));
+  const activeKanjiRe = hasJaContext ? JP_UNAMBIGUOUS_KANJI_RE : JP_STRICT_KANJI_RE;
+
   for (const part of coarseParts) {
     if (part.lockedJa) {
       const jpReadable = applyJapaneseReadingDict(part.text).trim();
@@ -818,10 +859,10 @@ function splitBreezeMixedSegments(speech) {
       continue;
     }
     const chunk = part.text;
-    JP_UNAMBIGUOUS_KANJI_RE.lastIndex = 0;
+    activeKanjiRe.lastIndex = 0;
     let cursor = 0;
     let m;
-    while ((m = JP_UNAMBIGUOUS_KANJI_RE.exec(chunk)) !== null) {
+    while ((m = activeKanjiRe.exec(chunk)) !== null) {
       if (m.index > cursor) emitSubChunk(chunk.slice(cursor, m.index));
       const jpReadable = applyJapaneseReadingDict(m[0]).trim();
       if (hasSpokenContent(jpReadable)) rawSegs.push({ lang: 'ja', text: jpReadable });
@@ -1043,12 +1084,22 @@ function safeError(error) {
 class VoiceTts {
   constructor(options = {}) {
     this.configFile = options.configFile || '';
+    this.env = options.env || process.env;
     this.log = typeof options.log === 'function' ? options.log : () => {};
     this.config = normalizeConfig(
       readJson(this.configFile),
-      options.env || process.env
+      this.env
     );
     this.cache = new Map();
+  }
+
+  reloadConfig() {
+    this.config = normalizeConfig(
+      readJson(this.configFile),
+      this.env
+    );
+    this.cache.clear();
+    return this.config;
   }
 
   providerConfigured() {
@@ -1118,17 +1169,32 @@ class VoiceTts {
       return { ok: false, reason: 'empty' };
     }
     const emotion = text(options.emotion).toLowerCase();
-    const breezeMode = this.config.provider === 'breeze'
-      ? resolveBreezeRouting(this.config, cleaned.speech).mode
+    const voiceIdOverride = text(options.voiceIdOverride);
+    const speedOverrideNum = Number(options.speedOverride);
+    const hasSpeedOverride = Number.isFinite(speedOverrideNum) && speedOverrideNum >= 0.6 && speedOverrideNum <= 2.0;
+    const effConfig = (voiceIdOverride || hasSpeedOverride) && this.config.provider === 'breeze'
+      ? {
+          ...this.config,
+          breeze: {
+            ...this.config.breeze,
+            voiceId: voiceIdOverride || this.config.breeze.voiceId,
+            speed: hasSpeedOverride ? speedOverrideNum : this.config.breeze.speed,
+          },
+        }
+      : this.config;
+    const effVoice = voiceIdOverride || this.activeVoice();
+    const breezeMode = effConfig.provider === 'breeze'
+      ? resolveBreezeRouting(effConfig, cleaned.speech).mode
       : '';
     const cacheKey = crypto.createHash('sha256').update(JSON.stringify({
-      provider: this.config.provider,
-      voice: this.activeVoice(),
+      provider: effConfig.provider,
+      voice: effVoice,
+      speed: effConfig.breeze ? effConfig.breeze.speed : '',
       text: cleaned.speech,
-      emotion: this.config.emotionProsody ? emotion : '',
-      rate: this.config.rate,
-      pitch: this.config.pitch,
-      model: this.config.openai.model,
+      emotion: effConfig.emotionProsody ? emotion : '',
+      rate: effConfig.rate,
+      pitch: effConfig.pitch,
+      model: effConfig.openai.model,
       breezeMode,
     })).digest('hex');
     const cached = this.cacheGet(cacheKey);
@@ -1136,14 +1202,14 @@ class VoiceTts {
 
     try {
       let result = null;
-      if (this.config.provider === 'edge') {
-        result = await synthesizeEdge(this.config, cleaned.speech, emotion);
-      } else if (this.config.provider === 'azure') {
-        result = await synthesizeAzure(this.config, cleaned.speech, emotion);
-      } else if (this.config.provider === 'breeze') {
-        result = await synthesizeBreeze(this.config, cleaned.speech, emotion);
+      if (effConfig.provider === 'edge') {
+        result = await synthesizeEdge(effConfig, cleaned.speech, emotion);
+      } else if (effConfig.provider === 'azure') {
+        result = await synthesizeAzure(effConfig, cleaned.speech, emotion);
+      } else if (effConfig.provider === 'breeze') {
+        result = await synthesizeBreeze(effConfig, cleaned.speech, emotion);
       } else {
-        result = await synthesizeOpenAI(this.config, cleaned.speech, emotion);
+        result = await synthesizeOpenAI(effConfig, cleaned.speech, emotion);
       }
       if (!result || !result.audio || !result.audio.length) {
         throw new Error('cloud voice returned no audio');
@@ -1156,8 +1222,8 @@ class VoiceTts {
         audio: new Uint8Array(result.audio),
         mime: result.mime || 'audio/mpeg',
         format: result.format || 'mp3',
-        provider: this.config.provider,
-        voice: this.activeVoice(),
+        provider: effConfig.provider,
+        voice: effVoice,
         truncated: cleaned.truncated,
         durationEstimate: Math.max(0.55, cleaned.speech.length / 4.2),
       };
@@ -1198,3 +1264,4 @@ module.exports = {
   applyJapaneseReadingDict,
   VoiceTts,
 };
+

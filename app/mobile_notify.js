@@ -724,6 +724,10 @@ class MobileNotifier {
             { command: 'brief', description: '今日综合简报（天气/日程/二游/商品）' },
             { command: 'price', description: '海外商品盯梢列表与添加（/price add 链接）' },
             { command: 'game', description: '二游更新日历与维护倒计时' },
+            { command: 'daily', description: '二游每日日课打卡（与二游卡片同步）' },
+            { command: 'pass', description: '小月卡与大月卡/战令到期追踪' },
+            { command: 'meal', description: 'AI 饮食热量估算与口味修正（拍照或文字）' },
+            { command: 'weight', description: '记录体重（如 /weight 54.2）' },
             { command: 'today', description: '查看今日日程与待办提醒' },
             { command: 'cal', description: '查看近7天日程或新建（/cal add 明天 14:30 标题）' },
             { command: 'route', description: '出行路线规划（默认Google Maps，支持到达反推）' },
@@ -985,7 +989,8 @@ class MobileNotifier {
           + '🛍 商品盯梢：/price [add 链接|refresh|del] 海外商品盯梢\n'
           + '📦 邮箱与快递：/mail [/mail_digest /mail_clean /mail_setup] 多邮箱安全分类归档与自动抓单；/pkg [/pkg_list 含发出方与货物摘要 /pkg_add 单号 /pkg_refresh /pkg_done] 双路快递追踪（重复录入语音吐槽）＋ 发置き配照片识图定位\n'
           + '💳 双银行记账对账：/ledger [/ledger_mufg /ledger_smbc /ledger_set /ledger_find /ledger_bills] 多银行分账、邮件 0-Token 自动记账、直传银行明细 PDF 自动平账到 ¥0\n'
-          + '📅 日程与出行：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/game 二游日历\n'
+          + '📅 日程与出行：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/game 二游日历；/daily /pass 二游日课与月卡战令\n'
+          + '🍱 饮食与体重：发食物照点「🍱 记饮食/算热量」或 /meal 菜品描述 估卡路里并支持打字按口味重算；/weight 体重kg；/workout 运动 分钟\n'
           + '⏰ 提醒同步：/remind 18:30 买牛奶 或直接发「明天下午3点提醒我开会」；/reminders 查看/取消\n'
           + '📦 备份保险箱：发图片/文件自动备份到电脑；/backup 文本；/backups 列表；/find 关键词 找回\n'
           + '🖥 电脑与排错：/status 温度硬件；/fan 65 调风扇；/screen 截屏；/uac 查授权；/notify 切推送；/logs 查日志；/say 说话\n'

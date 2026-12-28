@@ -1279,6 +1279,21 @@
   .today-card.wide{grid-column:1 / -1}
   .today-card.wide b{font-size:21px;letter-spacing:.02em}
   .today-card.wide em{font-size:11px}
+  .mkt-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px}
+  .mkt-head-acts{display:inline-flex;align-items:center;gap:4px}
+  .mkt-mini-btn{border:1px solid rgba(15,23,42,.10);background:rgba(255,255,255,.78);color:#334155;border-radius:7px;padding:2px 7px;font-size:10.5px;cursor:pointer;line-height:1.35;transition:background .15s,border-color .15s}
+  .mkt-mini-btn:hover{background:#fff;border-color:rgba(14,165,233,.45);color:#0369a1}
+  .gd-chips{display:grid;grid-template-columns:1fr 1fr;gap:5px;margin-top:6px;width:100%}
+  .gd-chip{display:flex;align-items:center;gap:5px;padding:5px 7px;border-radius:9px;border:1px solid rgba(15,23,42,.10);background:rgba(255,255,255,.78);color:#1e293b;font-size:11px;cursor:pointer;text-align:left;min-width:0;transition:all .15s}
+  .gd-chip:hover{background:#fff;border-color:rgba(59,130,246,.38)}
+  .gd-chip.is-done{background:rgba(16,185,129,.13);border-color:rgba(16,185,129,.38);color:#047857;text-decoration:line-through}
+  .gd-chip .gd-name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .gd-chip .gd-tag{font-size:9.5px;opacity:.72;text-decoration:none;flex:none}
+  .gd-pass-strip{margin-top:6px;padding-top:6px;border-top:1px dashed rgba(100,116,139,.25);display:flex;flex-direction:column;gap:4px;font-size:10.5px;color:#334155}
+  .gd-pass-row{display:flex;align-items:center;justify-content:space-between;gap:5px}
+  .gd-pass-form{display:none;margin-top:6px;padding-top:6px;border-top:1px dashed rgba(100,116,139,.25);gap:5px;flex-wrap:wrap;align-items:center}
+  .gd-pass-form.open{display:flex}
+  .gd-pass-form select,.gd-pass-form input{padding:3px 6px;border-radius:7px;border:1px solid rgba(100,116,139,.28);background:#fff;font-size:11px;color:#1e293b}
   .sw-buttons{display:flex;gap:6px;margin-top:5px}
   .sw-buttons button{
     flex:1;height:27px;padding:0;border-radius:9px;cursor:pointer;
@@ -4512,47 +4527,41 @@
     .activity-chip-action{display:none}
   }
 
-  /* ---------- 头顶对话气泡：海玻璃与珍珠柔光（彻底隐藏滚动条 + 完整气泡尖尾） ---------- */
+  /* ---------- 头顶对话气泡 2.0：轻透浮空玻璃卡 + 自适应无滚动条 ---------- */
   #speechBubble{
-    --bubble-ink:#143347;
-    --bubble-accent:#2e95ad;
-    --bubble-accent-2:#d2ad68;
-    --bubble-tail:#ecf8f9;
+    --bubble-ink:#142f44;
+    --bubble-accent:#0ea5e9;
+    --bubble-border:rgba(125,211,252,.48);
+    --bubble-bg:linear-gradient(155deg,rgba(255,255,255,.96) 0%,rgba(240,249,255,.95) 100%);
+    --bubble-tail:#f2faff;
+    --bubble-shadow:0 16px 36px rgba(15,43,66,.18),0 4px 12px rgba(14,165,233,.10);
     isolation:isolate;
     overflow:visible!important;
     scrollbar-width:none!important;
     -ms-overflow-style:none!important;
-    padding:12px 24px 12px 18px;
-    border-radius:20px 20px 20px 8px;
-    border:1px solid rgba(255,255,255,.95);
+    min-width:92px;
+    max-width:min(336px,calc(100vw - 24px));
+    padding:11px 16px 12px;
+    border-radius:18px;
+    border:1.2px solid var(--bubble-border);
     color:var(--bubble-ink);
-    font-family:"Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;
-    font-size:13.4px;
+    font-family:"Microsoft YaHei UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
+    font-size:13.5px;
     font-weight:500;
-    line-height:1.66;
-    letter-spacing:.02em;
-    text-shadow:0 1px 0 rgba(255,255,255,.88);
-    background:
-      radial-gradient(ellipse at 96% 0%,rgba(110,204,220,.36),transparent 46%),
-      radial-gradient(ellipse at 0% 100%,rgba(220,192,136,.16),transparent 44%),
-      linear-gradient(148deg,rgba(255,255,255,.97) 0%,rgba(241,251,252,.96) 56%,rgba(227,246,249,.95) 100%);
-    box-shadow:
-      0 0 0 1px rgba(64,148,168,.16),
-      0 18px 40px rgba(14,48,68,.20),
-      0 5px 14px rgba(24,104,124,.11),
-      inset 0 1px 0 rgba(255,255,255,.99),
-      inset 0 -1px 0 rgba(86,166,182,.14),
-      inset 3.5px 0 0 color-mix(in srgb,var(--bubble-accent) 70%,transparent);
-    backdrop-filter:blur(20px) saturate(1.28);
-    -webkit-backdrop-filter:blur(20px) saturate(1.28);
-    transform:translateY(8px) scale(.94);
+    line-height:1.62;
+    letter-spacing:.015em;
+    text-shadow:none;
+    background:var(--bubble-bg);
+    box-shadow:var(--bubble-shadow),inset 0 1px 0 rgba(255,255,255,.85);
+    backdrop-filter:blur(22px) saturate(1.35);
+    -webkit-backdrop-filter:blur(22px) saturate(1.35);
+    transform:translateY(8px) scale(.95);
     transform-origin:50% 100%;
-    filter:blur(1.2px);
+    filter:none;
     transition:
-      opacity .2s ease,
-      transform .32s cubic-bezier(.18,.88,.24,1.12),
-      filter .22s ease,
-      visibility 0s linear .32s;
+      opacity .18s ease,
+      transform .26s cubic-bezier(.18,.88,.24,1.12),
+      visibility 0s linear .26s;
   }
   #speechBubble::-webkit-scrollbar,
   #speechBubble *::-webkit-scrollbar{
@@ -5249,6 +5258,49 @@
         </div>
         <b id="tdGameCalNext" style="font-size:12px">同步二游日程中…</b>
         <em id="tdGameCalSub">点击查看倒计时与日历</em>
+      </div>
+      <div class="today-card wide" id="tdGameDailyCard">
+        <div class="mkt-head">
+          <span>📋 二游今日日课 <small id="tdGdProg" style="font-weight:700;color:#2563eb;margin-left:3px;">0/0</small></span>
+          <span class="mkt-head-acts">
+            <button id="tdGdAllDoneBtn" class="mkt-mini-btn" type="button" title="一键标记今日全部清完">✅ 全清</button>
+            <button id="tdGdPassToggleBtn" class="mkt-mini-btn" type="button" title="登记小月卡/大月卡战令">💳 月卡</button>
+          </span>
+        </div>
+        <div id="tdGdChips" class="gd-chips">
+          <em style="grid-column:1/-1;font-size:10.5px;color:#64748b">同步卡片勾选游戏中…</em>
+        </div>
+        <div id="tdGdPassStrip" class="gd-pass-strip" hidden></div>
+        <div id="tdGdPassForm" class="gd-pass-form">
+          <select id="tdGdGameSel" aria-label="游戏"></select>
+          <select id="tdGdKindSel" aria-label="类型">
+            <option value="mp">小月卡</option>
+            <option value="bp">大月卡/战令</option>
+          </select>
+          <input id="tdGdDaysIn" type="number" min="1" max="365" value="30" style="width:52px" title="剩余天数" />
+          <button id="tdGdPassSaveBtn" class="mkt-mini-btn" type="button">保存</button>
+        </div>
+      </div>
+      <div class="today-card wide" id="tdHealthFitnessCard">
+        <div class="mkt-head">
+          <span>🍱 今日饮食与体重 <small id="tdHfBadge" style="font-weight:700;color:#059669;margin-left:3px;">本机记录</small></span>
+          <span class="mkt-head-acts">
+            <button id="tdHfLogToggleBtn" class="mkt-mini-btn" type="button" title="快捷记录饮食或体重">＋ 记餐/体重</button>
+            <button id="tdHfRefreshBtn" class="mkt-mini-btn" type="button" title="刷新饮食与体重">⟳</button>
+          </span>
+        </div>
+        <div id="tdHfStats" style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;margin-top:5px;font-size:11px;">
+          <div style="background:rgba(255,255,255,.72);border-radius:8px;padding:5px 6px;"><span style="color:#64748b;display:block;font-size:10px;">🍱 今日摄入</span><b id="tdHfIntake" style="font-size:13px;">0 kcal</b></div>
+          <div style="background:rgba(255,255,255,.72);border-radius:8px;padding:5px 6px;"><span style="color:#64748b;display:block;font-size:10px;">⚖️ 最新体重</span><b id="tdHfWeight" style="font-size:13px;">未录入</b></div>
+          <div style="background:rgba(255,255,255,.72);border-radius:8px;padding:5px 6px;"><span style="color:#64748b;display:block;font-size:10px;">🏃 运动记录</span><b id="tdHfWorkouts" style="font-size:13px;">0 分钟</b></div>
+        </div>
+        <div id="tdHfMealsPreview" style="margin-top:5px;font-size:10.5px;color:#475569;line-height:1.45;">暂无今日饮食（发食物照到 Telegram 或点上方记餐）</div>
+        <div id="tdHfQuickForm" style="display:none;margin-top:6px;padding-top:6px;border-top:1px dashed rgba(100,116,139,.25);gap:5px;flex-wrap:wrap;align-items:center;">
+          <input id="tdHfMealIn" type="text" placeholder="文字记餐如：鸡胸肉便当少油" style="flex:1;min-width:130px;padding:4px 6px;border-radius:7px;border:1px solid rgba(100,116,139,.3);font-size:11px;" />
+          <button id="tdHfMealSaveBtn" class="mkt-mini-btn" type="button">🍱 估热量</button>
+          <input id="tdHfWtIn" type="number" step="0.1" placeholder="体重kg" style="width:68px;padding:4px 6px;border-radius:7px;border:1px solid rgba(100,116,139,.3);font-size:11px;" />
+          <button id="tdHfWtSaveBtn" class="mkt-mini-btn" type="button">⚖️ 记体重</button>
+        </div>
       </div>
     </div>
 
