@@ -905,6 +905,11 @@
         ? 'linear-gradient(90deg,#f43f5e,#fb7185)'
         : (g.state === 'armed' ? 'linear-gradient(90deg,#f59e0b,#10b981)' : 'linear-gradient(90deg,#38bdf8,#6366f1)');
       const pillCls = g.state === 'triggered' ? 'danger' : (g.state === 'armed' ? 'warn' : (g.state === 'paused' ? '' : 'lock'));
+      const armNum = Number.isFinite(Number(g.armValue)) ? Number(g.armValue) : 7;
+      const secNum = g.mode === 'trailing'
+        ? (Number.isFinite(Number(g.trailDrop)) ? Number(g.trailDrop) : 1.5)
+        : (Number.isFinite(Number(g.floorValue)) ? Number(g.floorValue) : Math.max(0.5, armNum - 1));
+      const secLbl = g.mode === 'trailing' ? '回撤%' : '保护%';
       return `<div style="background:rgba(15,23,42,0.7);border:1px solid var(--line);border-radius:11px;padding:10px 12px;display:flex;flex-direction:column;gap:7px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
           <div style="display:flex;align-items:center;gap:6px;">
@@ -917,10 +922,23 @@
           <div style="height:100%;width:${pct}%;border-radius:999px;background:${fillBg};transition:width .35s ease;"></div>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn" style="padding:3px 9px;font-size:11px;" onclick="togglePgEdit('${esc(g.id)}')">✏️ 改数值</button>
           <button class="btn" style="padding:3px 9px;font-size:11px;" onclick="pgAct('rearm','${esc(g.id)}')">${g.state === 'paused' ? '▶ 恢复' : '🔄 重防'}</button>
           ${g.state !== 'paused' ? `<button class="btn" style="padding:3px 9px;font-size:11px;" onclick="pgAct('pause','${esc(g.id)}')">⏸ 暂停</button>` : ''}
           <button class="btn" style="padding:3px 9px;font-size:11px;" onclick="pgAct('test','${esc(g.id)}')">🚨 演练</button>
           <button class="btn danger" style="padding:3px 9px;font-size:11px;" onclick="pgAct('del','${esc(g.id)}')">🗑 删</button>
+        </div>
+        <div id="pgEdit_${esc(g.id)}" style="display:none;flex-wrap:wrap;align-items:center;gap:7px;padding:8px 10px;border-radius:9px;background:rgba(30,41,59,0.75);border:1px dashed rgba(99,102,241,0.5);font-size:11.5px;">
+          <select id="pgEditMode_${esc(g.id)}" onchange="onPgEditMode('${esc(g.id)}')" style="padding:3px 6px;border-radius:6px;background:#0f172a;color:#e2e8f0;border:1px solid var(--line);font-size:11.5px;">
+            <option value="trailing" ${g.mode === 'trailing' ? 'selected' : ''}>追踪止盈</option>
+            <option value="fixed" ${g.mode === 'fixed' ? 'selected' : ''}>固定锁盈</option>
+          </select>
+          <span style="color:#94a3b8;">激活%</span>
+          <input id="pgEditArm_${esc(g.id)}" type="number" step="0.1" value="${armNum}" style="width:66px;padding:3px 6px;border-radius:6px;background:#0f172a;color:#f8fafc;border:1px solid var(--line);font-size:11.5px;" />
+          <span id="pgEditSecLbl_${esc(g.id)}" style="color:#94a3b8;">${secLbl}</span>
+          <input id="pgEditSec_${esc(g.id)}" type="number" step="0.1" value="${secNum}" style="width:66px;padding:3px 6px;border-radius:6px;background:#0f172a;color:#f8fafc;border:1px solid var(--line);font-size:11.5px;" />
+          <button class="btn primary" style="padding:3px 10px;font-size:11px;" onclick="savePgEdit('${esc(g.id)}')">💾 保存</button>
+          <button class="btn" style="padding:3px 8px;font-size:11px;" onclick="togglePgEdit('${esc(g.id)}')">取消</button>
         </div>
       </div>`;
     }).join('');
@@ -949,6 +967,27 @@
       : await fetch('/api/kabu/guards/add', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(spec) }).then((x) => x.json());
     if (r && r.ok) { showToast('🛡️ 已新增锁盈哨兵'); $('pgAddForm').style.display = 'none'; loadProfitGuards(true); }
     else showToast((r && r.error) || '添加失败');
+  }
+  function togglePgEdit(id) {
+    const f = $('pgEdit_' + id);
+    if (f) f.style.display = f.style.display === 'flex' ? 'none' : 'flex';
+  }
+  function onPgEditMode(id) {
+    const m = ($('pgEditMode_' + id) || {}).value;
+    const lbl = $('pgEditSecLbl_' + id);
+    if (lbl) lbl.textContent = m === 'trailing' ? '回撤%' : '保护%';
+  }
+  async function savePgEdit(id) {
+    const mode = ($('pgEditMode_' + id) || {}).value === 'fixed' ? 'fixed' : 'trailing';
+    const armValue = Number(($('pgEditArm_' + id) || {}).value);
+    const secVal = Number(($('pgEditSec_' + id) || {}).value);
+    if (!Number.isFinite(armValue) || !Number.isFinite(secVal)) { showToast('请输入有效数字'); return; }
+    const patch = mode === 'trailing' ? { mode, armValue, trailDrop: secVal } : { mode, armValue, floorValue: secVal };
+    const r = window.pet && window.pet.profitGuardAction
+      ? await window.pet.profitGuardAction({ action: 'update', id, patch })
+      : await fetch('/api/kabu/guards/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'update', id, patch }) }).then((x) => x.json());
+    showToast(r && r.ok ? '✅ 哨兵数值已保存' : ((r && r.error) || '保存失败'));
+    loadProfitGuards(false);
   }
   async function pgAct(action, id) {
     const r = window.pet && window.pet.profitGuardAction

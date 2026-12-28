@@ -5308,6 +5308,7 @@ function startLanPowerBridge() {
                 if (act === 'rearm') r = profitGuard.rearmRule(id);
                 else if (act === 'pause') r = profitGuard.pauseRule(id);
                 else if (act === 'del') r = profitGuard.removeRule(id);
+                else if (act === 'update') r = profitGuard.updateRule(id, (body && body.patch) || body || {});
                 else if (act === 'test') {
                   const ev = profitGuard.buildTestAlert(id);
                   if (ev) await dispatchProfitGuardSellAlert(ev);
@@ -12530,6 +12531,11 @@ function buildDesktopPortfolioGuardSnapshot(forceFresh = false) {
         symbol: r.symbol,
         name: r.name,
         mode: r.mode,
+        metricType: r.metricType || 'pct',
+        armValue: r.armValue,
+        floorValue: r.floorValue,
+        trailDrop: r.trailDrop,
+        effectiveFloor: floor,
         state: r.state,
         curText: formatGuardMetric(curMetric, r.metricType, r.currency),
         armText: formatGuardMetric(r.armValue, r.metricType, r.currency),
@@ -12548,10 +12554,11 @@ ipcMain.handle('pet:portfolio-guards-get', async (_event, forceFresh) => {
 ipcMain.handle('pet:profit-guard-add', async (_event, spec) => {
   return profitGuard.addRule(spec || {});
 });
-ipcMain.handle('pet:profit-guard-action', async (_event, { action, id } = {}) => {
+ipcMain.handle('pet:profit-guard-action', async (_event, { action, id, patch } = {}) => {
   if (action === 'rearm') return profitGuard.rearmRule(id);
   if (action === 'pause') return profitGuard.pauseRule(id);
   if (action === 'del') return profitGuard.removeRule(id);
+  if (action === 'update') return profitGuard.updateRule(id, patch || {});
   if (action === 'test') {
     const ev = profitGuard.buildTestAlert(id);
     await dispatchProfitGuardSellAlert(ev);

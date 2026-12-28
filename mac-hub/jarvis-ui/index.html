@@ -3243,6 +3243,11 @@ function renderKabuGuards(snap) {
       ? 'linear-gradient(90deg,#f43f5e,#fb7185)'
       : (g.state === 'armed' ? 'linear-gradient(90deg,#f59e0b,#10b981)' : 'linear-gradient(90deg,#38bdf8,#6366f1)');
     const tagCls = g.state === 'triggered' ? 'tag-red' : (g.state === 'armed' ? 'tag-warn' : 'tag-cyan');
+    const armNum = Number.isFinite(Number(g.armValue)) ? Number(g.armValue) : 7;
+    const secNum = g.mode === 'trailing'
+      ? (Number.isFinite(Number(g.trailDrop)) ? Number(g.trailDrop) : 1.5)
+      : (Number.isFinite(Number(g.floorValue)) ? Number(g.floorValue) : Math.max(0.5, armNum - 1));
+    const secLbl = g.mode === 'trailing' ? '回撤%' : '保护%';
     return `<div style="background:var(--panel-2);border:1px solid var(--line);border-radius:11px;padding:10px 12px;display:flex;flex-direction:column;gap:7px;">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
         <div style="display:flex;align-items:center;gap:6px;">
@@ -3255,10 +3260,23 @@ function renderKabuGuards(snap) {
         <div style="height:100%;width:${pct}%;border-radius:999px;background:${fillBg};transition:width .35s ease;"></div>
       </div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button class="btn-ghost" style="padding:3px 9px;font-size:11.5px;" onclick="kbTogglePgEdit('${esc(g.id)}')">✏️ 改数值</button>
         <button class="btn-ghost" style="padding:3px 9px;font-size:11.5px;" onclick="kbPgAct('rearm','${esc(g.id)}')">${g.state === 'paused' ? '▶ 恢复' : '🔄 重防'}</button>
         ${g.state !== 'paused' ? `<button class="btn-ghost" style="padding:3px 9px;font-size:11.5px;" onclick="kbPgAct('pause','${esc(g.id)}')">⏸ 暂停</button>` : ''}
         <button class="btn-ghost" style="padding:3px 9px;font-size:11.5px;" onclick="kbPgAct('test','${esc(g.id)}')">🚨 演练</button>
         <button class="btn-ghost" style="padding:3px 9px;font-size:11.5px;color:#f43f5e;" onclick="kbPgAct('del','${esc(g.id)}')">🗑 删</button>
+      </div>
+      <div id="kbPgEdit_${esc(g.id)}" style="display:none;flex-wrap:wrap;align-items:center;gap:7px;padding:8px 10px;border-radius:9px;background:rgba(15,23,42,0.55);border:1px dashed rgba(99,102,241,0.5);font-size:11.5px;">
+        <select id="kbPgEditMode_${esc(g.id)}" onchange="kbOnPgEditMode('${esc(g.id)}')" style="padding:3px 6px;border-radius:6px;background:var(--panel);color:var(--text);border:1px solid var(--line);font-size:11.5px;">
+          <option value="trailing" ${g.mode === 'trailing' ? 'selected' : ''}>追踪止盈</option>
+          <option value="fixed" ${g.mode === 'fixed' ? 'selected' : ''}>固定锁盈</option>
+        </select>
+        <span style="color:var(--muted);">激活%</span>
+        <input id="kbPgEditArm_${esc(g.id)}" type="number" step="0.1" value="${armNum}" style="width:66px;padding:3px 6px;border-radius:6px;background:var(--panel);color:var(--text);border:1px solid var(--line);font-size:11.5px;" />
+        <span id="kbPgEditSecLbl_${esc(g.id)}" style="color:var(--muted);">${secLbl}</span>
+        <input id="kbPgEditSec_${esc(g.id)}" type="number" step="0.1" value="${secNum}" style="width:66px;padding:3px 6px;border-radius:6px;background:var(--panel);color:var(--text);border:1px solid var(--line);font-size:11.5px;" />
+        <button class="btn-primary" style="padding:3px 10px;font-size:11.5px;" onclick="kbSavePgEdit('${esc(g.id)}')">💾 保存</button>
+        <button class="btn-ghost" style="padding:3px 8px;font-size:11.5px;" onclick="kbTogglePgEdit('${esc(g.id)}')">取消</button>
       </div>
     </div>`;
   }).join('');
@@ -3286,6 +3304,25 @@ async function kbAddGuard() {
     const f = document.getElementById('kbPgAddForm'); if (f) f.style.display = 'none';
     refreshKabuGuards(true);
   } else showToast((r && r.error) || '添加失败');
+}
+function kbTogglePgEdit(id) {
+  const f = document.getElementById('kbPgEdit_' + id);
+  if (f) f.style.display = f.style.display === 'flex' ? 'none' : 'flex';
+}
+function kbOnPgEditMode(id) {
+  const m = (document.getElementById('kbPgEditMode_' + id) || {}).value;
+  const lbl = document.getElementById('kbPgEditSecLbl_' + id);
+  if (lbl) lbl.textContent = m === 'trailing' ? '回撤%' : '保护%';
+}
+async function kbSavePgEdit(id) {
+  const mode = (document.getElementById('kbPgEditMode_' + id) || {}).value === 'fixed' ? 'fixed' : 'trailing';
+  const armValue = Number((document.getElementById('kbPgEditArm_' + id) || {}).value);
+  const secVal = Number((document.getElementById('kbPgEditSec_' + id) || {}).value);
+  if (!Number.isFinite(armValue) || !Number.isFinite(secVal)) { showToast('请输入有效数字'); return; }
+  const patch = mode === 'trailing' ? { mode, armValue, trailDrop: secVal } : { mode, armValue, floorValue: secVal };
+  const r = await apiFetch('/api/kabu/guards/action', { method: 'POST', body: JSON.stringify({ action: 'update', id, patch }), timeoutMs: 8000 });
+  showToast(r && r.ok ? '✅ 哨兵数值已保存并双向同步' : ((r && r.error) || '保存失败'));
+  refreshKabuGuards(false);
 }
 async function kbPgAct(action, id) {
   const r = await apiFetch('/api/kabu/guards/action', { method: 'POST', body: JSON.stringify({ action, id }), timeoutMs: 8000 });

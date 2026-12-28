@@ -5266,7 +5266,9 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
             progressPct = Math.max(0, Math.min(100, (curMetric / r.armValue) * 100));
           }
           return {
-            id: r.id, symbol: r.symbol, name: r.name, mode: r.mode, state: r.state,
+            id: r.id, symbol: r.symbol, name: r.name, mode: r.mode,
+            metricType: r.metricType || 'pct', armValue: r.armValue, floorValue: r.floorValue, trailDrop: r.trailDrop, effectiveFloor: floor,
+            state: r.state,
             curText: formatGuardMetric(curMetric, r.metricType, r.currency),
             armText: formatGuardMetric(r.armValue, r.metricType, r.currency),
             floorText: formatGuardMetric(floor, r.metricType, r.currency),
@@ -5285,13 +5287,20 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
       if (u.pathname === '/api/kabu/guards/action' && req.method === 'POST') {
         const body = await readJsonBody(req);
         const pcRes = await proxyPcEndpoint('/api/pc/kabu/guards/action', 'POST', body || {}, 7000);
-        if (pcRes && pcRes.ok) return send(200, pcRes);
         const act = String((body && body.action) || '').toLowerCase();
         const id = body && body.id;
+        try {
+          if (act === 'rearm') profitGuard.rearmRule(id);
+          else if (act === 'pause') profitGuard.pauseRule(id);
+          else if (act === 'del') profitGuard.removeRule(id);
+          else if (act === 'update') profitGuard.updateRule(id, (body && body.patch) || body || {});
+        } catch {}
+        if (pcRes && pcRes.ok) return send(200, pcRes);
         let r = { ok: false };
         if (act === 'rearm') r = profitGuard.rearmRule(id);
         else if (act === 'pause') r = profitGuard.pauseRule(id);
         else if (act === 'del') r = profitGuard.removeRule(id);
+        else if (act === 'update') r = profitGuard.updateRule(id, (body && body.patch) || body || {});
         else if (act === 'test') {
           const ev = profitGuard.buildTestAlert(id);
           if (ev) await dispatchHubProfitGuardSellAlert(ev);

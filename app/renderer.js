@@ -12669,11 +12669,68 @@ function renderTodayPortfolioAndGuards(data) {
       });
       return b;
     };
+    const editForm = document.createElement('div');
+    editForm.style.cssText = 'display:none;flex-wrap:wrap;align-items:center;gap:5px;margin-top:6px;padding:6px 8px;border-radius:8px;background:rgba(15,23,42,.05);border:1px dashed rgba(99,102,241,.35);font-size:11px;';
+    const modeSel = document.createElement('select');
+    modeSel.style.cssText = 'padding:2px 5px;border-radius:6px;border:1px solid #cbd5e1;font-size:11px;background:#fff;color:#0f172a;';
+    modeSel.innerHTML = '<option value="trailing">追踪止盈</option><option value="fixed">固定锁盈</option>';
+    modeSel.value = g.mode === 'fixed' ? 'fixed' : 'trailing';
+    const lblArm = document.createElement('span');
+    lblArm.textContent = '激活%';
+    const armIn = document.createElement('input');
+    armIn.type = 'number';
+    armIn.step = '0.1';
+    armIn.value = Number.isFinite(Number(g.armValue)) ? String(g.armValue) : '7';
+    armIn.style.cssText = 'width:54px;padding:2px 5px;border-radius:6px;border:1px solid #cbd5e1;font-size:11px;';
+    const lblSec = document.createElement('span');
+    lblSec.textContent = modeSel.value === 'trailing' ? '回撤%' : '保护%';
+    const secIn = document.createElement('input');
+    secIn.type = 'number';
+    secIn.step = '0.1';
+    secIn.value = modeSel.value === 'trailing'
+      ? (Number.isFinite(Number(g.trailDrop)) ? String(g.trailDrop) : '1.5')
+      : (Number.isFinite(Number(g.floorValue)) ? String(g.floorValue) : String(Math.max(0.5, (Number(g.armValue) || 7) - 1)));
+    secIn.style.cssText = 'width:54px;padding:2px 5px;border-radius:6px;border:1px solid #cbd5e1;font-size:11px;';
+    modeSel.addEventListener('change', () => {
+      lblSec.textContent = modeSel.value === 'trailing' ? '回撤%' : '保护%';
+      if (modeSel.value === 'trailing' && Number(secIn.value) >= Number(armIn.value)) secIn.value = '1.5';
+    });
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'mkt-mini-btn';
+    saveBtn.textContent = '💾 保存';
+    saveBtn.addEventListener('click', async () => {
+      if (!window.pet || typeof window.pet.actionProfitGuardDesktop !== 'function') return;
+      const m = modeSel.value === 'fixed' ? 'fixed' : 'trailing';
+      const av = Number(armIn.value);
+      const sv = Number(secIn.value);
+      if (!Number.isFinite(av) || !Number.isFinite(sv)) return;
+      const patch = m === 'trailing' ? { mode: m, armValue: av, trailDrop: sv } : { mode: m, armValue: av, floorValue: sv };
+      await window.pet.actionProfitGuardDesktop('update', g.id, patch);
+      refreshPortfolioAndGuardsUi(false);
+    });
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'mkt-mini-btn';
+    cancelBtn.textContent = '取消';
+    cancelBtn.addEventListener('click', () => { editForm.style.display = 'none'; });
+    editForm.append(modeSel, lblArm, armIn, lblSec, secIn, saveBtn, cancelBtn);
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'mkt-mini-btn';
+    editBtn.textContent = '✏️ 改数值';
+    editBtn.addEventListener('click', () => {
+      editForm.style.display = editForm.style.display === 'flex' ? 'none' : 'flex';
+    });
+
+    acts.appendChild(editBtn);
     acts.appendChild(mkBtn(g.state === 'paused' ? '▶ 恢复' : '🔄 重防', 'rearm'));
     if (g.state !== 'paused') acts.appendChild(mkBtn('⏸ 暂停', 'pause'));
     acts.appendChild(mkBtn('🚨 演练', 'test'));
     acts.appendChild(mkBtn('🗑 删', 'del'));
     box.appendChild(acts);
+    box.appendChild(editForm);
     grdHost.appendChild(box);
   }
 }

@@ -184,8 +184,11 @@ contextBridge.exposeInMainWorld('pet', {
   muteMarketSymbolToday: (symbol) => ipcRenderer.invoke('pet:market-mute', symbol),
   testMarketAlert: () => ipcRenderer.invoke('pet:market-test-alert'),
   getPortfolioAndGuards: (forceFresh) => ipcRenderer.invoke('pet:portfolio-guards-get', Boolean(forceFresh)),
+  getPortfolioGuards: (forceFresh) => ipcRenderer.invoke('pet:portfolio-guards-get', Boolean(forceFresh)),
   addProfitGuardDesktop: (spec) => ipcRenderer.invoke('pet:profit-guard-add', spec),
-  actionProfitGuardDesktop: (action, id) => ipcRenderer.invoke('pet:profit-guard-action', { action, id }),
+  addProfitGuard: (spec) => ipcRenderer.invoke('pet:profit-guard-add', spec),
+  actionProfitGuardDesktop: (action, id, patch) => ipcRenderer.invoke('pet:profit-guard-action', { action, id, patch }),
+  profitGuardAction: (payload) => ipcRenderer.invoke('pet:profit-guard-action', payload || {}),
   onMarketUpdate: (cb) => {
     const fn = (_e, snap) => { try { cb(snap); } catch {} };
     ipcRenderer.on('pet:market-update', fn);
