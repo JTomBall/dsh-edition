@@ -90,7 +90,7 @@ function defaultState() {
     subscriptions: [
       { id: 'sub-ur-rent', name: 'UR 住宅房租', dayOfMonth: 25, amountYen: 64600, bank: 'MUFG', category: '房租', enabled: true },
       { id: 'sub-keiyogas', name: '京葉ガス（電気＋ガス）', dayOfMonth: 27, amountYen: 11500, bank: 'MUFG', category: '光熱費', enabled: true },
-      { id: 'sub-pension', name: '国民年金', dayOfMonth: 27, amountYen: 17920, bank: 'SMBC', category: '社保年金', enabled: true },
+      { id: 'sub-pension', name: '国民年金（月底最后工作日扣款）', dayOfMonth: 31, amountYen: 17920, bank: 'SMBC', category: '社保年金', enabled: true },
       { id: 'sub-merpay', name: 'メルペイ（煤炉 Pay 月结扣款）', dayOfMonth: 16, amountYen: 0, bank: 'SMBC', category: '信用支付', enabled: true },
       { id: 'sub-fiber', name: '自宅光纤网费', dayOfMonth: 27, amountYen: 4400, bank: 'SMBC', category: '通信費', enabled: true },
     ],

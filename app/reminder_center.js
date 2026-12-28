@@ -76,12 +76,20 @@ function stripReminderAddress(text, petName) {
 }
 
 function normalizeRepeat(repeat) {
-  if (repeat === 'daily' || repeat === 'monthly_last_day' || repeat === 'yearly') return repeat;
+  if (repeat === 'daily' || repeat === 'monthly_last_day' || repeat === 'monthly_last_workday' || repeat === 'yearly') return repeat;
   return 'none';
 }
 
 function isRecurringRepeat(repeat) {
-  return repeat === 'daily' || repeat === 'monthly_last_day' || repeat === 'yearly';
+  return repeat === 'daily' || repeat === 'monthly_last_day' || repeat === 'monthly_last_workday' || repeat === 'yearly';
+}
+
+function lastWorkdayOfMonth(year, month, hour, min, sec) {
+  const d = new Date(year, month + 1, 0, hour, min, sec, 0);
+  while (d.getDay() === 0 || d.getDay() === 6) {
+    d.setDate(d.getDate() - 1);
+  }
+  return d;
 }
 
 function advanceRepeatAt(atMs, repeat, nowMs) {
@@ -102,6 +110,16 @@ function advanceRepeatAt(atMs, repeat, nowMs) {
     while (candidate.getTime() <= nowMs) {
       month += 1;
       candidate = new Date(year, month + 1, 0, hour, min, sec, 0);
+    }
+    return candidate.getTime();
+  }
+  if (repeat === 'monthly_last_workday') {
+    let year = nextDate.getFullYear();
+    let month = nextDate.getMonth();
+    let candidate = lastWorkdayOfMonth(year, month, hour, min, sec);
+    while (candidate.getTime() <= nowMs) {
+      month += 1;
+      candidate = lastWorkdayOfMonth(year, month, hour, min, sec);
     }
     return candidate.getTime();
   }
