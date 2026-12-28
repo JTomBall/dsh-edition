@@ -3035,11 +3035,18 @@ ipcMain.handle('pet:tts-synthesize', async (event, payload) => {
       if (plan && plan.triggered && Array.isArray(plan.beats) && plan.beats.length) {
         const readyBeats = [];
         for (const b of plan.beats) {
+          const breezeCfg = (voiceTts && voiceTts.config && voiceTts.config.breeze) || {};
+          const effVoiceOverride = b.speaker === 'hakimi'
+            ? (breezeCfg.advisorVoiceId || b.voiceId || '')
+            : (b.voiceId || '');
+          const effSpeedOverride = b.speaker === 'hakimi'
+            ? (Number(breezeCfg.advisorSpeed) || b.speed || 0)
+            : (b.speed || 0);
           const synth = await voiceTts.synthesize(b.text, {
             enabled: true,
             emotion: b.emotion || emotion,
-            voiceIdOverride: b.voiceId || '',
-            speedOverride: b.speed || 0,
+            voiceIdOverride: effVoiceOverride,
+            speedOverride: effSpeedOverride,
           });
           if (synth && synth.ok && synth.audio) {
             readyBeats.push({
@@ -5015,6 +5022,51 @@ function startLanPowerBridge() {
             emitChatTurn(speakText);
             log(`lan speak relay ok len=${speakText.length} urgent=${Boolean(body.urgent)}`);
             return send(200, { ok: true, relayed: true, length: speakText.length });
+          } catch (err) {
+            return send(400, { ok: false, error: (err && err.message) || 'bad-json' });
+          }
+        });
+        return;
+      }
+      if (req.url === '/api/pc/voice-switch' && req.method === 'POST') {
+        const expected = deriveLanPowerToken();
+        const auth = String(req.headers.authorization || '');
+        if (!expected || auth !== 'Bearer ' + expected) {
+          return send(401, { ok: false, error: 'unauthorized' });
+        }
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            const role = body.role === 'advisor' ? 'advisor' : 'pet';
+            const voiceId = String(body.voiceId || '').trim();
+            if (!voiceId) return send(400, { ok: false, error: 'missing-voiceId' });
+            let cur = {};
+            try { cur = JSON.parse(fs.readFileSync(VOICE_CONFIG_FILE, 'utf8')); } catch {}
+            if (!cur.breeze || typeof cur.breeze !== 'object') cur.breeze = {};
+            const speedNum = Number(body.speed);
+            if (role === 'advisor') {
+              cur.breeze.advisorVoiceId = voiceId;
+              if (body.voiceName) cur.breeze.advisorVoiceName = String(body.voiceName);
+              if (Number.isFinite(speedNum) && speedNum >= 0.6 && speedNum <= 2.0) cur.breeze.advisorSpeed = speedNum;
+            } else {
+              cur.breeze.voiceId = voiceId;
+              if (body.voiceName) cur.breeze.voiceName = String(body.voiceName);
+              if (Number.isFinite(speedNum) && speedNum >= 0.6 && speedNum <= 2.0) cur.breeze.speed = speedNum;
+            }
+            if (Array.isArray(body.voicePresets) && body.voicePresets.length) cur.breeze.voicePresets = body.voicePresets;
+            if (Array.isArray(body.advisorPresets) && body.advisorPresets.length) cur.breeze.advisorPresets = body.advisorPresets;
+            fs.writeFileSync(VOICE_CONFIG_FILE, JSON.stringify(cur, null, 2) + '\n', 'utf8');
+            if (voiceTts && typeof voiceTts.reloadConfig === 'function') voiceTts.reloadConfig();
+            log(`lan voice-switch ok role=${role} voiceId=${voiceId}`);
+            if (body.testSpeak) {
+              const sample = String(body.testText || (role === 'advisor'
+                ? '哈基米声线已切换完成，听听看顺不顺耳？'
+                : '诶嘿嘿，主人～我换好新声音啦，这样听起来有没有软乎乎的呀？')).trim();
+              emitChatTurn(sample);
+            }
+            return send(200, { ok: true, role, voiceId, voiceName: body.voiceName || '' });
           } catch (err) {
             return send(400, { ok: false, error: (err && err.message) || 'bad-json' });
           }

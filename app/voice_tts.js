@@ -60,10 +60,16 @@ const DEFAULT_CONFIG = Object.freeze({
   breeze: {
     endpoint: 'https://api.breeze.blue',
     apiKey: '',
-    voiceId: 'voc_8yud7hz7c9q2',
+    voiceId: 'voc_6a9te9g736kk',
+    voiceName: '大肥鱼·软萌天然呆少女（1号）',
     languageCode: 'zh',
     modelId: '',
-    speed: 1.2,
+    speed: 1.05,
+    advisorVoiceId: 'voc_2msv3gywnwjj',
+    advisorVoiceName: '哈基米参谋（小恶魔古灵精怪版）',
+    advisorSpeed: 1.08,
+    voicePresets: [],
+    advisorPresets: [],
   },
 });
 
@@ -186,6 +192,10 @@ function normalizeConfig(rawValue, envValue = process.env) {
         rawBreeze.voiceId || raw.voice,
         DEFAULT_CONFIG.breeze.voiceId
       ),
+      voiceName: text(
+        rawBreeze.voiceName,
+        DEFAULT_CONFIG.breeze.voiceName
+      ),
       languageCode: text(
         rawBreeze.languageCode,
         DEFAULT_CONFIG.breeze.languageCode
@@ -196,6 +206,21 @@ function normalizeConfig(rawValue, envValue = process.env) {
         if (!Number.isFinite(value)) return DEFAULT_CONFIG.breeze.speed;
         return Math.max(0.5, Math.min(2, value));
       })(),
+      advisorVoiceId: text(
+        rawBreeze.advisorVoiceId,
+        DEFAULT_CONFIG.breeze.advisorVoiceId
+      ),
+      advisorVoiceName: text(
+        rawBreeze.advisorVoiceName,
+        DEFAULT_CONFIG.breeze.advisorVoiceName
+      ),
+      advisorSpeed: (() => {
+        const value = Number(rawBreeze.advisorSpeed);
+        if (!Number.isFinite(value)) return DEFAULT_CONFIG.breeze.advisorSpeed;
+        return Math.max(0.5, Math.min(2, value));
+      })(),
+      voicePresets: Array.isArray(rawBreeze.voicePresets) ? rawBreeze.voicePresets : [],
+      advisorPresets: Array.isArray(rawBreeze.advisorPresets) ? rawBreeze.advisorPresets : [],
     },
   };
 }
@@ -1059,12 +1084,22 @@ function safeError(error) {
 class VoiceTts {
   constructor(options = {}) {
     this.configFile = options.configFile || '';
+    this.env = options.env || process.env;
     this.log = typeof options.log === 'function' ? options.log : () => {};
     this.config = normalizeConfig(
       readJson(this.configFile),
-      options.env || process.env
+      this.env
     );
     this.cache = new Map();
+  }
+
+  reloadConfig() {
+    this.config = normalizeConfig(
+      readJson(this.configFile),
+      this.env
+    );
+    this.cache.clear();
+    return this.config;
   }
 
   providerConfigured() {

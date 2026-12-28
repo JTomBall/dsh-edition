@@ -20,7 +20,7 @@ const VOICE_PROFILES = Object.freeze({
   fish: {
     id: '', // empty => use FishPet's default configured BreezeBlue voice
     label: '大肥鱼',
-    speed: 1.2,
+    speed: 0, // 0 => inherit active FishPet speed from pet-voice.json
   },
   hakimi: {
     id: 'voc_2msv3gywnwjj', // 哈基米参谋（小恶魔古灵精怪版）

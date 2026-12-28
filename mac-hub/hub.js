@@ -145,10 +145,157 @@ function saveHubConfig() {
 
 // 1. AI & 外部声源初始化（严格走外部 TTS API，禁用系统机械音）
 try { aiService.configure({ userDataDir: DATA_DIR }); } catch {}
+const VOICE_CONFIG_FILE = path.join(DATA_DIR, 'pet-voice.json');
+const DEFAULT_PET_VOICE_PRESETS = Object.freeze([
+  { id: 'voc_6a9te9g736kk', name: '1号 · 软萌天然呆少女（新主声线）', short: '1号 软萌天然呆', speed: 1.05, tag: '主声线' },
+  { id: 'voc_6u4ke5wq3adh', name: '2号 · 软乎乎治愈小迷糊（备用）', short: '2号 治愈小迷糊', speed: 1.05, tag: '备用' },
+  { id: 'voc_fsh8r3dkxjs9', name: '3号 · 元气甜糯呆萌少女（备用）', short: '3号 元气甜糯', speed: 1.05, tag: '备用' },
+  { id: 'voc_8yud7hz7c9q2', name: '旧版 · 原版经典大肥鱼（备份）', short: '旧版 原版备份', speed: 1.2, tag: '旧版备份' },
+]);
+const DEFAULT_ADVISOR_VOICE_PRESETS = Object.freeze([
+  { id: 'voc_2msv3gywnwjj', name: '哈基米 · 小恶魔古灵精怪（主声线）', short: '小恶魔古灵精怪', speed: 1.08, tag: '主声线' },
+  { id: 'voc_seewbquy8a43', name: '哈基米 · 紫毛猫微御姐（备用）', short: '紫毛猫微御姐', speed: 1.08, tag: '备用' },
+]);
 const voiceTts = createVoiceTts({
-  configFile: path.join(DATA_DIR, 'pet-voice.json'),
+  configFile: VOICE_CONFIG_FILE,
   log: (m) => log('tts ' + m),
 });
+
+function readVoiceConfigRaw() {
+  try {
+    return JSON.parse(fs.readFileSync(VOICE_CONFIG_FILE, 'utf8'));
+  } catch {
+    return { provider: 'breeze', breeze: {} };
+  }
+}
+
+function getVoicePresetsState() {
+  const raw = readVoiceConfigRaw();
+  const b = (raw && raw.breeze) || {};
+  const petPresets = Array.isArray(b.voicePresets) && b.voicePresets.length ? b.voicePresets : DEFAULT_PET_VOICE_PRESETS;
+  const advPresets = Array.isArray(b.advisorPresets) && b.advisorPresets.length ? b.advisorPresets : DEFAULT_ADVISOR_VOICE_PRESETS;
+  const activePetId = String(b.voiceId || 'voc_6a9te9g736kk');
+  const activeAdvId = String(b.advisorVoiceId || 'voc_2msv3gywnwjj');
+  const activePet = petPresets.find((x) => x.id === activePetId) || { id: activePetId, name: b.voiceName || activePetId, speed: Number(b.speed) || 1.05 };
+  const activeAdv = advPresets.find((x) => x.id === activeAdvId) || { id: activeAdvId, name: b.advisorVoiceName || activeAdvId, speed: Number(b.advisorSpeed) || 1.08 };
+  return {
+    provider: raw.provider || 'breeze',
+    petVoiceId: activePet.id,
+    petVoiceName: activePet.name,
+    petSpeed: Number(b.speed) || activePet.speed || 1.05,
+    advisorVoiceId: activeAdv.id,
+    advisorVoiceName: activeAdv.name,
+    advisorSpeed: Number(b.advisorSpeed) || activeAdv.speed || 1.08,
+    voicePresets: petPresets,
+    advisorPresets: advPresets,
+  };
+}
+
+async function syncVoiceSwitchToWindowsPc(payload) {
+  const target = hubConfig.wolTargets && hubConfig.wolTargets[0];
+  if (!target || !target.ip) return { ok: false, reason: 'no-pc-target' };
+  const port = Number(target.powerPort || hubConfig.windowsLanBridgePort || 18791);
+  const token = String(target.powerToken || derivePcLanPowerToken() || '');
+  if (!token) return { ok: false, reason: 'no-token' };
+  try {
+    const r = await fetch(`http://${target.ip}:${port}/api/pc/voice-switch`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!r.ok) return { ok: false, status: r.status };
+    const j = await r.json().catch(() => ({ ok: true }));
+    return { ok: Boolean(j && j.ok), synced: true };
+  } catch (e) {
+    return { ok: false, reason: (e && e.message) || 'pc-offline' };
+  }
+}
+
+async function switchActiveVoice({ role = 'pet', voiceId, testSpeak = false } = {}) {
+  const rRole = role === 'advisor' ? 'advisor' : 'pet';
+  const state = getVoicePresetsState();
+  const list = rRole === 'advisor' ? state.advisorPresets : state.voicePresets;
+  const picked = list.find((x) => x.id === String(voiceId || '').trim());
+  if (!picked) return { ok: false, error: 'unknown-voice-preset' };
+
+  const raw = readVoiceConfigRaw();
+  if (!raw.breeze || typeof raw.breeze !== 'object') raw.breeze = {};
+  if (rRole === 'advisor') {
+    raw.breeze.advisorVoiceId = picked.id;
+    raw.breeze.advisorVoiceName = picked.name;
+    raw.breeze.advisorSpeed = Number(picked.speed) || 1.08;
+  } else {
+    raw.breeze.voiceId = picked.id;
+    raw.breeze.voiceName = picked.name;
+    raw.breeze.speed = Number(picked.speed) || 1.05;
+  }
+  raw.breeze.voicePresets = state.voicePresets;
+  raw.breeze.advisorPresets = state.advisorPresets;
+  fs.writeFileSync(VOICE_CONFIG_FILE, JSON.stringify(raw, null, 2) + '\n', 'utf8');
+  if (voiceTts && typeof voiceTts.reloadConfig === 'function') voiceTts.reloadConfig();
+
+  const sampleText = rRole === 'advisor'
+    ? '哈基米声线切换就位，听听这版顺不顺耳？'
+    : '诶嘿嘿，主人～我换好新声音啦，听起来有没有软乎乎的呀？';
+  const pcSync = await syncVoiceSwitchToWindowsPc({
+    role: rRole,
+    voiceId: picked.id,
+    voiceName: picked.name,
+    speed: picked.speed,
+    voicePresets: state.voicePresets,
+    advisorPresets: state.advisorPresets,
+    testSpeak: Boolean(testSpeak && rRole === 'pet'),
+    testText: sampleText,
+  });
+  if (testSpeak && (!pcSync.ok || rRole === 'advisor')) {
+    try {
+      const synth = await voiceTts.synthesize(sampleText, {
+        enabled: true,
+        voiceIdOverride: picked.id,
+        speedOverride: Number(picked.speed) || 1.05,
+      });
+      if (synth && synth.ok && synth.audio) {
+        const tmpMp3 = path.join(os.tmpdir(), 'fishpet-voice-test-' + Date.now() + '.mp3');
+        fs.writeFileSync(tmpMp3, Buffer.from(synth.audio));
+        spawn('afplay', [tmpMp3], { stdio: 'ignore', detached: true }).unref();
+        setTimeout(() => { try { fs.unlinkSync(tmpMp3); } catch {} }, 15000);
+      }
+    } catch {}
+  }
+  return {
+    ok: true,
+    role: rRole,
+    picked,
+    pcSynced: Boolean(pcSync && pcSync.ok),
+    state: getVoicePresetsState(),
+  };
+}
+
+function buildVoiceCommandCard() {
+  const on = mobileNotifier && mobileNotifier.config && mobileNotifier.config.telegram && mobileNotifier.config.telegram.sendVoice !== false;
+  const st = getVoicePresetsState();
+  const lines = [
+    '🎙️ 双端声线控制中心（BreezeBlue 云端声源）',
+    `• /chat 语音气泡：${on ? '🔊 已开启' : '🔇 已关闭'}（/voice on|off）`,
+    `• 🐟 大肥鱼当前：${st.petVoiceName}`,
+    `• 🐱 哈基米当前：${st.advisorVoiceName}`,
+    '',
+    '点下方按钮即可一键切换并实时同步 Mac mini + 台式机：',
+  ];
+  const kb = [];
+  for (let i = 0; i < st.voicePresets.length; i += 2) {
+    kb.push(st.voicePresets.slice(i, i + 2).map((p) => ({
+      text: (p.id === st.petVoiceId ? '✅ ' : '🐟 ') + (p.short || p.name),
+      callback_data: 'voicepick:pet:' + p.id,
+    })));
+  }
+  kb.push(st.advisorPresets.map((p) => ({
+    text: (p.id === st.advisorVoiceId ? '✅ ' : '🐱 ') + (p.short || p.name),
+    callback_data: 'voicepick:advisor:' + p.id,
+  })));
+  return { text: lines.join('\n'), replyMarkup: { inline_keyboard: kb } };
+}
 
 async function synthesizeExternalVoice(text) {
   try {
@@ -3010,15 +3157,38 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     }
   }
 
-  // /voice 开关
+  // /voice 开关 & 声线切换控制中心
   if (/^\/voice(@\w+)?(?:\s+(.*))?$/i.test(trimmed)) {
     const vm = trimmed.match(/^\/voice(@\w+)?(?:\s+(.*))?$/i);
     const arg = String((vm && vm[2]) || '').trim().toLowerCase();
-    if (/^(on|1|开)$/i.test(arg)) notifier.config.telegram.sendVoice = true;
-    else if (/^(off|0|关)$/i.test(arg)) notifier.config.telegram.sendVoice = false;
-    notifier.saveConfig();
-    const on = notifier.config.telegram.sendVoice !== false;
-    await notifier.sendTelegramMessage(on ? '🔊 /chat 外部语音朗读：已开启' : '🔇 /chat 外部语音朗读：已关闭', { chatId });
+    if (/^(on|开)$/i.test(arg)) {
+      notifier.config.telegram.sendVoice = true;
+      notifier.saveConfig();
+      await notifier.sendTelegramMessage('🔊 /chat 外部语音朗读：已开启', { chatId });
+      return;
+    }
+    if (/^(off|0|关)$/i.test(arg)) {
+      notifier.config.telegram.sendVoice = false;
+      notifier.saveConfig();
+      await notifier.sendTelegramMessage('🔇 /chat 外部语音朗读：已关闭', { chatId });
+      return;
+    }
+    if (/^(1|2|3|old|旧|旧版)$/i.test(arg)) {
+      const idxMap = { '1': 0, '2': 1, '3': 2, old: 3, '旧': 3, '旧版': 3 };
+      const st = getVoicePresetsState();
+      const target = st.voicePresets[idxMap[arg]];
+      if (target) {
+        const res = await switchActiveVoice({ role: 'pet', voiceId: target.id, testSpeak: true });
+        const card = buildVoiceCommandCard();
+        await notifier.sendTelegramMessage(
+          `✅ 大肥鱼已切到：${target.name}${res.pcSynced ? '（双端已热同步）' : '（Mac 已生效，台式机离线）'}\n\n` + card.text,
+          { chatId, replyMarkup: card.replyMarkup }
+        );
+        return;
+      }
+    }
+    const card = buildVoiceCommandCard();
+    await notifier.sendTelegramMessage(card.text, { chatId, replyMarkup: card.replyMarkup });
     return;
   }
 
@@ -3176,6 +3346,23 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       chatId,
       replyMarkup: { inline_keyboard: [[{ text: '🔄 重新比对', callback_data: 'syncdiff:run' }]] },
     });
+    return;
+  }
+
+  if (parts[0] === 'voicepick') {
+    const role = parts[1] === 'advisor' ? 'advisor' : 'pet';
+    const voiceId = parts[2] || '';
+    const res = await switchActiveVoice({ role, voiceId, testSpeak: true });
+    if (res && res.ok) {
+      await notifier.answerCallbackQuery(callbackQueryId, `已切换：${res.picked.short || res.picked.name}`);
+      const card = buildVoiceCommandCard();
+      await notifier.sendTelegramMessage(
+        `✅ ${role === 'advisor' ? '🐱 哈基米' : '🐟 大肥鱼'}声线已切换为「${res.picked.name}」${res.pcSynced ? '（Mac + 台式机已同步生效）' : '（Mac 已生效）'}\n\n` + card.text,
+        { chatId, replyMarkup: card.replyMarkup }
+      );
+    } else {
+      await notifier.answerCallbackQuery(callbackQueryId, '切换失败，请重试');
+    }
     return;
   }
 
@@ -5045,6 +5232,18 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         const r = await proxyPcTheater('POST', body);
         return send(r && r.ok ? 200 : 503, r || { ok: false, error: 'pc-offline' });
       }
+      if (u.pathname === '/api/jarvis/voices' && req.method === 'GET') {
+        return send(200, { ok: true, ...getVoicePresetsState() });
+      }
+      if (u.pathname === '/api/jarvis/voices/select' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = await switchActiveVoice({
+          role: body.role === 'advisor' ? 'advisor' : 'pet',
+          voiceId: String(body.voiceId || '').trim(),
+          testSpeak: Boolean(body.testSpeak),
+        });
+        return send(r && r.ok ? 200 : 400, r || { ok: false });
+      }
       if (u.pathname === '/api/jarvis/ledger/paypay-csv' && req.method === 'POST') {
         const body = await readJsonBody(req, 10 * 1024 * 1024);
         const rawB64 = String(body.csvBase64 || '').replace(/^data:[^;]+;base64,/, '');
@@ -5601,7 +5800,7 @@ function boot() {
     { command: 'status', description: 'Mac mini 状态与台式机在线检测' },
     { command: 'sync_diff', description: '立即比对 Mac 与台式机代码/数据差异（每3h自动巡检）' },
     { command: 'say', description: '通过外部声源在 Mac mini 音箱播报' },
-    { command: 'voice', description: '开关 /chat 外部语音朗读' },
+    { command: 'voice', description: '双端声线切换（大肥鱼1/2/3号/旧版、哈基米）与朗读开关' },
     { command: 'notify', description: '远程开关推送与策略' },
     { command: 'logs', description: '查看最近脱敏运行日志' },
     { command: 'update', description: '远程 git pull 更新并自动重启' },

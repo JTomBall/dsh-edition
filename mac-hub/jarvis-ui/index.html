@@ -568,6 +568,23 @@
         <button class="btn-ghost" onclick="refreshScenarios()">🔄 刷新概率</button>
         <span style="color:var(--muted);" id="theaterHint">重启一次桌面大肥鱼后自动接通</span>
       </div>
+      <!-- Dual-End Voice Presets Switcher -->
+      <div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--border);">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:.8rem;">
+          <span style="font-weight:600;">🎙️ 双端声线切换（Mac + 台式机热同步）</span>
+          <span style="color:var(--muted);font-size:.74rem;" id="voiceSyncMeta">BreezeBlue 云端永久库</span>
+        </div>
+        <div class="input-row" style="margin-bottom:6px;">
+          <span style="font-size:.8rem;white-space:nowrap;min-width:68px;color:var(--muted);">🐟 大肥鱼</span>
+          <select id="petVoiceSel" onchange="switchVoicePreset('pet', false)" style="flex:1;min-width:0;padding:7px 9px;border-radius:10px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:.8rem;"></select>
+          <button class="btn-ghost" style="padding:6px 10px;font-size:.78rem;" onclick="switchVoicePreset('pet', true)">🔊 试听</button>
+        </div>
+        <div class="input-row">
+          <span style="font-size:.8rem;white-space:nowrap;min-width:68px;color:var(--muted);">🐱 哈基米</span>
+          <select id="advisorVoiceSel" onchange="switchVoicePreset('advisor', false)" style="flex:1;min-width:0;padding:7px 9px;border-radius:10px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:.8rem;"></select>
+          <button class="btn-ghost" style="padding:6px 10px;font-size:.78rem;" onclick="switchVoicePreset('advisor', true)">🔊 试听</button>
+        </div>
+      </div>
     </div>
 
     <!-- Wake-Up Brief Output Drawer (shown when clicking 醒了看战报) -->
@@ -2455,6 +2472,40 @@ async function toggleTheaterEnabled() {
   }
 }
 
+async function refreshVoices() {
+  try {
+    const r = await apiFetch('/api/jarvis/voices');
+    if (!r || !r.ok) return;
+    const petSel = document.getElementById('petVoiceSel');
+    const advSel = document.getElementById('advisorVoiceSel');
+    if (petSel && Array.isArray(r.voicePresets)) {
+      petSel.innerHTML = r.voicePresets.map((p) => `<option value="${esc(p.id)}" ${p.id === r.petVoiceId ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
+    }
+    if (advSel && Array.isArray(r.advisorPresets)) {
+      advSel.innerHTML = r.advisorPresets.map((p) => `<option value="${esc(p.id)}" ${p.id === r.advisorVoiceId ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
+    }
+  } catch (e) {}
+}
+
+async function switchVoicePreset(role, testSpeak) {
+  const sel = document.getElementById(role === 'advisor' ? 'advisorVoiceSel' : 'petVoiceSel');
+  if (!sel || !sel.value) return;
+  const meta = document.getElementById('voiceSyncMeta');
+  if (meta) meta.textContent = '⏳ 正在切换并同步双端…';
+  const r = await apiFetch('/api/jarvis/voices/select', {
+    method: 'POST',
+    body: JSON.stringify({ role, voiceId: sel.value, testSpeak: Boolean(testSpeak) }),
+  });
+  if (r && r.ok) {
+    const label = (r.picked && (r.picked.short || r.picked.name)) || sel.value;
+    if (meta) meta.textContent = r.pcSynced ? '✅ Mac + 台式机已同步' : '✅ Mac 已生效（台式机离线）';
+    showToast(`🎙️ ${role === 'advisor' ? '哈基米' : '大肥鱼'}已切换为「${label}」${testSpeak ? '（正在试听）' : ''}`);
+  } else {
+    if (meta) meta.textContent = '❌ 切换失败';
+    showToast('声线切换失败：' + ((r && r.error) || ''));
+  }
+}
+
 async function uploadPayPayCsv(file) {
   if (!file) return;
   const msg = document.getElementById('paypayCsvMsg');
@@ -2487,6 +2538,7 @@ async function refreshAll() {
     if (d && d.ok) renderOverview(d);
     else showToast('刷新失败：' + (d && d.error || '未知错误'));
     refreshScenarios();
+    refreshVoices();
     refreshGameDaily();
   } catch (e) { showToast(e.message || '连接中枢失败'); }
 }
