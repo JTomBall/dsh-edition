@@ -388,24 +388,78 @@
         <div class="card-meta">内外网直达</div>
       </div>
       <div class="btn-grid">
-        <button class="cmd-btn night" onclick="runGoodnight()"><span class="em">🌙</span><span>晚安一键总控</span><span class="sub">关灯+熄屏+睡前播报</span></button>
+        <button class="cmd-btn night" onclick="runSleepGuard(30)"><span class="em">😴</span><span>30秒息屏去睡</span><span class="sub">三屏熄灭+静音护航</span></button>
+        <button class="cmd-btn ok" onclick="runWakeUpBrief()"><span class="em">☀️</span><span>醒了看战报</span><span class="sub">网课+快递+温湿汇总</span></button>
+        <button class="cmd-btn" onclick="runPcDisplayOff()"><span class="em">🌑</span><span>三屏立即息屏</span><span class="sub">不断后台仅关屏</span></button>
         <button class="cmd-btn ok" onclick="runWol()"><span class="em">⚡</span><span>远程开台式机</span><span class="sub">/wol 魔术包</span></button>
         <button class="cmd-btn warn" onclick="runHairGuard()"><span class="em">💨</span><span>40A 吹发护闸</span><span class="sub">暂关空调防跳闸</span></button>
         <button class="cmd-btn purp" onclick="runScene('leave_home')"><span class="em">🚪</span><span>离家模式</span><span class="sub">播电车+雨云雷达</span></button>
-        <button class="cmd-btn" onclick="runXbox('on')"><span class="em">🎮</span><span>唤醒 Xbox</span><span class="sub">影院/游戏直启</span></button>
+        <button class="cmd-btn night" onclick="runGoodnight()"><span class="em">🌙</span><span>晚安一键总控</span><span class="sub">全屋关灯+睡前播报</span></button>
         <button class="cmd-btn" onclick="printDailyReceipt()"><span class="em">🧾</span><span>今日行动小票</span><span class="sub">58mm 热敏打印</span></button>
-        <button class="cmd-btn" onclick="quickAction('restart_sunshine')"><span class="em">🖥️</span><span>重启 Sunshine</span><span class="sub">修复串流卡顿</span></button>
-        <button class="cmd-btn" onclick="runPcPower('sleep')"><span class="em">😴</span><span>台式机休眠</span><span class="sub">远程一键省电</span></button>
+        <button class="cmd-btn" onclick="runXbox('on')"><span class="em">🎮</span><span>唤醒 Xbox</span><span class="sub">影院/游戏直启</span></button>
+        <button class="cmd-btn" onclick="runPcPower('sleep')"><span class="em">💤</span><span>台式机休眠</span><span class="sub">远程一键省电</span></button>
       </div>
     </div>
 
-    <!-- Room Climate -->
+    <!-- Room Climate + 401 Airflow & Phone Guard -->
     <div class="card">
       <div class="card-hd">
-        <div class="card-title">🌡️ 全屋环境实况</div>
+        <div class="card-title">🌡️ 全屋环境 & 401 风道建议</div>
         <div class="card-meta" id="haCount">--</div>
       </div>
       <div class="stats-grid" id="hudClimate"><div class="empty">连接中枢后显示实时温湿度</div></div>
+      <div id="airflowAdviceBox" style="margin-top:10px;padding:10px 12px;border-radius:10px;background:var(--bg);border:1px solid var(--border);font-size:.82rem;line-height:1.55;color:var(--text);">
+        🌀 正在计算 401 室四扇接力风道建议…
+      </div>
+      <div id="phoneGuardBox" style="margin-top:8px;padding:8px 12px;border-radius:10px;background:var(--bg);border:1px solid var(--border);font-size:.8rem;color:var(--muted);">
+        📱 iPhone 离家 15 分自动息屏守卫：加载中…
+      </div>
+    </div>
+
+    <!-- Read-only Lecture Copilot Watchdog -->
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">📡 网课挂机实时监工（只读）</div>
+        <div class="card-meta" id="lecWatchMeta">--</div>
+      </div>
+      <div id="lecWatchList" style="font-size:.82rem;line-height:1.55;"><div class="empty">等待中枢同步课堂副驾驶进度…</div></div>
+    </div>
+
+    <!-- Dual-Voice Theater Control Center -->
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">🎭 哈基米 × 大肥鱼 · 双声线剧场</div>
+        <div class="card-meta" id="theaterMeta">--</div>
+      </div>
+      <div id="theaterPityWrap" style="margin-bottom:10px;">
+        <div style="display:flex;justify-content:space-between;font-size:.8rem;margin-bottom:4px;">
+          <span id="theaterChanceTxt">下次抢麦蓄力：--</span>
+          <span id="theaterMissTxt" style="color:var(--muted);">连续正常：--</span>
+        </div>
+        <div style="height:8px;border-radius:999px;background:var(--bg);border:1px solid var(--border);overflow:hidden;">
+          <div id="theaterBarFill" style="height:100%;width:8%;background:linear-gradient(90deg,#3b82f6,#8b5cf6,#ec4899);transition:width .35s;"></div>
+        </div>
+      </div>
+      <div class="input-row" style="margin-bottom:8px;">
+        <select id="theaterScriptSel" style="flex:1;min-width:0;padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:.82rem;">
+          <option value="">🎲 按语境随机抽取（24 套剧本）</option>
+        </select>
+        <button class="btn-primary" onclick="runTheaterTest()">▶ 现场试演</button>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;font-size:.78rem;">
+        <button id="btnTheaterToggle" class="btn-ghost" onclick="toggleTheaterEnabled()">⏸ 暂停剧场</button>
+        <button class="btn-ghost" onclick="refreshScenarios()">🔄 刷新概率</button>
+        <span style="color:var(--muted);" id="theaterHint">重启一次桌面大肥鱼后自动接通</span>
+      </div>
+    </div>
+
+    <!-- Wake-Up Brief Output Drawer (shown when clicking 醒了看战报) -->
+    <div class="card" id="wakeBriefCard" style="display:none;">
+      <div class="card-hd">
+        <div class="card-title">☀️ 睡醒全景战报</div>
+        <button class="btn-ghost" style="padding:3px 9px;font-size:.76rem;" onclick="document.getElementById('wakeBriefCard').style.display='none'">收起</button>
+      </div>
+      <pre id="wakeBriefPre" style="white-space:pre-wrap;font-family:inherit;font-size:.82rem;line-height:1.6;margin:0;color:var(--text);"></pre>
     </div>
 
     <!-- XiaoAi -->
@@ -1650,11 +1704,138 @@ async function runXbox(action) {
 }
 
 // ==================== 8. Core Navigation & Existing Actions ====================
+let latestTheaterState = null;
+
+async function refreshScenarios() {
+  try {
+    const s = await apiFetch('/api/jarvis/scenarios');
+    if (!s || !s.ok) return;
+    // 1) Airflow advice
+    const afBox = document.getElementById('airflowAdviceBox');
+    if (afBox && s.airflow) {
+      const icon = s.airflow.status === 'humid' ? '💧' : (s.airflow.status === 'dry' ? '🏜️' : (s.airflow.status === 'uneven' ? '🌀' : '✅'));
+      afBox.innerHTML = `<b>${icon} ${esc(s.airflow.headline || '401 风道状态')}</b><div style="color:var(--muted);margin-top:3px;">${esc(s.airflow.detail || '')}</div><div style="margin-top:4px;font-size:.76rem;color:var(--accent);">推荐循环扇档位：${esc(s.airflow.recommendedFanMode || '待机')}</div>`;
+    }
+    // 2) Phone away guard & sleep guard
+    const pgBox = document.getElementById('phoneGuardBox');
+    if (pgBox && s.phoneGuard) {
+      const pg = s.phoneGuard;
+      const netStr = pg.lastConnectionType
+        ? `${pg.lastConnectionType}${pg.lastSsid && pg.lastSsid !== 'Not Connected' ? ' · ' + pg.lastSsid : ''}`
+        : '等待上报';
+      const batStr = pg.lastBattery != null ? ` · 电量 ${pg.lastBattery}%` : '';
+      const sleepStr = pg.sleepSession && pg.sleepSession.active ? ' ｜ 😴 睡眠护航生效中' : '';
+      const awayStr = pg.cellularElapsedMin > 0 ? ` ｜ 蜂窝计时 ${pg.cellularElapsedMin}/${pg.thresholdMin}分` : '';
+      pgBox.textContent = `📱 iPhone 守卫：${netStr}${batStr} ｜ 离家断Wi-Fi满${pg.thresholdMin}分自动三屏息屏+问关机${awayStr}${sleepStr}`;
+    }
+    // 3) Read-only Lecture Watchdog
+    const lwMeta = document.getElementById('lecWatchMeta');
+    const lwList = document.getElementById('lecWatchList');
+    if (lwMeta && lwList && s.lectureWatchdog) {
+      const lw = s.lectureWatchdog;
+      lwMeta.textContent = lw.ok ? (lw.recordingCount > 0 ? `🔴 ${lw.recordingCount} 场录制中` : `MLX ${lw.asrReady ? '就绪' : '待机'}`) : '未连接';
+      if (lw.ok && Array.isArray(lw.sessions) && lw.sessions.length) {
+        lwList.innerHTML = lw.sessions.slice(0, 4).map((it) => `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;background:var(--bg);border:1px solid var(--border);margin-bottom:6px;">
+            <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><b>${it.status === 'recording' ? '🔴' : '✅'} ${esc(it.title)}</b></div>
+            <div style="white-space:nowrap;color:var(--muted);font-size:.76rem;">${it.chunkCount}段 · ${it.entryCount}干货${it.currentPage ? ' · P.' + it.currentPage : ''}</div>
+          </div>
+        `).join('');
+      } else {
+        lwList.innerHTML = '<div class="empty">暂无课堂会话记录</div>';
+      }
+    }
+    // 4) Dual-Voice Theater Control Center
+    renderTheaterCard(s.theater, s.pcOnline);
+  } catch (e) {}
+}
+
+function renderTheaterCard(th, pcOnline) {
+  latestTheaterState = th || null;
+  const meta = document.getElementById('theaterMeta');
+  const cTxt = document.getElementById('theaterChanceTxt');
+  const mTxt = document.getElementById('theaterMissTxt');
+  const fill = document.getElementById('theaterBarFill');
+  const sel = document.getElementById('theaterScriptSel');
+  const btnTog = document.getElementById('btnTheaterToggle');
+  const hint = document.getElementById('theaterHint');
+  if (!th) {
+    if (meta) meta.textContent = pcOnline ? '待重启桌面端激活' : '台式机离线';
+    if (cTxt) cTxt.textContent = '下次抢麦蓄力：待连接台式机';
+    if (hint) hint.textContent = pcOnline ? '重启一次 Windows 大肥鱼桌宠即可在线调参试演' : '台式机未开机（可先点上方 /wol 远程开机）';
+    return;
+  }
+  const pct = Math.round((Number(th.currentChance) || 0) * 100);
+  const hardPity = (th.config && th.config.hardPityCount) || 12;
+  if (meta) meta.textContent = th.enabled ? `运行中 · ${th.scriptsCount || 0} 套剧本` : '已暂停';
+  if (cTxt) cTxt.textContent = `下次抢麦概率：${pct}%`;
+  if (mTxt) mTxt.textContent = `连续正常 ${th.missCount || 0} / ${hardPity} 次保底`;
+  if (fill) fill.style.width = Math.max(5, Math.min(100, pct)) + '%';
+  if (btnTog) btnTog.textContent = th.enabled ? '⏸ 暂停剧场' : '▶️ 开启剧场';
+  if (hint) hint.textContent = `累计正常 ${th.totalNormalCount || 0} 次 · 已触发剧场 ${th.totalTriggeredCount || 0} 次`;
+  if (sel && Array.isArray(th.scripts) && sel.options.length <= 1) {
+    for (const sc of th.scripts) {
+      const opt = document.createElement('option');
+      opt.value = sc.id;
+      opt.textContent = `[${sc.category || '剧场'}] ${sc.title}`;
+      sel.appendChild(opt);
+    }
+  }
+}
+
+async function runSleepGuard(delaySec = 30) {
+  const r = await apiFetch('/api/jarvis/sleep', { method: 'POST', body: JSON.stringify({ delaySec }) });
+  showToast(r.ok ? (r.pcOnline ? `😴 睡眠护航已启：${delaySec}秒后自动三屏息屏` : '😴 睡眠护航已启（室内语音已静音）') : ('启动失败：' + (r.error || '')));
+  refreshScenarios();
+}
+async function runWakeUpBrief() {
+  const r = await apiFetch('/api/jarvis/wake', { method: 'POST', body: JSON.stringify({ pushTelegram: true }) });
+  if (r && r.ok) {
+    const card = document.getElementById('wakeBriefCard');
+    const pre = document.getElementById('wakeBriefPre');
+    if (card && pre) {
+      pre.textContent = r.briefText || '';
+      card.style.display = 'block';
+      card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+    showToast('☀️ 睡醒全景战报已生成并同步到 Telegram！');
+    refreshScenarios();
+  } else {
+    showToast('获取战报失败：' + ((r && r.error) || ''));
+  }
+}
+async function runPcDisplayOff() {
+  const r = await apiFetch('/api/jarvis/pc-display-off', { method: 'POST', body: '{}' });
+  showToast(r.ok ? '🌑 已下发台式机三屏立即息屏！' : ('息屏失败：' + (r.error || '台式机离线')));
+}
+async function runTheaterTest() {
+  const sel = document.getElementById('theaterScriptSel');
+  const eventId = sel ? sel.value : '';
+  const r = await apiFetch('/api/jarvis/theater', { method: 'POST', body: JSON.stringify({ action: 'test', eventId }) });
+  if (r && r.ok) {
+    showToast('🎭 已在台式机 MR3 触发双声线剧场试演！');
+    if (r.theater) renderTheaterCard(r.theater, true);
+  } else {
+    showToast('无法触发试演：' + ((r && r.error) || '请确认台式机新版大肥鱼在线'));
+  }
+}
+async function toggleTheaterEnabled() {
+  const cur = Boolean(latestTheaterState && latestTheaterState.enabled);
+  const r = await apiFetch('/api/jarvis/theater', { method: 'POST', body: JSON.stringify({ action: 'config', patch: { enabled: !cur } }) });
+  if (r && r.ok && r.theater) {
+    renderTheaterCard(r.theater, true);
+    showToast(r.theater.enabled ? '▶️ 已开启双声线抢麦剧场' : '⏸ 已暂停双声线抢麦剧场');
+  } else {
+    showToast('切换失败：' + ((r && r.error) || '台式机未连接'));
+  }
+}
+
 async function refreshAll() {
   try {
     const d = await apiFetch('/api/jarvis/overview');
     if (d && d.ok) renderOverview(d);
     else showToast('刷新失败：' + (d && d.error || '未知错误'));
+    refreshScenarios();
   } catch (e) { showToast(e.message || '连接中枢失败'); }
 }
 async function initConnection() {
