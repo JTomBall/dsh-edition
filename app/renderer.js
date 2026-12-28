@@ -10416,7 +10416,7 @@ function parseBubbleSpeakerAndText(rawValue, opts = {}) {
   let speaker = String(opts.speaker || '').trim();
   let badge = String(opts.speakerBadge || '').trim();
   if (!badge) {
-    const m = text.match(/^(🐱\s*哈基米[^：:]{0,10}|🐟\s*大肥鱼[^：:]{0,10}|🎭\s*神秘[^：:]{0,10}|✨\s*神秘[^：:]{0,10})[：:]\s*([\s\S]+)$/);
+    const m = text.match(/^((?:🐱|😈)\s*哈基米[^：:]{0,10}|🐟\s*大肥鱼[^：:]{0,10}|(?:🎭|✨|📻)\s*神秘[^：:]{0,10})[：:]\s*([\s\S]+)$/);
     if (m) {
       badge = m[1].replace(/（御姐音）/g, '').trim();
       text = m[2].trim();

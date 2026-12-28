@@ -3890,6 +3890,62 @@ function startHubHttpServer() {
     const auth = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim()
       || String(req.headers['x-fishpet-token'] || '').trim()
       || String(u.searchParams.get('token') || '');
+    if (u.pathname === '/api/health/theater-context' && req.method === 'GET') {
+      const lanTok = deriveLanPowerToken();
+      const okAuth = (hubConfig.apiToken && auth === hubConfig.apiToken)
+        || (lanTok && auth === lanTok && isPrivateLanRemote(req.socket && req.socket.remoteAddress));
+      if (!okAuth) return send(401, { ok: false, error: 'unauthorized' });
+      const snap = healthGuard.getSnapshot();
+      const latest = (snap && snap.latest) || {};
+      const daysFile = readJsonSafe(path.join(USER_ACCOUNTS_DIR, 'health-icloud-days.json'), null);
+      const days = (daysFile && Array.isArray(daysFile.days)) ? daysFile.days : [];
+      const now = Date.now();
+      let wakeAt = '';
+      let awakeHours = null;
+      let recentSleepHours = Number(latest.sleepHours || 0);
+      if (days.length) {
+        const lastDay = days[days.length - 1];
+        const prevDay = days.length >= 2 ? days[days.length - 2] : null;
+        const sleepDet = (lastDay && lastDay.sleepDetail) || (prevDay && prevDay.sleepDetail) || null;
+        if (sleepDet && sleepDet.to) {
+          const m = String(sleepDet.to).match(/(\d{2})\/(\d{2})\s+(\d{2}):(\d{2})/);
+          if (m) {
+            const yr = new Date().getFullYear();
+            const wakeMs = Date.parse(`${yr}-${m[1]}-${m[2]}T${m[3]}:${m[4]}:00+09:00`);
+            if (Number.isFinite(wakeMs) && wakeMs <= now + 3600000) {
+              wakeAt = `${m[3]}:${m[4]}`;
+              awakeHours = Number(Math.max(0, (now - wakeMs) / 3600000).toFixed(1));
+            }
+          }
+        }
+        const sLast = Number((lastDay && lastDay.sleepHours) || 0);
+        const sPrev = Number((prevDay && prevDay.sleepHours) || 0);
+        if (sLast > 0 && sLast < 4 && sPrev > 0) recentSleepHours = Number((sLast + sPrev).toFixed(1));
+        else if (sLast > 0) recentSleepHours = Number(sLast.toFixed(1));
+        else if (sPrev > 0) recentSleepHours = Number(sPrev.toFixed(1));
+      }
+      const hrv = Number.isFinite(Number(latest.hrv)) ? Number(latest.hrv) : null;
+      const rhr = Number.isFinite(Number(latest.restingHeartRate)) ? Number(latest.restingHeartRate) : null;
+      const hr = Number.isFinite(Number(latest.heartRate)) ? Number(latest.heartRate) : null;
+      const spo2 = Number.isFinite(Number(latest.spo2)) ? Number(latest.spo2) : null;
+      const justWokeUp = awakeHours !== null && awakeHours <= 6.0 && recentSleepHours >= 5.0;
+      const isSleepDeprived = !justWokeUp && ((recentSleepHours > 0 && recentSleepHours < 5.0 && (awakeHours === null || awakeHours >= 10)) || (hrv !== null && hrv < 28));
+      const isFreshRecovery = !isSleepDeprived && hrv !== null && hrv >= 55 && recentSleepHours >= 7.0;
+      return send(200, {
+        ok: true,
+        observedAt: (snap && snap.updatedAt) || (daysFile && daysFile.observedAt) || '',
+        heartRate: hr,
+        restingHeartRate: rhr,
+        hrv,
+        spo2,
+        sleepHours: recentSleepHours || null,
+        wakeAt,
+        awakeHours,
+        justWokeUp,
+        isSleepDeprived,
+        isFreshRecovery,
+      });
+    }
     if (!hubConfig.apiToken || auth !== hubConfig.apiToken) {
       return send(401, { ok: false, error: 'unauthorized' });
     }

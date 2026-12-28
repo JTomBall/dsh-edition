@@ -140,17 +140,29 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
     return { speaker: speakerKey || 'fish', voiceId: p.id, speed: p.speed, label: p.label };
   }
 
-  function computeScriptWeight(sc, baseText, nowDate = new Date()) {
+  function computeScriptWeight(sc, baseText, nowDate = new Date(), healthContext = null) {
+    const h = healthContext && typeof healthContext === 'object' ? healthContext : null;
+    // Health-aware guard: never scold/tell user to sleep when Apple Watch proves they just woke up!
+    if (sc.requireNotJustWokeUp && h && h.justWokeUp) {
+      return 0;
+    }
+    if (sc.requireHealth) {
+      if (!h) return 0;
+      if (sc.requireHealth === 'justWokeUp' && !h.justWokeUp) return 0;
+      if (sc.requireHealth === 'sleepDeprived' && !h.isSleepDeprived) return 0;
+      if (sc.requireHealth === 'freshRecovery' && !h.isFreshRecovery) return 0;
+    }
     let w = Math.max(1, Number(sc.weight) || 10);
+    if (sc.requireHealth) w *= 3.2;
     const txt = String(baseText || '');
-    // Contextual keyword boost (4x) so appliance/study/sleep/market broadcasts pick matching skits!
+    // Contextual keyword boost (4.5x) so appliance/study/sleep/market broadcasts pick matching skits!
     if (sc.matchRegex) {
       try {
         const rx = sc.matchRegex instanceof RegExp ? sc.matchRegex : new RegExp(sc.matchRegex, 'i');
         if (rx.test(txt)) w *= 4.5;
       } catch {}
     }
-    // Time-of-day boost (2.5x inside window, 0.25x outside window for time-specific skits)
+    // Time-of-day boost (2.5x inside window, 0.2x outside window for time-specific skits)
     if (Array.isArray(sc.hourRange) && sc.hourRange.length === 2) {
       const hr = nowDate.getHours();
       const [hStart, hEnd] = sc.hourRange;
@@ -160,7 +172,7 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
     return w;
   }
 
-  function pickScript(forceEventId = '', baseText = '', nowDate = new Date()) {
+  function pickScript(forceEventId = '', baseText = '', nowDate = new Date(), healthContext = null) {
     const scripts = listScripts();
     if (!scripts.length) return null;
     if (forceEventId) {
@@ -171,7 +183,10 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
     const pool = scripts.length > 1 && state.lastEventId
       ? scripts.filter((s) => s.id !== state.lastEventId)
       : scripts;
-    const weighted = pool.map((sc) => ({ sc, w: computeScriptWeight(sc, baseText, nowDate) }));
+    const weighted = pool
+      .map((sc) => ({ sc, w: computeScriptWeight(sc, baseText, nowDate, healthContext) }))
+      .filter((x) => x.w > 0);
+    if (!weighted.length) return scripts[0];
     const totalWeight = weighted.reduce((sum, x) => sum + x.w, 0);
     let r = Math.random() * totalWeight;
     for (const item of weighted) {
@@ -181,11 +196,22 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
     return weighted[weighted.length - 1].sc;
   }
 
-  function materializeScript(script, baseText) {
+  function materializeScript(script, baseText, healthContext = null) {
     const cleanBase = String(baseText || '').trim();
+    const h = healthContext && typeof healthContext === 'object' ? healthContext : {};
+    const vars = {
+      text: cleanBase,
+      sleepHours: h.sleepHours != null ? String(h.sleepHours) : '充足的',
+      wakeAt: h.wakeAt || '刚刚',
+      awakeHours: h.awakeHours != null ? String(h.awakeHours) : '没多久',
+      hrv: h.hrv != null ? String(Math.round(Number(h.hrv))) : '平稳',
+      rhr: h.restingHeartRate != null ? String(Math.round(Number(h.restingHeartRate))) : '平稳',
+      heartRate: h.heartRate != null ? String(Math.round(Number(h.heartRate))) : '平稳',
+      spo2: h.spo2 != null ? String(h.spo2) : '98',
+    };
     const beats = (script.beats || []).map((b) => {
       const sp = resolveSpeaker(b.speaker, b.voiceId || '');
-      const text = String(b.template || b.text || '').replace(/\{\{text\}\}/g, cleanBase).trim();
+      const text = String(b.template || b.text || '').replace(/\{\{(\w+)\}\}/g, (_m, k) => (vars[k] !== undefined ? vars[k] : '')).trim();
       return {
         speaker: sp.speaker,
         speakerLabel: sp.label,
@@ -206,7 +232,7 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
     };
   }
 
-  function rollAndPlan({ text = '', force = false, forceEventId = '', rng = Math.random } = {}) {
+  function rollAndPlan({ text = '', force = false, forceEventId = '', rng = Math.random, healthContext = null } = {}) {
     const cleanText = String(text || '').trim();
     const cfg = state.config;
     const now = Date.now();
@@ -248,11 +274,11 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
       }
     }
 
-    const script = pickScript(forceEventId, cleanText, new Date(now));
+    const script = pickScript(forceEventId, cleanText, new Date(now), healthContext);
     if (!script) {
       return { triggered: false, reason: 'no-scripts', chance: currentChance(), missCount: state.missCount };
     }
-    const plan = materializeScript(script, cleanText || '主人，今天记得按时喝水休息哦～');
+    const plan = materializeScript(script, cleanText || '主人，今天记得按时喝水休息哦～', healthContext);
     state.missCount = 0;
     state.totalTriggeredCount += 1;
     state.lastTriggeredAt = now;

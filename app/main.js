@@ -2914,7 +2914,25 @@ ipcMain.handle('pet:tts-synthesize', async (event, payload) => {
 
   if (!skipTheater && voiceTheater) {
     try {
-      const plan = voiceTheater.rollAndPlan({ text: value, force: forceTheater, forceEventId });
+      let healthContext = null;
+      try {
+        const nowHc = Date.now();
+        if (!voiceTheater._hcCache || (nowHc - voiceTheater._hcCache.at) > 180000) {
+          const lanTok = typeof deriveLanPowerToken === 'function' ? deriveLanPowerToken() : '';
+          if (lanTok) {
+            const resp = await fetch('http://192.168.1.11:18790/api/health/theater-context', {
+              headers: { Authorization: 'Bearer ' + lanTok },
+              signal: AbortSignal.timeout(1200),
+            });
+            if (resp.ok) {
+              const j = await resp.json();
+              if (j && j.ok) voiceTheater._hcCache = { at: nowHc, data: j };
+            }
+          }
+        }
+        healthContext = voiceTheater._hcCache ? voiceTheater._hcCache.data : null;
+      } catch {}
+      const plan = voiceTheater.rollAndPlan({ text: value, force: forceTheater, forceEventId, healthContext });
       if (plan && plan.triggered && Array.isArray(plan.beats) && plan.beats.length) {
         const readyBeats = [];
         for (const b of plan.beats) {
