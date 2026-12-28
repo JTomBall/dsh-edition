@@ -80,13 +80,31 @@
     box-shadow: var(--shadow); pointer-events: none;
   }
   .item b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 230px; }
+  .nb-tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+  .nb-tab { flex: 1; min-width: 96px; padding: 7px 9px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--border); color: var(--sub); font-size: .82rem; font-weight: 700; text-align: center; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 5px; }
+  .nb-tab:hover { border-color: var(--accent); color: var(--accent); }
+  .nb-tab.active { background: var(--accent); color: #fff; border-color: var(--accent); box-shadow: 0 4px 12px rgba(37,99,235,.22); }
+  .nb-tab .nb-cnt { font-size: .72rem; padding: 1px 6px; border-radius: 999px; background: rgba(15,23,42,.12); }
+  .nb-tab.active .nb-cnt { background: rgba(255,255,255,.24); color: #fff; }
+  .cloud-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 9px; border-radius: 9px; background: var(--panel-2); border: 1px dashed var(--border); font-size: .74rem; color: var(--muted); margin-bottom: 8px; }
+  .cloud-bar b { color: var(--sub); font-weight: 700; }
+  .lec-item { padding: 9px 10px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--border); cursor: pointer; transition: all .14s; display: flex; flex-direction: column; gap: 4px; }
+  .lec-item:hover { border-color: var(--accent); }
+  .lec-item.active { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 2px rgba(37,99,235,.16); }
+  .lec-item-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .lec-item-title { font-size: .84rem; font-weight: 700; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .lec-item-meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: .74rem; color: var(--muted); }
+  .pdf-chip { font-size: .72rem; font-weight: 700; color: #dc2626; background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 1px 6px; text-decoration: none; white-space: nowrap; }
+  .pdf-chip:hover { border-color: #dc2626; }
+  details.book-drawer summary { cursor: pointer; list-style: none; font-size: .88rem; font-weight: 800; color: var(--text); display: flex; align-items: center; justify-content: space-between; }
+  details.book-drawer summary::-webkit-details-marker { display: none; }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
     <div class="brand-logo">LEC</div>
-    <h1>课堂副驾驶 · 实时听课与课本索引</h1>
+    <h1>课堂副驾驶 · 科目笔记本与实时归档</h1>
   </div>
   <div class="row">
     <span id="asrStatus" class="pill">检测语音引擎…</span>
@@ -98,40 +116,58 @@
 <main>
   <section style="display:flex;flex-direction:column;gap:14px;">
     <div class="card">
-      <h2>📚 1. 导入 PDF 课本</h2>
-      <div class="tip-wrap" data-tip="课本/科目名称（留空自动使用文件名或文件夹名）">
-        <input id="bookTitle" placeholder="课本/科目名（留空用原名）" title="课本/科目名称（留空自动使用文件名或文件夹名）" />
+      <h2>
+        <span>🗂 科目笔记本 · 归档目录</span>
+        <span id="nbCloudBadge" class="pill ok" style="font-size:.7rem;">☁️ 对齐云端</span>
+      </h2>
+      <div id="subjectTabs" class="nb-tabs"></div>
+      <div id="cloudPathBar" class="cloud-bar">
+        <span>☁️ Google Drive：<b id="cloudFolderLabel">大原网课笔记/財務諸表論/</b></span>
       </div>
-      <div class="row" style="margin-bottom:8px;">
-        <button id="btnPickFiles" class="secondary btn-nowrap" style="flex:1;" title="可一次多选多个 PDF 文件" onclick="document.getElementById('pdfFile').click()">📄 选择 PDF</button>
-        <button id="btnPickFolder" class="secondary btn-nowrap" style="flex:1;" title="选择整个课本文件夹自动导入" onclick="document.getElementById('pdfFolder').click()">📂 选择文件夹</button>
-      </div>
-      <input id="pdfFile" type="file" accept="application/pdf" multiple style="display:none;" onchange="onLocalPdfSelected(this.files, 'files')" />
-      <input id="pdfFolder" type="file" webkitdirectory directory multiple style="display:none;" onchange="onLocalPdfSelected(this.files, 'folder')" />
-      <div id="pickedInfo" class="muted" style="margin-bottom:6px;display:none;"></div>
-      <label class="muted" style="display:flex;align-items:center;gap:6px;margin-bottom:8px;cursor:pointer;">
-        <input id="mergeFolderChk" type="checkbox" checked style="width:auto;margin:0;" />
-        <span>多份 PDF 合并为同一本科目总索引</span>
-      </label>
-      <button id="uploadBtn" class="btn-nowrap" style="width:100%;" onclick="uploadBook()">📤 上传已选课本并建索引</button>
-      <div style="margin:10px 0 6px;border-top:1px dashed var(--border);padding-top:10px;">
-        <div class="tip-wrap" data-tip="支持 Google Drive 单个 PDF 或整个文件夹的分享链接（需先设为「知道链接的任何人可查看」），文件夹会自动抓取全部 PDF 并按上方勾选项合并或分别建索引。">
-          <input id="gdriveUrl" placeholder="粘贴 Google Drive 分享链接…" title="支持 Google Drive 单个 PDF 或整个文件夹分享链接（需设为「知道链接的任何人可查看」）" />
+      <input id="sessionSearchInput" placeholder="🔍 快速查阅本科目讲次…" oninput="renderSubjectSessions()" style="margin-bottom:8px;" />
+      <div style="padding:8px 9px;border-radius:10px;background:var(--panel-2);border:1px solid var(--border);margin-bottom:9px;">
+        <div class="muted" style="font-size:.75rem;margin-bottom:5px;font-weight:700;">＋ 在当前科目笔记本开新课（每讲独立）</div>
+        <input id="sessionTitleInput" placeholder="如：01_第1講_午前（自动归入本科目）" style="margin-bottom:6px;background:var(--card);" />
+        <div class="row">
+          <select id="bookSelect" style="margin:0;background:var(--card);"><option value="">自动匹配本科目课本</option></select>
+          <button onclick="startNewSession()" style="white-space:nowrap;">＋ 新建</button>
         </div>
-        <button id="importUrlBtn" class="btn-nowrap" style="width:100%;" onclick="importBookFromUrl()">☁️ 从 Google Drive 导入</button>
       </div>
-      <div id="uploadMsg" class="muted" style="margin-top:6px;"></div>
-      <div id="booksList" class="list" style="margin-top:10px;"></div>
+      <div id="sessionsList" class="list" style="max-height:46vh;"></div>
     </div>
 
     <div class="card">
-      <h2>🗂 2. 课堂记录（每讲独立）</h2>
-      <input id="sessionTitleInput" placeholder="讲次名，如 01_第1講_午前（留空用课本名）" style="margin-bottom:6px;" />
-      <div class="row" style="margin-bottom:8px;">
-        <select id="bookSelect" style="margin:0;"><option value="">不绑定课本</option></select>
-        <button onclick="startNewSession()" style="white-space:nowrap;">新建</button>
-      </div>
-      <div id="sessionsList" class="list"></div>
+      <details class="book-drawer">
+        <summary>
+          <span>📚 课本 PDF 索引管理</span>
+          <span class="muted" style="font-size:.76rem;">展开 / 收起 ▾</span>
+        </summary>
+        <div style="margin-top:10px;">
+          <div class="tip-wrap" data-tip="课本/科目名称（留空自动使用文件名或文件夹名）">
+            <input id="bookTitle" placeholder="课本/科目名（留空用原名）" title="课本/科目名称（留空自动使用文件名或文件夹名）" />
+          </div>
+          <div class="row" style="margin-bottom:8px;">
+            <button id="btnPickFiles" class="secondary btn-nowrap" style="flex:1;" title="可一次多选多个 PDF 文件" onclick="document.getElementById('pdfFile').click()">📄 选择 PDF</button>
+            <button id="btnPickFolder" class="secondary btn-nowrap" style="flex:1;" title="选择整个课本文件夹自动导入" onclick="document.getElementById('pdfFolder').click()">📂 选择文件夹</button>
+          </div>
+          <input id="pdfFile" type="file" accept="application/pdf" multiple style="display:none;" onchange="onLocalPdfSelected(this.files, 'files')" />
+          <input id="pdfFolder" type="file" webkitdirectory directory multiple style="display:none;" onchange="onLocalPdfSelected(this.files, 'folder')" />
+          <div id="pickedInfo" class="muted" style="margin-bottom:6px;display:none;"></div>
+          <label class="muted" style="display:flex;align-items:center;gap:6px;margin-bottom:8px;cursor:pointer;">
+            <input id="mergeFolderChk" type="checkbox" checked style="width:auto;margin:0;" />
+            <span>多份 PDF 合并为同一本科目总索引</span>
+          </label>
+          <button id="uploadBtn" class="btn-nowrap" style="width:100%;" onclick="uploadBook()">📤 上传已选课本并建索引</button>
+          <div style="margin:10px 0 6px;border-top:1px dashed var(--border);padding-top:10px;">
+            <div class="tip-wrap" data-tip="支持 Google Drive 单个 PDF 或整个文件夹的分享链接（需先设为「知道链接的任何人可查看」），文件夹会自动抓取全部 PDF 并按上方勾选项合并或分别建索引。">
+              <input id="gdriveUrl" placeholder="粘贴 Google Drive 分享链接…" title="支持 Google Drive 单个 PDF 或整个文件夹分享链接（需设为「知道链接的任何人可查看」）" />
+            </div>
+            <button id="importUrlBtn" class="btn-nowrap" style="width:100%;" onclick="importBookFromUrl()">☁️ 从 Google Drive 导入</button>
+          </div>
+          <div id="uploadMsg" class="muted" style="margin-top:6px;"></div>
+          <div id="booksList" class="list" style="margin-top:10px;"></div>
+        </div>
+      </details>
     </div>
   </section>
 
@@ -224,17 +260,19 @@ async function refreshBooks() {
   if (!API_TOKEN) return;
   const r = await fetch(apiUrl('/api/books'), { headers: authHeaders() }).then(x => x.json());
   if (!r.ok) return;
+  allBooksCache = Array.isArray(r.books) ? r.books : [];
   const list = document.getElementById('booksList');
   const sel = document.getElementById('bookSelect');
   sel.innerHTML = '<option value="">不绑定课本</option>';
   list.innerHTML = '';
-  for (const b of r.books) {
+  for (const b of allBooksCache) {
     sel.innerHTML += `<option value="${esc(b.id)}">${esc(b.title)} (${b.pageCount}页)</option>`;
     list.innerHTML += `<div class="item" title="${esc(b.title)}">
       <div class="tip-wrap" data-tip="${esc(b.title)}（${b.pageCount} 页 · ${b.glossaryCount} 个日语术语）"><b>${esc(b.title)}</b><small>${b.pageCount} 页 · ${b.glossaryCount} 个日语术语${b.ocrPendingPages ? ` · OCR队列 ${b.ocrPendingPages}页` : ''}</small></div>
       <button class="secondary" style="padding:4px 8px;font-size:.75rem;" onclick="deleteBook('${esc(b.id)}')">删</button>
     </div>`;
   }
+  autoMatchBookForSubject(activeSubject);
 }
 
 let selectedLocalPdfs = [];
@@ -408,34 +446,138 @@ async function deleteBook(id) {
   refreshBooks();
 }
 
+let allSessionsCache = [];
+let allBooksCache = [];
+let activeSubject = sessionStorage.getItem('fishpet_tab_subject') || '財務諸表論';
+
+function detectSubject(item) {
+  const txt = `${(item && item.title) || ''} ${(item && item.bookTitle) || ''}`;
+  if (/財務諸表|財表|财表/.test(txt)) return '財務諸表論';
+  if (/簿記|簿记/.test(txt)) return '簿記論';
+  return 'その他';
+}
+
+function subjectMeta(subj) {
+  if (subj === '財務諸表論') return { icon: '📘', label: '財務諸表論', cloud: '大原网课笔记/財務諸表論/' };
+  if (subj === '簿記論') return { icon: '📗', label: '簿記論', cloud: '大原网课笔记/簿記論/' };
+  return { icon: '📙', label: 'その他', cloud: '大原网课笔记/その他/' };
+}
+
+function autoMatchBookForSubject(subj) {
+  const sel = document.getElementById('bookSelect');
+  if (!sel || !allBooksCache.length) return;
+  const hit = allBooksCache.find((b) => detectSubject({ title: b.title }) === subj);
+  if (hit) sel.value = hit.id;
+}
+
+function selectSubjectNotebook(subj, openFirst = true) {
+  activeSubject = subj;
+  sessionStorage.setItem('fishpet_tab_subject', subj);
+  autoMatchBookForSubject(subj);
+  renderSubjectTabs();
+  renderSubjectSessions();
+  if (openFirst && !capRunning) {
+    const group = getFilteredSubjectSessions(subj);
+    if (group.length && (!activeSessionId || !group.some((x) => x.id === activeSessionId))) {
+      openSession(group[0].id);
+    }
+  }
+}
+
+function getFilteredSubjectSessions(subj = activeSubject) {
+  const q = ((document.getElementById('sessionSearchInput') && document.getElementById('sessionSearchInput').value) || '').trim().toLowerCase();
+  return allSessionsCache
+    .filter((s) => detectSubject(s) === subj)
+    .filter((s) => !q || String(s.title || '').toLowerCase().includes(q) || String(s.startedAt || '').includes(q))
+    .sort((a, b) => String(a.title || '').localeCompare(String(b.title || ''), 'ja', { numeric: true }));
+}
+
+function renderSubjectTabs() {
+  const host = document.getElementById('subjectTabs');
+  if (!host) return;
+  const counts = { '財務諸表論': 0, '簿記論': 0, 'その他': 0 };
+  for (const s of allSessionsCache) {
+    const k = detectSubject(s);
+    counts[k] = (counts[k] || 0) + 1;
+  }
+  const tabs = ['財務諸表論', '簿記論'];
+  if (counts['その他'] > 0) tabs.push('その他');
+  if (!tabs.includes(activeSubject)) activeSubject = tabs[0];
+  host.innerHTML = tabs.map((k) => {
+    const m = subjectMeta(k);
+    const cls = k === activeSubject ? 'nb-tab active' : 'nb-tab';
+    return `<div class="${cls}" onclick="selectSubjectNotebook('${k}', true)"><span>${m.icon} ${m.label}</span><span class="nb-cnt">${counts[k] || 0}</span></div>`;
+  }).join('');
+  const lbl = document.getElementById('cloudFolderLabel');
+  if (lbl) lbl.textContent = subjectMeta(activeSubject).cloud;
+}
+
+function renderSubjectSessions() {
+  const el = document.getElementById('sessionsList');
+  if (!el) return;
+  const rows = getFilteredSubjectSessions(activeSubject);
+  if (!rows.length) {
+    el.innerHTML = `<div class="muted" style="padding:12px 6px;text-align:center;">本科目笔记本暂无归档课程，点击上方「＋ 新建」开启第 1 讲～</div>`;
+    return;
+  }
+  el.innerHTML = rows.map((s) => {
+    const isSel = s.id === activeSessionId;
+    const st = s.status === 'recording' ? '🔴 听课中' : '✅ 已归档';
+    const pdfHref = apiUrl(`/api/sessions/${encodeURIComponent(s.id)}/export?format=pdf&token=${encodeURIComponent(API_TOKEN)}`);
+    const pdfChip = s.hasNotes
+      ? `<a class="pdf-chip" href="${pdfHref}" target="_blank" onclick="event.stopPropagation()" title="打开本讲独立 A4 PDF（与 Google Drive 同步对齐）">📕 PDF</a>`
+      : `<span class="muted" style="font-size:.7rem;">未出PDF</span>`;
+    return `<div class="lec-item ${isSel ? 'active' : ''}" title="${esc(s.title)}" onclick="openSession('${esc(s.id)}')">
+      <div class="lec-item-top">
+        <span class="lec-item-title">${isSel ? '▶ ' : ''}${esc(s.title)}</span>
+        ${pdfChip}
+      </div>
+      <div class="lec-item-meta">
+        <span>${st} · ${s.entryCount}要点${s.currentPage ? ' · P.' + s.currentPage : ''}</span>
+        <span>${s.startedAt.slice(5, 16).replace('T', ' ')}</span>
+      </div>
+    </div>`;
+  }).join('');
+}
+
 async function refreshSessions() {
   if (!API_TOKEN) return;
   const r = await fetch(apiUrl('/api/sessions'), { headers: authHeaders() }).then(x => x.json());
   if (!r.ok) return;
-  const el = document.getElementById('sessionsList');
-  el.innerHTML = '';
-  for (const s of r.sessions) {
-    const badge = s.status === 'recording' ? '🔴 上课中' : '✅ 已完成';
-    const isSel = s.id === activeSessionId;
-    const selStyle = isSel ? 'border-color:var(--accent);box-shadow:0 0 0 2px rgba(37,99,235,.18);' : '';
-    el.innerHTML += `<div class="item" style="cursor:pointer;${selStyle}" title="${esc(s.title)}" onclick="openSession('${esc(s.id)}')">
-      <div class="tip-wrap" data-tip="${esc(s.title)}"><b>${isSel ? '▶ ' : ''}${esc(s.title)}</b><small>${badge} · ${s.startedAt.slice(5,16).replace('T',' ')} · ${s.entryCount}要点${s.currentPage ? ' · P.'+s.currentPage : ''}</small></div>
-    </div>`;
-  }
-  if (!activeSessionId && r.sessions.length) {
+  allSessionsCache = Array.isArray(r.sessions) ? r.sessions : [];
+
+  if (!activeSessionId && allSessionsCache.length) {
     const hashMatch = String(location.hash || '').match(/sid=([a-zA-Z0-9_-]+)/);
     const savedSid = (hashMatch && hashMatch[1]) || sessionStorage.getItem('fishpet_tab_session_id') || '';
-    const pick = (savedSid && r.sessions.find((x) => x.id === savedSid)) || r.sessions[0];
-    openSession(pick.id);
+    const pick = (savedSid && allSessionsCache.find((x) => x.id === savedSid))
+      || allSessionsCache.find((x) => detectSubject(x) === activeSubject)
+      || allSessionsCache[0];
+    if (pick) {
+      activeSubject = detectSubject(pick);
+      sessionStorage.setItem('fishpet_tab_subject', activeSubject);
+      renderSubjectTabs();
+      renderSubjectSessions();
+      openSession(pick.id);
+      return;
+    }
   }
+  renderSubjectTabs();
+  renderSubjectSessions();
 }
 
 async function startNewSession() {
   if (!API_TOKEN) return showLecNotice('请先在外层 J.A.R.V.I.S. 右上角设置中填写访问密钥', true);
   if (capRunning) return showLecNotice('当前标签页正在采集中，请先点「⏹ 停止采集」或另开一个标签页新建课程', true);
+  autoMatchBookForSubject(activeSubject);
   const bookId = document.getElementById('bookSelect').value;
   const titleInput = document.getElementById('sessionTitleInput');
-  const title = titleInput ? titleInput.value.trim() : '';
+  let title = titleInput ? titleInput.value.trim() : '';
+  if (!title) {
+    const cnt = allSessionsCache.filter((s) => detectSubject(s) === activeSubject).length;
+    title = `${String(cnt).padStart(2, '0')}_第${cnt}講（${activeSubject}）`;
+  } else if (activeSubject !== 'その他' && !new RegExp(activeSubject.slice(0, 2)).test(title)) {
+    title = `${title}（${activeSubject}）`;
+  }
   try {
     const r = await fetch(apiUrl('/api/sessions/start'), {
       method: 'POST',
@@ -444,7 +586,7 @@ async function startNewSession() {
     }).then(x => x.json());
     if (r.ok) {
       if (titleInput) titleInput.value = '';
-      showLecNotice('🔴 新课堂已开始！请点右侧「拾取网课标签页音频」或「麦克风」');
+      showLecNotice(`🔴 已在「${activeSubject}」笔记本新建独立课堂！`);
       openSession(r.session.id);
       refreshSessions();
     } else {
@@ -735,6 +877,13 @@ function openSession(sid) {
     return;
   }
   activeSessionId = sid;
+  const hit = allSessionsCache.find((x) => x.id === sid);
+  if (hit) {
+    activeSubject = detectSubject(hit);
+    sessionStorage.setItem('fishpet_tab_subject', activeSubject);
+    renderSubjectTabs();
+  }
+  renderSubjectSessions();
   try {
     sessionStorage.setItem('fishpet_tab_session_id', sid);
     history.replaceState(null, '', '#sid=' + encodeURIComponent(sid));
