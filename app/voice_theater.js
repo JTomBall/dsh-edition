@@ -155,19 +155,24 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
     let w = Math.max(1, Number(sc.weight) || 10);
     if (sc.requireHealth) w *= 3.2;
     const txt = String(baseText || '');
-    // Contextual keyword boost (4.5x) so appliance/study/sleep/market broadcasts pick matching skits!
+    // Strict topic gate: skits declaring matchRegex ONLY trigger when the broadcast actually matches that topic!
+    // (Prevents e.g. washing-machine/balcony skits firing on unrelated task-completion announcements.)
     if (sc.matchRegex) {
+      let matched = false;
       try {
         const rx = sc.matchRegex instanceof RegExp ? sc.matchRegex : new RegExp(sc.matchRegex, 'i');
-        if (rx.test(txt)) w *= 4.5;
+        matched = rx.test(txt);
       } catch {}
+      if (!matched) return 0;
+      w *= 4.5;
     }
-    // Time-of-day boost (2.5x inside window, 0.2x outside window for time-specific skits)
+    // Strict time-of-day gate: time-specific skits (e.g. morning greeting / late-night) never fire outside their window
     if (Array.isArray(sc.hourRange) && sc.hourRange.length === 2) {
       const hr = nowDate.getHours();
       const [hStart, hEnd] = sc.hourRange;
       const inRange = hStart <= hEnd ? (hr >= hStart && hr <= hEnd) : (hr >= hStart || hr <= hEnd);
-      w = inRange ? (w * 2.5) : Math.max(1, Math.round(w * 0.2));
+      if (!inRange) return 0;
+      w *= 2.0;
     }
     return w;
   }

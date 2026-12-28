@@ -229,7 +229,7 @@ const BUILTIN_SCRIPTS = [
     category: '401家电情景',
     weight: 14,
     tags: ['washer', 'rain', 'home'],
-    matchRegex: /洗衣机|洗完|洗烘|晾衣|阳台|雨云|下雨/i,
+    matchRegex: /洗衣机|洗完衣服|衣服洗完|洗烘|晾衣|阳台晾|晒衣服/i,
     beats: [
       {
         speaker: 'fish',
