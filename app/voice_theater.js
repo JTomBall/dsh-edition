@@ -14,6 +14,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { BUILTIN_SCRIPTS } = require('./voice_theater_scripts');
 
 const VOICE_PROFILES = Object.freeze({
   fish: {
@@ -50,113 +51,6 @@ const DEFAULT_CONFIG = Object.freeze({
   minTextChars: 6,       // 太短的语气词不抢麦
   maxTextChars: 220,     // 超长播报不强行套剧场，避免合成超时
 });
-
-const BUILTIN_SCRIPTS = [
-  {
-    id: 'hakimi_steal_fish_pout',
-    title: '哈基米抢麦 · 大肥鱼气嘟嘟',
-    weight: 35,
-    tags: ['hijack', 'pout'],
-    beats: [
-      {
-        speaker: 'hakimi',
-        template: '哼哼，大肥鱼慢半拍，这条归本参谋抢先播啦！{{text}}',
-        bubblePrefix: '🐱 哈基米抢麦：',
-        emotion: 'annoyed',
-        lipSync: false,
-        pauseAfterMs: 280,
-      },
-      {
-        speaker: 'fish',
-        template: '喂！紫毛猫你怎么又抢我麦克风呀，气嘟嘟，明明轮到我跟主人说话的！',
-        bubblePrefix: '',
-        emotion: 'angry',
-        lipSync: true,
-        pauseAfterMs: 0,
-      },
-    ],
-  },
-  {
-    id: 'hakimi_mystery_voice_fish_shock',
-    title: '随机声线代播 · 大肥鱼惊讶这人是谁',
-    weight: 30,
-    tags: ['mystery', 'surprised'],
-    beats: [
-      {
-        speaker: 'random_voice',
-        template: '{{text}}',
-        bubblePrefix: '🎭 神秘声线代播：',
-        emotion: 'surprised',
-        lipSync: false,
-        pauseAfterMs: 320,
-      },
-      {
-        speaker: 'fish',
-        template: '诶诶诶？！等等主人，刚才抢走我喇叭说话的那个人是谁呀？声音怎么完全不一样！',
-        bubblePrefix: '',
-        emotion: 'surprised',
-        lipSync: true,
-        pauseAfterMs: 0,
-      },
-    ],
-  },
-  {
-    id: 'fish_finish_hakimi_tease',
-    title: '大肥鱼播完 · 哈基米半路补刀斗嘴',
-    weight: 20,
-    tags: ['banter', 'tease'],
-    beats: [
-      {
-        speaker: 'fish',
-        template: '{{text}}',
-        bubblePrefix: '',
-        emotion: 'happy',
-        lipSync: true,
-        pauseAfterMs: 260,
-      },
-      {
-        speaker: 'hakimi',
-        template: '顺带一提，刚才大肥鱼差点把重点讲漏了，还是本紫毛猫在后台盯着才稳住的哦，哼哼。',
-        bubblePrefix: '🐱 哈基米插嘴：',
-        emotion: 'annoyed',
-        lipSync: false,
-        pauseAfterMs: 240,
-      },
-      {
-        speaker: 'fish',
-        template: '我才没有讲漏呢！别老是在主人面前拆我台啦！',
-        bubblePrefix: '',
-        emotion: 'angry',
-        lipSync: true,
-        pauseAfterMs: 0,
-      },
-    ],
-  },
-  {
-    id: 'hakimi_oneesan_hijack',
-    title: '微御姐哈基米空降代班 · 大肥鱼犯迷糊',
-    weight: 15,
-    tags: ['oneesan', 'shy'],
-    beats: [
-      {
-        speaker: 'hakimi_alt',
-        template: '大肥鱼大概又在摸鱼发呆了，这条先由我帮你转达：{{text}}',
-        bubblePrefix: '🐱 哈基米（御姐音）：',
-        emotion: 'surprised',
-        lipSync: false,
-        pauseAfterMs: 300,
-      },
-      {
-        speaker: 'fish',
-        template: '呜哇我才没发呆！紫毛猫你今天怎么突然切御姐音装正经呀……',
-        bubblePrefix: '',
-        emotion: 'shy',
-        lipSync: true,
-        pauseAfterMs: 0,
-      },
-    ],
-  },
-];
 
 function clampNum(v, min, max, fallback) {
   const n = Number(v);
@@ -246,7 +140,27 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
     return { speaker: speakerKey || 'fish', voiceId: p.id, speed: p.speed, label: p.label };
   }
 
-  function pickScript(forceEventId = '') {
+  function computeScriptWeight(sc, baseText, nowDate = new Date()) {
+    let w = Math.max(1, Number(sc.weight) || 10);
+    const txt = String(baseText || '');
+    // Contextual keyword boost (4x) so appliance/study/sleep/market broadcasts pick matching skits!
+    if (sc.matchRegex) {
+      try {
+        const rx = sc.matchRegex instanceof RegExp ? sc.matchRegex : new RegExp(sc.matchRegex, 'i');
+        if (rx.test(txt)) w *= 4.5;
+      } catch {}
+    }
+    // Time-of-day boost (2.5x inside window, 0.25x outside window for time-specific skits)
+    if (Array.isArray(sc.hourRange) && sc.hourRange.length === 2) {
+      const hr = nowDate.getHours();
+      const [hStart, hEnd] = sc.hourRange;
+      const inRange = hStart <= hEnd ? (hr >= hStart && hr <= hEnd) : (hr >= hStart || hr <= hEnd);
+      w = inRange ? (w * 2.5) : Math.max(1, Math.round(w * 0.2));
+    }
+    return w;
+  }
+
+  function pickScript(forceEventId = '', baseText = '', nowDate = new Date()) {
     const scripts = listScripts();
     if (!scripts.length) return null;
     if (forceEventId) {
@@ -257,13 +171,14 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
     const pool = scripts.length > 1 && state.lastEventId
       ? scripts.filter((s) => s.id !== state.lastEventId)
       : scripts;
-    const totalWeight = pool.reduce((sum, s) => sum + Math.max(1, Number(s.weight) || 10), 0);
+    const weighted = pool.map((sc) => ({ sc, w: computeScriptWeight(sc, baseText, nowDate) }));
+    const totalWeight = weighted.reduce((sum, x) => sum + x.w, 0);
     let r = Math.random() * totalWeight;
-    for (const sc of pool) {
-      r -= Math.max(1, Number(sc.weight) || 10);
-      if (r <= 0) return sc;
+    for (const item of weighted) {
+      r -= item.w;
+      if (r <= 0) return item.sc;
     }
-    return pool[pool.length - 1];
+    return weighted[weighted.length - 1].sc;
   }
 
   function materializeScript(script, baseText) {
@@ -333,7 +248,7 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
       }
     }
 
-    const script = pickScript(forceEventId);
+    const script = pickScript(forceEventId, cleanText, new Date(now));
     if (!script) {
       return { triggered: false, reason: 'no-scripts', chance: currentChance(), missCount: state.missCount };
     }
@@ -379,7 +294,7 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
       lastEventId: state.lastEventId,
       lastTriggeredAt: state.lastTriggeredAt,
       scriptsCount: scripts.length,
-      scripts: scripts.map((s) => ({ id: s.id, title: s.title, weight: s.weight || 10, beats: (s.beats || []).length })),
+      scripts: scripts.map((s) => ({ id: s.id, title: s.title, category: s.category || '自定义', weight: s.weight || 10, beats: (s.beats || []).length })),
       voiceProfiles: VOICE_PROFILES,
       customScriptsFile: customScriptsFile || '',
     };

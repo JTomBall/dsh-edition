@@ -4737,6 +4737,41 @@ function startLanPowerBridge() {
         });
         return;
       }
+      if (req.url === '/api/pc/theater' && req.method === 'GET') {
+        const expected = deriveLanPowerToken();
+        const auth = String(req.headers.authorization || '');
+        if (!expected || auth !== 'Bearer ' + expected) {
+          return send(401, { ok: false, error: 'unauthorized' });
+        }
+        return send(200, { ok: true, theater: voiceTheater ? voiceTheater.getStatus() : null });
+      }
+      if (req.url === '/api/pc/theater' && req.method === 'POST') {
+        const expected = deriveLanPowerToken();
+        const auth = String(req.headers.authorization || '');
+        if (!expected || auth !== 'Bearer ' + expected) {
+          return send(401, { ok: false, error: 'unauthorized' });
+        }
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            const action = String(body.action || 'status').toLowerCase();
+            if (action === 'config' && voiceTheater) {
+              return send(200, { ok: true, theater: voiceTheater.updateConfig(body.patch || {}) });
+            }
+            if (action === 'test' && voiceTheater) {
+              nextTheaterForceRequest = { eventId: String(body.eventId || ''), at: Date.now() };
+              emitChatTurn(String(body.text || '主人，今天记得按时喝水休息哦～'));
+              return send(200, { ok: true, triggered: true, eventId: String(body.eventId || ''), theater: voiceTheater.getStatus() });
+            }
+            return send(200, { ok: true, theater: voiceTheater ? voiceTheater.getStatus() : null });
+          } catch (err) {
+            return send(400, { ok: false, error: (err && err.message) || 'bad-json' });
+          }
+        });
+        return;
+      }
       if (req.url === '/api/pc/power' && req.method === 'POST') {
         const expected = deriveLanPowerToken();
         const auth = String(req.headers.authorization || '');
