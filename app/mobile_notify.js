@@ -490,7 +490,20 @@ class MobileNotifier {
           payload.parse_mode = parseMode;
           if (options.disablePreview !== false) payload.disable_web_page_preview = true;
         }
-        if (idx === chunks.length - 1 && options.replyMarkup && typeof options.replyMarkup === 'object') {
+        if (idx === chunks.length - 1 && options.noJarvisBtn !== true) {
+          const jarvisUrl = 'https://ajaymac-mini.tail0429d3.ts.net/';
+          const jarvisRow = [{ text: '⚡ 进入 J.A.R.V.I.S. ↗', url: jarvisUrl }];
+          if (options.replyMarkup && typeof options.replyMarkup === 'object' && Array.isArray(options.replyMarkup.inline_keyboard)) {
+            const kb = options.replyMarkup.inline_keyboard.map((r) => (Array.isArray(r) ? r.slice() : []));
+            const hasJarvis = kb.some((r) => r.some((b) => b && (String(b.url || '').includes('tail0429d3.ts.net') || /J\.A\.R\.V\.I\.S/i.test(String(b.text || '')))));
+            if (!hasJarvis) kb.push(jarvisRow);
+            payload.reply_markup = { ...options.replyMarkup, inline_keyboard: kb };
+          } else if (options.replyMarkup && typeof options.replyMarkup === 'object') {
+            payload.reply_markup = options.replyMarkup;
+          } else {
+            payload.reply_markup = { inline_keyboard: [jarvisRow] };
+          }
+        } else if (idx === chunks.length - 1 && options.replyMarkup && typeof options.replyMarkup === 'object') {
           payload.reply_markup = options.replyMarkup;
         }
         const res = await fetch(this.tgApiUrl('sendMessage'), {

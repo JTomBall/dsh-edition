@@ -10430,6 +10430,24 @@ function parseBubbleSpeakerAndText(rawValue, opts = {}) {
   return { speaker: speaker || 'fishpet', badge, text };
 }
 
+function getSpeechBubbleJarvisBtn() {
+  if (!speechBubbleEl) return null;
+  let btn = speechBubbleEl.querySelector('#speechBubbleJarvisBtn');
+  if (btn && !btn.__jarvisBound) {
+    btn.__jarvisBound = true;
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const url = 'https://ajaymac-mini.tail0429d3.ts.net/';
+      if (window.pet && typeof window.pet.openPriceWatchUrl === 'function') {
+        window.pet.openPriceWatchUrl(url).catch(() => {});
+      } else {
+        try { window.open(url, '_blank'); } catch {}
+      }
+    });
+  }
+  return btn;
+}
+
 function getSpeechBubbleBody() {
   if (!speechBubbleEl) return null;
   let body = speechBubbleEl.querySelector('.speech-bubble-body');
@@ -10583,6 +10601,7 @@ function showSpeechBubble(text, opts = {}) {
   speechBubbleRun = run;
   const body = getSpeechBubbleBody();
   const speakerEl = getSpeechBubbleSpeaker();
+  getSpeechBubbleJarvisBtn();
   speechBubbleEl.dataset.speaker = parsed.speaker;
   if (speakerEl) {
     if (parsed.badge) {
@@ -10870,6 +10889,17 @@ function isModelOpaqueAt(clientX, clientY) {
   }
 }
 function interactiveAt(clientX, clientY) {
+  // 头顶气泡底部的「⚡ 进入 J.A.R.V.I.S.」按钮支持直接点击
+  if (speechBubbleEl && speechBubbleEl.classList.contains('on')) {
+    const jBtn = document.getElementById('speechBubbleJarvisBtn');
+    if (jBtn) {
+      const jr = jBtn.getBoundingClientRect();
+      if (jr.width > 0 && jr.height > 0 &&
+          clientX >= jr.left - 4 && clientX <= jr.right + 4 && clientY >= jr.top - 4 && clientY <= jr.bottom + 4) {
+        return 'bubble_btn';
+      }
+    }
+  }
   // dock 按钮优先：它在模型包围盒内部，若判成 'model' 会启动拖动并吞掉点击
   const dockNode = document.getElementById('dock');
   if (dockNode) {

@@ -4699,6 +4699,49 @@
     word-break:break-word;
     overflow-wrap:anywhere;
   }
+  .speech-bubble-foot{
+    display:flex;
+    justify-content:flex-end;
+    margin-top:7px;
+    padding-top:6px;
+    border-top:1px dashed rgba(148,163,184,.28);
+  }
+  .speech-bubble-jarvis-btn{
+    pointer-events:auto;
+    cursor:pointer;
+    display:inline-flex;
+    align-items:center;
+    gap:4px;
+    padding:3px 10px;
+    border-radius:999px;
+    border:1px solid rgba(14,165,233,.36);
+    background:rgba(14,165,233,.12);
+    color:#0369a1;
+    font-size:11.5px;
+    font-weight:700;
+    line-height:1.35;
+    transition:all .15s ease;
+  }
+  .speech-bubble-jarvis-btn:hover{
+    background:rgba(14,165,233,.22);
+    transform:translateY(-1px);
+  }
+  #speechBubble[data-speaker="hakimi"] .speech-bubble-foot{
+    border-top-color:rgba(216,180,254,.24);
+  }
+  #speechBubble[data-speaker="hakimi"] .speech-bubble-jarvis-btn{
+    border-color:rgba(216,180,254,.44);
+    background:rgba(192,132,252,.22);
+    color:#f3e8ff;
+  }
+  #speechBubble[data-speaker="hakimi"] .speech-bubble-jarvis-btn:hover{
+    background:rgba(192,132,252,.36);
+  }
+  #speechBubble[data-speaker="mystery"] .speech-bubble-jarvis-btn{
+    border-color:rgba(253,230,138,.42);
+    background:rgba(251,191,36,.20);
+    color:#fef3c7;
+  }
   #speechBubble.typing .speech-bubble-body::after{
     content:"";
     display:inline-block;
@@ -5072,7 +5115,7 @@
     </pattern>
   </defs>
 </svg>
-<div id="speechBubble" role="status" aria-live="polite" aria-atomic="true" aria-hidden="true"><div id="speechBubbleSpeaker" class="speech-bubble-speaker"></div><div id="speechBubbleBody" class="speech-bubble-body"></div></div>
+<div id="speechBubble" role="status" aria-live="polite" aria-atomic="true" aria-hidden="true"><div id="speechBubbleSpeaker" class="speech-bubble-speaker"></div><div id="speechBubbleBody" class="speech-bubble-body"></div><div class="speech-bubble-foot"><button id="speechBubbleJarvisBtn" type="button" class="speech-bubble-jarvis-btn" title="打开 J.A.R.V.I.S. 控制台">⚡ 进入 J.A.R.V.I.S. ↗</button></div></div>
 <div id="phaseCapsule" role="status" aria-live="polite" aria-atomic="true" aria-hidden="true"></div>
 
 <div id="panel" role="dialog" aria-label="大肥鱼" data-phase="offline" data-view="chat">
