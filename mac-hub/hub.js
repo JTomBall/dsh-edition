@@ -82,6 +82,7 @@ const { createSmartHomeClient } = require('./smart_home');
 const { createPrinterController } = require('./printer');
 const { createJpLifeGuard } = require('./jp_life_guard');
 const { createHealthGuard } = require('./health_guard');
+const { createHealthFitnessTracker } = require(path.join(APP_DIR, 'health_fitness_tracker'));
 const { createJarvisModules } = require('./jarvis_modules');
 
 function readJsonSafe(file, fallback = {}) {
@@ -399,6 +400,11 @@ const healthGuard = createHealthGuard({
   log,
 });
 
+const healthFitness = createHealthFitnessTracker({
+  storageFile: path.join(USER_ACCOUNTS_DIR, 'health-fitness.json'),
+  log,
+});
+
 let lastHealthIcloudObservedAt = '';
 function syncHealthFromIcloud({ silentAlerts = false } = {}) {
   return new Promise((resolve) => {
@@ -422,7 +428,13 @@ function syncHealthFromIcloud({ silentAlerts = false } = {}) {
         if (Array.isArray(parsed.days)) {
           fs.writeFileSync(
             path.join(USER_ACCOUNTS_DIR, 'health-icloud-days.json'),
-            JSON.stringify({ updatedAt: new Date().toISOString(), observedAt: parsed.observedAt, days: parsed.days }, null, 2) + '\n',
+            JSON.stringify({
+              updatedAt: new Date().toISOString(),
+              observedAt: parsed.observedAt,
+              days: parsed.days,
+              weightHistory: Array.isArray(parsed.weightHistory) ? parsed.weightHistory : [],
+              heightCm: parsed.heightCm || null,
+            }, null, 2) + '\n',
             'utf8'
           );
         }
@@ -5233,6 +5245,74 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         const pcRes = await proxyPcEndpoint('/api/pc/kabu/advisor/draft', 'POST', body || {}, 6000);
         return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
       }
+      if (u.pathname === '/api/health/fitness/dashboard' && req.method === 'GET') {
+        const icloudData = readJsonSafe(path.join(USER_ACCOUNTS_DIR, 'health-icloud-days.json'), null);
+        const hmLatest = (healthGuard && healthGuard.state && healthGuard.state.latest) || {};
+        return send(200, healthFitness.buildDashboard({ icloudData, healthMetrics: hmLatest }));
+      }
+      if (u.pathname === '/api/health/fitness/meal/photo' && req.method === 'POST') {
+        const body = await readJsonBody(req, 12 * 1024 * 1024);
+        const r = await healthFitness.estimateMealFromPhoto({
+          imageBase64: body && body.imageBase64,
+          mime: (body && body.mime) || 'image/jpeg',
+          caption: (body && body.caption) || '',
+          day: (body && body.day) || '',
+          aiService,
+        });
+        return send(r && r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/health/fitness/meal/text' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = await healthFitness.estimateMealFromText({
+          text: (body && body.text) || '',
+          day: (body && body.day) || '',
+          manualKcal: Number(body && body.manualKcal) || 0,
+          aiService,
+        });
+        return send(r && r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/health/fitness/meal/revise' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = await healthFitness.reviseMeal({
+          mealId: body && body.mealId,
+          userNote: (body && body.userNote) || '',
+          manualKcal: Number(body && body.manualKcal) || 0,
+          aiService,
+        });
+        return send(r && r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/health/fitness/meal/delete' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = healthFitness.deleteMeal(body && body.mealId);
+        return send(r && r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/health/fitness/weight' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = healthFitness.logWeight(body || {});
+        return send(r && r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/health/fitness/workout' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = healthFitness.logWorkout(body || {});
+        return send(r && r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/health/fitness/profile' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        return send(200, { ok: true, profile: healthFitness.updateProfile(body || {}) });
+      }
+      if (u.pathname === '/api/health/gyms' && req.method === 'GET') {
+        return send(200, { ok: true, gyms: healthFitness.listGymsWithStats() });
+      }
+      if (u.pathname === '/api/health/gyms/save' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = healthFitness.saveGymMembership(body || {});
+        return send(r && r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/health/gyms/checkin' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = healthFitness.recordGymCheckin(body || {});
+        return send(r && r.ok ? 200 : 400, r);
+      }
       if (u.pathname === '/api/sync/diff' && req.method === 'GET') {
         return send(200, { ok: true, ...syncDiffGuard.getStatus() });
       }
@@ -5363,6 +5443,10 @@ function boot() {
     { command: 'kabu_scan', description: '运行 kabu 策略顾问体检与做空对冲建议（只给建议）' },
     { command: 'kabu_short', description: '生成手动信用做空 3 分钟确认草案（默认 18081 模拟）' },
     { command: 'kabu_cover', description: '生成手动信用平空(返済買)确认草案' },
+    { command: 'meal', description: '记录饮食并由 AI 估算热量（支持拍照/文字/口味修正）' },
+    { command: 'weight', description: '记录今日体重与体脂（/weight 68.5）' },
+    { command: 'workout', description: '记录今日运动或健身房训练（/workout 跑步 35 280）' },
+    { command: 'gym', description: '查看或打卡两个健身房会员槽位' },
     { command: 'kabu_stop', description: 'UFJ 网关一键紧急熔断' },
     { command: 'ritual', description: '盘前 08:45 / 收盘 15:40 每日战报状态' },
     { command: 'ritual_pre', description: '立即演练盘前作战简报' },

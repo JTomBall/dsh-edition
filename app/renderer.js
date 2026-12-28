@@ -13362,6 +13362,84 @@ function applyPetNameUi(rawName) {
     });
   }
 
+  // 今日健康与饮食卡片（同步 Mac mini 健康中枢 + Apple Health）
+  if (typeof window.pet.getHealthFitness === 'function') {
+    const hfBadge = document.getElementById('tdHfBadge');
+    const hfIntake = document.getElementById('tdHfIntake');
+    const hfBurn = document.getElementById('tdHfBurn');
+    const hfSteps = document.getElementById('tdHfSteps');
+    const hfWeight = document.getElementById('tdHfWeight');
+    const hfMealsPrev = document.getElementById('tdHfMealsPreview');
+    const hfForm = document.getElementById('tdHfQuickForm');
+    const hfToggle = document.getElementById('tdHfLogToggleBtn');
+    const hfOpenJ = document.getElementById('tdHfOpenJarvisBtn');
+    const hfRef = document.getElementById('tdHfRefreshBtn');
+    const hfMealIn = document.getElementById('tdHfMealIn');
+    const hfMealSave = document.getElementById('tdHfMealSaveBtn');
+    const hfWtIn = document.getElementById('tdHfWtIn');
+    const hfWtSave = document.getElementById('tdHfWtSaveBtn');
+
+    function renderDesktopHealthFitness(d) {
+      if (!d || !d.ok) {
+        if (hfBadge) hfBadge.textContent = '中枢离线';
+        return;
+      }
+      const ts = d.todaySummary || {};
+      const ws = d.weightSummary || {};
+      if (hfBadge) hfBadge.textContent = `今日 ${ts.mealCount || 0} 餐 · ${ts.exerciseMin || 0} 分钟`;
+      if (hfIntake) hfIntake.textContent = `${ts.intakeKcal || 0} kcal`;
+      if (hfBurn) hfBurn.textContent = `${ts.activeKcal || 0} kcal`;
+      if (hfSteps) hfSteps.textContent = `${Number(ts.steps || 0).toLocaleString()} 步`;
+      if (hfWeight) hfWeight.textContent = ws.latestKg != null ? `${ws.latestKg} kg` : '未录入';
+      if (hfMealsPrev) {
+        const meals = Array.isArray(d.todayMeals) ? d.todayMeals : [];
+        hfMealsPrev.textContent = meals.length
+          ? '今日已记：' + meals.slice(0, 3).map((m) => `${m.dishName}(${m.caloriesKcal}kcal)`).join(' · ')
+          : '暂无今日饮食（拍照发 Telegram 或点「＋记餐/体重」录入）';
+      }
+    }
+    const refreshHf = () => window.pet.getHealthFitness().then(renderDesktopHealthFitness).catch(() => {});
+    if (hfToggle && hfForm) {
+      hfToggle.addEventListener('click', (e) => {
+        e.stopPropagation();
+        hfForm.style.display = hfForm.style.display === 'flex' ? 'none' : 'flex';
+      });
+    }
+    if (hfOpenJ && typeof window.pet.openExternal === 'function') {
+      hfOpenJ.addEventListener('click', (e) => {
+        e.stopPropagation();
+        window.pet.openExternal('http://192.168.1.11:18790/#tab=health');
+      });
+    }
+    if (hfRef) hfRef.addEventListener('click', (e) => { e.stopPropagation(); refreshHf(); });
+    if (hfMealSave && hfMealIn) {
+      hfMealSave.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const txt = String(hfMealIn.value || '').trim();
+        if (!txt) return;
+        hfMealSave.disabled = true;
+        try {
+          const r = await window.pet.logHealthMealText({ text: txt });
+          if (r && r.ok) { hfMealIn.value = ''; refreshHf(); }
+        } finally { hfMealSave.disabled = false; }
+      });
+    }
+    if (hfWtSave && hfWtIn) {
+      hfWtSave.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const kg = Number(hfWtIn.value);
+        if (!Number.isFinite(kg) || kg < 25) return;
+        hfWtSave.disabled = true;
+        try {
+          const r = await window.pet.logHealthWeight({ kg });
+          if (r && r.ok) { hfWtIn.value = ''; refreshHf(); }
+        } finally { hfWtSave.disabled = false; }
+      });
+    }
+    refreshHf();
+    setInterval(refreshHf, 180000);
+  }
+
   window.pet.getGameCalendar().then(renderGameCalPreview).catch(() => {});
   if (typeof window.pet.onGameCalendarUpdate === 'function') {
     window.pet.onGameCalendarUpdate(renderGameCalPreview);

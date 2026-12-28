@@ -2897,6 +2897,55 @@ const DSH_HEALTH_QUERY_RE = /(?:身体|健康|睡了|睡眠|几点醒|刚醒|睡
 const MAC_HUB_HEALTH_URL = 'http://192.168.1.11:18790/api/health/dsh-context';
 let macHubHealthCache = { at: 0, data: null };
 
+const MAC_HUB_BASE_URL = MAC_HUB_HEALTH_URL.replace(/\/api\/health\/dsh-context.*$/, '');
+async function callMacHealthFitness(pathname, method = 'GET', bodyObj = null, timeoutMs = 24000) {
+  try {
+    const headers = {};
+    const lanTok = typeof deriveLanPowerToken === 'function' ? deriveLanPowerToken() : '';
+    if (lanTok) headers.Authorization = 'Bearer ' + lanTok;
+    if (bodyObj) headers['Content-Type'] = 'application/json';
+    const resp = await fetch(`${MAC_HUB_BASE_URL}${pathname}`, {
+      method,
+      headers,
+      body: bodyObj ? JSON.stringify(bodyObj) : undefined,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const data = await resp.json().catch(() => null);
+    return data || { ok: false, error: `HTTP ${resp.status}` };
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || 'mac-hub-unreachable' };
+  }
+}
+
+const pendingMealRevision = new Map(); // chatId -> { mealId, dishName, beforeKcal, expiresAt }
+
+function formatMealCardText(meal, prefix = '🍱 已识别并记录这顿饮食') {
+  const itemsStr = Array.isArray(meal.items) && meal.items.length
+    ? '\n• 拆解：' + meal.items.slice(0, 6).map((it) => `${it.name}${it.portion ? `(${it.portion})` : ''} ~${it.kcal}kcal`).join('、')
+    : '';
+  const revStr = Array.isArray(meal.revisions) && meal.revisions.length
+    ? `\n• ✏️ 修正记录：${meal.initialKcal} → **${meal.caloriesKcal} kcal**（${meal.revisions[meal.revisions.length - 1].reason || '已修正'}）`
+    : '';
+  return [
+    `${prefix}：**${meal.dishName}**`,
+    `• 🔥 预估热量：**${meal.caloriesKcal} kcal**（蛋白 ${meal.proteinG}g · 碳水 ${meal.carbsG}g · 脂肪 ${meal.fatG}g）`,
+    meal.tasteNotes ? `• 👅 口味/油脂判断：${meal.tasteNotes}` : '',
+    meal.reasoning ? `• 🧠 AI 依据：${meal.reasoning}` : '',
+    itemsStr,
+    revStr,
+    '\n👇 觉得偏高/偏低，或实际口味更清淡/更重油/没吃完，点下方按钮直接打字告诉 AI 重算：',
+  ].filter(Boolean).join('\n');
+}
+
+function buildMealCardMarkup(mealId) {
+  return {
+    inline_keyboard: [[
+      { text: '✏️ 打字修正热量 / 口味重算', callback_data: 'healthmeal:revise:' + mealId },
+      { text: '🗑 删除', callback_data: 'healthmeal:del:' + mealId },
+    ]],
+  };
+}
+
 async function fetchMacHubHealthContext(opts = {}) {
   const forceFresh = Boolean(opts && opts.forceFresh);
   const ttlMs = Number(opts && opts.ttlMs) || 90_000;
@@ -9006,6 +9055,107 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
 
   // 0. 若主人刚点了附件截停卡的「✍️ 补备注再发」，自动把下一条文字拼到待发附件上一起发给哈基米
   if (trimmed && !photo && !document && !(Array.isArray(attachments) && attachments.length)) {
+    const waitMealRev = pendingMealRevision.get(String(chatId));
+    if (waitMealRev) {
+      if (waitMealRev.expiresAt < Date.now()) {
+        pendingMealRevision.delete(String(chatId));
+      } else if (/^\/(?:cancel|取消)$/i.test(trimmed)) {
+        pendingMealRevision.delete(String(chatId));
+        await notifier.sendTelegramMessage('已取消热量修正，原饮食记录保持不变。', { chatId });
+        return;
+      } else if (!trimmed.startsWith('/')) {
+        pendingMealRevision.delete(String(chatId));
+        await notifier.sendTelegramMessage(`🧠 正在结合你的口味/份量说明「${trimmed.slice(0, 60)}」交由 AI 重新核算卡路里…`, { chatId, silent: true });
+        const rev = await callMacHealthFitness('/api/health/fitness/meal/revise', 'POST', {
+          mealId: waitMealRev.mealId,
+          userNote: trimmed,
+        }, 30000);
+        if (rev && rev.ok && rev.meal) {
+          await notifier.sendTelegramMessage(
+            formatMealCardText(rev.meal, `✅ AI 已完成口味/热量重算（${rev.beforeKcal} → ${rev.afterKcal} kcal）`),
+            { chatId, replyMarkup: buildMealCardMarkup(rev.meal.id) }
+          );
+        } else {
+          await notifier.sendTelegramMessage('⚠️ 修正卡路里失败：' + ((rev && rev.error) || 'Mac mini 中枢暂不可达'), { chatId });
+        }
+        return;
+      }
+    }
+
+    // 快捷健康指令：/meal、/weight、/workout、/gym
+    const mealCmd = trimmed.match(/^\/meal(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    if (mealCmd) {
+      const arg = String(mealCmd[1] || '').trim();
+      if (!arg) {
+        await notifier.sendTelegramMessage(
+          '🍱 **饮食记账示范**：\n• 直接拍食物照片发给我 → 点 **「🍱 记饮食/算热量」**\n• 或文字录入：`/meal 豚骨拉面加叉烧 少油 半份面`',
+          { chatId }
+        );
+        return;
+      }
+      await notifier.sendTelegramMessage('🧠 正在估算餐食热量与三大营养素…', { chatId, silent: true });
+      const r = await callMacHealthFitness('/api/health/fitness/meal/text', 'POST', { text: arg }, 28000);
+      if (r && r.ok && r.meal) {
+        await notifier.sendTelegramMessage(formatMealCardText(r.meal), { chatId, replyMarkup: buildMealCardMarkup(r.meal.id) });
+      } else {
+        await notifier.sendTelegramMessage('⚠️ 记录饮食失败：' + ((r && r.error) || '中枢暂不可达'), { chatId });
+      }
+      return;
+    }
+    const wtCmd = trimmed.match(/^\/weight(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    if (wtCmd) {
+      const arg = String(wtCmd[1] || '').trim();
+      const nums = arg.match(/(\d+(?:\.\d+)?)/g) || [];
+      if (!nums.length) {
+        await notifier.sendTelegramMessage('⚖️ 记录体重示范：`/weight 68.4` 或 `/weight 68.4 18.5`（体重kg + 体脂%）', { chatId });
+        return;
+      }
+      const r = await callMacHealthFitness('/api/health/fitness/weight', 'POST', {
+        kg: Number(nums[0]),
+        bodyFatPct: nums[1] ? Number(nums[1]) : null,
+      }, 8000);
+      if (r && r.ok && r.weight) {
+        await notifier.sendTelegramMessage(`⚖️ 已记录今日体重：**${r.weight.kg} kg**${r.weight.bodyFatPct ? `（体脂 ${r.weight.bodyFatPct}%）` : ''}，已同步到桌宠每日卡片与 J.A.R.V.I.S. 🩺 健康管理。`, { chatId });
+      } else {
+        await notifier.sendTelegramMessage('⚠️ 记录体重失败：' + ((r && r.error) || '中枢暂不可达'), { chatId });
+      }
+      return;
+    }
+    const wkCmd = trimmed.match(/^\/workout(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    if (wkCmd) {
+      const arg = String(wkCmd[1] || '').trim();
+      if (!arg) {
+        await notifier.sendTelegramMessage('🏃 记录运动示范：`/workout 力量训练 45 320`（项目 分钟 消耗kcal）', { chatId });
+        return;
+      }
+      const parts = arg.split(/\s+/);
+      const title = parts[0] || '日常训练';
+      const minutes = Number(parts[1]) || 30;
+      const caloriesKcal = Number(parts[2]) || Math.round(minutes * 6);
+      const r = await callMacHealthFitness('/api/health/fitness/workout', 'POST', { title, minutes, caloriesKcal }, 8000);
+      if (r && r.ok && r.workout) {
+        await notifier.sendTelegramMessage(`🏃 已记录今日运动：**${r.workout.title}** · ${r.workout.minutes} 分钟 · 约 ${r.workout.caloriesKcal} kcal，已同步到健康管理页。`, { chatId });
+      } else {
+        await notifier.sendTelegramMessage('⚠️ 记录运动失败：' + ((r && r.error) || '中枢暂不可达'), { chatId });
+      }
+      return;
+    }
+    const gymCmd = trimmed.match(/^\/gym(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    if (gymCmd) {
+      const r = await callMacHealthFitness('/api/health/gyms', 'GET', null, 8000);
+      if (r && r.ok && Array.isArray(r.gyms)) {
+        const lines = ['🏋️ **双健身房会员接口状态**（已预留 2 个会员槽位）：'];
+        for (const g of r.gyms) {
+          lines.push(`• #${g.slot} **${g.name}**（${g.status === 'active' ? '已启用' : '待绑定'}）｜本月打卡 ${g.stats.monthVisits} 次${g.monthlyFeeJpy ? `｜月费 ¥${g.monthlyFeeJpy.toLocaleString()}` : ''}${g.stats.costPerVisitJpy ? `（单次 ¥${g.stats.costPerVisitJpy}）` : ''}`);
+        }
+        lines.push('\n可在 J.A.R.V.I.S.「🩺 健康管理」直接完善两家健身房信息，或一会儿直接告诉我两家健身房名称和会员规则来对接！');
+        await notifier.sendTelegramMessage(lines.join('\n'), { chatId });
+      } else {
+        await notifier.sendTelegramMessage('⚠️ 读取健身房接口失败：' + ((r && r.error) || '中枢暂不可达'), { chatId });
+      }
+      return;
+    }
+
     const waitNote = pendingAgyAttachmentNote.get(String(chatId));
     if (waitNote) {
       if (waitNote.expiresAt < Date.now()) {
@@ -9114,7 +9264,10 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
             { text: sendBtnText, callback_data: 'agyfile:send:' + token },
             { text: noteBtnText, callback_data: 'agyfile:note:' + token },
           ],
-          ...(!isDoc ? [[{ text: isBatch ? '📄 识别首张生活单据入日历' : '📄 识别生活单据入日历/提醒', callback_data: 'agyfile:scan:' + token }]] : []),
+          ...(!isDoc ? [[
+            { text: '🍱 记饮食/算热量', callback_data: 'agyfile:meal:' + token },
+            { text: isBatch ? '📄 识别首张单据' : '📄 识别单据入日历', callback_data: 'agyfile:scan:' + token },
+          ]] : []),
           [
             { text: backupBtnText, callback_data: 'agyfile:backup:' + token },
             { text: isBatch ? '❌ 全部取消' : '❌ 取消丢弃', callback_data: 'agyfile:cancel:' + token },
@@ -10745,6 +10898,31 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
     return;
   }
 
+  if (String(data || '').startsWith('healthmeal:')) {
+    const hmParts = String(data || '').split(':');
+    const hmAct = hmParts[1] || '';
+    const mealId = hmParts[2] || '';
+    if (hmAct === 'revise' && mealId) {
+      pendingMealRevision.set(String(chatId), { mealId, expiresAt: Date.now() + 10 * 60 * 1000 });
+      await notifier.answerCallbackQuery(callbackQueryId, '请直接打字发修正热量或口味描述');
+      await notifier.sendTelegramMessage(
+        '✏️ **请直接打字回复修正信息**（10 分钟内有效，发 `/cancel` 取消）：\n'
+        + '• 可直接填精确卡路里，例如：`620`\n'
+        + '• 也可描述真实口味/油盐/剩余份量交 AI 思考重算，例如：`汤没喝、米饭只吃了一半、但加了一勺辣油`',
+        { chatId }
+      );
+      return;
+    }
+    if (hmAct === 'del' && mealId) {
+      const r = await callMacHealthFitness('/api/health/fitness/meal/delete', 'POST', { mealId }, 8000);
+      await notifier.answerCallbackQuery(callbackQueryId, r && r.ok ? '已删除该条饮食记录' : '删除失败或已删除');
+      if (messageId) {
+        await notifier.editTelegramMessageText(chatId, messageId, (text || '饮食记录') + '\n\n🗑 已删除该条记录').catch(() => {});
+      }
+      return;
+    }
+  }
+
   // 0. /agy 模式下隔离的附件处理选择（发给参谋查看 / 交给大肥鱼备份存档 / 取消）
   if (String(data || '').startsWith('agyfile:')) {
     cleanupExpiredAgyAttachments();
@@ -10853,6 +11031,31 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
         `✅ 已批量安全备份 ${okCount}/${entryItems.length} 份附件！\n• 文件：${savedNames.slice(0, 6).join('、')}${savedNames.length > 6 ? ' 等' : ''}`,
         { chatId }
       );
+      return;
+    }
+    if (afAct === 'meal') {
+      await notifier.answerCallbackQuery(callbackQueryId, '🍱 正在调用多模态视觉模型估算食物热量…');
+      if (messageId) {
+        await notifier.editTelegramMessageText(chatId, messageId, (text || '附件处理') + '\n\n🍱 正在识别食物并估算卡路里…').catch(() => {});
+      }
+      const dl = await notifier.downloadTelegramFile(entry.fileId);
+      if (!dl || !dl.ok) {
+        await notifier.sendTelegramMessage('下载食物照片失败：' + ((dl && dl.error) || '未知错误'), { chatId });
+        return;
+      }
+      const res = await callMacHealthFitness('/api/health/fitness/meal/photo', 'POST', {
+        imageBase64: dl.buffer.toString('base64'),
+        mime: entry.mime || 'image/jpeg',
+        caption: entry.capText || '',
+      }, 35000);
+      if (res && res.ok && res.meal) {
+        await notifier.sendTelegramMessage(formatMealCardText(res.meal), {
+          chatId,
+          replyMarkup: buildMealCardMarkup(res.meal.id),
+        });
+      } else {
+        await notifier.sendTelegramMessage('⚠️ 饮食热量识别失败：' + ((res && res.error) || '请附一句菜品描述重试'), { chatId });
+      }
       return;
     }
     if (afAct === 'scan') {
@@ -12029,6 +12232,12 @@ ipcMain.handle('pet:kabu-advisor-scan', async (_e, payload) => {
 ipcMain.handle('pet:kabu-advisor-config', (_e, patch) => (typeof kabuAdvisor !== 'undefined' && kabuAdvisor ? kabuAdvisor.updateConfig(patch || {}) : { ok: false }));
 ipcMain.handle('pet:kabu-advisor-dismiss', (_e, payload) => (typeof kabuAdvisor !== 'undefined' && kabuAdvisor ? kabuAdvisor.dismissAdvice(payload || {}) : { ok: false }));
 ipcMain.handle('pet:kabu-advisor-draft', (_e, payload) => (typeof kabuAdvisor !== 'undefined' && kabuAdvisor ? kabuAdvisor.createDraftFromAdvice(payload || {}) : { ok: false }));
+ipcMain.handle('pet:health-fitness-get', async () => await callMacHealthFitness('/api/health/fitness/dashboard', 'GET', null, 8000));
+ipcMain.handle('pet:health-fitness-weight', async (_e, payload) => await callMacHealthFitness('/api/health/fitness/weight', 'POST', payload || {}, 8000));
+ipcMain.handle('pet:health-fitness-meal-text', async (_e, payload) => await callMacHealthFitness('/api/health/fitness/meal/text', 'POST', payload || {}, 28000));
+ipcMain.handle('pet:health-fitness-meal-revise', async (_e, payload) => await callMacHealthFitness('/api/health/fitness/meal/revise', 'POST', payload || {}, 28000));
+ipcMain.handle('pet:health-fitness-workout', async (_e, payload) => await callMacHealthFitness('/api/health/fitness/workout', 'POST', payload || {}, 8000));
+ipcMain.handle('pet:health-gyms-checkin', async (_e, payload) => await callMacHealthFitness('/api/health/gyms/checkin', 'POST', payload || {}, 8000));
 ipcMain.handle('pet:game-cal-get', () => gameCalendar.getSnapshot());
 ipcMain.handle('pet:game-cal-refresh', async () => await gameCalendar.refresh(true));
 ipcMain.handle('pet:game-cal-config', async (_e, patch) => await gameCalendar.updateConfig(patch || {}));

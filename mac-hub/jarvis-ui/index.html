@@ -439,6 +439,7 @@
   <button class="tn-btn" data-tab="life" onclick="openTab('life')">📦 生活账单</button>
   <button class="tn-btn" data-tab="games" onclick="openTab('games')">🎮 二游日课</button>
   <button class="tn-btn" data-tab="kabu" onclick="openTab('kabu')">📈 证券台</button>
+  <button class="tn-btn" data-tab="health" onclick="openTab('health')">🩺 健康管理</button>
   <button class="tn-btn" data-tab="ai" onclick="openTab('ai')">🐱 哈基米</button>
 </nav>
 
@@ -1101,6 +1102,94 @@
     </div>
   </section>
 
+  <!-- ==================== 6.8 🩺 健康管理（饮食AI估卡+口味修正 · 体重变化 · 运动量 · 双健身房接口） ==================== -->
+  <section class="tab-pane" id="tab-health">
+    <div class="card">
+      <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <div class="card-title">🩺 今日健康管理 <span class="tag tag-green" id="hfTodayBadge">同步 Apple Health 中…</span></div>
+          <div class="card-meta" id="hfVitalsBar">睡眠 — · 静息心率 — · HRV — · 血氧 — · VO2Max —</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn-primary" style="padding:6px 12px;font-size:12px;" onclick="refreshHealthTab(true)">🔄 刷新健康数据</button>
+        </div>
+      </div>
+      <div class="kb-kpi-grid" style="grid-template-columns:repeat(auto-fit,minmax(145px,1fr));">
+        <div class="kb-kpi"><div class="kb-kpi-lbl">🍱 今日饮食摄入</div><div class="kb-kpi-val" id="hfKpiIntake">0 kcal</div><div class="kb-kpi-sub" id="hfKpiMacros">蛋白 0g · 碳水 0g · 脂肪 0g</div></div>
+        <div class="kb-kpi"><div class="kb-kpi-lbl">🔥 运动活动消耗</div><div class="kb-kpi-val" id="hfKpiBurn" style="color:#10b981;">0 kcal</div><div class="kb-kpi-sub" id="hfKpiBurnSub">基础代谢 — · 净收支 —</div></div>
+        <div class="kb-kpi"><div class="kb-kpi-lbl">👣 今日步数 / 运动量</div><div class="kb-kpi-val" id="hfKpiSteps">0 步</div><div class="kb-kpi-sub" id="hfKpiMoveSub">锻炼 0 分钟 · 0.00 km</div></div>
+        <div class="kb-kpi"><div class="kb-kpi-lbl">⚖️ 最新体重变化</div><div class="kb-kpi-val" id="hfKpiWeight" style="color:#38bdf8;">—</div><div class="kb-kpi-sub" id="hfKpiWeightSub">7日变化 — · 体脂 —</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <div class="card-title">🍱 饮食记录 & AI 卡路里估算 / 口味修正</div>
+          <div class="card-meta">拍照发 Telegram 点「🍱 记饮食/算热量」或直接下方传图/打字 · 每条均支持打字改热量或描述口味交 AI 重算</div>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
+        <input id="hfPhotoIn" type="file" accept="image/*" style="display:none;" onchange="hfUploadMealPhoto(this.files[0])" />
+        <button class="btn-primary" style="padding:7px 12px;font-size:12.5px;" onclick="document.getElementById('hfPhotoIn').click()">📸 拍照 / 传图估热量</button>
+        <input id="hfMealCaptionIn" type="text" placeholder="附言或直接文字记餐（如：豚骨叉烧拉面 少油 半份面）" style="flex:1;min-width:190px;" onkeydown="if(event.key==='Enter') hfSubmitMealText()" />
+        <button class="btn-ghost" style="padding:7px 12px;font-size:12.5px;" onclick="hfSubmitMealText()">✍️ 文字 AI 估卡</button>
+      </div>
+      <div id="hfMealList" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="row-sub">今日暂未记录饮食，拍照或输入菜品名即可开始计算～</div>
+      </div>
+    </div>
+
+    <div class="kb-split">
+      <div class="card">
+        <div class="card-hd">
+          <div>
+            <div class="card-title">⚖️ 体重变化趋势（Apple Health + 手动）</div>
+            <div class="card-meta" id="hfWtChartMeta">自动同步 iCloud 体重并支持每日手动打卡</div>
+          </div>
+        </div>
+        <div class="chart-wrap" style="margin-bottom:8px;">
+          <svg id="hfWeightSvg" viewBox="0 0 540 185" style="width:100%;height:auto;display:block;"></svg>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <input id="hfWtKgIn" type="number" step="0.1" placeholder="体重 kg (如 68.4)" style="width:130px;" />
+          <input id="hfWtBfIn" type="number" step="0.1" placeholder="体脂 % (可选)" style="width:115px;" />
+          <input id="hfWtNoteIn" type="text" placeholder="备注（如 晨起空腹）" style="flex:1;min-width:110px;" />
+          <button class="btn-primary" style="padding:6px 12px;font-size:12px;" onclick="hfLogWeight()">＋ 记体重</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <div>
+            <div class="card-title">🏃 近 14 天运动量趋势（步数 & 活动消耗）</div>
+            <div class="card-meta" id="hfActChartMeta">来自 Apple Watch / iCloud 实时拉取 + 手动训练</div>
+          </div>
+        </div>
+        <div class="chart-wrap" style="margin-bottom:8px;">
+          <svg id="hfActSvg" viewBox="0 0 540 185" style="width:100%;height:auto;display:block;"></svg>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <input id="hfWkTitleIn" type="text" placeholder="运动项目（如 力量/跑步）" style="flex:1;min-width:120px;" />
+          <input id="hfWkMinIn" type="number" min="1" value="40" placeholder="分钟" style="width:68px;" />
+          <input id="hfWkKcalIn" type="number" min="0" placeholder="消耗kcal" style="width:86px;" />
+          <select id="hfWkGymSel" style="width:118px;"><option value="">不关联健身房</option></select>
+          <button class="btn-primary" style="padding:6px 12px;font-size:12px;" onclick="hfLogWorkout()">＋ 记运动</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <div class="card-title">🏋️ 双健身房会员接口舱 <span class="tag tag-cyan">已预留 2 个会员标准接口</span></div>
+          <div class="card-meta">支持月费/打卡频次/单次摊薄成本追踪 + 预留 API/门禁/课表扩展槽（待你告知两家健身房详情后直接对接）</div>
+        </div>
+      </div>
+      <div id="hfGymsGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;"></div>
+    </div>
+  </section>
+
   <!-- ==================== 7. 🐱 哈基米参谋（对话 + 回复汇总 + 已完成总览） ==================== -->
   <section class="tab-pane" id="tab-ai">
     <div class="card">
@@ -1181,6 +1270,7 @@
   <button class="nav-btn" data-tab="life" onclick="openTab('life')"><span class="ico">📦</span><span>生活账单</span></button>
   <button class="nav-btn" data-tab="games" onclick="openTab('games')"><span class="ico">🎮</span><span>二游日课</span></button>
   <button class="nav-btn" data-tab="kabu" onclick="openTab('kabu')"><span class="ico">📈</span><span>证券台</span></button>
+  <button class="nav-btn" data-tab="health" onclick="openTab('health')"><span class="ico">🩺</span><span>健康管理</span></button>
   <button class="nav-btn" data-tab="ai" onclick="openTab('ai')"><span class="ico">🐱</span><span>哈基米</span></button>
 </nav>
 
@@ -2519,7 +2609,7 @@ function toggleTheme() {
 }
 
 function openTab(name) {
-  const valid = ['hud', 'home', 'study', 'tools', 'life', 'games', 'kabu', 'ai'];
+  const valid = ['hud', 'home', 'study', 'tools', 'life', 'games', 'kabu', 'health', 'ai'];
   const safe = valid.includes(name) ? name : 'hud';
   document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
   document.querySelectorAll('.nav-btn, .tn-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === safe));
@@ -2535,7 +2625,261 @@ function openTab(name) {
   if (safe === 'tools') refreshDownloads();
   if (safe === 'games') refreshGameDaily();
   if (safe === 'kabu') { refreshKabuDesk(false); refreshKabuAdvisor(); }
+  if (safe === 'health') refreshHealthTab(false);
   if (safe === 'ai') refreshHakimiChat(false);
+}
+
+// ==================== 🩺 健康管理分页（饮食AI估卡+口味修正 · 体重 · 运动 · 双健身房接口） ====================
+let hfLastData = null;
+
+function renderHfWeightSvg(series) {
+  const svg = document.getElementById('hfWeightSvg');
+  if (!svg) return;
+  const pts = Array.isArray(series) ? series.filter((x) => x && Number(x.kg) > 0) : [];
+  if (!pts.length) {
+    svg.innerHTML = '<text x="270" y="95" text-anchor="middle" fill="#94a3b8" font-size="13">暂无体重曲线，请在下方录入首次体重或在 Apple 健康同步体重数据</text>';
+    return;
+  }
+  const W = 540, H = 185, padL = 42, padR = 16, padT = 18, padB = 28;
+  const vals = pts.map((p) => p.kg);
+  const minV = Math.floor((Math.min(...vals) - 0.8) * 10) / 10;
+  const maxV = Math.ceil((Math.max(...vals) + 0.8) * 10) / 10;
+  const span = Math.max(0.5, maxV - minV);
+  const xOf = (i) => pts.length === 1 ? (padL + (W - padL - padR) / 2) : (padL + (i / (pts.length - 1)) * (W - padL - padR));
+  const yOf = (v) => padT + (1 - (v - minV) / span) * (H - padT - padB);
+  let out = '';
+  for (let k = 0; k <= 3; k++) {
+    const gv = minV + (span * k) / 3;
+    const gy = yOf(gv);
+    out += `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${W - padR}" y2="${gy.toFixed(1)}" stroke="rgba(148,163,184,0.18)" stroke-dasharray="3 3"/>`;
+    out += `<text x="${padL - 6}" y="${(gy + 4).toFixed(1)}" text-anchor="end" fill="#94a3b8" font-size="10">${gv.toFixed(1)}</text>`;
+  }
+  const poly = pts.map((p, i) => `${xOf(i).toFixed(1)},${yOf(p.kg).toFixed(1)}`).join(' ');
+  if (pts.length > 1) out += `<polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="${poly}"/>`;
+  pts.forEach((p, i) => {
+    const cx = xOf(i), cy = yOf(p.kg);
+    out += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.8" fill="#38bdf8" stroke="#0f172a" stroke-width="1.5"><title>${p.day}: ${p.kg} kg</title></circle>`;
+    if (i === 0 || i === pts.length - 1 || (pts.length <= 8) || i % Math.ceil(pts.length / 6) === 0) {
+      out += `<text x="${cx.toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#94a3b8" font-size="10">${p.day.slice(5)}</text>`;
+    }
+  });
+  const last = pts[pts.length - 1];
+  out += `<text x="${Math.min(W - padR - 4, xOf(pts.length - 1)).toFixed(1)}" y="${Math.max(14, yOf(last.kg) - 8).toFixed(1)}" text-anchor="end" fill="#e0f2fe" font-size="11" font-weight="700">${last.kg} kg</text>`;
+  svg.innerHTML = out;
+}
+
+function renderHfActSvg(series) {
+  const svg = document.getElementById('hfActSvg');
+  if (!svg) return;
+  const pts = Array.isArray(series) ? series : [];
+  if (!pts.length) { svg.innerHTML = ''; return; }
+  const W = 540, H = 185, padL = 42, padR = 12, padT = 18, padB = 28;
+  const maxSteps = Math.max(4000, ...pts.map((p) => Number(p.steps) || 0));
+  const bw = (W - padL - padR) / pts.length;
+  let out = '';
+  for (let k = 0; k <= 2; k++) {
+    const gv = Math.round((maxSteps * k) / 2);
+    const gy = padT + (1 - k / 2) * (H - padT - padB);
+    out += `<line x1="${padL}" y1="${gy.toFixed(1)}" x2="${W - padR}" y2="${gy.toFixed(1)}" stroke="rgba(148,163,184,0.16)" stroke-dasharray="3 3"/>`;
+    out += `<text x="${padL - 5}" y="${(gy + 3).toFixed(1)}" text-anchor="end" fill="#94a3b8" font-size="10">${gv >= 1000 ? (gv / 1000).toFixed(1) + 'k' : gv}</text>`;
+  }
+  pts.forEach((p, i) => {
+    const steps = Number(p.steps) || 0;
+    const h = (steps / maxSteps) * (H - padT - padB);
+    const x = padL + i * bw + bw * 0.16;
+    const y = H - padB - h;
+    const w = Math.max(6, bw * 0.68);
+    const col = steps >= 8000 ? '#10b981' : (steps >= 4000 ? '#38bdf8' : '#64748b');
+    out += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${Math.max(2, h).toFixed(1)}" rx="3" fill="${col}" opacity="0.88"><title>${p.day}: ${steps.toLocaleString()} 步 · 消耗 ${p.activeKcal || 0} kcal · 锻炼 ${p.exerciseMin || 0} 分钟</title></rect>`;
+    if (i % 2 === 1 || i === pts.length - 1) {
+      out += `<text x="${(x + w / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#94a3b8" font-size="9.5">${p.day.slice(5)}</text>`;
+    }
+  });
+  svg.innerHTML = out;
+}
+
+function renderHealthDashboard(d) {
+  if (!d || !d.ok) return;
+  hfLastData = d;
+  const ts = d.todaySummary || {};
+  const ws = d.weightSummary || {};
+  const vt = d.vitals || {};
+  const setT = (id, t) => { const e = document.getElementById(id); if (e) e.textContent = t; };
+  setT('hfTodayBadge', `${d.today} · ${ts.mealCount || 0} 餐 · 活动 ${ts.activeKcal || 0} kcal`);
+  setT('hfVitalsBar', `睡眠 ${vt.sleepHours != null ? vt.sleepHours + 'h' : '—'} · 静息心率 ${vt.restingHeartRate != null ? vt.restingHeartRate + ' bpm' : '—'} · HRV ${vt.hrv != null ? vt.hrv + ' ms' : '—'} · 血氧 ${vt.spo2 != null ? vt.spo2 + '%' : '—'} · VO2Max ${vt.vo2Max != null ? vt.vo2Max : '—'}`);
+  setT('hfKpiIntake', `${ts.intakeKcal || 0} kcal`);
+  setT('hfKpiMacros', `蛋白 ${ts.proteinG || 0}g · 碳水 ${ts.carbsG || 0}g · 脂肪 ${ts.fatG || 0}g`);
+  setT('hfKpiBurn', `${ts.activeKcal || 0} kcal`);
+  const netStr = ts.netKcal != null ? `${ts.netKcal > 0 ? '+' : ''}${ts.netKcal} kcal` : '—';
+  setT('hfKpiBurnSub', `基础代谢 ${ts.basalKcal || '—'} · 净收支 ${netStr}`);
+  setT('hfKpiSteps', `${Number(ts.steps || 0).toLocaleString()} 步`);
+  setT('hfKpiMoveSub', `锻炼 ${ts.exerciseMin || 0} 分钟 · ${Number(ts.distanceKm || 0).toFixed(2)} km`);
+  setT('hfKpiWeight', ws.latestKg != null ? `${ws.latestKg} kg` : '未录入');
+  const d7 = ws.delta7dKg != null ? `${ws.delta7dKg > 0 ? '+' : ''}${ws.delta7dKg}kg` : '—';
+  setT('hfKpiWeightSub', `7日 ${d7}${ws.bodyFatPct != null ? ' · 体脂 ' + ws.bodyFatPct + '%' : ''}${ws.bmi != null ? ' · BMI ' + ws.bmi : ''}`);
+
+  const mealBox = document.getElementById('hfMealList');
+  const meals = Array.isArray(d.todayMeals) && d.todayMeals.length ? d.todayMeals : (Array.isArray(d.recentMeals) ? d.recentMeals.slice(0, 6) : []);
+  if (mealBox) {
+    mealBox.innerHTML = meals.length ? meals.map((m) => {
+      const hasRev = Array.isArray(m.revisions) && m.revisions.length > 0;
+      const lastRev = hasRev ? m.revisions[m.revisions.length - 1] : null;
+      return `<div style="background:var(--panel-2);border:1px solid var(--line);border-radius:11px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div><b>${m.source === 'photo' ? '📸' : '✍️'} ${esc(m.dishName)}</b> <span class="row-sub">${esc(m.day)}</span></div>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span class="tag tag-cyan" style="font-size:12.5px;">🔥 ${m.caloriesKcal} kcal${hasRev && m.initialKcal !== m.caloriesKcal ? `（原 ${m.initialKcal}）` : ''}</span>
+            <button class="btn-ghost" style="padding:3px 7px;font-size:11px;" onclick="hfDeleteMeal('${esc(m.id)}')">🗑</button>
+          </div>
+        </div>
+        <div class="row-sub">蛋白 ${m.proteinG}g · 碳水 ${m.carbsG}g · 脂肪 ${m.fatG}g${m.tasteNotes ? ' · 👅 ' + esc(m.tasteNotes) : ''}</div>
+        ${m.reasoning ? `<div class="row-sub">🧠 ${esc(m.reasoning)}</div>` : ''}
+        ${lastRev ? `<div class="row-sub" style="color:#38bdf8;">✏️ AI 修正（${lastRev.beforeKcal}→${lastRev.afterKcal} kcal）：${esc(lastRev.reason)}（备注：${esc(lastRev.userNote)}）</div>` : ''}
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;">
+          <input id="hfRevIn_${esc(m.id)}" type="text" placeholder="打字填卡路里数(如 620)或描述口味/剩饭(如 少油半饭没喝汤)交 AI 重算…" style="flex:1;min-width:190px;padding:5px 8px;font-size:12px;" onkeydown="if(event.key==='Enter') hfReviseMeal('${esc(m.id)}')" />
+          <button class="btn-primary" style="padding:5px 10px;font-size:11.5px;" onclick="hfReviseMeal('${esc(m.id)}')">🧠 修正 / AI 重算</button>
+        </div>
+      </div>`;
+    }).join('') : '<div class="row-sub">暂未记录饮食，点上方「📸 拍照/传图估热量」或直接发食物照片给 Telegram 机器人即可！</div>';
+  }
+
+  renderHfWeightSvg(d.weightSeries || []);
+  renderHfActSvg(d.activitySeries || []);
+
+  const gyms = Array.isArray(d.gyms) ? d.gyms : [];
+  const gymSel = document.getElementById('hfWkGymSel');
+  if (gymSel) {
+    gymSel.innerHTML = '<option value="">不关联健身房</option>' + gyms.map((g) => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join('');
+  }
+  const gymGrid = document.getElementById('hfGymsGrid');
+  if (gymGrid) {
+    gymGrid.innerHTML = gyms.map((g) => `
+      <div style="background:var(--panel-2);border:1px solid var(--line);border-radius:11px;padding:11px 13px;display:flex;flex-direction:column;gap:7px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <b>🏋️ 槽位 #${g.slot} · ${esc(g.name)}</b>
+          <span class="tag ${g.status === 'active' ? 'tag-green' : 'tag-warn'}">${g.status === 'active' ? '已绑定' : '接口预留'}</span>
+        </div>
+        <div class="row-sub">本月打卡 <b>${g.stats.monthVisits}</b> 次 · 本周 <b>${g.stats.weekVisits}/${g.weeklyTargetVisits}</b> 次${g.monthlyFeeJpy ? ` · 月费 ¥${g.monthlyFeeJpy.toLocaleString()}` : ''}${g.stats.costPerVisitJpy ? `（约 ¥${g.stats.costPerVisitJpy}/次）` : ''}</div>
+        <div class="row-sub">接入方式：${esc(g.checkInMethod || 'manual')}${g.apiProvider ? ' · Provider: ' + esc(g.apiProvider) : ' · API 扩展槽就绪'}</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn-primary" style="padding:4px 10px;font-size:11.5px;" onclick="hfGymCheckin('${esc(g.id)}')">✅ 今日打卡</button>
+        </div>
+        <details>
+          <summary style="cursor:pointer;font-size:11.5px;color:var(--sub);">⚙ 编辑会员信息 / 预留接口参数</summary>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px;">
+            <input id="hfGymName_${esc(g.id)}" value="${esc(g.name)}" placeholder="健身房名称" style="font-size:12px;padding:5px 7px;" />
+            <input id="hfGymBranch_${esc(g.id)}" value="${esc(g.branch || '')}" placeholder="分店/地址" style="font-size:12px;padding:5px 7px;" />
+            <input id="hfGymFee_${esc(g.id)}" type="number" value="${g.monthlyFeeJpy || 0}" placeholder="月费 ¥" style="font-size:12px;padding:5px 7px;" />
+            <input id="hfGymApi_${esc(g.id)}" value="${esc(g.apiProvider || '')}" placeholder="API/品牌标识(可选)" style="font-size:12px;padding:5px 7px;" />
+          </div>
+          <button class="btn-ghost" style="margin-top:6px;padding:4px 10px;font-size:11.5px;" onclick="hfSaveGym('${esc(g.id)}')">💾 保存会员槽位</button>
+        </details>
+      </div>
+    `).join('');
+  }
+}
+
+async function refreshHealthTab(toastOnOk) {
+  try {
+    const d = await apiFetch('/api/health/fitness/dashboard', { timeoutMs: 8000 });
+    if (d && d.ok) {
+      renderHealthDashboard(d);
+      if (toastOnOk) showToast('已同步最新 Apple Health、饮食与运动数据');
+    }
+  } catch (e) { showToast('健康数据刷新失败：' + (e.message || e)); }
+}
+async function hfUploadMealPhoto(file) {
+  if (!file) return;
+  showToast('📸 正在上传食物照片并调用 AI 视觉估算卡路里…');
+  try {
+    const b64 = await new Promise((resolve, reject) => {
+      const rd = new FileReader();
+      rd.onload = () => resolve(String(rd.result || ''));
+      rd.onerror = reject;
+      rd.readAsDataURL(file);
+    });
+    const cap = ((document.getElementById('hfMealCaptionIn') || {}).value || '').trim();
+    const r = await apiFetch('/api/health/fitness/meal/photo', {
+      method: 'POST',
+      body: JSON.stringify({ imageBase64: b64, mime: file.type || 'image/jpeg', caption: cap }),
+      timeoutMs: 38000,
+    });
+    if (r && r.ok) {
+      if (document.getElementById('hfMealCaptionIn')) document.getElementById('hfMealCaptionIn').value = '';
+      showToast(`🍱 已识别：${r.meal.dishName}（约 ${r.meal.caloriesKcal} kcal）`);
+      refreshHealthTab(false);
+    } else showToast('⚠️ ' + ((r && r.error) || '识别失败'));
+  } catch (e) { showToast('上传失败：' + (e.message || e)); }
+}
+async function hfSubmitMealText() {
+  const inp = document.getElementById('hfMealCaptionIn');
+  const txt = (inp && inp.value || '').trim();
+  if (!txt) return showToast('请输入食物名称或描述');
+  showToast('🧠 AI 正在估算餐食卡路里…');
+  try {
+    const r = await apiFetch('/api/health/fitness/meal/text', { method: 'POST', body: JSON.stringify({ text: txt }), timeoutMs: 30000 });
+    if (r && r.ok) { inp.value = ''; showToast(`🍱 已记：${r.meal.dishName}（${r.meal.caloriesKcal} kcal）`); refreshHealthTab(false); }
+    else showToast('⚠️ ' + ((r && r.error) || '记餐失败'));
+  } catch (e) { showToast(e.message || '请求失败'); }
+}
+async function hfReviseMeal(mealId) {
+  const inp = document.getElementById('hfRevIn_' + mealId);
+  const note = (inp && inp.value || '').trim();
+  if (!note) return showToast('请输入卡路里数字或口味/份量修正说明');
+  showToast('🧠 AI 正在结合口味与份量重算卡路里…');
+  try {
+    const r = await apiFetch('/api/health/fitness/meal/revise', { method: 'POST', body: JSON.stringify({ mealId, userNote: note }), timeoutMs: 32000 });
+    if (r && r.ok) { showToast(`✅ 已修正：${r.beforeKcal} → ${r.afterKcal} kcal`); refreshHealthTab(false); }
+    else showToast('⚠️ ' + ((r && r.error) || '修正失败'));
+  } catch (e) { showToast(e.message || '修正失败'); }
+}
+async function hfDeleteMeal(mealId) {
+  try {
+    const r = await apiFetch('/api/health/fitness/meal/delete', { method: 'POST', body: JSON.stringify({ mealId }), timeoutMs: 6000 });
+    if (r && r.ok) { showToast('🗑 已删除饮食记录'); refreshHealthTab(false); }
+  } catch {}
+}
+async function hfLogWeight() {
+  const kg = Number((document.getElementById('hfWtKgIn') || {}).value);
+  const bfRaw = (document.getElementById('hfWtBfIn') || {}).value;
+  const note = ((document.getElementById('hfWtNoteIn') || {}).value || '').trim();
+  if (!Number.isFinite(kg) || kg < 25) return showToast('请输入有效体重 (kg)');
+  const r = await apiFetch('/api/health/fitness/weight', { method: 'POST', body: JSON.stringify({ kg, bodyFatPct: bfRaw ? Number(bfRaw) : null, note }), timeoutMs: 7000 });
+  if (r && r.ok) {
+    document.getElementById('hfWtKgIn').value = '';
+    showToast(`⚖️ 已记录体重 ${r.weight.kg} kg`);
+    refreshHealthTab(false);
+  } else showToast((r && r.error) || '记录失败');
+}
+async function hfLogWorkout() {
+  const title = ((document.getElementById('hfWkTitleIn') || {}).value || '').trim();
+  const minutes = Number((document.getElementById('hfWkMinIn') || {}).value) || 30;
+  const caloriesKcal = Number((document.getElementById('hfWkKcalIn') || {}).value) || Math.round(minutes * 6);
+  const gymId = (document.getElementById('hfWkGymSel') || {}).value || '';
+  const r = await apiFetch('/api/health/fitness/workout', { method: 'POST', body: JSON.stringify({ title, minutes, caloriesKcal, gymId }), timeoutMs: 7000 });
+  if (r && r.ok) {
+    if (document.getElementById('hfWkTitleIn')) document.getElementById('hfWkTitleIn').value = '';
+    showToast(`🏃 已记录运动：${r.workout.title}（${r.workout.caloriesKcal} kcal）`);
+    refreshHealthTab(false);
+  } else showToast((r && r.error) || '记录失败');
+}
+async function hfGymCheckin(gymId) {
+  const r = await apiFetch('/api/health/gyms/checkin', { method: 'POST', body: JSON.stringify({ gymId }), timeoutMs: 7000 });
+  if (r && r.ok) { showToast('✅ 健身房今日打卡成功！'); refreshHealthTab(false); }
+  else showToast((r && r.error) || '打卡失败');
+}
+async function hfSaveGym(gymId) {
+  const payload = {
+    id: gymId,
+    name: ((document.getElementById('hfGymName_' + gymId) || {}).value || '').trim(),
+    branch: ((document.getElementById('hfGymBranch_' + gymId) || {}).value || '').trim(),
+    monthlyFeeJpy: Number((document.getElementById('hfGymFee_' + gymId) || {}).value) || 0,
+    apiProvider: ((document.getElementById('hfGymApi_' + gymId) || {}).value || '').trim(),
+    status: 'active',
+  };
+  const r = await apiFetch('/api/health/gyms/save', { method: 'POST', body: JSON.stringify(payload), timeoutMs: 7000 });
+  if (r && r.ok) { showToast(`💾 已保存健身房：${r.gym.name}`); refreshHealthTab(false); }
+  else showToast((r && r.error) || '保存失败');
 }
 
 // ==================== 📈 UFJ 现代证券台（J.A.R.V.I.S. A + C） ====================

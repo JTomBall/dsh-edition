@@ -143,11 +143,71 @@ def summarize_day(base: str, day: str):
     if its:
         rec["bodyTemp"] = round(float(its[-1]["qty"]), 2)
 
-    # Weight
+    # Weight & Body Fat & VO2Max (filter to primary unit to avoid kg/lb double entries)
     its = decode_hae_items(os.path.join(base, "weight_body_mass", day + ".hae"))
+    if its:
+        kg_vals = [float(x.get("qty")) for x in its if x.get("qty") is not None and str(x.get("unit") or "").lower() == "kg"]
+        if kg_vals:
+            rec["weightKg"] = round(kg_vals[-1], 2)
+        else:
+            lb_vals = [float(x.get("qty")) / 2.20462 for x in its if x.get("qty") is not None]
+            if lb_vals:
+                rec["weightKg"] = round(lb_vals[-1], 2)
+
+    its = decode_hae_items(os.path.join(base, "body_fat_percentage", day + ".hae"))
     vals = [float(x.get("qty")) for x in its if x.get("qty") is not None]
     if vals:
-        rec["weightKg"] = round(vals[-1], 2)
+        v = vals[-1]
+        rec["bodyFatPct"] = round(v * 100.0 if v <= 1.0 else v, 1)
+
+    its = decode_hae_items(os.path.join(base, "vo2_max", day + ".hae"))
+    vals = [float(x.get("qty")) for x in its if x.get("qty") is not None]
+    if vals:
+        rec["vo2Max"] = round(vals[-1], 1)
+
+    # Active Energy & Basal Energy (HAE writes BOTH kJ and kcal per sample -> filter strictly to kcal, fallback kJ)
+    for folder, key in [("active_energy", "activeEnergyKcal"), ("basal_energy_burned", "basalEnergyKcal"), ("dietary_energy", "dietaryEnergyKcal")]:
+        its = decode_hae_items(os.path.join(base, folder, day + ".hae"))
+        if its:
+            kcal_items = [x for x in its if str(x.get("unit") or "").lower() in ("kcal", "cal")]
+            use_items = kcal_items if kcal_items else [x for x in its if "kj" in str(x.get("unit") or "").lower()]
+            is_kj = not bool(kcal_items)
+            by_src = {}
+            for x in use_items:
+                q = x.get("qty")
+                if q is None:
+                    continue
+                v = float(q) / 4.184 if is_kj else float(q)
+                srcs = x.get("sources") or [{}]
+                sname = srcs[0].get("name", "unknown")
+                by_src[sname] = by_src.get(sname, 0.0) + v
+            if by_src:
+                rec[key] = round(max(by_src.values()))
+
+    # Exercise Minutes
+    its = decode_hae_items(os.path.join(base, "apple_exercise_time", day + ".hae"))
+    if its:
+        min_items = [x for x in its if "min" in str(x.get("unit") or "min").lower()]
+        tot_min = sum(float(x.get("qty") or 0) for x in (min_items or its))
+        if tot_min > 0:
+            rec["exerciseMin"] = round(tot_min)
+
+    # Walking + Running Distance (HAE writes BOTH km and mi -> filter strictly to km, fallback mi)
+    its = decode_hae_items(os.path.join(base, "walking_running_distance", day + ".hae"))
+    if its:
+        km_items = [x for x in its if str(x.get("unit") or "").lower() == "km"]
+        use_items = km_items if km_items else [x for x in its if str(x.get("unit") or "").lower() == "mi"]
+        is_mi = not bool(km_items)
+        by_src = {}
+        for x in use_items:
+            q = float(x.get("qty") or 0)
+            if is_mi:
+                q = q * 1.60934
+            srcs = x.get("sources") or [{}]
+            sname = srcs[0].get("name", "unknown")
+            by_src[sname] = by_src.get(sname, 0.0) + q
+        if by_src:
+            rec["distanceKm"] = round(max(by_src.values()), 2)
 
     # Sleep Analysis
     its = sorted(decode_hae_items(os.path.join(base, "sleep_analysis", day + ".hae")), key=lambda x: x.get("start", 0))
@@ -184,24 +244,67 @@ def summarize_day(base: str, day: str):
 
 def main():
     base = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_BASE
-    max_days = int(sys.argv[2]) if len(sys.argv) > 2 else 8
+    max_days = int(sys.argv[2]) if len(sys.argv) > 2 else 30
     hr_dir = os.path.join(base, "heart_rate")
     if not os.path.isdir(hr_dir):
         print(json.dumps({"ok": False, "error": "iCloud HealthAutoExport folder not found"}))
         return
 
-    days = sorted(f[:-4] for f in os.listdir(hr_dir) if f.endswith(".hae"))[-max_days:]
+    day_set = set()
+    for folder in ("heart_rate", "step_count", "active_energy", "weight_body_mass"):
+        fdir = os.path.join(base, folder)
+        if os.path.isdir(fdir):
+            for fn in os.listdir(fdir):
+                if fn.endswith(".hae") and len(fn) >= 12:
+                    day_set.add(fn[:-4])
+    days = sorted(day_set)[-max_days:]
     daily = [summarize_day(base, d) for d in days]
 
-    # Build latest merged snapshot (preferring most recent non-null value across last 2 days)
+    # Collect up to 90 days of weight history for clean long-term weight curve
+    weight_history = []
+    w_dir = os.path.join(base, "weight_body_mass")
+    if os.path.isdir(w_dir):
+        w_days = sorted(f[:-4] for f in os.listdir(w_dir) if f.endswith(".hae"))[-90:]
+        for wd in w_days:
+            w_its = decode_hae_items(os.path.join(w_dir, wd + ".hae"))
+            kg_vals = [float(x.get("qty")) for x in w_its if x.get("qty") is not None and str(x.get("unit") or "").lower() == "kg"]
+            w_vals = kg_vals if kg_vals else [float(x.get("qty")) / 2.20462 for x in w_its if x.get("qty") is not None]
+            if w_vals:
+                entry = {"day": f"{wd[:4]}-{wd[4:6]}-{wd[6:8]}", "kg": round(w_vals[-1], 2)}
+                bf_its = decode_hae_items(os.path.join(base, "body_fat_percentage", wd + ".hae"))
+                bf_vals = [float(x.get("qty")) for x in bf_its if x.get("qty") is not None]
+                if bf_vals:
+                    bf = bf_vals[-1]
+                    entry["bodyFatPct"] = round(bf * 100.0 if bf <= 1.0 else bf, 1)
+                weight_history.append(entry)
+
+    # Height (latest known)
+    height_cm = None
+    h_dir = os.path.join(base, "height")
+    if os.path.isdir(h_dir):
+        h_files = sorted(f for f in os.listdir(h_dir) if f.endswith(".hae"))
+        if h_files:
+            h_its = decode_hae_items(os.path.join(h_dir, h_files[-1]))
+            h_vals = [float(x.get("qty")) for x in h_its if x.get("qty") is not None]
+            if h_vals:
+                hv = h_vals[-1]
+                height_cm = round(hv * 100.0 if hv < 3.0 else hv, 1)
+
+    # Build latest merged snapshot (preferring most recent non-null value)
     latest = {}
     observed_at = ""
     for rec in daily:
-        for k in ["heartRate", "restingHeartRate", "hrv", "spo2", "respiratoryRate", "bodyTemp", "weightKg", "steps"]:
+        for k in ["heartRate", "restingHeartRate", "hrv", "spo2", "respiratoryRate", "bodyTemp", "weightKg", "bodyFatPct", "vo2Max", "steps", "activeEnergyKcal", "basalEnergyKcal", "exerciseMin", "distanceKm"]:
             if rec.get(k) is not None:
                 latest[k] = rec[k]
         if rec.get("heartRateAt"):
             observed_at = rec["heartRateAt"]
+    if latest.get("weightKg") is None and weight_history:
+        latest["weightKg"] = weight_history[-1]["kg"]
+        if weight_history[-1].get("bodyFatPct") is not None:
+            latest["bodyFatPct"] = weight_history[-1]["bodyFatPct"]
+    if height_cm is not None:
+        latest["heightCm"] = height_cm
 
     # For sleepHours, combine today's overnight segment with yesterday's if today is early morning (< 4h)
     if daily:
@@ -222,6 +325,8 @@ def main():
                 "observedAt": observed_at or datetime.now(JST).isoformat(),
                 "metrics": latest,
                 "days": daily,
+                "weightHistory": weight_history,
+                "heightCm": height_cm,
             },
             ensure_ascii=False,
         )
