@@ -1162,7 +1162,7 @@ const GAME_CATALOG = [
       { id: 'asia', label: '亚服/国际服' },
       { id: 'cn', label: '国服' },
     ],
-    defaultRegion: 'jp', defaultEnabled: true, hasPeriodic: true, periodicLabel: '总力战 / 大决战', status: 'live', fetch: fetchBlueArchive,
+    defaultRegion: 'jp', defaultEnabled: false, hasPeriodic: true, periodicLabel: '总力战 / 大决战', status: 'live', fetch: fetchBlueArchive,
   },
 
   // 四、新游 & 即将上线（按首字母：B 白银之城 → W 无限大）
