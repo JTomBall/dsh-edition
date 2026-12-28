@@ -281,7 +281,7 @@
       <button class="btn" onclick="refreshAll(true)">重试连接</button>
     </div>
 
-    <section class="kpi-row">
+    <section class="kpi-row" style="grid-template-columns:repeat(5,minmax(0,1fr));">
       <div class="kpi">
         <div class="kpi-lbl">账户总资产（现物 + 买力）</div>
         <div class="kpi-val" id="kpiEquity">—</div>
@@ -293,14 +293,35 @@
         <div class="kpi-sub" id="kpiCost">成本 —</div>
       </div>
       <div class="kpi">
-        <div class="kpi-lbl">现物买付可能额（可用现金）</div>
+        <div class="kpi-lbl">现物买付可能额</div>
         <div class="kpi-val" id="kpiCash">—</div>
         <div class="kpi-sub" id="kpiOrders">当日委托 0 笔</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">信用新建余力 / 維持率</div>
+        <div class="kpi-val" id="kpiMargin" style="color:#a78bfa;">—</div>
+        <div class="kpi-sub" id="kpiKeepRate">维持率 —</div>
       </div>
       <div class="kpi">
         <div class="kpi-lbl">持仓未实现盈亏</div>
         <div class="kpi-val" id="kpiPnl">—</div>
         <div class="kpi-sub" id="kpiPnlPct">—</div>
+      </div>
+    </section>
+
+    <section class="card" id="advisorCard" style="border-color:rgba(167,139,250,0.32);">
+      <div class="card-hd">
+        <div class="card-title">🎯 半自动策略顾问 & 做空对冲收件箱 <span class="pill lock">🔒 只给建议 · 绝不自动发单</span> <span class="card-meta" id="advMeta">检测时段中…</span></div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <button class="btn" id="advTog_profit_lock" onclick="toggleAdvStrat('profit_lock')">💰 锁盈止损</button>
+          <button class="btn" id="advTog_vwap_orderbook" onclick="toggleAdvStrat('vwap_orderbook')">📊 盘口VWAP</button>
+          <button class="btn" id="advTog_short_hedge" onclick="toggleAdvStrat('short_hedge')">🔻 做空对冲</button>
+          <button class="btn" id="advTog_margin_shield" onclick="toggleAdvStrat('margin_shield')">🛡️ 维持率护盾</button>
+          <button class="btn primary" onclick="runAdvisorScan()">🔍 立即体检 / 做空演练</button>
+        </div>
+      </div>
+      <div id="advList" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="card-meta">点击右侧「🔍 立即体检 / 做空演练」即可基于实盘 18080 持仓与 10 档盘口生成策略建议卡，并在検証 18081 零风险试玩二次确认！</div>
       </div>
     </section>
 
@@ -340,6 +361,13 @@
           <div id="watchGrid" class="watch-grid">
             <div style="grid-column:1/-1;color:var(--muted);font-size:12px;">正在读取实时盘口…</div>
           </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <div class="card-title">🟣 信用建玉（空单 / 多单） <span class="card-meta" id="mPosMeta">0 笔信用建玉</span></div>
+          </div>
+          <div id="mPosBox" style="font-size:12px;color:var(--muted);">当前无信用建玉（可在右侧下单舱选择「信用卖空」并在 18081 模拟演练）</div>
         </div>
 
         <div class="card">
@@ -401,17 +429,29 @@
               <input id="ordSym" value="1346" />
             </div>
             <div class="field">
-              <label>方向</label>
-              <select id="ordSide">
-                <option value="buy">🔴 买进 (現物買)</option>
-                <option value="sell">🟢 卖出 (現物売)</option>
+              <label>交易动作（含信用做空/平空）</label>
+              <select id="ordAction" onchange="onOrdActionChange()">
+                <option value="cash_buy">🔴 现物买进 (現物買)</option>
+                <option value="cash_sell">🟢 现物卖出 (現物売)</option>
+                <option value="margin_short">🟣 信用卖空 (新規売·做空)</option>
+                <option value="margin_buy">🔵 信用买多 (新規買)</option>
+                <option value="margin_cover">🟢 信用平空 (返済買)</option>
+                <option value="margin_close_long">🟡 信用平多 (返済売)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>信用区分（做空优先一般デイトレ）</label>
+              <select id="ordMarginType">
+                <option value="3">一般信用·デイトレ（免逆日歩）</option>
+                <option value="1">制度信用（留意逆日歩）</option>
+                <option value="2">一般信用·長期</option>
               </select>
             </div>
             <div class="field">
               <label>委托类型</label>
               <select id="ordType" onchange="toggleLimitPrice()">
-                <option value="market">成行 (市价)</option>
                 <option value="limit">指値 (限价)</option>
+                <option value="market">成行 (市价)</option>
               </select>
             </div>
             <div class="field">
@@ -421,6 +461,10 @@
             <div class="field">
               <label>参考/指値单价 (¥)</label>
               <input id="ordPrice" type="number" min="0" value="0" oninput="updateEstAmt()" />
+            </div>
+            <div class="field">
+              <label>🛑 硬止损参考价 (做空必填提示)</label>
+              <input id="ordStopLoss" type="number" min="0" value="0" placeholder="做空自动+1.5%" />
             </div>
           </div>
           <div style="margin-top:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
@@ -586,11 +630,12 @@
     if (!items.length) { box.innerHTML = ''; return; }
     box.innerHTML = items.map((p) => `
       <div class="prop-card">
-        <div><b>${p.env === 'live' ? '⚡ 本番实盘' : '🧪 検証模拟'}</b> · ${p.side === 'buy' ? '🔴 买进' : '🟢 卖出'} <b>${esc(p.symbol)}</b> × ${p.qty}（${p.orderType === 'limit' ? '指値 ¥' + p.price : '成行'} · 预估 ${fmtJpy(p.estAmount)}）</div>
+        <div><b>${p.env === 'live' ? '⚡ 本番实盘' : '🧪 検証模拟'}</b> · <b>${esc(p.actionLabel || (p.side === 'buy' ? '买进' : '卖出'))}</b> <b>${esc(p.symbol)}</b> × ${p.qty}（${p.orderType === 'limit' ? '指値 ¥' + p.price : '成行'} · 预估 ${fmtJpy(p.estAmount)}）${p.stopLossPrice ? ` · <span style="color:#fda4af;">🛑 止损 ¥${Number(p.stopLossPrice).toLocaleString()}</span>` : ''}</div>
+        ${p.marginTradeLabel && String(p.tradeAction || '').startsWith('margin_') ? `<div style="font-size:11px;color:#cbd5e1;">信用区分：${esc(p.marginTradeLabel)}</div>` : ''}
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
           <span style="color:#fde68a;font-size:11px;">剩余有效 ${p.remainSec}s · 编号 ${esc(p.token)}</span>
           <div style="display:flex;gap:6px;">
-            <button class="btn primary" style="padding:3px 9px;font-size:11px;" onclick="confirmProp('${esc(p.token)}')">✅ 确认发单</button>
+            <button class="btn primary" style="padding:3px 9px;font-size:11px;" onclick="confirmProp('${esc(p.token)}')">✅ 手动确认发单</button>
             <button class="btn" style="padding:3px 9px;font-size:11px;" onclick="cancelProp('${esc(p.token)}')">✖ 取消</button>
           </div>
         </div>
@@ -641,13 +686,29 @@
     $('kpiCost').textContent = `取得成本 ${fmtJpy(s.costJpy)}`;
     $('kpiCash').textContent = fmtJpy(s.cashJpy);
     $('kpiOrders').textContent = `当日委托 ${s.orderCount || 0} 笔`;
+    $('kpiMargin').textContent = fmtJpy(s.marginBuyingPowerJpy);
+    const kr = s.depositKeepRate;
+    $('kpiKeepRate').textContent = (kr != null && kr > 0) ? `保証金維持率 ${Number(kr).toFixed(1)}%` : '当前无信用建玉（维持率安全）';
     const pnlCls = (s.pnlJpy || 0) > 0 ? 'up' : ((s.pnlJpy || 0) < 0 ? 'down' : '');
     $('kpiPnl').textContent = `${s.pnlJpy >= 0 ? '+' : ''}${fmtJpy(s.pnlJpy)}`;
     $('kpiPnl').className = 'kpi-val ' + pnlCls;
     $('kpiPnlPct').textContent = `盈亏率 ${fmtSigned(s.pnlPct, '%')}`;
     $('kpiPnlPct').className = 'kpi-sub ' + pnlCls;
 
-    const positions = Array.isArray(d.positions) ? d.positions : [];
+    const positions = Array.isArray(d.cashPositions) ? d.cashPositions : (Array.isArray(d.positions) ? d.positions : []);
+    const mPositions = Array.isArray(d.marginPositions) ? d.marginPositions : [];
+    $('mPosMeta').textContent = `${mPositions.length} 笔信用建玉`;
+    $('mPosBox').innerHTML = mPositions.length ? mPositions.map((mp) => {
+      const isShort = String(mp.Side) === '1';
+      const pnl = Number(mp.ProfitLoss || 0);
+      const cls = pnl > 0 ? 'up' : (pnl < 0 ? 'down' : '');
+      const hid = String(mp.HoldID || mp.ExecutionID || '');
+      const act = isShort ? 'margin_cover' : 'margin_close_long';
+      return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid rgba(148,163,184,0.1);flex-wrap:wrap;">
+        <div><span class="pill ${isShort ? 'danger' : 'ok'}">${isShort ? '🟣 売建·做空' : '🔵 買建·做多'}</span> <b>${esc(mp.Symbol)}</b> × ${mp.LeavesQty} @ ¥${fmtPrice(mp.Price)} → 现 ¥${fmtPrice(mp.CurrentPrice)} · <b class="${cls}">${pnl >= 0 ? '+' : ''}${fmtJpy(pnl)}</b></div>
+        <button class="btn" style="padding:3px 9px;font-size:11px;" onclick="quickCloseMargin('${esc(mp.Symbol)}','${act}',${Number(mp.LeavesQty)||1},${Number(mp.CurrentPrice)||0},'${esc(hid)}')">🔄 生成${isShort ? '平空' : '平多'}草案</button>
+      </div>`;
+    }).join('') : '<div style="color:var(--muted);">当前无信用建玉（可在策略卡片点「検証草案」零风险体验信用卖空与返済平空）</div>';
     $('posBody').innerHTML = positions.length ? positions.map((p) => {
       const pnl = Number(p.ProfitLoss || 0);
       const rate = Number(p.ProfitLossRate || 0);
@@ -701,23 +762,104 @@
     const p = Number($('ordPrice').value) || 0;
     $('ordEstTxt').textContent = (q > 0 && p > 0) ? `预估金额：${fmtJpy(q * p)}` : '预估金额：请填写参考单价';
   }
+  function onOrdActionChange() {
+    const act = $('ordAction').value;
+    const px = Number($('ordPrice').value) || 0;
+    if (act === 'margin_short' && px > 0 && Number($('ordStopLoss').value) <= 0) {
+      $('ordStopLoss').value = Math.round(px * 1.015);
+    }
+    updateEstAmt();
+  }
+  function quickCloseMargin(sym, act, qty, px, holdId) {
+    $('cageDetails').open = true;
+    $('ordSym').value = sym;
+    $('ordAction').value = act;
+    $('ordQty').value = qty;
+    $('ordPrice').value = Math.round(px || 0);
+    $('ordEnv').value = curEnv;
+    updateEstAmt();
+    showToast(`已填入 ${sym} ${act === 'margin_cover' ? '信用平空' : '信用平多'}参数，核对后点生成草案`);
+  }
   async function submitProposal() {
+    const act = $('ordAction').value;
     const payload = {
       env: $('ordEnv').value,
       symbol: $('ordSym').value.trim(),
-      side: $('ordSide').value,
+      tradeAction: act,
+      marginTradeType: Number($('ordMarginType').value) || 3,
       orderType: $('ordType').value,
       qty: Number($('ordQty').value),
       price: Number($('ordPrice').value),
+      stopLossPrice: Number($('ordStopLoss').value) || 0,
       reason: 'desktop-kabu-desk',
     };
     const r = await window.pet.createKabuProposal(payload);
     if (r && r.ok) {
-      showToast('📝 已生成 3 分钟确认草案，请核对后二次确认');
+      showToast('📝 已生成 3 分钟手动确认草案，请核对后二次确认');
       renderProposals(r.proposals || []);
     } else {
       showToast((r && r.error) || '生成草案被风控拦截');
     }
+  }
+  let advState = null;
+  function renderAdvisor(st) {
+    if (!st) return;
+    advState = st;
+    $('advMeta').textContent = `${(st.session && st.session.label) || ''}${st.lastScanNote ? ' · ' + st.lastScanNote : ''}`;
+    const strats = st.strategies || {};
+    for (const k of ['profit_lock', 'vwap_orderbook', 'short_hedge', 'margin_shield']) {
+      const b = $('advTog_' + k);
+      if (b) {
+        const on = Boolean(strats[k] && strats[k].enabled);
+        b.style.borderColor = on ? 'rgba(56,189,248,0.55)' : 'var(--line)';
+        b.style.opacity = on ? '1' : '0.48';
+      }
+    }
+    const cards = Array.isArray(st.adviceCards) ? st.adviceCards : [];
+    $('advList').innerHTML = cards.length ? cards.map((c) => `
+      <div style="background:rgba(15,23,42,0.72);border:1px solid ${c.severity === 'urgent' ? 'rgba(244,63,94,0.5)' : 'rgba(129,140,248,0.32)'};border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <b style="font-size:13px;">${esc(c.title)}</b>
+          <span style="font-size:11px;color:var(--muted);">${c.stopLossPrice ? '🛑 参考止损 ¥' + Number(c.stopLossPrice).toLocaleString() : ''}</span>
+        </div>
+        <div style="font-size:12px;color:#cbd5e1;">${esc(c.summary)}</div>
+        ${(c.rationale || []).length ? `<div style="font-size:11.5px;color:var(--sub);">${c.rationale.map((x) => '• ' + esc(x)).join('<br>')}</div>` : ''}
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;">
+          ${(c.routes || []).map((r) => `
+            <button class="btn primary" style="padding:4px 9px;font-size:11.5px;" onclick="draftAdvice('${esc(c.id)}','${esc(r.key)}','sim')">🧪 検証草案·${esc(r.label)}</button>
+            <button class="btn" style="padding:4px 9px;font-size:11.5px;" onclick="draftAdvice('${esc(c.id)}','${esc(r.key)}','live')">⚡ 实盘草案(${esc(r.key)})</button>
+          `).join('')}
+          <button class="btn" style="padding:4px 8px;font-size:11px;margin-left:auto;" onclick="dismissAdvice('${esc(c.id)}')">✖ 忽略</button>
+        </div>
+      </div>
+    `).join('') : '<div class="card-meta">当前暂无待处理策略建议。点击右上角「🔍 立即体检 / 做空演练」可随时试跑！</div>';
+  }
+  async function loadAdvisor() {
+    if (!window.pet || !window.pet.getKabuAdvisor) return;
+    try { renderAdvisor(await window.pet.getKabuAdvisor()); } catch {}
+  }
+  async function runAdvisorScan() {
+    if (!window.pet || !window.pet.scanKabuAdvisor) return;
+    showToast('🔍 正在结合实盘 18080 持仓与 10 档盘口跑策略体检…');
+    const r = await window.pet.scanKabuAdvisor({ env: curEnv });
+    if (r && r.ok) { renderAdvisor(r.state); showToast('🎯 体检完成！请查看策略建议卡（绝不自动下单）'); }
+    else showToast('⚠️ ' + ((r && r.error) || '体检失败'));
+  }
+  async function toggleAdvStrat(k) {
+    const cur = Boolean(advState && advState.strategies && advState.strategies[k] && advState.strategies[k].enabled);
+    const r = await window.pet.updateKabuAdvisorConfig({ strategies: { [k]: { enabled: !cur } } });
+    renderAdvisor(r);
+  }
+  async function draftAdvice(adviceId, routeKey, env) {
+    const r = await window.pet.draftFromKabuAdvice({ adviceId, routeKey, env });
+    if (r && r.ok) {
+      $('cageDetails').open = true;
+      renderProposals(r.proposals || []);
+      showToast(`📝 已生成 ${env === 'live' ? '本番' : '検証'} 3 分钟手动确认草案，请在下方核对确认！`);
+    } else showToast((r && r.error) || '生成草案被风控拦截');
+  }
+  async function dismissAdvice(id) {
+    renderAdvisor(await window.pet.dismissKabuAdvice({ id }));
   }
   async function confirmProp(token) {
     const r = await window.pet.confirmKabuProposal(token);
@@ -761,11 +903,17 @@
       confirmKabuProposal: (t) => fetch('/api/kabu/confirm', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: t }) }).then((r) => r.json()),
       cancelKabuProposal: (t) => fetch('/api/kabu/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: t }) }).then((r) => r.json()),
       controlKabuGateway: (a) => fetch('/api/kabu/control', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: a }) }).then((r) => r.json()),
+      getKabuAdvisor: () => fetch('/api/kabu/advisor').then((r) => r.json()),
+      scanKabuAdvisor: (p) => fetch('/api/kabu/advisor/scan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(p || {}) }).then((r) => r.json()),
+      updateKabuAdvisorConfig: (p) => fetch('/api/kabu/advisor/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(p || {}) }).then((r) => r.json()),
+      dismissKabuAdvice: (p) => fetch('/api/kabu/advisor/dismiss', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(p || {}) }).then((r) => r.json()),
+      draftFromKabuAdvice: (p) => fetch('/api/kabu/advisor/draft', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(p || {}) }).then((r) => r.json()),
       kabuDeskWindowAction: () => {},
     };
   }
 
   refreshAll(false);
+  loadAdvisor();
   scheduleAuto();
 </script>
 </body>

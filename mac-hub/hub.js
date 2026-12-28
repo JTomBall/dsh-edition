@@ -5209,6 +5209,30 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         const pcRes = await proxyPcEndpoint('/api/pc/kabu/control', 'POST', body || {}, 7000);
         return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
       }
+      if (u.pathname === '/api/kabu/advisor' && req.method === 'GET') {
+        const pcRes = await proxyPcEndpoint('/api/pc/kabu/advisor', 'GET', null, 5000);
+        return send(200, pcRes && pcRes.ok ? pcRes : { ok: false, pcOffline: true, advisoryOnly: true, adviceCards: [], error: (pcRes && pcRes.error) || '台式机离线' });
+      }
+      if (u.pathname === '/api/kabu/advisor/scan' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const pcRes = await proxyPcEndpoint('/api/pc/kabu/advisor/scan', 'POST', body || {}, 12000);
+        return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
+      }
+      if (u.pathname === '/api/kabu/advisor/config' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const pcRes = await proxyPcEndpoint('/api/pc/kabu/advisor/config', 'POST', body || {}, 5000);
+        return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
+      }
+      if (u.pathname === '/api/kabu/advisor/dismiss' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const pcRes = await proxyPcEndpoint('/api/pc/kabu/advisor/dismiss', 'POST', body || {}, 5000);
+        return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
+      }
+      if (u.pathname === '/api/kabu/advisor/draft' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const pcRes = await proxyPcEndpoint('/api/pc/kabu/advisor/draft', 'POST', body || {}, 6000);
+        return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
+      }
       if (u.pathname === '/api/sync/diff' && req.method === 'GET') {
         return send(200, { ok: true, ...syncDiffGuard.getStatus() });
       }
@@ -5336,6 +5360,9 @@ function boot() {
     { command: 'kabu', description: 'UFJ kabuステーション 网关状态与风控笼子' },
     { command: 'kabu_sync', description: '同步 UFJ 真实持仓、买力与委托' },
     { command: 'kabu_sim', description: '联调 UFJ 验证环境 (18081)' },
+    { command: 'kabu_scan', description: '运行 kabu 策略顾问体检与做空对冲建议（只给建议）' },
+    { command: 'kabu_short', description: '生成手动信用做空 3 分钟确认草案（默认 18081 模拟）' },
+    { command: 'kabu_cover', description: '生成手动信用平空(返済買)确认草案' },
     { command: 'kabu_stop', description: 'UFJ 网关一键紧急熔断' },
     { command: 'ritual', description: '盘前 08:45 / 收盘 15:40 每日战报状态' },
     { command: 'ritual_pre', description: '立即演练盘前作战简报' },

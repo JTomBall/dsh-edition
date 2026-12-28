@@ -239,20 +239,28 @@ class KabuGatewayService {
     if (!tok.ok) return { ok: false, error: tok.error };
     const base = this.getBaseUrl(bucket);
     const headers = { 'X-API-KEY': tok.token };
-    const [wallet, positions, orders] = await Promise.all([
+    const [wallet, marginWallet, cashPos, marginPos, orders] = await Promise.all([
       this._reqJson(`${base}/wallet/cash`, { headers }),
-      this._reqJson(`${base}/positions?product=0`, { headers }),
+      this._reqJson(`${base}/wallet/margin`, { headers }),
+      this._reqJson(`${base}/positions?product=1`, { headers }),
+      this._reqJson(`${base}/positions?product=2`, { headers }),
       this._reqJson(`${base}/orders?product=0`, { headers }),
     ]);
+    const cashPositions = cashPos.ok && Array.isArray(cashPos.data) ? cashPos.data.map((p) => ({ ...p, _product: 'cash' })) : [];
+    const marginPositions = marginPos.ok && Array.isArray(marginPos.data) ? marginPos.data.map((p) => ({ ...p, _product: 'margin' })) : [];
+    const positions = [...cashPositions, ...marginPositions];
     return {
-      ok: Boolean(wallet.ok || positions.ok),
+      ok: Boolean(wallet.ok || marginWallet.ok || cashPos.ok || marginPos.ok),
       env: bucket,
       wallet: wallet.ok ? wallet.data : null,
-      positions: positions.ok && Array.isArray(positions.data) ? positions.data : [],
+      marginWallet: marginWallet.ok ? marginWallet.data : null,
+      cashPositions,
+      marginPositions,
+      positions,
       orders: orders.ok && Array.isArray(orders.data) ? orders.data : [],
       errors: [
         !wallet.ok ? `wallet: HTTP ${wallet.status}` : '',
-        !positions.ok ? `positions: HTTP ${positions.status}` : '',
+        !cashPos.ok ? `cashPositions: HTTP ${cashPos.status}` : '',
       ].filter(Boolean),
     };
   }
@@ -411,16 +419,24 @@ class KabuGatewayService {
     }
 
     const cashJpy = Number(ov.wallet && ov.wallet.StockAccountWallet) || 0;
+    const marginBuyingPowerJpy = Number(ov.marginWallet && ov.marginWallet.MarginAccountWallet) || 0;
+    const depositKeepRate = ov.marginWallet && ov.marginWallet.DepositkeepRate != null
+      ? Number(ov.marginWallet.DepositkeepRate)
+      : null;
     let valuationJpy = 0;
     let costJpy = 0;
     let pnlJpy = 0;
-    for (const p of (ov.positions || [])) {
+    let marginPnlJpy = 0;
+    for (const p of (ov.cashPositions || ov.positions || [])) {
       const val = Number(p.Valuation) || (Number(p.CurrentPrice || 0) * Number(p.LeavesQty || 0));
       const cost = Number(p.Price || 0) * Number(p.LeavesQty || 0);
       const pnl = p.ProfitLoss != null ? Number(p.ProfitLoss) : (val - cost);
       valuationJpy += val;
       costJpy += cost;
       pnlJpy += pnl;
+    }
+    for (const mp of (ov.marginPositions || [])) {
+      marginPnlJpy += Number(mp.ProfitLoss || 0);
     }
     const pnlPct = costJpy > 0 ? (pnlJpy / costJpy) * 100 : 0;
     return {
@@ -430,15 +446,22 @@ class KabuGatewayService {
       ports: { live: liveP.online, sim: simP.online },
       summary: {
         cashJpy: Math.round(cashJpy),
+        marginBuyingPowerJpy: Math.round(marginBuyingPowerJpy),
+        depositKeepRate,
         valuationJpy: Math.round(valuationJpy),
         costJpy: Math.round(costJpy),
         pnlJpy: Math.round(pnlJpy),
+        marginPnlJpy: Math.round(marginPnlJpy),
         pnlPct: Number(pnlPct.toFixed(2)),
         totalEquityJpy: Math.round(cashJpy + valuationJpy),
-        positionCount: (ov.positions || []).length,
+        positionCount: (ov.cashPositions || []).length,
+        marginPositionCount: (ov.marginPositions || []).length,
         orderCount: (ov.orders || []).length,
       },
       wallet: ov.wallet,
+      marginWallet: ov.marginWallet,
+      cashPositions: ov.cashPositions || [],
+      marginPositions: ov.marginPositions || [],
       positions: ov.positions || [],
       orders: ov.orders || [],
       quotes,
@@ -465,8 +488,23 @@ class KabuGatewayService {
 
   /**
    * 校验并生成一张 3 分钟有效的交易提案（半自动批单入口，绝不直接发单）
+   * 支持 6 种交易动作：
+   *   cash_buy / cash_sell / margin_short (信用新規売·做空) / margin_buy (信用新規買)
+   *   margin_cover (信用返済買·平空) / margin_close_long (信用返済売·平多)
    */
-  createOrderProposal({ symbol, side = 'sell', qty = 0, price = 0, orderType = 'market', env = 'sim', reason = '' } = {}) {
+  createOrderProposal({
+    symbol,
+    side = 'sell',
+    tradeAction = '',
+    qty = 0,
+    price = 0,
+    orderType = 'market',
+    marginTradeType = 3, // 1=制度信用, 2=一般信用(長期), 3=一般信用(デイトレ·免逆日歩)
+    holdId = '',
+    stopLossPrice = 0,
+    env = 'sim',
+    reason = '',
+  } = {}) {
     this._cleanExpiredProposals();
     this._ensureDailyBucket();
     const code = normalizeJpCode(symbol);
@@ -478,7 +516,12 @@ class KabuGatewayService {
     if (targetEnv === 'live' && !this.config.allowRealOrder) {
       return { ok: false, error: '🔒 当前处于「只读/模拟保护模式」，未开放实盘下单权限（如需解锁可发 /kabu real on）' };
     }
-    if (!this.config.whitelist.includes(code)) {
+    const validActions = ['cash_buy', 'cash_sell', 'margin_short', 'margin_buy', 'margin_cover', 'margin_close_long'];
+    const normAction = validActions.includes(String(tradeAction || '').toLowerCase())
+      ? String(tradeAction).toLowerCase()
+      : (side === 'buy' ? 'cash_buy' : 'cash_sell');
+    const isClosing = normAction === 'margin_cover' || normAction === 'margin_close_long' || normAction === 'cash_sell';
+    if (!isClosing && !this.config.whitelist.includes(code)) {
       return { ok: false, error: `🚫 标的 ${code} 不在风控白名单内（当前允许：${this.config.whitelist.join('、')}）` };
     }
     const numQty = Number(qty);
@@ -487,19 +530,42 @@ class KabuGatewayService {
       return { ok: false, error: '下单数量必须大于 0' };
     }
     const estAmount = estPrice > 0 ? Math.round(numQty * estPrice) : 0;
-    if (estAmount > 0 && estAmount > this.config.maxOrderJpy) {
+    // 平仓单(margin_cover/margin_close_long/cash_sell)优先允许风控减仓，新建开仓严格校验资金笼子
+    if (!isClosing && estAmount > 0 && estAmount > this.config.maxOrderJpy) {
       return { ok: false, error: `🚫 预估金额 ¥${estAmount.toLocaleString()} 超出单笔资金笼子上限 ¥${this.config.maxOrderJpy.toLocaleString()}` };
     }
-    if (estAmount > 0 && (this.config.dailyUsed.amountJpy + estAmount) > this.config.maxDailyJpy) {
+    if (!isClosing && estAmount > 0 && (this.config.dailyUsed.amountJpy + estAmount) > this.config.maxDailyJpy) {
       return { ok: false, error: `🚫 将超出今日累计资金笼子上限 ¥${this.config.maxDailyJpy.toLocaleString()}（今日已用 ¥${this.config.dailyUsed.amountJpy.toLocaleString()}）` };
     }
+
+    const resolvedSide = (normAction === 'cash_buy' || normAction === 'margin_buy' || normAction === 'margin_cover') ? 'buy' : 'sell';
+    const resolvedMarginType = [1, 2, 3].includes(Number(marginTradeType)) ? Number(marginTradeType) : 3;
+    const calcStopLoss = Number(stopLossPrice) > 0
+      ? Math.round(Number(stopLossPrice))
+      : (normAction === 'margin_short' && estPrice > 0 ? Math.round(estPrice * 1.015) : 0);
+
+    const actionLabels = {
+      cash_buy: '现物买进',
+      cash_sell: '现物卖出',
+      margin_short: '信用卖空(新規売)',
+      margin_buy: '信用买多(新規買)',
+      margin_cover: '信用平空(返済買)',
+      margin_close_long: '信用平多(返済売)',
+    };
+    const marginLabels = { 1: '制度信用(留意逆日歩)', 2: '一般信用·長期', 3: '一般信用·デイトレ(当日无逆日歩)' };
 
     const token = crypto.randomBytes(6).toString('hex');
     const proposal = {
       token,
       env: targetEnv,
       symbol: code,
-      side: side === 'buy' ? 'buy' : 'sell',
+      side: resolvedSide,
+      tradeAction: normAction,
+      actionLabel: actionLabels[normAction] || normAction,
+      marginTradeType: resolvedMarginType,
+      marginTradeLabel: marginLabels[resolvedMarginType] || '',
+      holdId: String(holdId || '').trim(),
+      stopLossPrice: calcStopLoss,
       qty: numQty,
       price: estPrice,
       estAmount,
@@ -513,7 +579,7 @@ class KabuGatewayService {
   }
 
   /**
-   * 仅当用户点击手机确认按钮后才真正调用 /sendorder
+   * 仅当用户手动确认按钮点击后才真正调用 /sendorder（支持现物 + 信用卖空/买多/返済平仓）
    */
   async confirmAndSendOrder(token) {
     this._cleanExpiredProposals();
@@ -534,20 +600,37 @@ class KabuGatewayService {
     if (!tok.ok) return { ok: false, error: tok.error };
 
     const base = this.getBaseUrl(proposal.env);
+    const act = proposal.tradeAction || (proposal.side === 'buy' ? 'cash_buy' : 'cash_sell');
+    const isMarginNew = act === 'margin_short' || act === 'margin_buy';
+    const isMarginClose = act === 'margin_cover' || act === 'margin_close_long';
+    const cashMargin = isMarginNew ? 2 : (isMarginClose ? 3 : 1);
+    const apiSide = (act === 'cash_buy' || act === 'margin_buy' || act === 'margin_cover') ? '2' : '1';
+    const delivType = (act === 'cash_buy' || act === 'margin_cover') ? 2 : 0;
+
     const body = {
       Password: tradePass || 'sim_test_only',
       Symbol: proposal.symbol,
       Exchange: 1, // 東証
       SecurityType: 1, // 株式/ETF
-      Side: proposal.side === 'buy' ? '2' : '1', // 1=売, 2=買
-      CashMargin: 1, // 現物
-      DelivType: proposal.side === 'buy' ? 2 : 0, // 2=お預り金, 0=指定なし(売)
+      Side: apiSide, // 1=売, 2=買
+      CashMargin: cashMargin, // 1=現物, 2=信用新規, 3=信用返済
+      DelivType: delivType, // 2=お預り金, 0=指定なし
       AccountType: 4, // 特定口座
       Qty: proposal.qty,
       FrontOrderType: proposal.orderType === 'limit' ? 20 : 10, // 10=成行, 20=指値
       Price: proposal.orderType === 'limit' ? proposal.price : 0,
       ExpireDay: 0, // 当日
     };
+    if (isMarginNew || isMarginClose) {
+      body.MarginTradeType = [1, 2, 3].includes(Number(proposal.marginTradeType)) ? Number(proposal.marginTradeType) : 3;
+    }
+    if (isMarginClose) {
+      if (proposal.holdId) {
+        body.ClosePositions = [{ HoldID: proposal.holdId, Qty: proposal.qty }];
+      } else {
+        body.ClosePositionOrder = 0; // 日付(古い順)・損益(高い順)
+      }
+    }
 
     const res = await this._reqJson(`${base}/sendorder`, {
       method: 'POST',
@@ -558,7 +641,7 @@ class KabuGatewayService {
 
     this._ensureDailyBucket();
     if (res.ok && res.data && res.data.Result === 0) {
-      if (proposal.env === 'live' && proposal.estAmount > 0) {
+      if (proposal.env === 'live' && proposal.estAmount > 0 && !isMarginClose) {
         this.config.dailyUsed.amountJpy += proposal.estAmount;
         this.config.dailyUsed.orderCount += 1;
       }
@@ -567,8 +650,10 @@ class KabuGatewayService {
         env: proposal.env,
         symbol: proposal.symbol,
         side: proposal.side,
+        tradeAction: act,
         qty: proposal.qty,
         price: proposal.price,
+        stopLossPrice: proposal.stopLossPrice || 0,
         orderId: res.data.OrderId || null,
         ok: true,
       });

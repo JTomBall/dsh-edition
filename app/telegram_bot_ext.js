@@ -180,6 +180,7 @@ function createTelegramBotExt(deps = {}) {
     portfolioTracker = null,
     profitGuard = null,
     kabuGateway = null,
+    kabuAdvisor = null,
     marketRitual = null,
     docScanner = null,
     mailParcel = null,
@@ -1187,6 +1188,80 @@ function createTelegramBotExt(deps = {}) {
             chatId,
             replyMarkup: { inline_keyboard: kbRows },
           });
+          return true;
+        }
+        if (/^scan|advisor|策略|建议|体检$/i.test(kArg)) {
+          if (!kabuAdvisor) {
+            await notifier.sendTelegramMessage('⚠️ 当前节点未挂载 kabu 策略顾问（请确认台式机桌面大肥鱼在线）。', { chatId });
+            return true;
+          }
+          const r = await kabuAdvisor.runScan({ env: 'live', manual: true, includeDrill: true });
+          if (!r || !r.ok) {
+            await notifier.sendTelegramMessage(`⚠️ 策略体检失败：${(r && r.error) || '未知错误'}`, { chatId });
+            return true;
+          }
+          const cards = (r.newCards && r.newCards.length) ? r.newCards : (r.state && r.state.adviceCards || []).slice(0, 2);
+          if (!cards.length) {
+            await notifier.sendTelegramMessage(`✅ 策略扫描完成（${r.session.label}），当前无触发信号。\n• 信用新建余力：¥${Math.round(r.marginSummary.marginBuyingPowerJpy || 0).toLocaleString()}`, { chatId });
+            return true;
+          }
+          for (const c of cards.slice(0, 2)) {
+            await notifier.sendTelegramMessage(kabuAdvisor.formatAdviceTelegramText(c), {
+              chatId,
+              replyMarkup: kabuAdvisor.buildAdviceTelegramMarkup(c),
+            });
+          }
+          return true;
+        }
+        const shortM = kArg.match(/^(short|cover|空|平空)(?:\s+(\S+)(?:\s+(\d+))?(?:\s+(sim|live))?)?$/i);
+        if (shortM) {
+          const isCover = /^(cover|平空)$/i.test(shortM[1]);
+          const sym = shortM[2];
+          if (!sym) {
+            await notifier.sendTelegramMessage(
+              isCover
+                ? '🛡️ 手动信用平空（返済買）示范：\n• `/kabu_cover 1346 1`（默认 18081 模拟验证）\n• `/kabu_cover 1346 1 live`（生成 18080 实盘 3 分钟确认草案，需解锁）'
+                : '🔻 手动信用做空（新規売 · 一般信用デイトレ）示范：\n• `/kabu_short 1346 1`（默认 18081 模拟验证，自动附 +1.5% 硬止损参考）\n• `/kabu_short 1346 1 live`（生成 18080 实盘 3 分钟确认草案）',
+              { chatId }
+            );
+            return true;
+          }
+          const qty = Math.max(1, Number(shortM[3]) || 1);
+          const env = (shortM[4] || 'sim').toLowerCase() === 'live' ? 'live' : 'sim';
+          const bRes = await kabuGateway.fetchBoard(sym, 'live').catch(() => null);
+          const refPx = (bRes && bRes.ok && bRes.board && bRes.board.currentPrice) || 0;
+          const prop = kabuGateway.createOrderProposal({
+            env,
+            symbol: sym,
+            tradeAction: isCover ? 'margin_cover' : 'margin_short',
+            qty,
+            price: refPx,
+            orderType: refPx > 0 ? 'limit' : 'market',
+            marginTradeType: 3,
+            reason: isCover ? 'tg-manual-cover' : 'tg-manual-short',
+          });
+          if (!prop.ok) {
+            await notifier.sendTelegramMessage(prop.error, { chatId });
+            return true;
+          }
+          const p = prop.proposal;
+          await notifier.sendTelegramMessage(
+            `🟣 UFJ 手动二次确认单（${p.env === 'live' ? '本番实盘 18080' : '検証模拟 18081'} · 3分钟有效）\n`
+            + `• 动作：${p.actionLabel}（${p.marginTradeLabel}）\n`
+            + `• 标的：${p.symbol} × ${p.qty} 口\n`
+            + `• 价格：${p.orderType === 'limit' ? '指値 ¥' + p.price.toLocaleString() : '成行'}（约 ¥${p.estAmount.toLocaleString()}）\n`
+            + (p.stopLossPrice > 0 ? `• 🛑 强制参考硬止损：¥${p.stopLossPrice.toLocaleString()}（+1.5%）\n` : '')
+            + `⚠️ 本草案绝不自动执行，请核对后手动点击确认或取消：`,
+            {
+              chatId,
+              replyMarkup: {
+                inline_keyboard: [[
+                  { text: '🔴 手动确认发单', callback_data: 'kabu:confirm:' + p.token },
+                  { text: '❌ 取消放弃', callback_data: 'kabu:cancel:' + p.token },
+                ]],
+              },
+            }
+          );
           return true;
         }
         if (/^stop|freeze|熔断|停止$/i.test(kArg)) {
@@ -2383,6 +2458,59 @@ function createTelegramBotExt(deps = {}) {
         kabuGateway.pendingProposals.delete(kArg);
         await notifier.answerCallbackQuery(callbackQueryId, '已取消该笔交易单');
         if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || 'UFJ 确认单') + '\n\n❌ 已取消放弃');
+        return true;
+      }
+      return false;
+    }
+
+    // H.5 kabu 半自动策略顾问回调（只给建议 · 手动生成草案）
+    if (parts[0] === 'kabuadv' && kabuAdvisor) {
+      const act = parts[1] || '';
+      if (act === 'scan') {
+        await notifier.answerCallbackQuery(callbackQueryId, '正在执行策略体检…');
+        const r = await kabuAdvisor.runScan({ env: 'live', manual: true, includeDrill: true });
+        const c = r && r.ok && ((r.newCards && r.newCards[0]) || (r.state && r.state.adviceCards && r.state.adviceCards[0]));
+        if (c) {
+          await notifier.sendTelegramMessage(kabuAdvisor.formatAdviceTelegramText(c), {
+            chatId,
+            replyMarkup: kabuAdvisor.buildAdviceTelegramMarkup(c),
+          });
+        } else {
+          await notifier.sendTelegramMessage(`ℹ️ 策略扫描完成：${(r && r.error) || '当前无新信号'}`, { chatId });
+        }
+        return true;
+      }
+      if (act === 'mute') {
+        kabuAdvisor.dismissAdvice({ id: parts[2] || '', muteSymbol: parts[3] || '' });
+        await notifier.answerCallbackQuery(callbackQueryId, '今日已静默该标的策略建议');
+        if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || '策略建议') + '\n\n🔕 今日已忽略此标的');
+        return true;
+      }
+      if (act === 'draft') {
+        const res = kabuAdvisor.createDraftFromAdvice({ adviceId: parts[2] || '', routeKey: parts[3] || 'A', env: parts[4] || 'sim' });
+        if (!res.ok) {
+          await notifier.answerCallbackQuery(callbackQueryId, '生成草案被拦截');
+          await notifier.sendTelegramMessage(res.error || '生成草案失败', { chatId });
+          return true;
+        }
+        const p = res.proposal;
+        await notifier.answerCallbackQuery(callbackQueryId, '已生成 3 分钟手动确认草案');
+        await notifier.sendTelegramMessage(
+          `🟣 UFJ 策略确认单（${p.env === 'live' ? '本番实盘 18080' : '検証模拟 18081'} · 3分钟有效）\n`
+          + `• 动作：${p.actionLabel}${p.marginTradeLabel ? ' · ' + p.marginTradeLabel : ''}\n`
+          + `• 标的：${p.symbol} × ${p.qty} 口 @ ${p.orderType === 'limit' ? '指値 ¥' + p.price.toLocaleString() : '成行'}（约 ¥${p.estAmount.toLocaleString()}）\n`
+          + (p.stopLossPrice > 0 ? `• 🛑 参考硬止损：¥${p.stopLossPrice.toLocaleString()}\n` : '')
+          + `⚠️ 必须由你手动点下方按钮才会提交：`,
+          {
+            chatId,
+            replyMarkup: {
+              inline_keyboard: [[
+                { text: '🔴 手动确认发单', callback_data: 'kabu:confirm:' + p.token },
+                { text: '❌ 取消放弃', callback_data: 'kabu:cancel:' + p.token },
+              ]],
+            },
+          }
+        );
         return true;
       }
       return false;

@@ -61,6 +61,7 @@ const { createMarketWatchService } = require('./market_watch');
 const { createPortfolioTracker, parsePortfolioChatIntent } = require('./portfolio_tracker');
 const { createProfitGuardService, parseGuardChatIntent, formatMetric: formatGuardMetric } = require('./profit_guard');
 const { createKabuGateway } = require('./kabu_gateway');
+const { createKabuAdvisor } = require('./kabu_advisor');
 const { createMarketRitualService } = require('./market_ritual');
 const docScanner = require('./doc_scanner');
 const { createMailParcelManager, parseMailParcelChatIntent } = require('./mail_parcel_manager');
@@ -5229,12 +5230,34 @@ function startLanPowerBridge() {
             .catch((e) => send(500, { ok: false, error: (e && e.message) || String(e) }));
           return;
         }
+        if (pName === '/api/pc/kabu/advisor' && req.method === 'GET') {
+          if (typeof kabuAdvisor === 'undefined' || !kabuAdvisor) return send(503, { ok: false, error: 'kabu-advisor-unavailable' });
+          return send(200, kabuAdvisor.getState());
+        }
         if (req.method === 'POST') {
           const chunks = [];
           req.on('data', (c) => chunks.push(c));
           req.on('end', async () => {
             try {
               const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+              if (pName === '/api/pc/kabu/advisor/scan') {
+                if (typeof kabuAdvisor === 'undefined' || !kabuAdvisor) return send(503, { ok: false, error: 'kabu-advisor-unavailable' });
+                const r = await kabuAdvisor.runScan({ env: body && body.env === 'sim' ? 'sim' : 'live', manual: true, includeDrill: true });
+                return send(r && r.ok ? 200 : 400, r);
+              }
+              if (pName === '/api/pc/kabu/advisor/config') {
+                if (typeof kabuAdvisor === 'undefined' || !kabuAdvisor) return send(503, { ok: false, error: 'kabu-advisor-unavailable' });
+                return send(200, kabuAdvisor.updateConfig(body || {}));
+              }
+              if (pName === '/api/pc/kabu/advisor/dismiss') {
+                if (typeof kabuAdvisor === 'undefined' || !kabuAdvisor) return send(503, { ok: false, error: 'kabu-advisor-unavailable' });
+                return send(200, kabuAdvisor.dismissAdvice(body || {}));
+              }
+              if (pName === '/api/pc/kabu/advisor/draft') {
+                if (typeof kabuAdvisor === 'undefined' || !kabuAdvisor) return send(503, { ok: false, error: 'kabu-advisor-unavailable' });
+                const r = kabuAdvisor.createDraftFromAdvice(body || {});
+                return send(r && r.ok ? 200 : 400, r);
+              }
               if (pName === '/api/pc/kabu/proposal') {
                 const res = kabuGateway.createOrderProposal(body || {});
                 return send(res.ok ? 200 : 400, { ...res, proposals: kabuGateway.getPendingProposals() });
@@ -6998,6 +7021,7 @@ function getTelegramBotExt() {
       portfolioTracker,
       profitGuard,
       kabuGateway,
+      kabuAdvisor,
       marketRitual,
       docScanner,
       mailParcel,
@@ -11996,6 +12020,15 @@ ipcMain.handle('pet:kabu-control', async (_e, action) => {
   if (act === 'minimize_native') return await minimizeNativeKabuStation();
   return { ok: false, error: 'unsupported-action' };
 });
+ipcMain.handle('pet:kabu-advisor-get', () => (typeof kabuAdvisor !== 'undefined' && kabuAdvisor ? kabuAdvisor.getState() : { ok: false }));
+ipcMain.handle('pet:kabu-advisor-scan', async (_e, payload) => {
+  if (typeof kabuAdvisor === 'undefined' || !kabuAdvisor) return { ok: false, error: 'kabu-advisor-unavailable' };
+  const p = payload && typeof payload === 'object' ? payload : {};
+  return await kabuAdvisor.runScan({ env: p.env === 'sim' ? 'sim' : 'live', manual: true, includeDrill: true });
+});
+ipcMain.handle('pet:kabu-advisor-config', (_e, patch) => (typeof kabuAdvisor !== 'undefined' && kabuAdvisor ? kabuAdvisor.updateConfig(patch || {}) : { ok: false }));
+ipcMain.handle('pet:kabu-advisor-dismiss', (_e, payload) => (typeof kabuAdvisor !== 'undefined' && kabuAdvisor ? kabuAdvisor.dismissAdvice(payload || {}) : { ok: false }));
+ipcMain.handle('pet:kabu-advisor-draft', (_e, payload) => (typeof kabuAdvisor !== 'undefined' && kabuAdvisor ? kabuAdvisor.createDraftFromAdvice(payload || {}) : { ok: false }));
 ipcMain.handle('pet:game-cal-get', () => gameCalendar.getSnapshot());
 ipcMain.handle('pet:game-cal-refresh', async () => await gameCalendar.refresh(true));
 ipcMain.handle('pet:game-cal-config', async (_e, patch) => await gameCalendar.updateConfig(patch || {}));
@@ -12189,6 +12222,33 @@ const kabuGateway = createKabuGateway({
   secretDir: app.getPath('userData'),
   log,
 });
+
+const kabuAdvisor = createKabuAdvisor({
+  storageFile: path.join(USER_ACCOUNTS_DIR, 'kabu-advisor.json'),
+  kabuGateway,
+  log,
+  onAdvice: async (card) => {
+    try {
+      if (mobileNotifier && mobileNotifier.telegramReady()) {
+        await mobileNotifier.sendTelegramMessage(kabuAdvisor.formatAdviceTelegramText(card), {
+          replyMarkup: kabuAdvisor.buildAdviceTelegramMarkup(card),
+        });
+      }
+      if (card.severity === 'urgent') {
+        pushMobileNotification({
+          event: 'marketAlert',
+          title: card.title,
+          body: card.summary,
+          priority: 'high',
+          barkCall: false,
+        });
+      }
+    } catch (e) {
+      log('kabu-advisor notify err: ' + ((e && e.message) || e));
+    }
+  },
+});
+kabuAdvisor.start();
 
 const marketRitual = createMarketRitualService({
   storageFile: path.join(USER_ACCOUNTS_DIR, 'market-ritual.json'),
