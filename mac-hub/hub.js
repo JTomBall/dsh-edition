@@ -65,6 +65,7 @@ const { createPersonaCardLoader } = require(path.join(APP_DIR, 'persona_card'));
 const { createPriceWatch, parsePriceWatchChatIntent } = require(path.join(APP_DIR, 'price_watch'));
 const { createGameCalendarService } = require(path.join(APP_DIR, 'game_calendar'));
 const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, matchReminderAckReply, buildRecentReminderContext } = require(path.join(APP_DIR, 'reminder_center'));
+const { createSyncDiffGuard } = require(path.join(APP_DIR, 'sync_diff_guard'));
 const { createBackupVault } = require(path.join(APP_DIR, 'backup_vault'));
 const { createRollbackManager } = require(path.join(APP_DIR, 'rollback_manager'));
 const { createMegaBackupClient } = require(path.join(APP_DIR, 'mega_backup'));
@@ -1416,6 +1417,23 @@ function pushNotify(payload) {
   mobileNotifier.notify(payload).catch((e) => log('notify err: ' + ((e && e.message) || e)));
 }
 
+const syncDiffGuard = createSyncDiffGuard({
+  appDir: APP_DIR,
+  dataDir: DATA_DIR,
+  stateFile: path.join(USER_ACCOUNTS_DIR, 'sync-diff-state.json'),
+  intervalMs: 3 * 60 * 60 * 1000,
+  fetchPcManifest: () => proxyPcEndpoint('/api/pc/sync-manifest', 'GET', null, 3500),
+  notifyDrift: async (res) => {
+    const report = syncDiffGuard.formatReport(res);
+    if (mobileNotifier && mobileNotifier.telegramReady()) {
+      await mobileNotifier.sendTelegramMessage(report, {
+        replyMarkup: { inline_keyboard: [[{ text: '🔄 重新比对', callback_data: 'syncdiff:run' }]] },
+      });
+    }
+  },
+  log,
+});
+
 const reminderCenter = createReminderCenter({
   storageFile: path.join(DATA_DIR, 'pet-reminders.json'),
   log,
@@ -2757,6 +2775,14 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
   }
 
   // /status Mac mini 状态 + 台式机在线检测
+  if (/^\/sync_diff(@\w+)?$/i.test(trimmed)) {
+    const r = await syncDiffGuard.runCheck({ manual: true });
+    await notifier.sendTelegramMessage(syncDiffGuard.formatReport(r), {
+      chatId,
+      replyMarkup: { inline_keyboard: [[{ text: '🔄 重新比对', callback_data: 'syncdiff:run' }]] },
+    });
+    return;
+  }
   if (/^\/status(@\w+)?$/i.test(trimmed)) {
     await notifier.sendTelegramMessage(await formatMacHubStatus(), { chatId });
     return;
@@ -3080,6 +3106,16 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
   if (await deepSeekBalance.handleTelegramCallback({ chatId, callbackQueryId, data, notifier })) return;
   if (await telegramBotExt.handleCallback({ chatId, messageId, text, callbackQueryId, data, notifier })) return;
   const parts = String(data || '').split(':');
+
+  if (parts[0] === 'syncdiff' && parts[1] === 'run') {
+    await notifier.answerCallbackQuery(callbackQueryId, '🔄 正在比对 Mac ↔ 台式机…');
+    const r = await syncDiffGuard.runCheck({ manual: true });
+    await notifier.sendTelegramMessage(syncDiffGuard.formatReport(r), {
+      chatId,
+      replyMarkup: { inline_keyboard: [[{ text: '🔄 重新比对', callback_data: 'syncdiff:run' }]] },
+    });
+    return;
+  }
 
   if (parts[0] === 'hubagyfile') {
     const act = parts[1] || '';
@@ -4987,6 +5023,13 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         const ppRes = expenseLedger.importPayPayCsvBuffer(buf, { fileName: String(body.fileName || 'paypay.csv') });
         return send(ppRes && ppRes.ok ? 200 : 400, { ...ppRes, report: expenseLedger.formatPayPayImportReport(ppRes) });
       }
+      if (u.pathname === '/api/sync/diff' && req.method === 'GET') {
+        return send(200, { ok: true, ...syncDiffGuard.getStatus() });
+      }
+      if (u.pathname === '/api/sync/diff/run' && req.method === 'POST') {
+        const res = await syncDiffGuard.runCheck({ manual: true });
+        return send(200, { ...res, report: syncDiffGuard.formatReport(res) });
+      }
       // Authoritative state sync bundle for Windows desktop FishPet (strictly excludes credentials/tokens)
       if (u.pathname === '/api/sync/bundle' && req.method === 'GET') {
         const safeRead = (rel) => readJsonSafe(path.join(DATA_DIR, rel), null);
@@ -5144,6 +5187,7 @@ function boot() {
     { command: 'find', description: '搜索并取回备份原件' },
     { command: 'backup', description: '保存文字到备份保险箱' },
     { command: 'status', description: 'Mac mini 状态与台式机在线检测' },
+    { command: 'sync_diff', description: '立即比对 Mac 与台式机代码/数据差异（每3h自动巡检）' },
     { command: 'say', description: '通过外部声源在 Mac mini 音箱播报' },
     { command: 'voice', description: '开关 /chat 外部语音朗读' },
     { command: 'notify', description: '远程开关推送与策略' },
@@ -5157,7 +5201,7 @@ function boot() {
   mobileNotifier.helpTextBuilder = () => (
     '🍎 大肥鱼 Mac mini 永续家庭助手在线！\n'
     + '🧠 首席参谋与门禁：/agy [问题|new|mode|cwd|status|stop] 直连反重力；/consult 带实时情报会诊；/qa [/qa_pass /qa_reset] 四段式质量门禁；/chat 切回陪聊\n'
-    + '⚡ 台式机 & 剪贴板：/wol 唤醒台式机；/pc [/pc_sleep /pc_shutdown] 远程休眠与关机；/clip [文字] 读写跨端剪贴板\n'
+    + '⚡ 台式机 & 剪贴板：/wol 唤醒台式机；/pc [/pc_sleep /pc_shutdown] 远程休眠与关机；/clip [文字] 读写跨端剪贴板；/sync_diff 立即比对 Mac↔台式机双端差异（每3h自动巡检，台式机离线静默pass）\n'
     + '🏠 智能家居与主机：/home 面板；/ac 调空调；/hair [/hair_done /hair_status] 吹头发40A护闸；/clean 扫地机；/xbox [/xbox_on /xbox_off]；/ns2 底座功耗；/print [/print_ink /print_clean] 远程打印与墨盒；/power 4路Tapo电费\n'
     + '🇯🇵 日本生活守护：/quake [/quake_test] 地震速报全屋避险；/train [/train_watch] 白井↔神保町通勤守门；/rain [分钟或HH:MM] 白井+神保町/水道桥双点雷达与抵达天气推算；/health [/health_test] 身体体征异常警告\n'
     + '📋 简报与信息：/brief 综合简报；/weather [城市]；/search 关键词\n'
@@ -5323,9 +5367,11 @@ function boot() {
   }, 30000);
 
   const httpServer = startHubHttpServer();
+  syncDiffGuard.start();
 
   const shutdown = () => {
     log('fishpet-hub shutting down...');
+    try { syncDiffGuard.stop(); } catch {}
     if (failoverTimer) clearInterval(failoverTimer);
     clearInterval(briefTimer);
     try { httpServer.close(); } catch {}

@@ -4843,6 +4843,23 @@ function startLanPowerBridge() {
       if (req.url === '/api/pc/health' && req.method === 'GET') {
         return send(200, { ok: true, host: os.hostname(), platform: process.platform });
       }
+      if (req.url === '/api/pc/sync-manifest' && req.method === 'GET') {
+        const expected = deriveLanPowerToken();
+        const auth = String(req.headers.authorization || '');
+        if (!expected || auth !== 'Bearer ' + expected) {
+          return send(401, { ok: false, error: 'unauthorized' });
+        }
+        try {
+          const { buildSyncManifest } = require('./sync_diff_guard');
+          return send(200, buildSyncManifest({
+            appDir: __dirname,
+            dataDir: app.getPath('userData'),
+            hostLabel: os.hostname(),
+          }));
+        } catch (err) {
+          return send(500, { ok: false, error: (err && err.message) || 'manifest-failed' });
+        }
+      }
       if (req.url === '/api/pc/activity' && req.method === 'GET') {
         const expected = deriveLanPowerToken();
         const auth = String(req.headers.authorization || '');
@@ -10096,6 +10113,27 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     }
   }
 
+  if (/^\/sync_diff(@\w+)?$/i.test(trimmed)) {
+    try {
+      const lanTok = deriveLanPowerToken();
+      const resp = await fetch('http://192.168.1.11:18790/api/sync/diff/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(lanTok ? { Authorization: 'Bearer ' + lanTok } : {}) },
+        body: '{}',
+        signal: AbortSignal.timeout(8000),
+      });
+      const r = await resp.json().catch(() => null);
+      const textOut = (r && r.report) || '⚠️ 无法连接 Mac mini 双端比对服务。';
+      await notifier.sendTelegramMessage(textOut, {
+        chatId,
+        replyMarkup: { inline_keyboard: [[{ text: '🔄 重新比对', callback_data: 'syncdiff:run' }]] },
+      });
+    } catch (e) {
+      await notifier.sendTelegramMessage('⚠️ 双端比对请求失败：' + ((e && e.message) || 'Mac mini 暂不可达'), { chatId });
+    }
+    return;
+  }
+
   // 1. /status 或 硬件/温度查询（/work 或 /agy 模式下仅显式 /status 触发）
   if (/^\/status(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() === 'chat' && /^(?:看看|查一下)?(?:家里)?(?:电脑|硬件)?(?:状态|温度|热不热|怎么样|硬件状态)[吗呢呀？?。]*$/i.test(trimmed))) {
     const reply = await formatRemoteHwStatus();
@@ -10707,6 +10745,26 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
     return;
   }
   const parts = String(data || '').split(':');
+  if (parts[0] === 'syncdiff' && parts[1] === 'run') {
+    await notifier.answerCallbackQuery(callbackQueryId, '🔄 正在实时比对 Mac ↔ 台式机…');
+    try {
+      const lanTok = deriveLanPowerToken();
+      const resp = await fetch('http://192.168.1.11:18790/api/sync/diff/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(lanTok ? { Authorization: 'Bearer ' + lanTok } : {}) },
+        body: '{}',
+        signal: AbortSignal.timeout(8000),
+      });
+      const r = await resp.json().catch(() => null);
+      await notifier.sendTelegramMessage((r && r.report) || '⚠️ 比对失败', {
+        chatId,
+        replyMarkup: { inline_keyboard: [[{ text: '🔄 重新比对', callback_data: 'syncdiff:run' }]] },
+      });
+    } catch (e) {
+      await notifier.sendTelegramMessage('⚠️ 比对失败：' + ((e && e.message) || 'Mac mini 暂不可达'), { chatId });
+    }
+    return;
+  }
   if (parts[0] === 'work') {
     if (parts[1] === 'status') {
       await notifier.answerCallbackQuery(callbackQueryId, '正在刷新主工作区状态…');
