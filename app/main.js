@@ -50,6 +50,7 @@ const { createDeepSeekBalance } = require('./deepseek_balance');
 const { detectAgentHandoff, getTargetLabel, buildSwitchBackMarkup } = require('./agent_handoff');
 const { createPriceWatch, parsePriceWatchChatIntent } = require('./price_watch');
 const { createGameCalendarService } = require('./game_calendar');
+const { createGameDailyTracker } = require('./game_daily_tracker');
 const { shouldWebSearch, quickWebSearch, formatWebSearchContext } = require('./web_search');
 const routePlanner = require('./route_planner');
 const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, reminderQueryReply, matchReminderAckReply, buildRecentReminderContext } = require('./reminder_center');
@@ -4888,6 +4889,25 @@ function startLanPowerBridge() {
           return send(500, { ok: false, error: (err && err.message) || 'manifest-failed' });
         }
       }
+      if (req.url === '/api/pc/desk-presence' && req.method === 'POST') {
+        const expected = deriveLanPowerToken();
+        const auth = String(req.headers.authorization || '');
+        if (!expected || auth !== 'Bearer ' + expected) {
+          return send(401, { ok: false, error: 'unauthorized' });
+        }
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            const triggered = triggerGameDailyCheck('desk_presence', { force: Boolean(body.force) });
+            return send(200, { ok: true, triggered: Boolean(triggered && triggered.shouldNotify), reason: (triggered && triggered.reason) || 'notified' });
+          } catch (err) {
+            return send(400, { ok: false, error: (err && err.message) || 'bad-json' });
+          }
+        });
+        return;
+      }
       if (req.url === '/api/pc/activity' && req.method === 'GET') {
         const expected = deriveLanPowerToken();
         const auth = String(req.headers.authorization || '');
@@ -7922,6 +7942,11 @@ function getAgyBridge() {
           if (gBrief) parts.push('二游日历：\n' + gBrief.slice(0, 400));
         } catch {}
         try {
+          if (typeof gameDailyTracker !== 'undefined' && gameDailyTracker) {
+            parts.push('二游日课与月卡/战令：' + gameDailyTracker.formatCompactSnapshot());
+          }
+        } catch {}
+        try {
           const hw = await hwmon.readSnapshot();
           if (hw && hw.ok) {
             const pumpPart = hw.pump && Number.isFinite(Number(hw.pump.rpm)) ? `，水泵 ${Math.round(hw.pump.rpm)} RPM` : '';
@@ -10144,6 +10169,11 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     }
   }
 
+  if (typeof gameDailyTracker !== 'undefined' && gameDailyTracker) {
+    if (await gameDailyTracker.handleTelegramCommand({ chatId, text: trimmed, notifier })) {
+      return;
+    }
+  }
   if (/^\/sync_diff(@\w+)?$/i.test(trimmed)) {
     try {
       const lanTok = deriveLanPowerToken();
@@ -10775,6 +10805,11 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
   if (await getTelegramBotExt().handleCallback({ chatId, messageId, text, callbackQueryId, data, notifier })) {
     return;
   }
+  if (typeof gameDailyTracker !== 'undefined' && gameDailyTracker) {
+    if (await gameDailyTracker.handleTelegramCallback({ chatId, messageId, callbackQueryId, data, notifier })) {
+      return;
+    }
+  }
   const parts = String(data || '').split(':');
   if (parts[0] === 'syncdiff' && parts[1] === 'run') {
     await notifier.answerCallbackQuery(callbackQueryId, '🔄 正在实时比对 Mac ↔ 台式机…');
@@ -11188,6 +11223,55 @@ const gameCalendar = createGameCalendarService({
     }
   },
 });
+
+const gameDailyTracker = createGameDailyTracker({
+  stateFile: path.join(USER_ACCOUNTS_DIR, 'game-daily-tracker.json'),
+  gameCalendarConfigFile: path.join(USER_ACCOUNTS_DIR, 'game-calendar-config.json'),
+  gameCalendarService: gameCalendar,
+  log: (line) => log('game-daily ' + line),
+});
+
+function triggerGameDailyCheck(reason = 'pc_boot', opts = {}) {
+  try {
+    const res = gameDailyTracker.evaluateTrigger(reason, opts);
+    if (!res || !res.shouldNotify) return res;
+    log(`game-daily triggered reason=${reason} pending=${res.status.pendingCount} alerts=${res.pass.alerts.length}`);
+    if (res.voiceLine) {
+      try { emitChatTurn(res.voiceLine); } catch {}
+    }
+    pushMobileNotification({
+      event: 'gameCalendar',
+      title: '🎮 二游每日日课 & 月卡提醒',
+      body: res.cardText,
+      priority: 'normal',
+      barkCall: false,
+      replyMarkup: res.replyMarkup,
+    });
+    return res;
+  } catch (e) {
+    log('game-daily trigger err: ' + ((e && e.message) || e));
+    return { shouldNotify: false, reason: 'error' };
+  }
+}
+
+// 回家开机自动启动大肥鱼 35 秒后触发一次今日二游日课检查（每游戏日最多一次）
+setTimeout(() => {
+  triggerGameDailyCheck('pc_boot');
+}, 35_000).unref?.();
+
+// 每 30 秒检查一次前台进程：若识别到卡片开启的二游 PC 客户端累计运行 >= 2 分钟，自动勾掉今日日课
+setInterval(() => {
+  try {
+    const act = activityMonitor && typeof activityMonitor.agentActivity === 'function' ? activityMonitor.agentActivity() : null;
+    const procName = act && (act.processName || act.app || act.label || '');
+    if (procName) {
+      const autoDone = gameDailyTracker.recordProcessTick([procName], 30);
+      if (autoDone && autoDone.length) {
+        log('game-daily auto-checked via process: ' + autoDone.map((g) => g.name).join(','));
+      }
+    }
+  } catch {}
+}, 30_000).unref?.();
 
 function calcGameCalendarBounds(w = 470, h = 690) {
   let targetDisplay = screen.getPrimaryDisplay();

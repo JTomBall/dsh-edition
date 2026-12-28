@@ -64,6 +64,7 @@ const { createExpenseLedger, parseExpenseLedgerChatIntent } = require(path.join(
 const { createPersonaCardLoader } = require(path.join(APP_DIR, 'persona_card'));
 const { createPriceWatch, parsePriceWatchChatIntent } = require(path.join(APP_DIR, 'price_watch'));
 const { createGameCalendarService } = require(path.join(APP_DIR, 'game_calendar'));
+const { createGameDailyTracker } = require(path.join(APP_DIR, 'game_daily_tracker'));
 const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, matchReminderAckReply, buildRecentReminderContext } = require(path.join(APP_DIR, 'reminder_center'));
 const { createSyncDiffGuard } = require(path.join(APP_DIR, 'sync_diff_guard'));
 const { createBackupVault } = require(path.join(APP_DIR, 'backup_vault'));
@@ -1661,6 +1662,13 @@ const gameCalendar = createGameCalendarService({
   },
 });
 
+const gameDailyTracker = createGameDailyTracker({
+  stateFile: path.join(USER_ACCOUNTS_DIR, 'game-daily-tracker.json'),
+  gameCalendarConfigFile: path.join(USER_ACCOUNTS_DIR, 'game-calendar-config.json'),
+  gameCalendarService: gameCalendar,
+  log: (l) => log('game-daily ' + l),
+});
+
 const fishPersonaCard = createPersonaCardLoader({
   cardId: 'dafeiyu',
   dataDir: DATA_DIR,
@@ -2775,6 +2783,7 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
   }
 
   // /status Mac mini 状态 + 台式机在线检测
+  if (await gameDailyTracker.handleTelegramCommand({ chatId, text: trimmed, notifier })) return;
   if (/^\/sync_diff(@\w+)?$/i.test(trimmed)) {
     const r = await syncDiffGuard.runCheck({ manual: true });
     await notifier.sendTelegramMessage(syncDiffGuard.formatReport(r), {
@@ -3105,6 +3114,7 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
   }
   if (await deepSeekBalance.handleTelegramCallback({ chatId, callbackQueryId, data, notifier })) return;
   if (await telegramBotExt.handleCallback({ chatId, messageId, text, callbackQueryId, data, notifier })) return;
+  if (await gameDailyTracker.handleTelegramCallback({ chatId, messageId, callbackQueryId, data, notifier })) return;
   const parts = String(data || '').split(':');
 
   if (parts[0] === 'syncdiff' && parts[1] === 'run') {
@@ -5023,6 +5033,28 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         const ppRes = expenseLedger.importPayPayCsvBuffer(buf, { fileName: String(body.fileName || 'paypay.csv') });
         return send(ppRes && ppRes.ok ? 200 : 400, { ...ppRes, report: expenseLedger.formatPayPayImportReport(ppRes) });
       }
+      if (u.pathname === '/api/games/daily' && req.method === 'GET') {
+        return send(200, {
+          ok: true,
+          daily: gameDailyTracker.getDailyStatus(),
+          pass: gameDailyTracker.getPassSummary(),
+        });
+      }
+      if (u.pathname === '/api/games/daily/trigger' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const reason = String((body && body.reason) || 'desk_presence');
+        const force = Boolean(body && body.force);
+        // Prefer triggering Windows desktop FishPet so desktop bubble + MR3 voice + Telegram fire together
+        const pcRes = await proxyPcEndpoint('/api/pc/desk-presence', 'POST', { reason, force }, 4000);
+        if (pcRes && pcRes.ok) {
+          return send(200, { ok: true, backend: 'windows-pc', ...pcRes });
+        }
+        const localRes = gameDailyTracker.evaluateTrigger(reason, { force });
+        if (localRes && localRes.shouldNotify && mobileNotifier && mobileNotifier.telegramReady()) {
+          await mobileNotifier.sendTelegramMessage(localRes.cardText, { replyMarkup: localRes.replyMarkup }).catch(() => {});
+        }
+        return send(200, { ok: true, backend: 'mac-mini', triggered: Boolean(localRes && localRes.shouldNotify), reason: (localRes && localRes.reason) || 'notified' });
+      }
       if (u.pathname === '/api/sync/diff' && req.method === 'GET') {
         return send(200, { ok: true, ...syncDiffGuard.getStatus() });
       }
@@ -5176,6 +5208,11 @@ function boot() {
     { command: 'care_bottles', description: '6款瓶身外观速认 + CeraVe 防拿错对照' },
     { command: 'price', description: '海外商品盯梢（/price add 链接）' },
     { command: 'game', description: '二游更新日历与维护倒计时' },
+    { command: 'daily', description: '今日二游日课清单（同步卡片勾选 · 一键打卡）' },
+    { command: 'daily_done', description: '标记二游日课完成（/daily_done 原神 或 all）' },
+    { command: 'daily_mp', description: '登记/续费小月卡（/daily_mp 白银之城 30）' },
+    { command: 'daily_bp', description: '登记大月卡/战令周期与到期预警' },
+    { command: 'daily_pass', description: '查看全部月卡与战令到期状态' },
     { command: 'today', description: '今日日程与待办提醒' },
     { command: 'cal', description: '近7天日程或新建（/cal add 明天 14:30 标题）' },
     { command: 'route', description: '出行路线规划（默认Google Maps，支持到达反推）' },

@@ -853,6 +853,11 @@ class MobileNotifier {
             { command: 'care_bottles', description: '6款瓶身外观速认 + CeraVe 防拿错对照' },
             { command: 'price', description: '海外商品盯梢列表与添加（/price add 链接）' },
             { command: 'game', description: '二游更新日历与维护倒计时' },
+            { command: 'daily', description: '今日二游日课清单（同步卡片勾选 · 一键打卡）' },
+            { command: 'daily_done', description: '标记二游日课完成（/daily_done 原神 或 all）' },
+            { command: 'daily_mp', description: '登记/续费小月卡（/daily_mp 白银之城 30）' },
+            { command: 'daily_bp', description: '登记大月卡/战令周期与到期预警' },
+            { command: 'daily_pass', description: '查看全部月卡与战令到期状态' },
             { command: 'today', description: '查看今日日程与待办提醒' },
             { command: 'cal', description: '查看近7天日程或新建（/cal add 明天 14:30 标题）' },
             { command: 'route', description: '出行路线规划（默认Google Maps，支持到达反推）' },
@@ -1122,7 +1127,7 @@ class MobileNotifier {
         : ('大肥鱼远程助手在线！\n'
           + '📋 简报与信息：/brief 综合简报；/weather [城市] 天气预报；/search 关键词 联网速查\n'
           + '📊 行情与持仓：/market [代码|add|del|unmute] 查/管行情；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_edit /guard_test] 锁盈哨兵；/kabu [/kabu_sync /kabu_sim /kabu_stop] UFJ 交易网关；/ritual [/ritual_pre /ritual_post] 盘前收盘战报；/price [add 链接|refresh|del] 海外商品盯梢\n'
-          + '📅 日程与单据：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/scan 发单据照片一键识别入日历与提醒；/care [/care_am /care_pm /care_bottles] 护肤护发手册；/game 二游日历\n'
+          + '📅 日程与单据：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/scan 发单据照片一键识别入日历与提醒；/care [/care_am /care_pm /care_bottles] 护肤护发手册；/game 二游日历；/daily [/daily_done /daily_mp /daily_bp /daily_pass] 二游每日日课与月卡战令提醒\n'
           + '📦 邮箱与快递：/mail [/mail_digest 12:40与18:00定时汇总 /mail_clean /mail_setup] Gmail 扫到即变已读归档与自动抓单；/pkg [/pkg_list 含发出方与货物摘要 /pkg_add 单号 /pkg_refresh /pkg_done] 双路快递追踪（重复录入语音吐槽）＋ 发置き配照片识图定位\n'
           + '💳 双银行记账对账：/ledger [/ledger_mufg /ledger_smbc /ledger_set /ledger_find /ledger_bills] MUFG/SMBC 分账管理、邮件 0-Token 自动记账、直传银行明细 PDF 自动平账到 ¥0；/chat 口语支持「记录MUFG残高 xxx」「这个月花了多少」「じゃんぱら退款查一下」\n'
           + '⏰ 提醒同步：/remind 18:30 买牛奶 或直接发「明天下午3点提醒我开会」；/reminders 查看/取消\n'

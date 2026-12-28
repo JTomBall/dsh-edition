@@ -23,6 +23,7 @@ const CORE_JS_MODULES = Object.freeze([
   'mail_parcel_manager.js',
   'parcel_tracker.js',
   'game_calendar.js',
+  'game_daily_tracker.js',
   'expense_ledger.js',
   'paypay_csv.js',
   'apple_caldav.js',
