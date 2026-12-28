@@ -1463,7 +1463,10 @@ function createAgyBridge(options = {}) {
           { text: '🧠 锁定参谋对话', callback_data: 'agy:lock' },
           { text: `⚙️ 模式:${MODE_META[state.mode].shortLabel}`, callback_data: 'agy:mode:cycle' },
         ];
-    return { inline_keyboard: [row1, row2] };
+    const row3 = [
+      { text: '⚡ 进入 J.A.R.V.I.S. ↗', url: 'https://ajaymac-mini.tail0429d3.ts.net/' },
+    ];
+    return { inline_keyboard: [row1, row2, row3] };
   }
 
   function buildUsageMarkup() {

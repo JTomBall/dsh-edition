@@ -582,10 +582,16 @@ class MobileNotifier {
       message_id: Number(messageId),
       text: str(text).slice(0, 4000),
     };
-    if (replyMarkup && typeof replyMarkup === 'object') {
+    const jarvisRow = [{ text: '⚡ 进入 J.A.R.V.I.S. ↗', url: 'https://ajaymac-mini.tail0429d3.ts.net/' }];
+    if (replyMarkup && typeof replyMarkup === 'object' && Array.isArray(replyMarkup.inline_keyboard)) {
+      const kb = replyMarkup.inline_keyboard.map((r) => (Array.isArray(r) ? r.slice() : []));
+      const hasJarvis = kb.some((r) => r.some((b) => b && (String(b.url || '').includes('tail0429d3.ts.net') || /J\.A\.R\.V\.I\.S/i.test(String(b.text || '')))));
+      if (!hasJarvis) kb.push(jarvisRow);
+      payload.reply_markup = { ...replyMarkup, inline_keyboard: kb };
+    } else if (replyMarkup && typeof replyMarkup === 'object') {
       payload.reply_markup = replyMarkup;
     } else {
-      payload.reply_markup = { inline_keyboard: [] };
+      payload.reply_markup = { inline_keyboard: [jarvisRow] };
     }
     try {
       const res = await fetch(this.tgApiUrl('editMessageText'), {
