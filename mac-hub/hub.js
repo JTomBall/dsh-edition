@@ -3924,10 +3924,18 @@ function startHubHttpServer() {
         else if (sLast > 0) recentSleepHours = Number(sLast.toFixed(1));
         else if (sPrev > 0) recentSleepHours = Number(sPrev.toFixed(1));
       }
-      const hrv = Number.isFinite(Number(latest.hrv)) ? Number(latest.hrv) : null;
-      const rhr = Number.isFinite(Number(latest.restingHeartRate)) ? Number(latest.restingHeartRate) : null;
-      const hr = Number.isFinite(Number(latest.heartRate)) ? Number(latest.heartRate) : null;
-      const spo2 = Number.isFinite(Number(latest.spo2)) ? Number(latest.spo2) : null;
+      const pickDayMetric = (k) => {
+        for (let i = days.length - 1; i >= 0; i--) {
+          const v = days[i] && days[i][k];
+          if (v !== undefined && v !== null && Number.isFinite(Number(v))) return Number(v);
+        }
+        return null;
+      };
+      const valOf = (x) => (x && typeof x === 'object' ? Number(x.value) : Number(x));
+      const hrv = Number.isFinite(valOf(latest.hrv)) ? valOf(latest.hrv) : pickDayMetric('hrv');
+      const rhr = Number.isFinite(valOf(latest.restingHeartRate)) ? valOf(latest.restingHeartRate) : pickDayMetric('restingHeartRate');
+      const hr = Number.isFinite(valOf(latest.heartRate)) ? valOf(latest.heartRate) : pickDayMetric('heartRate');
+      const spo2 = Number.isFinite(valOf(latest.spo2)) ? valOf(latest.spo2) : pickDayMetric('spo2');
       const justWokeUp = awakeHours !== null && awakeHours <= 6.0 && recentSleepHours >= 5.0;
       const isSleepDeprived = !justWokeUp && ((recentSleepHours > 0 && recentSleepHours < 5.0 && (awakeHours === null || awakeHours >= 10)) || (hrv !== null && hrv < 28));
       const isFreshRecovery = !isSleepDeprived && hrv !== null && hrv >= 55 && recentSleepHours >= 7.0;
