@@ -36,7 +36,7 @@ function loadWindowsDpapiFile(filePath) {
   if (process.platform !== 'win32' || !filePath || !fs.existsSync(filePath)) return '';
   try {
     const ps = [
-      '$enc = Get-Content -Raw -LiteralPath $env:KABU_SECRET_FILE;',
+      '$enc = (Get-Content -Raw -LiteralPath $env:KABU_SECRET_FILE).Trim();',
       '$sec = ConvertTo-SecureString $enc;',
       '$ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec);',
       'try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }',
@@ -146,7 +146,7 @@ class KabuGatewayService {
       return String(this.config.remoteBaseUrl).replace(/\/+$/, '') + (env === 'sim' ? '/sim' : '');
     }
     const port = env === 'sim' ? (this.config.simPort || 18081) : (this.config.livePort || 18080);
-    return `http://127.0.0.1:${port}/kabusapi`;
+    return `http://localhost:${port}/kabusapi`;
   }
 
   async _reqJson(url, opts = {}) {
