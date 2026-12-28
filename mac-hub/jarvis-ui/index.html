@@ -1894,22 +1894,60 @@ function renderOverview(d) {
   // Sentinel (DeepSeek + AGY + Subscriptions)
   renderSentinel(d.sentinel, d.system.agyQuota);
 
-  // Calendar + Reminders
-  const cals = d.calendar || [];
-  const rems = d.reminders || [];
-  document.getElementById('calCount').textContent = `${cals.length} 日程 · ${rems.length} 提醒`;
+  // Calendar + Reminders (过滤每日循环例行项，保留一次性/月度重要日程与月度固定扣款；跨年远期提醒先仅显年份)
+  const nowRef = new Date();
+  const curYear = nowRef.getFullYear();
+  const fmtSmartCalBadge = (msOrIso) => {
+    const dt = new Date(msOrIso);
+    if (isNaN(dt)) return String(msOrIso || '--');
+    const diffDays = (dt.getTime() - nowRef.getTime()) / 86400000;
+    if (dt.getFullYear() > curYear && diffDays > 14) {
+      return `${dt.getFullYear()}年`;
+    }
+    return dt.toLocaleString('zh-CN', { month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false });
+  };
+
+  const rawCals = d.calendar || [];
+  const dayCountBySubj = {};
+  for (const c of rawCals) {
+    const key = String(c.subject || '').trim();
+    const dayKey = String(c.start || '').slice(0, 10);
+    if (!key) continue;
+    if (!dayCountBySubj[key]) dayCountBySubj[key] = new Set();
+    dayCountBySubj[key].add(dayKey);
+  }
+  const cals = rawCals.filter((c) => {
+    const key = String(c.subject || '').trim();
+    if (!key) return false;
+    if (/吃药|服药/.test(key)) return false;
+    if (dayCountBySubj[key] && dayCountBySubj[key].size >= 3) return false;
+    return true;
+  });
+  const rems = (d.reminders || []).filter((r) => {
+    if (r.repeat === 'daily') return false;
+    if (/吃药|服药/.test(String(r.label || ''))) return false;
+    return true;
+  });
+  const upcomingBills = ((d.sentinel && d.sentinel.subscriptions) || [])
+    .filter((s) => s.enabled !== false && Number(s.daysUntil) <= 10);
+
+  document.getElementById('calCount').textContent = `${cals.length} 重要日程 · ${rems.length} 提醒${upcomingBills.length ? (' · ' + upcomingBills.length + ' 月度扣款') : ''}`;
   const mergedCal = [
     ...cals.map((c) => {
-      const dt = new Date(c.start);
-      const t = isNaN(dt) ? c.start : dt.toLocaleString('zh-CN', { month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false });
+      const t = fmtSmartCalBadge(c.start);
       return `<div class="row-item"><div class="row-main"><div class="row-title">${esc(c.subject)}</div><div class="row-sub">${esc(c.location || 'iCloud 日历')}</div></div><span class="tag tag-cyan">${esc(t)}</span></div>`;
     }),
+    ...upcomingBills.map((s) => {
+      const subTxt = `每月 ${s.dayOfMonth} 日 · ${s.bank || ''}${s.amountYen ? (' · ¥' + Number(s.amountYen).toLocaleString()) : ''}`;
+      const badgeTxt = s.daysUntil === 0 ? '今日扣款' : `每月${s.dayOfMonth}日 · 剩${s.daysUntil}天`;
+      return `<div class="row-item"><div class="row-main"><div class="row-title">💳 ${esc(s.name)}</div><div class="row-sub">${esc(subTxt)}</div></div><span class="tag ${s.daysUntil <= 3 ? 'tag-rose' : 'tag-amber'}">${esc(badgeTxt)}</span></div>`;
+    }),
     ...rems.map((r) => {
-      const t = new Date(r.at).toLocaleString('zh-CN', { month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false });
-      return `<div class="row-item"><div class="row-main"><div class="row-title">⏰ ${esc(r.label)}</div><div class="row-sub">本地提醒</div></div><span class="tag tag-purp">${esc(t)}</span></div>`;
+      const t = fmtSmartCalBadge(r.at);
+      return `<div class="row-item"><div class="row-main"><div class="row-title">⏰ ${esc(r.label)}</div><div class="row-sub">重要提醒</div></div><span class="tag tag-purp">${esc(t)}</span></div>`;
     }),
   ];
-  document.getElementById('calList').innerHTML = mergedCal.length ? mergedCal.join('') : '<div class="empty">近 7 天暂无日程或提醒</div>';
+  document.getElementById('calList').innerHTML = mergedCal.length ? mergedCal.join('') : '<div class="empty">近期暂无重要日程或月度账单</div>';
 
   // Ledger
   const lg = d.ledger || {};
@@ -2143,7 +2181,14 @@ function renderSentinel(sent, agyQuota) {
   const topUpUrl = sent.deepSeekTopUpUrl || 'https://platform.deepseek.com/top_up';
   const q5 = agyQuota && agyQuota['gemini-5h'];
   const qw = agyQuota && agyQuota['gemini-weekly'];
+  const hasAgy = Boolean(agyQuota && typeof agyQuota === 'object');
+  const q5Pct = q5 && Number.isFinite(Number(q5.lastPct)) ? `${Number(q5.lastPct).toFixed(1).replace(/\.0$/, '')}%` : (hasAgy ? '100%' : '--');
+  const qwPct = qw && Number.isFinite(Number(qw.lastPct)) ? `${Number(qw.lastPct).toFixed(1).replace(/\.0$/, '')}%` : (hasAgy ? '100%' : '--');
   const q5Reset = q5 && q5.resetTime ? new Date(q5.resetTime).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }) : '';
+  const qwReset = qw && qw.resetTime ? new Date(qw.resetTime).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : '';
+  const agyResetParts = [];
+  if (q5Reset) agyResetParts.push('5h 重置 ' + q5Reset);
+  if (qwReset) agyResetParts.push('周额重置 ' + qwReset);
   document.getElementById('sentinelAiGrid').innerHTML = `
     <div class="stat" style="grid-column:span 2;">
       <div class="stat-k" style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -2157,9 +2202,9 @@ function renderSentinel(sent, agyQuota) {
       <div class="stat-s">${esc(dsInfo.sub)}</div>
     </div>
     <div class="stat" style="grid-column:span 2;">
-      <div class="stat-k">🐱 哈基米额度（Antigravity）</div>
-      <div class="stat-v" style="font-size:17px;">5h ${q5 ? q5.lastPct + '%' : '--'} · 周 ${qw ? qw.lastPct + '%' : '--'}</div>
-      <div class="stat-s">${q5Reset ? ('5h 窗口预计 ' + esc(q5Reset) + ' 重置') : '自动追踪重置时间'}</div>
+      <div class="stat-k">🐱 哈基米剩余额度（Antigravity）</div>
+      <div class="stat-v" style="font-size:16.5px;">5小时剩 ${esc(q5Pct)} · 本周剩 ${esc(qwPct)}</div>
+      <div class="stat-s">${agyResetParts.length ? esc(agyResetParts.join(' ｜ ')) : '额度满血 · 自动追踪重置时间'}</div>
     </div>
   `;
   document.getElementById('subList').innerHTML = (sent.subscriptions || []).map((s) => `
