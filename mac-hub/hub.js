@@ -449,6 +449,61 @@ function syncHealthFromIcloud({ silentAlerts = false } = {}) {
 setTimeout(() => { syncHealthFromIcloud({ silentAlerts: true }).catch(() => {}); }, 6000);
 setInterval(() => { syncHealthFromIcloud({ silentAlerts: false }).catch(() => {}); }, 10 * 60 * 1000).unref();
 
+// 健康监测日常静默：除高危异常报警外，仅在每周日 21:00 JST 推送一次本周健康总结
+const healthWeeklyStateFile = path.join(USER_ACCOUNTS_DIR, 'health-weekly-state.json');
+function getIsoWeekKey(d = new Date()) {
+  const dt = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+  const dayNum = dt.getUTCDay() || 7;
+  dt.setUTCDate(dt.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(dt.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil((((dt - yearStart) / 86400000) + 1) / 7);
+  return `${dt.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+async function maybeSendWeeklyHealthSummary() {
+  const now = new Date();
+  if (now.getDay() !== 0 || now.getHours() !== 21 || now.getMinutes() > 15) return;
+  const weekKey = getIsoWeekKey(now);
+  const st = readJsonSafe(healthWeeklyStateFile, {});
+  if (st.lastSentWeek === weekKey) return;
+  await syncHealthFromIcloud({ silentAlerts: true }).catch(() => {});
+  const daysData = readJsonSafe(path.join(USER_ACCOUNTS_DIR, 'health-icloud-days.json'), null);
+  const days = (daysData && Array.isArray(daysData.days)) ? daysData.days.slice(-7) : [];
+  let body = '';
+  if (days.length) {
+    const avgOf = (k) => {
+      const vals = days.map((x) => Number(x && x[k])).filter((v) => Number.isFinite(v) && v > 0);
+      return vals.length ? (vals.reduce((a, b) => a + b, 0) / vals.length) : null;
+    };
+    const sleepAvg = avgOf('sleepHours');
+    const rhrAvg = avgOf('restingHeartRate');
+    const hrvAvg = avgOf('hrvAvg') ?? avgOf('hrv');
+    const spo2Avg = avgOf('spo2Avg') ?? avgOf('spo2');
+    const stepsAvg = avgOf('steps');
+    const parts = [
+      `📅 周期：近 ${days.length} 天（${days[0].day} ~ ${days[days.length - 1].day}）`,
+      sleepAvg != null ? `😴 日均睡眠：${sleepAvg.toFixed(1)} h` : '',
+      rhrAvg != null ? `💓 平均静息心率：${Math.round(rhrAvg)} bpm` : '',
+      hrvAvg != null ? `⚡ 平均 HRV：${hrvAvg.toFixed(1)} ms` : '',
+      spo2Avg != null ? `🫁 平均血氧：${spo2Avg.toFixed(1)}%` : '',
+      stepsAvg != null ? `🚶 日均步数：${Math.round(stepsAvg).toLocaleString()} 步` : '',
+    ].filter(Boolean);
+    body = parts.join('\n');
+  } else {
+    body = healthGuard.formatStatusText();
+  }
+  try {
+    fs.writeFileSync(healthWeeklyStateFile, JSON.stringify({ lastSentWeek: weekKey, sentAt: now.toISOString() }, null, 2) + '\n', 'utf8');
+  } catch {}
+  pushNotify({
+    event: 'reminder',
+    title: `🩺 本周健康体征周报（${weekKey}）`,
+    body: body + '\n\n（日常保持静默，仅每周日 21:00 总结一次；体征异常照常即时报警）',
+    priority: 'quiet',
+  });
+  log(`health weekly summary sent week=${weekKey}`);
+}
+setInterval(() => { maybeSendWeeklyHealthSummary().catch(() => {}); }, 5 * 60 * 1000).unref();
+
 async function dispatchHealthAlerts(alerts, { source = '', isTest = false } = {}) {
   if (!Array.isArray(alerts) || !alerts.length) return;
   let co2Ppm = null;
