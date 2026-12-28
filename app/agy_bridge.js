@@ -378,19 +378,124 @@ function createAgyBridge(options = {}) {
     } catch { return []; }
   }
 
+  function cleanDisplayPrompt(raw) {
+    let s = String(raw || '').trim();
+    if (!s) return { prompt: '', attachments: [] };
+    s = s.replace(/^<USER_REQUEST>\s*/i, '').replace(/\s*<\/USER_REQUEST>[\s\S]*$/i, '').trim();
+    s = s.replace(/^\[Telegram\s*·[^\]]+\]\s*/i, '').trim();
+    s = s.replace(/^\[主人在上一轮执行期间[^\]]+\]\s*/i, '').trim();
+    s = s.replace(/^\[主人中途打断了[^\]]+\]\s*/i, '').trim();
+    const atts = [];
+    // Extract filenames from FishPet inbox paths
+    const pathMatches = s.matchAll(/fishpet-agy-inbox[\\/]\d+-([^\s，,\]\n]+)/gi);
+    for (const m of pathMatches) {
+      if (m[1]) atts.push(m[1].trim());
+    }
+    // Convert single-file wrapper into clean caption
+    const singleNote = s.match(/主人附言[：:]\s*([\s\S]+)$/);
+    if (singleNote && /\[主人通过\s*(?:Telegram|J\.A\.R\.V\.I\.S\.)/.test(s)) {
+      s = singleNote[1].trim();
+    } else if (/^\[主人通过\s*(?:Telegram|J\.A\.R\.V\.I\.S\.)[^\]]+\]$/.test(s)) {
+      s = atts.length ? `📎 发送了 ${atts.join(', ')}` : '📎 发送了图片/附件';
+    } else {
+      // Multi-item interjection list: simplify embedded file blocks line by line
+      s = s.replace(/\[主人通过\s*(?:Telegram|J\.A\.R\.V\.I\.S\.)[^\]]+\]\s*(?:主人附言[：:]\s*)?/g, '📷 ');
+    }
+    return { prompt: s.trim().slice(0, 4000), attachments: [...new Set(atts)] };
+  }
+
+  let transcriptCache = { convId: '', mtimeMs: 0, size: 0, items: [] };
+  function readAntigravityTranscriptTurns(conversationId, limit = 80) {
+    const cid = String(conversationId || '').trim();
+    if (!cid) return [];
+    const filePath = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', cid, '.system_generated', 'logs', 'transcript.jsonl');
+    try {
+      if (!fs.existsSync(filePath)) return [];
+      const st = fs.statSync(filePath);
+      if (transcriptCache.convId === cid && transcriptCache.mtimeMs === st.mtimeMs && transcriptCache.size === st.size) {
+        return transcriptCache.items.slice(-limit);
+      }
+      // Read tail (up to 4 MB) so parsing stays instant even on long sessions
+      const maxBytes = 4 * 1024 * 1024;
+      const startPos = Math.max(0, st.size - maxBytes);
+      const len = st.size - startPos;
+      const fd = fs.openSync(filePath, 'r');
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, startPos);
+      fs.closeSync(fd);
+      let text = buf.toString('utf8');
+      if (startPos > 0) {
+        const nl = text.indexOf('\n');
+        if (nl >= 0) text = text.slice(nl + 1);
+      }
+      const lines = text.split('\n');
+      const turns = [];
+      let curUser = null;
+      let curReply = '';
+      let curReplyAt = '';
+      let curRespIdx = 0;
+
+      const flushTurn = () => {
+        if (!curUser || !curReply) return;
+        const cleaned = cleanDisplayPrompt(curUser.raw);
+        if (!cleaned.prompt && !cleaned.attachments.length) return;
+        const atIso = curReplyAt || curUser.at || new Date().toISOString();
+        const isTg = /\[Telegram\s*·/i.test(curUser.raw);
+        const isJarvis = /J\.A\.R\.V\.I\.S\.\s*网页端/.test(curUser.raw);
+        turns.push({
+          id: `tr_${curUser.idx}_${curRespIdx}`,
+          at: new Date(Date.parse(atIso) || Date.now()).toISOString(),
+          source: isJarvis ? 'jarvis' : (isTg ? 'telegram' : 'antigravity'),
+          prompt: cleaned.prompt,
+          reply: curReply.slice(0, 24000),
+          durationSec: 0,
+          conversationId: cid,
+          attachments: cleaned.attachments,
+          ok: true,
+        });
+      };
+
+      for (const rawLine of lines) {
+        const ln = rawLine.trim();
+        if (!ln || ln[0] !== '{') continue;
+        let obj;
+        try { obj = JSON.parse(ln); } catch { continue; }
+        if (obj.type === 'USER_INPUT' && obj.source === 'USER_EXPLICIT') {
+          flushTurn();
+          curUser = { idx: Number(obj.step_index) || 0, at: String(obj.created_at || ''), raw: String(obj.content || '') };
+          curReply = '';
+          curReplyAt = '';
+          curRespIdx = 0;
+        } else if (obj.type === 'PLANNER_RESPONSE' && curUser && typeof obj.content === 'string' && obj.content.trim()) {
+          // Always prefer the latest non-empty final assistant reply for this user turn
+          curReply = obj.content.trim();
+          curReplyAt = String(obj.created_at || curUser.at || '');
+          curRespIdx = Number(obj.step_index) || 0;
+        }
+      }
+      flushTurn();
+      transcriptCache = { convId: cid, mtimeMs: st.mtimeMs, size: st.size, items: turns.slice(-120) };
+      return transcriptCache.items.slice(-limit);
+    } catch {
+      return [];
+    }
+  }
+
   function appendChatLog(entry) {
     if (!chatLogFile || !entry) return;
     try {
       const items = loadChatLog();
+      const cleaned = cleanDisplayPrompt(entry.prompt || '');
+      const mergedAtts = [...new Set([...(Array.isArray(entry.attachments) ? entry.attachments : []), ...cleaned.attachments])];
       items.push({
         id: entry.id || ('hk_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6)),
-        at: entry.at || new Date().toISOString(),
+        at: new Date(Date.parse(entry.at || '') || Date.now()).toISOString(),
         source: String(entry.source || 'telegram'),
-        prompt: String(entry.prompt || '').slice(0, 4000),
+        prompt: (cleaned.prompt || String(entry.prompt || '')).slice(0, 4000),
         reply: String(entry.reply || '').slice(0, 24000),
         durationSec: Number(entry.durationSec) || 0,
         conversationId: String(entry.conversationId || state.conversationId || ''),
-        attachments: Array.isArray(entry.attachments) ? entry.attachments : [],
+        attachments: mergedAtts,
         ok: entry.ok !== false,
       });
       const trimmed = items.slice(-120);
@@ -427,7 +532,33 @@ function createAgyBridge(options = {}) {
   }
 
   function getChatLog(limit = 60) {
-    const items = loadChatLog();
+    const maxN = Math.max(1, Math.min(120, Number(limit) || 60));
+    const localItems = loadChatLog().map((it) => {
+      const cleaned = cleanDisplayPrompt(it.prompt || '');
+      return {
+        ...it,
+        at: new Date(Date.parse(it.at || '') || 0).toISOString(),
+        prompt: cleaned.prompt || String(it.prompt || ''),
+        attachments: [...new Set([...(Array.isArray(it.attachments) ? it.attachments : []), ...cleaned.attachments])],
+      };
+    });
+    const transcriptItems = readAntigravityTranscriptTurns(state.conversationId, maxN);
+    // Merge transcript turns + local chat log, deduplicating turns with matching reply prefix or close timestamp
+    const merged = [...transcriptItems];
+    for (const loc of localItems) {
+      const locTs = Date.parse(loc.at || '') || 0;
+      const locReplyHead = String(loc.reply || '').replace(/\s+/g, '').slice(0, 40);
+      const dup = merged.some((t) => {
+        if (t.id === loc.id) return true;
+        const tTs = Date.parse(t.at || '') || 0;
+        const tReplyHead = String(t.reply || '').replace(/\s+/g, '').slice(0, 40);
+        if (locReplyHead && tReplyHead && locReplyHead === tReplyHead && Math.abs(locTs - tTs) < 300000) return true;
+        return false;
+      });
+      if (!dup) merged.push(loc);
+    }
+    merged.sort((a, b) => (Date.parse(a.at || '') || 0) - (Date.parse(b.at || '') || 0));
+    const items = merged.slice(-maxN);
     const now = Date.now();
     const busy = Boolean(activeRun || activeEscalation);
     const workState = activeRun ? 'working' : (activeEscalation ? 'escalating' : 'idle');
@@ -439,7 +570,7 @@ function createAgyBridge(options = {}) {
       liveRun = {
         runId: base.runId || ('run_' + startedAt.toString(36)),
         source: base.source || (activeRun && activeRun.source) || 'telegram',
-        prompt: base.prompt || (activeRun && activeRun.promptPreview) || '当前任务',
+        prompt: cleanDisplayPrompt(base.prompt || (activeRun && activeRun.promptPreview) || '当前任务').prompt || '当前任务',
         attachments: Array.isArray(base.attachments) ? base.attachments : [],
         startedAt,
         elapsedSec: Math.max(0, Math.round((now - startedAt) / 1000)),
@@ -463,7 +594,7 @@ function createAgyBridge(options = {}) {
       telegramQueueCount: tgQueueItems.length,
       telegramQueueItems: tgQueueItems,
       total: items.length,
-      items: items.slice(-Math.max(1, Math.min(120, Number(limit) || 60))),
+      items,
     };
   }
 

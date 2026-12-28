@@ -3906,7 +3906,10 @@ function startHubHttpServer() {
         for (const it of (Array.isArray(body.items) ? body.items : [])) {
           if (it && it.id) byId.set(it.id, it);
         }
-        const merged = [...byId.values()].sort((a, b) => String(a.at || '').localeCompare(String(b.at || ''))).slice(-120);
+        const merged = [...byId.values()]
+          .map((it) => ({ ...it, at: new Date(Date.parse(it.at || '') || 0).toISOString() }))
+          .sort((a, b) => (Date.parse(a.at || '') || 0) - (Date.parse(b.at || '') || 0))
+          .slice(-120);
         fs.writeFileSync(mirrorFile, JSON.stringify({
           version: 1,
           updatedAt: new Date().toISOString(),
@@ -4669,14 +4672,30 @@ function loadMergedHakimiLog(extraItems = []) {
   const mirrorFile = path.join(USER_ACCOUNTS_DIR, 'hakimi-chat-log.json');
   const mirror = readJsonSafe(mirrorFile, { items: [] });
   const localLog = agyBridge && typeof agyBridge.getChatLog === 'function' ? agyBridge.getChatLog(80) : { items: [] };
-  const byId = new Map();
-  for (const list of [mirror.items, localLog.items, extraItems]) {
-    if (!Array.isArray(list)) continue;
-    for (const it of list) {
-      if (it && it.id) byId.set(it.id, it);
+  // Prefer fresh extraItems (from live PC transcript+log); merge mirror/local without duplicating same reply
+  const out = [];
+  const seenIds = new Set();
+  const seenReplyKeys = new Set();
+  const addList = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const raw of list) {
+      if (!raw || !raw.id) continue;
+      const ts = Date.parse(raw.at || '') || 0;
+      const norm = { ...raw, at: ts ? new Date(ts).toISOString() : new Date().toISOString() };
+      if (seenIds.has(norm.id)) continue;
+      const rKey = String(norm.reply || '').replace(/\s+/g, '').slice(0, 44);
+      if (rKey && seenReplyKeys.has(rKey)) continue;
+      seenIds.add(norm.id);
+      if (rKey) seenReplyKeys.add(rKey);
+      out.push(norm);
     }
-  }
-  const items = [...byId.values()].sort((a, b) => String(a.at || '').localeCompare(String(b.at || ''))).slice(-120);
+  };
+  addList(extraItems);
+  addList(localLog.items);
+  addList(mirror.items);
+  const items = out
+    .sort((a, b) => (Date.parse(a.at || '') || 0) - (Date.parse(b.at || '') || 0))
+    .slice(-120);
   if (extraItems && extraItems.length) {
     try {
       fs.writeFileSync(mirrorFile, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), items }, null, 2) + '\n', 'utf8');
