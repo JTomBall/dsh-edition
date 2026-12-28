@@ -17,20 +17,31 @@ function extractClimateRooms(haStates = []) {
     const attrs = s.attributes || {};
     const dc = String(attrs.device_class || '').toLowerCase();
     const unit = String(attrs.unit_of_measurement || '');
+    const fname = String(attrs.friendly_name || '');
     const val = Number(s.state);
     if (!Number.isFinite(val)) continue;
+    // Strictly exclude battery / voltage / charging sensors whose friendly_name mentions "温湿度计"
+    if (dc === 'battery' || /battery|电池|电量/i.test(id + ' ' + fname)) continue;
     const isTemp = dc === 'temperature' || /°C|℃/.test(unit) || /temperature/i.test(id);
-    const isHum = dc === 'humidity' || (unit === '%' && /humidity|湿/i.test(id + ' ' + (attrs.friendly_name || '')));
+    const isHum = dc === 'humidity' || (unit === '%' && /relative_humidity|humidity|相对湿度/i.test(id + ' ' + fname));
     if (!isTemp && !isHum) continue;
 
     // Group temperature + humidity from the same physical sensor by prefix before _temperature/_humidity or _p_2_
     const key = id
       .replace(/_(temperature|relative_humidity|humidity)(_p_\d+_\d+)?$/i, '')
       .replace(/_p_\d+_\d+$/i, '');
-    const rawName = String(attrs.friendly_name || key)
-      .replace(/\s*(温度|湿度|相対湿度|环境|温湿度计|温湿度传感器|米家智能)\s*/g, ' ')
+    let rawName = fname
+      .replace(/\s*(温度|相对湿度|相対湿度|湿度|环境|温湿度计|温湿度传感器|米家智能)\s*/g, ' ')
       .replace(/\s+/g, ' ')
-      .trim() || key.slice(-8);
+      .trim();
+    if (!rawName || /^相对$/.test(rawName)) {
+      if (/10kgp3sng5400/i.test(key)) rawName = '传感器 #1';
+      else if (/1k4afehb0co00/i.test(key)) rawName = '传感器 #2';
+      else if (/1pila7ajo4800|mini/i.test(key)) rawName = '温湿度计 3 mini';
+      else rawName = key.slice(-8);
+    } else if (/^3 mini/i.test(rawName)) {
+      rawName = '温湿度计 3 mini';
+    }
 
     if (!map.has(key)) {
       map.set(key, { key, name: rawName, temp: null, hum: null, updatedAt: s.last_updated || '' });

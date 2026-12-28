@@ -506,6 +506,10 @@ const jpLifeGuard = createJpLifeGuard({
 // 室内体感与 Tapo 插座主动巡检（CO2 超标原声提醒 + 洗衣机/台式机自动化）
 const safetyAlertCooldown = { co2: 0 };
 function startSafetyComfortWatcher() {
+  // Boot-time initial iPhone guard poll so J.A.R.V.I.S. displays live iPhone network & battery immediately
+  setTimeout(() => {
+    if (phonePcGuard) phonePcGuard.pollOnce(Date.now()).catch(() => {});
+  }, 3000);
   const timer = setInterval(async () => {
     if (!smartHome.isConfigured()) return;
     try {
