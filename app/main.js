@@ -33,6 +33,7 @@ const {
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const { execFile } = require('child_process');
 const localServer = require('./server');
 const { AgentTransport, readBridgeDiscovery } = require('./agent_transport');
