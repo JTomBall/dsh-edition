@@ -258,12 +258,9 @@ async function speakOnMacSpeaker(text, { urgent = false, broadcastAll = false, w
   // 1) 主人已离开家 (away) -> 不做室内语音外放，只推送手机/手表；
   // 2) 若台式机未开且书房人感为 off (主人不在书房) -> 跳过书房 Mac mini 喇叭外放，只推送手机/手表
   if (!urgent && !broadcastAll) {
-    if (typeof phonePcGuard !== 'undefined' && phonePcGuard) {
-      const sl = phonePcGuard.getStatus().sleepSession;
-      if (sl && sl.active) {
-        log('speakOnMacSpeaker suppressed: owner is in sleep_guard mode');
-        return { ok: true, skippedSleeping: true };
-      }
+    if (typeof phonePcGuard !== 'undefined' && phonePcGuard && phonePcGuard.isQuietSleeping()) {
+      log('speakOnMacSpeaker suppressed: owner is in timed sleep_guard mode');
+      return { ok: true, skippedSleeping: true };
     }
     const mode = await queryHaEntityStateQuick('input_select.home_presence_mode');
     if (mode === 'away') {
@@ -4456,7 +4453,8 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
       if (u.pathname === '/api/jarvis/sleep' && req.method === 'POST') {
         const body = await readJsonBody(req);
         const delaySec = body.delaySec != null ? Number(body.delaySec) : 30;
-        const r = await phonePcGuard.startSleepMode({ delaySec, source: 'jarvis', silent: body.silent === true });
+        const durationMin = body.durationMin != null ? Number(body.durationMin) : 120;
+        const r = await phonePcGuard.startSleepMode({ delaySec, durationMin, source: body.source || 'jarvis', silent: body.silent === true });
         return send(200, r);
       }
       if (u.pathname === '/api/jarvis/wake' && req.method === 'POST') {

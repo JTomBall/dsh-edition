@@ -57,6 +57,8 @@ function createPhonePcGuard({
     sleepSession: {
       active: false,
       startedAt: 0,
+      endsAt: 0,
+      durationMin: 120,
       source: '',
       displayOffSentAt: 0,
       delaySec: 30,
@@ -117,12 +119,15 @@ function createPhonePcGuard({
     return `${Math.round(v)} KB/s`;
   }
 
-  async function startSleepMode({ delaySec = 30, source = 'manual', silent = false } = {}) {
+  async function startSleepMode({ delaySec = 30, durationMin = 120, source = 'manual', silent = false } = {}) {
     const waitSec = Math.max(0, Math.min(300, Math.round(Number(delaySec) || 0)));
+    const durMin = Math.max(0, Math.min(720, Math.round(Number(durationMin) || 0)));
     const now = Date.now();
     state.sleepSession = {
       active: true,
       startedAt: now,
+      endsAt: durMin > 0 ? (now + durMin * 60 * 1000) : 0,
+      durationMin: durMin,
       source,
       displayOffSentAt: 0,
       delaySec: waitSec,
@@ -184,6 +189,8 @@ function createPhonePcGuard({
     state.sleepSession = {
       active: false,
       startedAt: 0,
+      endsAt: 0,
+      durationMin: 120,
       source: '',
       displayOffSentAt: 0,
       delaySec: 30,
@@ -194,6 +201,10 @@ function createPhonePcGuard({
   }
 
   async function pollOnce(now = Date.now()) {
+    // Auto-expire timed quiet sleep session (e.g., 2-hour nap timer while sensors are pending)
+    if (state.sleepSession && state.sleepSession.active && state.sleepSession.endsAt > 0 && now >= state.sleepSession.endsAt) {
+      endSleepMode('timer-expired');
+    }
     if (!state.enabled || typeof fetchHaStates !== 'function') {
       return { ok: false, skipped: 'disabled-or-unconfigured' };
     }
@@ -353,10 +364,20 @@ function createPhonePcGuard({
     };
   }
 
+  function isQuietSleeping(now = Date.now()) {
+    if (!state.sleepSession || !state.sleepSession.active) return false;
+    if (state.sleepSession.endsAt > 0 && now >= state.sleepSession.endsAt) {
+      endSleepMode('timer-expired');
+      return false;
+    }
+    return true;
+  }
+
   return {
     pollOnce,
     startSleepMode,
     endSleepMode,
+    isQuietSleeping,
     getStatus,
     isHomeWifiSsid,
   };
