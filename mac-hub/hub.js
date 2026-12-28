@@ -59,6 +59,7 @@ const { createMarketRitualService } = require(path.join(APP_DIR, 'market_ritual'
 const docScanner = require(path.join(APP_DIR, 'doc_scanner'));
 const { createMailParcelManager, parseMailParcelChatIntent } = require(path.join(APP_DIR, 'mail_parcel_manager'));
 const { createPhonePcGuard } = require('./phone_pc_guard');
+const homeScenarios = require('./home_scenarios');
 const { createExpenseLedger, parseExpenseLedgerChatIntent } = require(path.join(APP_DIR, 'expense_ledger'));
 const { createPersonaCardLoader } = require(path.join(APP_DIR, 'persona_card'));
 const { createPriceWatch, parsePriceWatchChatIntent } = require(path.join(APP_DIR, 'price_watch'));
@@ -4393,9 +4394,99 @@ function startHubHttpServer() {
         const r = jarvisModules.handleSubscriptionAction(body);
         return send(r.ok ? 200 : 400, r);
       }
+async function proxyPcTheater(method = 'GET', bodyObj = null) {
+  const target = hubConfig.wolTargets && hubConfig.wolTargets[0];
+  if (!target || !target.ip) return { ok: false, error: 'no-pc-target' };
+  const port = Number(target.powerPort || hubConfig.windowsLanBridgePort || 18791);
+  const token = String(target.powerToken || derivePcLanPowerToken() || '');
+  if (!token) return { ok: false, error: 'no-token' };
+  const callOnce = async (ip) => {
+    const r = await fetch(`http://${ip}:${port}/api/pc/theater`, {
+      method,
+      headers: {
+        Authorization: 'Bearer ' + token,
+        ...(bodyObj ? { 'Content-Type': 'application/json' } : {}),
+      },
+      ...(bodyObj ? { body: JSON.stringify(bodyObj) } : {}),
+      signal: AbortSignal.timeout(4500),
+    });
+    return r.json().catch(() => ({ ok: false, error: `http-${r.status}` }));
+  };
+  try {
+    const res = await callOnce(target.ip);
+    if (res && res.ok) return res;
+  } catch {}
+  const arpIp = await resolveWindowsPcIpByMac(target);
+  if (arpIp && arpIp !== target.ip) {
+    try {
+      return await callOnce(arpIp);
+    } catch {}
+  }
+  return { ok: false, error: 'pc-offline' };
+}
+
       if (u.pathname === '/api/jarvis/balance/refresh' && req.method === 'POST') {
         const r = await jarvisModules.refreshDeepSeekBalance();
         return send(r && r.ok ? 200 : 400, r || { ok: false });
+      }
+      if (u.pathname === '/api/jarvis/scenarios' && req.method === 'GET') {
+        const [haStates, lectureWatchdog, pcOnline, theaterRes] = await Promise.all([
+          fetchAllHaStatesQuick().catch(() => []),
+          homeScenarios.fetchLectureWatchdogSnapshot({
+            baseUrl: `http://127.0.0.1:${Number(hubConfig.lecturePort || 18795)}`,
+            token: hubConfig.apiToken || '',
+          }).catch(() => ({ ok: false, sessions: [] })),
+          isWindowsPcOnlineQuick().catch(() => false),
+          proxyPcTheater('GET').catch(() => ({ ok: false })),
+        ]);
+        const airflow = homeScenarios.computeAirflowAdvice(haStates);
+        return send(200, {
+          ok: true,
+          phoneGuard: phonePcGuard ? phonePcGuard.getStatus() : null,
+          airflow,
+          lectureWatchdog,
+          pcOnline: Boolean(pcOnline),
+          theater: (theaterRes && theaterRes.ok) ? theaterRes.theater : null,
+        });
+      }
+      if (u.pathname === '/api/jarvis/sleep' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const delaySec = body.delaySec != null ? Number(body.delaySec) : 30;
+        const r = await phonePcGuard.startSleepMode({ delaySec, source: 'jarvis', silent: body.silent === true });
+        return send(200, r);
+      }
+      if (u.pathname === '/api/jarvis/wake' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const sleepInfo = phonePcGuard.endSleepMode('jarvis-wake');
+        const [haStates, lectureSnap] = await Promise.all([
+          fetchAllHaStatesQuick().catch(() => []),
+          homeScenarios.fetchLectureWatchdogSnapshot({
+            baseUrl: `http://127.0.0.1:${Number(hubConfig.lecturePort || 18795)}`,
+            token: hubConfig.apiToken || '',
+          }).catch(() => ({ ok: false, sessions: [] })),
+        ]);
+        const airflow = homeScenarios.computeAirflowAdvice(haStates);
+        const parcelRaw = readJsonSafe(path.join(USER_ACCOUNTS_DIR, 'mail-parcel.json'), { parcels: [] });
+        const briefText = homeScenarios.buildWakeUpBriefText({
+          sleepInfo,
+          lectureSnap,
+          parcels: (parcelRaw && parcelRaw.parcels) || [],
+          airflow,
+          phoneStatus: phonePcGuard.getStatus(),
+        });
+        if (body.pushTelegram === true && mobileNotifier && mobileNotifier.telegramReady()) {
+          mobileNotifier.sendTelegramMessage(briefText).catch(() => {});
+        }
+        return send(200, { ok: true, sleepInfo, airflow, lectureSnap, briefText });
+      }
+      if (u.pathname === '/api/jarvis/pc-display-off' && req.method === 'POST') {
+        const r = await controlWindowsPc('display_off');
+        return send(r && r.ok ? 200 : 400, r || { ok: false });
+      }
+      if (u.pathname === '/api/jarvis/theater' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = await proxyPcTheater('POST', body);
+        return send(r && r.ok ? 200 : 503, r || { ok: false, error: 'pc-offline' });
       }
       // Authoritative state sync bundle for Windows desktop FishPet (strictly excludes credentials/tokens)
       if (u.pathname === '/api/sync/bundle' && req.method === 'GET') {
