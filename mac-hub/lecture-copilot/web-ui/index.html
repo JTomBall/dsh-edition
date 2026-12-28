@@ -931,8 +931,8 @@ function renderSession(s) {
     : `<div class="muted">${chunks.length ? `已实时监听 ${chunks.length} 段（老师正在开场/试音/闲聊，系统已自动过滤，进入正课立刻出干货；也可点右上角「👁 显示闲聊原文」查看）…` : '课堂已开启！点击上方「🖥️ 拾取网课标签页音频」或「🎙️ 麦克风实时听课」，每 30 秒自动转写并整理要点…'}</div>`;
 }
 
-function openSession(sid) {
-  if (capRunning && activeSessionId && sid !== activeSessionId) {
+function openSession(sid, { forceRollover = false } = {}) {
+  if (!forceRollover && capRunning && activeSessionId && sid !== activeSessionId) {
     showLecNotice('当前标签页正在录制中！如需同时看/录另一门课，请另开一个 Chrome 标签页操作', true);
     return;
   }
@@ -959,6 +959,17 @@ function openSession(sid) {
   sse.addEventListener('confused', reload);
   sse.addEventListener('board', reload);
   sse.addEventListener('finished', () => { reload(); refreshSessions(); });
+  sse.addEventListener('rollover', (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      if (d && d.newSessionId && d.newSessionId !== activeSessionId) {
+        capChunkIdx = 0;
+        capStartedAt = Date.now();
+        showLecNotice(`⏭ 自动识别新讲次：${d.title}（上节正在后台自动归档出 PDF）`);
+        refreshSessions().then(() => openSession(d.newSessionId, { forceRollover: true }));
+      }
+    } catch {}
+  });
 }
 
 function pickAudioMime() {

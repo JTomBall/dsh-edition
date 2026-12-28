@@ -445,11 +445,124 @@ function createLectureServer(overrides = {}) {
     return { ok: true, chunk: chunkRecord, entry, currentPage: session.currentPage || 0 };
   }
 
+  async function finishSessionById(sid) {
+    return enqueueSessionTask(sid, async () => {
+      const session = loadSession(sid);
+      if (!session) return { ok: false, statusCode: 404, error: 'session-not-found' };
+      const book = session.bookId ? textbooks.getBook(session.bookId) : null;
+      const pageSnapshots = [];
+      if (book) {
+        const seenRaw = new Set();
+        for (const e of (session.entries || [])) {
+          if (!e || e.status === 'chitchat' || !e.page || !e.rawPage) continue;
+          const rp = Number(e.rawPage);
+          if (!rp || seenRaw.has(rp)) continue;
+          seenRaw.add(rp);
+          const jpgPath = await renderTextbookPageImage(book, rp, 1120);
+          if (jpgPath && fs.existsSync(jpgPath)) {
+            pageSnapshots.push({
+              page: Number(e.page),
+              rawPage: rp,
+              section: String(e.section || '').trim(),
+              dataUri: 'data:image/jpeg;base64,' + fs.readFileSync(jpgPath).toString('base64'),
+            });
+          }
+          if (pageSnapshots.length >= 16) break;
+        }
+        pageSnapshots.sort((a, b) => a.page - b.page);
+      }
+      const finalRes = await synth.synthesizeFinalNotes({ session, book, pageSnapshots });
+
+      const dir = sessionDir(sid);
+      const safeTitle = String(session.title || 'lecture').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 48);
+      const dateTag = session.startedAt.slice(0, 10);
+      const pageSuffix = finalRes.hasRealPages ? `_${finalRes.pageRange.replace(/[^\w.-]/g, '')}` : '';
+      const baseName = `${dateTag}_${safeTitle}${pageSuffix}`;
+      const mdName = `${baseName}.md`;
+      const htmlName = `${baseName}.html`;
+      const pdfName = `${baseName}.pdf`;
+      const mdPath = path.join(dir, mdName);
+      const htmlPath = path.join(dir, htmlName);
+      const pdfPath = path.join(dir, pdfName);
+      fs.writeFileSync(mdPath, finalRes.markdown, 'utf8');
+      fs.writeFileSync(htmlPath, finalRes.html, 'utf8');
+
+      let generatedPdfPath = '';
+      const chromeBin = [
+        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      ].find((p) => fs.existsSync(p));
+      if (chromeBin) {
+        try {
+          await new Promise((resolve, reject) => {
+            require('child_process').execFile(
+              chromeBin,
+              ['--headless=new', '--disable-gpu', '--no-sandbox', '--no-pdf-header-footer', `--print-to-pdf=${pdfPath}`, `file://${htmlPath}`],
+              { timeout: 30000 },
+              (err) => err ? reject(err) : resolve()
+            );
+          });
+          if (fs.existsSync(pdfPath) && fs.statSync(pdfPath).size > 1000) {
+            generatedPdfPath = pdfPath;
+          }
+        } catch (e) {
+          log('pdf render failed: ' + ((e && e.message) || e));
+        }
+      }
+
+      let gdriveSavedPath = '';
+      if (config.gdriveDir) {
+        try {
+          fs.mkdirSync(config.gdriveDir, { recursive: true });
+          const srcToCopy = generatedPdfPath || mdPath;
+          gdriveSavedPath = path.join(config.gdriveDir, path.basename(srcToCopy));
+          fs.copyFileSync(srcToCopy, gdriveSavedPath);
+        } catch (e) {
+          log('gdrive export failed: ' + ((e && e.message) || e));
+          gdriveSavedPath = '';
+        }
+      }
+
+      let telegramPush = { ok: false, skipped: 'disabled' };
+      if (config.autoPushTelegram) {
+        telegramPush = await pushLectureToTelegram({
+          summary: finalRes.telegramSummary,
+          markdownPath: generatedPdfPath || mdPath,
+          fileName: generatedPdfPath ? pdfName : mdName,
+        });
+      }
+
+      session.status = 'finished';
+      session.finishedAt = new Date().toISOString();
+      session.finalNotes = {
+        pageRange: finalRes.pageRange,
+        markdownPath: mdPath,
+        htmlPath,
+        pdfPath: generatedPdfPath,
+        markdownFile: mdName,
+        pdfFile: generatedPdfPath ? pdfName : '',
+        gdriveSavedPath,
+        telegramPush,
+        telegramSummary: finalRes.telegramSummary,
+      };
+      saveSession(session);
+      emitSse(sid, 'finished', session.finalNotes);
+      log(`session finished: ${sid} -> ${generatedPdfPath ? pdfName : mdName}`);
+      return {
+        ok: true,
+        session,
+        finalNotes: session.finalNotes,
+        markdown: finalRes.markdown,
+      };
+    });
+  }
+
   const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
 
-    // CORS headers for iPad / Safari / local Web UI
+    // CORS headers for iPad / Safari / local Web UI + Chrome Private Network Access (SharePoint HTTPS -> 127.0.0.1 signal)
     res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Book-Title, X-File-Name, X-Chunk-Index, X-Elapsed-Sec, X-File-Ext');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
     if (req.method === 'OPTIONS') {
@@ -485,6 +598,95 @@ function createLectureServer(overrides = {}) {
           sessionsCount: listSessions().length,
           activeSession: listSessions().find((s) => s.status === 'recording') || null,
         });
+      }
+
+      // Loopback-only automatic lecture title/rollover signal from SharePoint auto-next v3 script
+      if (u.pathname === '/api/lecture-signal' && (req.method === 'GET' || req.method === 'POST')) {
+        const remIp = String((req.socket && req.socket.remoteAddress) || '');
+        const isLoopback = remIp === '127.0.0.1' || remIp === '::1' || remIp === '::ffff:127.0.0.1';
+        if (!isLoopback && !isAuthorized(req, u)) {
+          return sendJson(401, { ok: false, error: 'unauthorized' });
+        }
+        let payload = {};
+        if (req.method === 'POST') {
+          try { payload = await readJsonBody(req, 64 * 1024); } catch {}
+        }
+        const rawTitle = String(payload.title || u.searchParams.get('title') || '').replace(/\.mp4$/i, '').replace(/\s+/g, ' ').trim();
+        const rawSubj = String(payload.subject || u.searchParams.get('subject') || '').trim();
+        const evType = String(payload.event || u.searchParams.get('event') || 'playing').trim();
+        if (!rawTitle) return sendJson(200, { ok: true, ignored: 'empty-title' });
+
+        const normSubj = /財務諸表|財表|财表/.test(`${rawSubj} ${rawTitle}`)
+          ? '財務諸表論'
+          : (/簿記|簿记/.test(`${rawSubj} ${rawTitle}`) ? '簿記論' : 'その他');
+        const fullTitle = (normSubj !== 'その他' && !new RegExp(normSubj.slice(0, 2)).test(rawTitle))
+          ? `${rawTitle}（${normSubj}）`
+          : rawTitle;
+        const normKey = (s) => String(s || '').replace(/\.mp4$/i, '').replace(/[\s\u3000（）()_]/g, '').toLowerCase();
+
+        const allBooks = textbooks.listBooks();
+        const matchedBook = allBooks.find((b) => {
+          if (normSubj === '財務諸表論') return /財務諸表|財表|财表/.test(b.title);
+          if (normSubj === '簿記論') return /簿記|簿记/.test(b.title);
+          return false;
+        }) || null;
+
+        const allSessions = listSessions();
+        const subjRecording = allSessions.find((s) => {
+          if (s.status !== 'recording') return false;
+          const sSubj = /財務諸表|財表|财表/.test(`${s.title} ${s.bookTitle}`)
+            ? '財務諸表論'
+            : (/簿記|簿记/.test(`${s.title} ${s.bookTitle}`) ? '簿記論' : 'その他');
+          return sSubj === normSubj;
+        });
+
+        if (subjRecording) {
+          if (normKey(subjRecording.title) === normKey(fullTitle) || normKey(subjRecording.title) === normKey(rawTitle)) {
+            return sendJson(200, { ok: true, action: 'same-lecture', sessionId: subjRecording.id, title: subjRecording.title });
+          }
+          const curSess = loadSession(subjRecording.id);
+          const dryCount = ((curSess && curSess.entries) || []).filter((e) => e.status !== 'chitchat').length;
+          if (curSess && dryCount <= 2) {
+            curSess.title = fullTitle;
+            if (!curSess.bookId && matchedBook) {
+              curSess.bookId = matchedBook.id;
+              curSess.bookTitle = matchedBook.title;
+            }
+            saveSession(curSess);
+            emitSse(curSess.id, 'snapshot', curSess);
+            log(`lecture-signal renamed ${curSess.id} -> ${fullTitle}`);
+            return sendJson(200, { ok: true, action: 'renamed', sessionId: curSess.id, title: fullTitle });
+          }
+          const newId = 'lec_' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '_' + crypto.randomBytes(3).toString('hex');
+          const newSess = {
+            id: newId,
+            title: fullTitle,
+            bookId: matchedBook ? matchedBook.id : (curSess ? curSess.bookId : ''),
+            bookTitle: matchedBook ? matchedBook.title : (curSess ? curSess.bookTitle : ''),
+            status: 'recording',
+            startedAt: new Date().toISOString(),
+            finishedAt: '',
+            durationSec: 0,
+            currentPage: 0,
+            chunks: [],
+            entries: [],
+            confused: [],
+            boards: [],
+            finalNotes: null,
+          };
+          saveSession(newSess);
+          log(`lecture-signal rollover (${normSubj}): ${subjRecording.id} -> ${newId} (${fullTitle}) event=${evType}`);
+          emitSse(subjRecording.id, 'rollover', {
+            oldSessionId: subjRecording.id,
+            newSessionId: newId,
+            title: fullTitle,
+            subject: normSubj,
+          });
+          finishSessionById(subjRecording.id).catch((e) => log('auto-finish err: ' + ((e && e.message) || e)));
+          return sendJson(200, { ok: true, action: 'rollover', oldSessionId: subjRecording.id, newSessionId: newId, title: fullTitle });
+        }
+
+        return sendJson(200, { ok: true, action: 'noted-idle', subject: normSubj, title: fullTitle });
       }
 
       if (!isAuthorized(req, u)) {
@@ -1078,117 +1280,7 @@ function createLectureServer(overrides = {}) {
       const finishMatch = u.pathname.match(/^\/api\/sessions\/([a-zA-Z0-9_-]+)\/finish$/);
       if (finishMatch && req.method === 'POST') {
         const sid = finishMatch[1];
-        const out = await enqueueSessionTask(sid, async () => {
-          const session = loadSession(sid);
-          if (!session) return { ok: false, statusCode: 404, error: 'session-not-found' };
-          const book = session.bookId ? textbooks.getBook(session.bookId) : null;
-          // Collect unique textbook original page screenshots for side-by-side reference in final PDF/HTML
-          const pageSnapshots = [];
-          if (book) {
-            const seenRaw = new Set();
-            for (const e of (session.entries || [])) {
-              if (!e || e.status === 'chitchat' || !e.page || !e.rawPage) continue;
-              const rp = Number(e.rawPage);
-              if (!rp || seenRaw.has(rp)) continue;
-              seenRaw.add(rp);
-              const jpgPath = await renderTextbookPageImage(book, rp, 1120);
-              if (jpgPath && fs.existsSync(jpgPath)) {
-                pageSnapshots.push({
-                  page: Number(e.page),
-                  rawPage: rp,
-                  section: String(e.section || '').trim(),
-                  dataUri: 'data:image/jpeg;base64,' + fs.readFileSync(jpgPath).toString('base64'),
-                });
-              }
-              if (pageSnapshots.length >= 16) break;
-            }
-            pageSnapshots.sort((a, b) => a.page - b.page);
-          }
-          const finalRes = await synth.synthesizeFinalNotes({ session, book, pageSnapshots });
-
-          const dir = sessionDir(sid);
-          const safeTitle = String(session.title || 'lecture').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 48);
-          const dateTag = session.startedAt.slice(0, 10);
-          const pageSuffix = finalRes.hasRealPages ? `_${finalRes.pageRange.replace(/[^\w.-]/g, '')}` : '';
-          const baseName = `${dateTag}_${safeTitle}${pageSuffix}`;
-          const mdName = `${baseName}.md`;
-          const htmlName = `${baseName}.html`;
-          const pdfName = `${baseName}.pdf`;
-          const mdPath = path.join(dir, mdName);
-          const htmlPath = path.join(dir, htmlName);
-          const pdfPath = path.join(dir, pdfName);
-          fs.writeFileSync(mdPath, finalRes.markdown, 'utf8');
-          fs.writeFileSync(htmlPath, finalRes.html, 'utf8');
-
-          // Render print-grade A4 PDF via local headless Chrome when available
-          let generatedPdfPath = '';
-          const chromeBin = [
-            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-            '/Applications/Chromium.app/Contents/MacOS/Chromium',
-          ].find((p) => fs.existsSync(p));
-          if (chromeBin) {
-            try {
-              await new Promise((resolve, reject) => {
-                require('child_process').execFile(
-                  chromeBin,
-                  ['--headless=new', '--disable-gpu', '--no-sandbox', '--no-pdf-header-footer', `--print-to-pdf=${pdfPath}`, `file://${htmlPath}`],
-                  { timeout: 30000 },
-                  (err) => err ? reject(err) : resolve()
-                );
-              });
-              if (fs.existsSync(pdfPath) && fs.statSync(pdfPath).size > 1000) {
-                generatedPdfPath = pdfPath;
-              }
-            } catch (e) {
-              log('pdf render failed: ' + ((e && e.message) || e));
-            }
-          }
-
-          let gdriveSavedPath = '';
-          if (config.gdriveDir) {
-            try {
-              fs.mkdirSync(config.gdriveDir, { recursive: true });
-              const srcToCopy = generatedPdfPath || mdPath;
-              gdriveSavedPath = path.join(config.gdriveDir, path.basename(srcToCopy));
-              fs.copyFileSync(srcToCopy, gdriveSavedPath);
-            } catch (e) {
-              log('gdrive export failed: ' + ((e && e.message) || e));
-              gdriveSavedPath = '';
-            }
-          }
-
-          let telegramPush = { ok: false, skipped: 'disabled' };
-          if (config.autoPushTelegram) {
-            telegramPush = await pushLectureToTelegram({
-              summary: finalRes.telegramSummary,
-              markdownPath: generatedPdfPath || mdPath,
-              fileName: generatedPdfPath ? pdfName : mdName,
-            });
-          }
-
-          session.status = 'finished';
-          session.finishedAt = new Date().toISOString();
-          session.finalNotes = {
-            pageRange: finalRes.pageRange,
-            markdownPath: mdPath,
-            htmlPath,
-            pdfPath: generatedPdfPath,
-            markdownFile: mdName,
-            pdfFile: generatedPdfPath ? pdfName : '',
-            gdriveSavedPath,
-            telegramPush,
-            telegramSummary: finalRes.telegramSummary,
-          };
-          saveSession(session);
-          emitSse(sid, 'finished', session.finalNotes);
-          log(`session finished: ${sid} -> ${generatedPdfPath ? pdfName : mdName}`);
-          return {
-            ok: true,
-            session,
-            finalNotes: session.finalNotes,
-            markdown: finalRes.markdown,
-          };
-        });
+        const out = await finishSessionById(sid);
         return sendJson(out.ok ? 200 : (out.statusCode || 500), out);
       }
 
