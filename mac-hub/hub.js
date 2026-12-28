@@ -3891,7 +3891,7 @@ function startHubHttpServer() {
       || String(req.headers['x-fishpet-token'] || '').trim()
       || String(u.searchParams.get('token') || '');
     if (u.pathname === '/api/health/theater-context' && req.method === 'GET') {
-      const lanTok = deriveLanPowerToken();
+      const lanTok = derivePcLanPowerToken();
       const okAuth = (hubConfig.apiToken && auth === hubConfig.apiToken)
         || (lanTok && auth === lanTok && isPrivateLanRemote(req.socket && req.socket.remoteAddress));
       if (!okAuth) return send(401, { ok: false, error: 'unauthorized' });
