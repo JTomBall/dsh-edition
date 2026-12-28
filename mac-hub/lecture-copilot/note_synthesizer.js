@@ -27,7 +27,10 @@ function formatTextbookSnippet(matchedPages) {
     return '（未提供课本或本段未匹配到特定页码）';
   }
   return matchedPages
-    .map((p) => `--- 课本第 ${p.page} 页（${p.heading || 'P.' + p.page}）---\n${String(p.text || '').slice(0, 1400)}`)
+    .map((p) => {
+      const loc = [p.subBook, p.chapter, `P.${p.page}`].filter(Boolean).join(' · ');
+      return `--- ${loc}（${p.heading || 'P.' + p.page}）---\n${String(p.text || '').slice(0, 1400)}`;
+    })
     .join('\n\n');
 }
 
@@ -344,6 +347,27 @@ function createNoteSynthesizer({ aiService }) {
         + vocabRows.map((v) => `| ${v.jp} | ${v.reading || '-'} | ${v.zh || '-'} |`).join('\n')
       : '';
 
+    const exLinkMap = new Map();
+    for (const e of entries) {
+      for (const lx of (e.linkedExercises || [])) {
+        if (!lx || !lx.rawPage) continue;
+        const key = `${lx.subBook}:${lx.printedPage}`;
+        if (!exLinkMap.has(key)) {
+          exLinkMap.set(key, {
+            section: e.section || e.chapter || '',
+            subBook: lx.subBook || '問題集',
+            printedPage: lx.printedPage,
+            heading: lx.heading || '',
+          });
+        }
+      }
+    }
+    const exLinkRows = [...exLinkMap.values()];
+    const exLinksMd = exLinkRows.length
+      ? '\n\n## 7. 📝 本节关联习题索引（教材 ↔ 問題集）\n\n| 对应知识点 | 习题册 / 真题册 | 页码 | 题目提示 |\n|---|---|---|---|\n'
+        + exLinkRows.map((x) => `| ${x.section || '-'} | ${x.subBook} | P.${x.printedPage} | ${x.heading || '-'} |`).join('\n')
+      : '';
+
     const transcriptMd = (session.chunks || []).length
       ? '\n\n---\n\n## 附录：带时间轴日语原声转写\n\n'
         + session.chunks
@@ -364,8 +388,8 @@ function createNoteSynthesizer({ aiService }) {
       '',
     ].join('\n');
 
-    const fullMarkdown = headerMd + bodyMd + vocabMd + transcriptMd + '\n';
-    const mainBodyHtml = renderMarkdownBodyHtml(bodyMd + vocabMd);
+    const fullMarkdown = headerMd + bodyMd + vocabMd + exLinksMd + transcriptMd + '\n';
+    const mainBodyHtml = renderMarkdownBodyHtml(bodyMd + vocabMd + exLinksMd);
     const snapshotsHtml = Array.isArray(pageSnapshots) && pageSnapshots.length
       ? `<section class="textbook-snaps">
           <h2>📖 教材原页截图对照（共 ${pageSnapshots.length} 页）</h2>

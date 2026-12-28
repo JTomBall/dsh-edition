@@ -192,6 +192,19 @@
       <span id="heartbeatText"><i class="hb-dot"></i>等待语音切片…</span>
       <button id="btnToggleChitchat" class="secondary" style="padding:3px 9px;font-size:.76rem;" onclick="toggleShowChitchat()">👁 显示闲聊原文</button>
     </div>
+    <div id="bookSearchBar" style="display:none;padding:8px 10px;border-radius:10px;background:var(--panel-2);border:1px solid var(--border);">
+      <div class="row" style="gap:6px;">
+        <input id="bookSearchInput" placeholder="🔍 全文搜本科目 PDF（章节 / 术语 / 页码 / 关联习题，如 税効果、リース、問2）" style="margin:0;background:var(--card);flex:1;" onkeydown="if(event.key==='Enter') runBookFullSearch()" />
+        <select id="bookSearchKind" style="margin:0;width:auto;min-width:96px;background:var(--card);">
+          <option value="all">全部资料</option>
+          <option value="textbook">📘 课本正文</option>
+          <option value="problem">📝 习题/真题</option>
+        </select>
+        <button onclick="runBookFullSearch()" style="white-space:nowrap;padding:7px 11px;">搜索</button>
+        <button class="secondary" onclick="clearBookFullSearch()" style="white-space:nowrap;padding:7px 9px;">收起</button>
+      </div>
+      <div id="bookSearchResults" style="display:none;margin-top:8px;max-height:220px;overflow:auto;display:none;flex-direction:column;gap:6px;"></div>
+    </div>
     <div id="liveFeed" class="feed">
       <div class="muted">点击左侧「新建」开一节课，再用「🖥️ 拾取网课标签页音频」或「🎙️ 麦克风实时听课」即可直接在 Mac mini / 电脑 / iPad 浏览器挂着实时出笔记…</div>
     </div>
@@ -523,7 +536,7 @@ function renderSubjectSessions() {
   el.innerHTML = rows.map((s) => {
     const isSel = s.id === activeSessionId;
     const st = s.status === 'recording' ? '🔴 听课中' : '✅ 已归档';
-    const pdfHref = apiUrl(`/api/sessions/${encodeURIComponent(s.id)}/export?format=pdf&token=${encodeURIComponent(API_TOKEN)}`);
+    const pdfHref = apiUrl(`/api/sessions/${encodeURIComponent(s.id)}/export.pdf?token=${encodeURIComponent(API_TOKEN)}`);
     const pdfChip = s.hasNotes
       ? `<a class="pdf-chip" href="${pdfHref}" target="_blank" onclick="event.stopPropagation()" title="打开本讲独立 A4 PDF（与 Google Drive 同步对齐）">📕 PDF</a>`
       : `<span class="muted" style="font-size:.7rem;">未出PDF</span>`;
@@ -601,26 +614,70 @@ function renderEntryCard(e) {
   const extras = (e.teacherExtras || []).map(x => `<li>${esc(x)}</li>`).join('');
   const exams = (e.examAlerts || []).map(x => `<div class="exam-badge">⭐ 考点/作业：${esc(x)}</div>`).join('');
   const vocab = (e.vocab || []).map(v => `<span>${esc(v.jp)}${v.reading ? '（'+esc(v.reading)+'）' : ''}：${esc(v.zh)}</span>`).join('');
-  const snapBtn = (e.rawPage && currentSessionObj && currentSessionObj.bookId)
-    ? `<div style="margin-top:8px;"><button class="secondary" style="padding:4px 10px;font-size:.78rem;" onclick="openTextbookPreview('${esc(currentSessionObj.bookId)}', ${Number(e.rawPage)}, ${Number(e.page || e.rawPage)})">📖 查看教材原页对照 (P.${esc(e.page || e.rawPage)})</button></div>`
-    : '';
+  const locText = [e.subBook, e.chapter, e.page ? `P.${e.page}` : ''].filter(Boolean).join(' · ');
+  const curBookId = currentSessionObj && currentSessionObj.bookId;
+  const linkBtns = [];
+  if (e.rawPage && curBookId) {
+    const lbl = esc([e.subBook || '教材原页', `P.${e.page || e.rawPage}`].join(' · '));
+    linkBtns.push(`<button class="secondary" style="padding:4px 10px;font-size:.77rem;" onclick="openTextbookPreview('${esc(curBookId)}', ${Number(e.rawPage)}, ${Number(e.page || e.rawPage)}, '${lbl}')">📖 ${lbl}</button>`);
+  }
+  for (const lx of (e.linkedExercises || [])) {
+    if (!lx || !lx.rawPage || !curBookId) continue;
+    const tag = lx.kind === 'past_exam' ? '🏛️ 真题' : '📝 关联习题';
+    const lbl = esc(`${lx.subBook || '問題集'} · P.${lx.printedPage || lx.rawPage}`);
+    linkBtns.push(`<button class="secondary" style="padding:4px 10px;font-size:.77rem;border-color:var(--warn);color:var(--warn);" onclick="openTextbookPreview('${esc(curBookId)}', ${Number(lx.rawPage)}, ${Number(lx.printedPage || lx.rawPage)}, '${lbl}')">${tag}：${lbl}</button>`);
+  }
+  const snapRow = linkBtns.length ? `<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;">${linkBtns.join('')}</div>` : '';
   return `<div class="entry">
     <div class="entry-head">
-      <span>${e.page ? `<span class="page-badge">P.${e.page}</span> ` : ''}<b>${esc(e.section || '课堂要点')}</b></span>
+      <span>${locText ? `<span class="page-badge">${esc(locText)}</span> ` : ''}<b>${esc(e.section || '课堂要点')}</b></span>
       <span>${fmtSec(e.elapsedSec)}</span>
     </div>
     ${e.textbookRef ? `<div class="muted">📖 ${esc(e.textbookRef)}</div>` : ''}
     ${extras ? `<ul class="extras">${extras}</ul>` : ''}
     ${exams}
     ${vocab ? `<div class="vocab">${vocab}</div>` : ''}
-    ${snapBtn}
+    ${snapRow}
     ${e.rawJa ? `<div class="raw-ja">🇯🇵 ${esc(e.rawJa)}</div>` : ''}
   </div>`;
 }
 
-let tbPreviewState = { bookId: '', rawPage: 1, dispPage: 1 };
-function openTextbookPreview(bookId, rawPage, dispPage) {
-  tbPreviewState = { bookId, rawPage: Math.max(1, Number(rawPage) || 1), dispPage: Number(dispPage) || Number(rawPage) || 1 };
+async function runBookFullSearch() {
+  const curBookId = (currentSessionObj && currentSessionObj.bookId) || (document.getElementById('bookSelect') && document.getElementById('bookSelect').value);
+  if (!curBookId) return showLecNotice('请先绑定或选择本科目课本', true);
+  const q = ((document.getElementById('bookSearchInput') && document.getElementById('bookSearchInput').value) || '').trim();
+  if (!q) return;
+  const kind = (document.getElementById('bookSearchKind') && document.getElementById('bookSearchKind').value) || 'all';
+  const box = document.getElementById('bookSearchResults');
+  box.style.display = 'flex';
+  box.innerHTML = '<div class="muted">🔍 正在全文检索 PDF 课本与习题册…</div>';
+  try {
+    const r = await fetch(apiUrl(`/api/books/${encodeURIComponent(curBookId)}/search?q=${encodeURIComponent(q)}&kind=${encodeURIComponent(kind)}&limit=12`), { headers: authHeaders() }).then(x => x.json());
+    if (!r.ok || !r.results || !r.results.length) {
+      box.innerHTML = '<div class="muted">未检索到匹配页，换个关键词或页码试试～</div>';
+      return;
+    }
+    box.innerHTML = r.results.map((it) => {
+      const icon = it.subBookKind === 'past_exam' ? '🏛️' : (it.subBookKind === 'problem' ? '📝' : '📘');
+      const title = `${it.subBook}${it.chapter ? ' · ' + it.chapter : ''} · P.${it.printedPage}`;
+      return `<div class="lec-item" onclick="openTextbookPreview('${esc(curBookId)}', ${Number(it.rawPage)}, ${Number(it.printedPage)}, '${esc(title)}')">
+        <div class="lec-item-top"><span class="lec-item-title">${icon} ${esc(title)}</span><span class="pdf-chip">查看原页</span></div>
+        <div class="muted" style="font-size:.75rem;">${esc(it.snippet)}</div>
+      </div>`;
+    }).join('');
+  } catch (e) {
+    box.innerHTML = `<div class="muted">❌ 检索失败：${esc(e.message || e)}</div>`;
+  }
+}
+
+function clearBookFullSearch() {
+  const box = document.getElementById('bookSearchResults');
+  if (box) { box.style.display = 'none'; box.innerHTML = ''; }
+}
+
+let tbPreviewState = { bookId: '', rawPage: 1, dispPage: 1, label: '' };
+function openTextbookPreview(bookId, rawPage, dispPage, label = '') {
+  tbPreviewState = { bookId, rawPage: Math.max(1, Number(rawPage) || 1), dispPage: Number(dispPage) || Number(rawPage) || 1, label: String(label || '') };
   let modal = document.getElementById('tbPreviewModal');
   if (!modal) {
     modal = document.createElement('div');
@@ -654,7 +711,7 @@ function stepTextbookPreview(delta) {
 function renderTextbookPreviewImg() {
   const t = document.getElementById('tbPreviewTitle');
   const img = document.getElementById('tbPreviewImg');
-  if (t) t.textContent = `📖 教材原页对照 · P.${tbPreviewState.dispPage}`;
+  if (t) t.textContent = tbPreviewState.label ? `📖 ${tbPreviewState.label}（P.${tbPreviewState.dispPage}）` : `📖 教材原页对照 · P.${tbPreviewState.dispPage}`;
   if (img) img.src = apiUrl(`/api/books/${encodeURIComponent(tbPreviewState.bookId)}/page-image/${tbPreviewState.rawPage}?w=1240&token=${encodeURIComponent(API_TOKEN)}`);
 }
 
@@ -817,8 +874,11 @@ function renderSession(s) {
   document.getElementById('activeTitle').textContent = (s.status === 'recording' ? '🔴 ' : '📘 ') + s.title;
   document.title = `${capRunning ? '🔴录 ' : (s.status === 'recording' ? '🟡 ' : '📘 ')}${s.title} · 课堂副驾驶`;
   const pEl = document.getElementById('pageIndicator');
-  if (s.currentPage) { pEl.style.display = ''; pEl.textContent = '当前 P.' + s.currentPage; }
+  const locNow = [s.currentSubBook, s.currentChapter, s.currentPage ? 'P.' + s.currentPage : ''].filter(Boolean).join(' · ');
+  if (locNow) { pEl.style.display = ''; pEl.textContent = locNow; }
   else { pEl.style.display = 'none'; }
+  const searchBar = document.getElementById('bookSearchBar');
+  if (searchBar) searchBar.style.display = s.bookId ? 'block' : 'none';
   document.getElementById('sessionActions').style.display = 'flex';
   const pdfLink = document.getElementById('exportPdfLink');
   const mdLink = document.getElementById('exportMdLink');

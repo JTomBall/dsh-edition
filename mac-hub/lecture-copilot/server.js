@@ -345,8 +345,14 @@ function createLectureServer(overrides = {}) {
 
     const transcript = String(asrRes.text || '').trim();
     const match = book
-      ? textbooks.matchRelevantPages(book, transcript, { prevPage: session.currentPage || 0, topK: 3 })
-      : { pages: [], explicitPages: [], bestPage: session.currentPage || 0 };
+      ? textbooks.matchRelevantPages(book, transcript, {
+          prevPage: session.currentPage || 0,
+          prevRawPage: session.currentRawPage || 0,
+          prevSubBook: session.currentSubBook || '',
+          prevChapter: session.currentChapter || '',
+          topK: 3,
+        })
+      : { pages: [], explicitPages: [], bestPage: session.currentPage || 0, linkedExercises: [] };
 
     const chunkRecord = {
       chunkIndex: Number(chunkIndex),
@@ -394,6 +400,11 @@ function createLectureServer(overrides = {}) {
           ? ((match.pages || []).find((p) => Number(p.page) === Number(safePage)) || (match.pages && match.pages[0]))
           : null;
         const safeRawPage = safePage && matchedBest ? (Number(matchedBest.rawPage || matchedBest.page) || null) : null;
+        const safeSubBook = safePage && matchedBest ? String(matchedBest.subBook || '') : '';
+        const safeChapter = safePage && matchedBest ? String(matchedBest.chapter || '') : '';
+        const safeLinkedExercises = (safePage && !isOrientationSection && analyzed.status !== 'chitchat' && Array.isArray(match.linkedExercises))
+          ? match.linkedExercises.slice(0, 3)
+          : [];
         entry = {
           id: 'en_' + chunkRecord.chunkIndex,
           chunkIndex: chunkRecord.chunkIndex,
@@ -401,6 +412,9 @@ function createLectureServer(overrides = {}) {
           status: analyzed.status,
           page: safePage,
           rawPage: safeRawPage,
+          subBook: safeSubBook,
+          chapter: safeChapter,
+          linkedExercises: safeLinkedExercises,
           section: analyzed.section || '',
           textbookRef: analyzed.textbookRef || '',
           teacherExtras: analyzed.teacherExtras || [],
@@ -409,9 +423,17 @@ function createLectureServer(overrides = {}) {
           rawJa: transcript,
           createdAt: new Date().toISOString(),
         };
-        if (entry.page && entry.status !== 'chitchat') session.currentPage = entry.page;
+        if (entry.page && entry.status !== 'chitchat') {
+          session.currentPage = entry.page;
+          if (safeRawPage) session.currentRawPage = safeRawPage;
+          if (safeSubBook) session.currentSubBook = safeSubBook;
+          if (safeChapter) session.currentChapter = safeChapter;
+        }
         if (book && safeRawPage && entry.status !== 'chitchat') {
           renderTextbookPageImage(book, safeRawPage, 1180).catch(() => {});
+          if (safeLinkedExercises.length && safeLinkedExercises[0].rawPage) {
+            renderTextbookPageImage(book, safeLinkedExercises[0].rawPage, 1180).catch(() => {});
+          }
         }
         session.entries = session.entries || [];
         session.entries.push(entry);
@@ -833,7 +855,20 @@ function createLectureServer(overrides = {}) {
         }
       }
 
-      const bookPageImgMatch = u.pathname.match(/^\/api\/books\/([a-zA-Z0-9_-]+)\/page-image\/(\d+)$/);
+      const bookSearchMatch = u.pathname.match(/^\/api\/books\/([a-zA-Z0-9_-]+)\/search$/);
+    if (bookSearchMatch && req.method === 'GET') {
+      const bookId = bookSearchMatch[1];
+      const book = textbooks.getBook(bookId);
+      if (!book) return sendJson(404, { ok: false, error: 'book-not-found' });
+      const q = String(u.searchParams.get('q') || '').trim();
+      const kind = String(u.searchParams.get('kind') || 'all').trim();
+      const limit = Number(u.searchParams.get('limit')) || 12;
+      const results = q ? textbooks.searchBookPages(book, q, { kind, limit }) : [];
+      const struct = textbooks.buildStructuralIndex(book);
+      return sendJson(200, { ok: true, query: q, kind, subBooks: struct.subBooks, results });
+    }
+
+    const bookPageImgMatch = u.pathname.match(/^\/api\/books\/([a-zA-Z0-9_-]+)\/page-image\/(\d+)$/);
       if (bookPageImgMatch && req.method === 'GET') {
         const [, bookId, rawPageStr] = bookPageImgMatch;
         const book = textbooks.getBook(bookId);
