@@ -32,7 +32,43 @@ const CORE_JS_MODULES = Object.freeze([
   'voice_theater_scripts.js',
   'care_guide.js',
   'route_planner.js',
+  'market_watch.js',
+  'profit_guard.js',
+  'kabu_gateway.js',
+  'kabu_advisor.js',
+  'health_fitness_tracker.js',
 ]);
+
+function scanRecentFatalLogErrors(dataDir) {
+  const candidates = [
+    path.join(dataDir, 'hub.log'),
+    path.join(dataDir, 'launchd-stderr.log'),
+    path.join(dataDir, 'pet-main.log'),
+    path.join(dataDir, 'fishpet.log'),
+  ];
+  const errs = [];
+  const fatalRe = /(ReferenceError|TypeError|SyntaxError|UnhandledPromiseRejection|FATAL|EADDRINUSE|deadlock)/i;
+  for (const fp of candidates) {
+    try {
+      if (!fs.existsSync(fp)) continue;
+      const st = fs.statSync(fp);
+      if (Date.now() - st.mtimeMs > 20 * 60 * 1000) continue;
+      const readLen = Math.min(st.size, 32768);
+      if (readLen <= 0) continue;
+      const fd = fs.openSync(fp, 'r');
+      const buf = Buffer.alloc(readLen);
+      fs.readSync(fd, buf, 0, readLen, Math.max(0, st.size - readLen));
+      fs.closeSync(fd);
+      const lines = buf.toString('utf8').split(/\r?\n/).slice(-120);
+      for (const ln of lines) {
+        if (fatalRe.test(ln) && !/sync-diff|test|probe/i.test(ln)) {
+          errs.push(`${path.basename(fp)}: ${ln.trim().slice(0, 110)}`);
+        }
+      }
+    } catch {}
+  }
+  return errs.slice(-3);
+}
 
 function readJsonSafe(filePath, fallback = null) {
   try {
@@ -129,11 +165,36 @@ function buildSyncManifest({ appDir, dataDir, hostLabel = '' }) {
     journalLastAt = Number(pj[pj.length - 1] && pj[pj.length - 1].at) || 0;
   }
 
+  const agy = readJsonSafe(path.join(dataDir, 'agy-bridge.json'), {});
+  const deferredCount = Array.isArray(agy && agy.deferredInterjections) ? agy.deferredInterjections.length : 0;
+  const agyLastActiveAt = Number((agy && agy.lastActiveAt) || 0);
+  const q5 = agy && agy.usageWatch && agy.usageWatch.pendingResets && agy.usageWatch.pendingResets['gemini-5h'];
+  const qw = agy && agy.usageWatch && agy.usageWatch.pendingResets && agy.usageWatch.pendingResets['gemini-weekly'];
+  const usageLimited = Boolean(
+    (q5 && Number.isFinite(Number(q5.lastPct)) && Number(q5.lastPct) <= 5)
+    || (qw && Number.isFinite(Number(qw.lastPct)) && Number(qw.lastPct) <= 5)
+  );
+  let busyFlagAgeSec = 0;
+  try {
+    const bf = path.join(dataDir, 'agy-busy.flag');
+    if (fs.existsSync(bf)) {
+      busyFlagAgeSec = Math.round((Date.now() - fs.statSync(bf).mtimeMs) / 1000);
+    }
+  } catch {}
+  const recentErrors = scanRecentFatalLogErrors(dataDir);
+
   return {
     ok: true,
     hostLabel,
     generatedAt: new Date().toISOString(),
     modules,
+    health: {
+      deferredCount,
+      agyLastActiveAt,
+      usageLimited,
+      busyFlagAgeSec,
+      recentErrors,
+    },
     data: {
       reminders,
       voice,
@@ -231,6 +292,25 @@ function compareManifests(macM, pcM) {
     dataDiffs.push(`📓 搭档日志滞后约 ${hrs} 小时（${md.journalLastAt > pd.journalLastAt ? 'PC落后' : 'Mac落后'}）`);
   }
 
+  // Health, logs & context queue audit (Rule #20)
+  const mh = macM.health || {};
+  const ph = pcM.health || {};
+  if (Number(ph.deferredCount) > 0 && Number(ph.busyFlagAgeSec) === 0) {
+    dataDiffs.push(`PC 端上下文队列存在 ${ph.deferredCount} 条未消费插话（疑似遗漏）`);
+  }
+  if (Number(mh.deferredCount) > 0 && Number(mh.busyFlagAgeSec) === 0) {
+    dataDiffs.push(`Mac 端上下文队列存在 ${mh.deferredCount} 条未消费插话（疑似遗漏）`);
+  }
+  if (Number(ph.busyFlagAgeSec) > 1200) {
+    dataDiffs.push(`PC 端 agy-busy.flag 已滞留 ${Math.round(ph.busyFlagAgeSec / 60)} 分钟（疑似卡锁）`);
+  }
+  if (Array.isArray(ph.recentErrors) && ph.recentErrors.length) {
+    dataDiffs.push(`PC 端近 15 分钟日志异常：${ph.recentErrors[ph.recentErrors.length - 1]}`);
+  }
+  if (Array.isArray(mh.recentErrors) && mh.recentErrors.length) {
+    dataDiffs.push(`Mac 端近 15 分钟日志异常：${mh.recentErrors[mh.recentErrors.length - 1]}`);
+  }
+
   const allDiffs = [
     ...codeDiffs.map((x) => `🧩 代码模块：${x}`),
     ...dataDiffs,
@@ -244,6 +324,7 @@ function createSyncDiffGuard({
   dataDir,
   stateFile,
   intervalMs = 3 * 60 * 60 * 1000,
+  idleIntervalMs = 15 * 60 * 1000,
   fetchPcManifest,
   notifyDrift,
   log = () => {},
@@ -380,6 +461,25 @@ function createSyncDiffGuard({
     };
   }
 
+  let idleTimer = null;
+
+  function shouldRunIdle15mAudit() {
+    try {
+      const agy = readJsonSafe(path.join(dataDir, 'agy-bridge.json'), {});
+      const lastAct = Number((agy && agy.lastActiveAt) || 0);
+      const idleMs = lastAct > 0 ? (Date.now() - lastAct) : idleIntervalMs;
+      const q5 = agy && agy.usageWatch && agy.usageWatch.pendingResets && agy.usageWatch.pendingResets['gemini-5h'];
+      const qw = agy && agy.usageWatch && agy.usageWatch.pendingResets && agy.usageWatch.pendingResets['gemini-weekly'];
+      const limited = Boolean(
+        (q5 && Number.isFinite(Number(q5.lastPct)) && Number(q5.lastPct) <= 5)
+        || (qw && Number.isFinite(Number(qw.lastPct)) && Number(qw.lastPct) <= 5)
+      );
+      return limited || idleMs >= idleIntervalMs;
+    } catch {
+      return true;
+    }
+  }
+
   function start() {
     if (timer) return;
     // Initial gentle check 90s after boot only if >= 3h elapsed since last run
@@ -395,12 +495,21 @@ function createSyncDiffGuard({
       runCheck({ manual: false }).catch((e) => log('sync-diff periodic check err: ' + ((e && e.message) || e)));
     }, intervalMs);
     if (typeof timer.unref === 'function') timer.unref();
-    log(`sync-diff-guard armed: interval=${state.intervalHours}h (pass silently when PC offline)`);
+
+    // Rule #20: 15-minute self-audit when sustained idle/no-output or rate-limited (pass silently if PC offline)
+    idleTimer = setInterval(() => {
+      if (!shouldRunIdle15mAudit()) return;
+      runCheck({ manual: false, reason: 'idle_15m' }).catch((e) => log('sync-diff 15m audit err: ' + ((e && e.message) || e)));
+    }, Math.max(5 * 60 * 1000, idleIntervalMs));
+    if (typeof idleTimer.unref === 'function') idleTimer.unref();
+
+    log(`sync-diff-guard armed: interval=${state.intervalHours}h + idle15m=15m (pass silently when PC offline)`);
   }
 
   function stop() {
     if (bootTimer) { clearTimeout(bootTimer); bootTimer = null; }
     if (timer) { clearInterval(timer); timer = null; }
+    if (idleTimer) { clearInterval(idleTimer); idleTimer = null; }
   }
 
   return {

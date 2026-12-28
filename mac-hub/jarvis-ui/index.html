@@ -961,8 +961,27 @@
     </div>
   </section>
 
-  <!-- ==================== 6.5 📈 UFJ 现代证券台（只读看盘 C + 资金笼子交易草案 A） ==================== -->
+  <!-- ==================== 6.5 📈 UFJ 现代证券台（实时建议置顶 + K线 + 悬浮咨询） ==================== -->
   <section class="tab-pane" id="tab-kabu">
+    <div class="card" style="border-color:rgba(167,139,250,0.48);background:linear-gradient(135deg,rgba(109,40,217,0.14),rgba(15,23,42,0.88));">
+      <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <div class="card-title">🐱 哈基米实时策略建议 & 做空对冲收件箱 <span class="tag tag-cyan">🔒 只给建议 · 必须手动</span></div>
+          <div class="card-meta" id="kbAdvMeta">東証开盘每 60 秒自动巡检 · 绝不自动发单 · 支持信用做空(路線A)与反向ETF对冲(路線B)</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <button class="btn-ghost" id="kbAdvTog_profit_lock" style="padding:4px 8px;font-size:11.5px;" onclick="kbToggleAdv('profit_lock')">💰 锁盈</button>
+          <button class="btn-ghost" id="kbAdvTog_vwap_orderbook" style="padding:4px 8px;font-size:11.5px;" onclick="kbToggleAdv('vwap_orderbook')">📊 盘口</button>
+          <button class="btn-ghost" id="kbAdvTog_short_hedge" style="padding:4px 8px;font-size:11.5px;" onclick="kbToggleAdv('short_hedge')">🔻 做空对冲</button>
+          <button class="btn-ghost" id="kbAdvTog_margin_shield" style="padding:4px 8px;font-size:11.5px;" onclick="kbToggleAdv('margin_shield')">🛡️ 维持率</button>
+          <button class="btn-primary" style="padding:5px 11px;font-size:12px;" onclick="kbRunAdvisorScan()">🔍 立即体检 / 做空演练</button>
+        </div>
+      </div>
+      <div id="kbAdvList" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="row-sub">点右上角「🔍 立即体检 / 做空演练」即可基于实盘 18080 持仓与 10 档盘口生成策略建议卡，或点右下角「🐱 咨询哈基米」随时追问！</div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
         <div>
@@ -975,7 +994,8 @@
             <button id="kbEnvSimBtn" onclick="setKabuEnv('sim')">検証 18081</button>
           </div>
           <button class="btn-ghost" onclick="kabuControl('open_desktop')" title="在 Windows 台式机打开独立现代证券台窗口">🖥️ 桌面窗口</button>
-          <button class="btn-ghost" onclick="kabuControl('minimize_native')" title="把原版 kabuステーション 缩进后台托盘">📥 收起原版</button>
+          <button class="btn-ghost" onclick="kabuControl('minimize_native')" title="将原版 kabuステーション 完全隐藏离开任务栏，后台 API 照常运行">📥 隐藏原版</button>
+          <button class="btn-ghost" onclick="kabuControl('show_native')" title="重新唤出原版 kabuステーション 窗口">👁️ 唤出</button>
           <button class="btn-primary" style="padding:6px 12px;font-size:12px;" onclick="refreshKabuDesk(true)">🔄 刷新</button>
         </div>
       </div>
@@ -987,6 +1007,48 @@
         <div class="kb-kpi"><div class="kb-kpi-lbl">信用新建余力</div><div class="kb-kpi-val" id="kbKpiMargin" style="color:#a78bfa;">—</div><div class="kb-kpi-sub" id="kbKpiKeepRate">维持率 —</div></div>
         <div class="kb-kpi"><div class="kb-kpi-lbl">持仓未实现盈亏</div><div class="kb-kpi-val" id="kbKpiPnl">—</div><div class="kb-kpi-sub" id="kbKpiPnlPct">—</div></div>
       </div>
+    </div>
+
+    <div class="card" style="border-color:rgba(14,165,233,0.35);">
+      <details id="kbKlineDetails" ontoggle="if(this.open) kbLoadKline()">
+        <summary style="cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div>
+            <div class="card-title">📊 指数 / 股票 K 线图 <span class="tag tag-cyan" id="kbKlineSymTag">1346.T · MX225</span></div>
+            <div class="card-meta" id="kbKlineMeta">点击展开交互式蜡烛图 + MA5/MA20 均线 + 成交量（支持日经225 / 标普500 / 任意东证代码）</div>
+          </div>
+          <span class="tag tag-cyan" id="kbKlineToggleTag">展开 K 线 ▾</span>
+        </summary>
+        <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;justify-content:space-between;">
+            <div style="display:flex;gap:5px;flex-wrap:wrap;" id="kbKlineQuickSyms">
+              <button class="btn-ghost" style="padding:3px 8px;font-size:11.5px;" onclick="kbPickKlineSym('1346.T','MX225')">1346 MX225</button>
+              <button class="btn-ghost" style="padding:3px 8px;font-size:11.5px;" onclick="kbPickKlineSym('^N225','日经225')">^N225 日经</button>
+              <button class="btn-ghost" style="padding:3px 8px;font-size:11.5px;" onclick="kbPickKlineSym('1571.T','日经反1x')">1571 反1x</button>
+              <button class="btn-ghost" style="padding:3px 8px;font-size:11.5px;" onclick="kbPickKlineSym('1357.T','日经反2x')">1357 反2x</button>
+              <button class="btn-ghost" style="padding:3px 8px;font-size:11.5px;" onclick="kbPickKlineSym('1489.T','高配当50')">1489 高配当</button>
+              <button class="btn-ghost" style="padding:3px 8px;font-size:11.5px;" onclick="kbPickKlineSym('^GSPC','标普500')">^GSPC 标普</button>
+              <button class="btn-ghost" style="padding:3px 8px;font-size:11.5px;" onclick="kbPickKlineSym('JPY=X','USD/JPY')">USD/JPY</button>
+            </div>
+            <div style="display:flex;gap:5px;align-items:center;">
+              <input id="kbKlineInput" placeholder="代码如 7203" style="width:94px;padding:4px 7px;font-size:11.5px;" onkeydown="if(event.key==='Enter') kbPickKlineSym(this.value.trim(), this.value.trim())" />
+              <button class="btn-ghost" style="padding:4px 8px;font-size:11.5px;" onclick="kbPickKlineSym(document.getElementById('kbKlineInput').value.trim())">切标的</button>
+            </div>
+          </div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;justify-content:space-between;">
+            <div class="seg" id="kbKlineTfSeg">
+              <button onclick="kbSetKlineTf('1d','5m',this)">5分</button>
+              <button onclick="kbSetKlineTf('5d','15m',this)">15分</button>
+              <button class="active" onclick="kbSetKlineTf('3mo','1d',this)">日K(3月)</button>
+              <button onclick="kbSetKlineTf('1y','1d',this)">日K(1年)</button>
+              <button onclick="kbSetKlineTf('2y','1wk',this)">周K</button>
+            </div>
+            <div id="kbKlineHoverInfo" style="font:700 11.5px ui-monospace,Consolas,monospace;color:var(--sub);">悬停或触控图表查看开/高/低/收</div>
+          </div>
+          <div style="position:relative;width:100%;height:260px;background:rgba(15,23,42,0.75);border:1px solid var(--line);border-radius:11px;overflow:hidden;">
+            <canvas id="kbKlineCanvas" style="width:100%;height:100%;display:block;cursor:crosshair;"></canvas>
+          </div>
+        </div>
+      </details>
     </div>
 
     <div class="card" style="border-color:rgba(56,189,248,0.35);">
@@ -1015,22 +1077,30 @@
       </div>
     </div>
 
-    <div class="card" style="border-color:rgba(167,139,250,0.35);">
-      <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
+    <!-- Floating Hakimi Stock Consult Mini-Chat -->
+    <button id="kbAskFab" onclick="kbToggleAskPopup()" style="position:fixed;right:20px;bottom:84px;z-index:88;display:flex;align-items:center;gap:7px;padding:10px 15px;border-radius:999px;border:1px solid rgba(167,139,250,0.65);background:linear-gradient(135deg,#5b21b6,#2563eb);color:#fff;font-weight:800;font-size:13px;box-shadow:0 10px 28px rgba(37,99,235,0.42);cursor:pointer;">
+      <span>🐱 咨询哈基米</span>
+      <span id="kbAskDot" style="width:8px;height:8px;border-radius:50%;background:#34d399;box-shadow:0 0 8px #34d399;"></span>
+    </button>
+    <div id="kbAskPopup" style="display:none;position:fixed;right:18px;bottom:136px;z-index:89;width:min(370px,calc(100vw - 32px));max-height:520px;flex-direction:column;border-radius:16px;background:var(--panel);border:1px solid rgba(167,139,250,0.55);box-shadow:0 18px 46px rgba(2,6,23,0.65);overflow:hidden;">
+      <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 13px;background:linear-gradient(135deg,rgba(91,33,182,0.45),rgba(37,99,235,0.35));border-bottom:1px solid var(--line);">
         <div>
-          <div class="card-title">🎯 半自动策略顾问 & 做空对冲收件箱 <span class="tag tag-cyan">🔒 只给建议 · 必须手动</span></div>
-          <div class="card-meta" id="kbAdvMeta">仅東証开盘巡检 · 绝不自动发单 · 支持信用做空(路線A)与反向ETF对冲(路線B)</div>
+          <div style="font-weight:800;font-size:13.5px;">🐱 证券台参谋 · 哈基米</div>
+          <div style="font-size:11px;color:var(--sub);" id="kbAskSub">自动附带当前持仓、盘口与 K 线上下文</div>
         </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-          <button class="btn-ghost" id="kbAdvTog_profit_lock" style="padding:4px 8px;font-size:11.5px;" onclick="kbToggleAdv('profit_lock')">💰 锁盈</button>
-          <button class="btn-ghost" id="kbAdvTog_vwap_orderbook" style="padding:4px 8px;font-size:11.5px;" onclick="kbToggleAdv('vwap_orderbook')">📊 盘口</button>
-          <button class="btn-ghost" id="kbAdvTog_short_hedge" style="padding:4px 8px;font-size:11.5px;" onclick="kbToggleAdv('short_hedge')">🔻 做空对冲</button>
-          <button class="btn-ghost" id="kbAdvTog_margin_shield" style="padding:4px 8px;font-size:11.5px;" onclick="kbToggleAdv('margin_shield')">🛡️ 维持率</button>
-          <button class="btn-primary" style="padding:5px 11px;font-size:12px;" onclick="kbRunAdvisorScan()">🔍 立即体检 / 做空演练</button>
-        </div>
+        <button class="btn-ghost" style="padding:3px 8px;font-size:12px;" onclick="kbToggleAskPopup()">✕</button>
       </div>
-      <div id="kbAdvList" style="display:flex;flex-direction:column;gap:8px;">
-        <div class="row-sub">点右上角「🔍 立即体检 / 做空演练」即可基于实盘 18080 持仓与 10 档盘口生成策略建议卡，并在検証 18081 零风险试玩二次确认！</div>
+      <div style="display:flex;gap:5px;flex-wrap:wrap;padding:8px 10px;border-bottom:1px solid var(--line);background:rgba(15,23,42,0.4);">
+        <button class="btn-ghost" style="padding:3px 7px;font-size:11px;" onclick="kbAskQuick('结合我现在的实盘持仓和盈亏，点评一下今天的操作建议')">📊 评当前持仓</button>
+        <button class="btn-ghost" style="padding:3px 7px;font-size:11px;" onclick="kbAskQuick('现在适合用信用卖空还是买 1571/1357 做空对冲？给我具体参考点位')">🔻 做空对冲建议</button>
+        <button class="btn-ghost" style="padding:3px 7px;font-size:11px;" onclick="kbAskQuick('帮我分析一下当前正在看的这个标的最近 K 线走势和支撑压力位')">📈 析当前K线</button>
+      </div>
+      <div id="kbAskFeed" style="flex:1;min-height:170px;max-height:290px;overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:8px;font-size:12.2px;line-height:1.5;">
+        <div class="row-sub">点上方快捷按钮或直接打字问我，我会自动带上你正在看的盘口和持仓数据回复你～</div>
+      </div>
+      <div style="display:flex;gap:6px;padding:8px 10px;border-top:1px solid var(--line);background:var(--panel-2);">
+        <input id="kbAskInput" placeholder="问哈基米：现在能加仓/锁盈吗？" style="flex:1;padding:6px 9px;font-size:12.5px;" onkeydown="if(event.key==='Enter') kbSendAsk()" />
+        <button class="btn-primary" style="padding:6px 12px;font-size:12px;" onclick="kbSendAsk()">发送</button>
       </div>
     </div>
 
@@ -3374,6 +3444,260 @@ async function kbPgAct(action, id) {
   showToast(action === 'test' ? '🚨 已触发锁盈演练警报' : (r && r.ok ? '✅ 哨兵状态已更新' : '操作失败'));
   refreshKabuGuards(false);
 }
+
+// ==================== Kabu Interactive K-Line Chart ====================
+let kbKlineState = { symbol: '1346.T', label: 'MX225', range: '3mo', interval: '1d', data: null, hoverIdx: -1 };
+function kbPickKlineSym(sym, label) {
+  const s = String(sym || '').trim().toUpperCase();
+  if (!s) return;
+  kbKlineState.symbol = /^[0-9A-Z]{4}$/.test(s) ? (s + '.T') : s;
+  kbKlineState.label = label || kbKlineState.symbol;
+  const det = document.getElementById('kbKlineDetails');
+  if (det && !det.open) det.open = true;
+  kbLoadKline();
+}
+function kbSetKlineTf(range, interval, btnEl) {
+  kbKlineState.range = range;
+  kbKlineState.interval = interval;
+  const seg = document.getElementById('kbKlineTfSeg');
+  if (seg) seg.querySelectorAll('button').forEach((b) => b.classList.remove('active'));
+  if (btnEl) btnEl.classList.add('active');
+  kbLoadKline();
+}
+async function kbLoadKline() {
+  const det = document.getElementById('kbKlineDetails');
+  const tTag = document.getElementById('kbKlineToggleTag');
+  if (tTag && det) tTag.textContent = det.open ? '收起 K 线 ▴' : '展开 K 线 ▾';
+  const symTag = document.getElementById('kbKlineSymTag');
+  if (symTag) symTag.textContent = `${kbKlineState.symbol} · ${kbKlineState.label}`;
+  const meta = document.getElementById('kbKlineMeta');
+  if (meta) meta.textContent = `正在加载 ${kbKlineState.symbol} (${kbKlineState.range}/${kbKlineState.interval}) 真实 K 线…`;
+  try {
+    const r = await apiFetch(`/api/kabu/kline?symbol=${encodeURIComponent(kbKlineState.symbol)}&range=${encodeURIComponent(kbKlineState.range)}&interval=${encodeURIComponent(kbKlineState.interval)}`, { timeoutMs: 9000 });
+    if (!r || !r.ok || !Array.isArray(r.candles) || !r.candles.length) {
+      if (meta) meta.textContent = '⚠️ 暂未获取到 K 线数据：' + ((r && r.error) || '请检查代码');
+      return;
+    }
+    kbKlineState.data = r;
+    kbKlineState.hoverIdx = -1;
+    const last = r.candles[r.candles.length - 1];
+    const prev = r.previousClose || (r.candles.length > 1 ? r.candles[r.candles.length - 2].c : last.o);
+    const chgPct = prev ? ((last.c - prev) / prev) * 100 : 0;
+    if (meta) meta.textContent = `${r.shortName || r.symbol} · 最新 ${last.c.toLocaleString()} (${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%) · ${r.candles.length} 根K线 (红涨绿跌 · MA5黄 / MA20紫)`;
+    kbDrawKline();
+  } catch (e) {
+    if (meta) meta.textContent = '⚠️ K 线加载失败：' + (e.message || e);
+  }
+}
+function kbDrawKline() {
+  const canvas = document.getElementById('kbKlineCanvas');
+  const d = kbKlineState.data;
+  if (!canvas || !d || !Array.isArray(d.candles) || !d.candles.length) return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const w = canvas.clientWidth || 720;
+  const h = canvas.clientHeight || 260;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const cs = d.candles;
+  const padL = 8, padR = 56, padT = 14, padB = 22;
+  const chartH = Math.round((h - padT - padB) * 0.76);
+  const volTop = padT + chartH + 8;
+  const volH = Math.max(24, h - padB - volTop);
+  const plotW = w - padL - padR;
+
+  let hi = -Infinity, lo = Infinity, maxV = 1;
+  for (const c of cs) {
+    if (c.h > hi) hi = c.h;
+    if (c.l < lo) lo = c.l;
+    if (c.v > maxV) maxV = c.v;
+  }
+  const span = Math.max(1e-6, hi - lo);
+  hi += span * 0.06;
+  lo -= span * 0.06;
+  const yOf = (p) => padT + ((hi - p) / (hi - lo)) * chartH;
+  const stepX = plotW / Math.max(1, cs.length);
+  const bw = Math.max(2, Math.min(11, stepX * 0.68));
+
+  // Grid + right price labels
+  ctx.strokeStyle = 'rgba(148,163,184,0.14)';
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '10.5px ui-monospace,Consolas,monospace';
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const py = padT + (chartH / 4) * i;
+    const pv = hi - ((hi - lo) / 4) * i;
+    ctx.beginPath(); ctx.moveTo(padL, py); ctx.lineTo(w - padR, py); ctx.stroke();
+    ctx.fillText(pv >= 1000 ? Math.round(pv).toLocaleString() : pv.toFixed(2), w - padR + 4, py + 3);
+  }
+
+  // Candles & Volume
+  for (let i = 0; i < cs.length; i++) {
+    const c = cs[i];
+    const x = padL + stepX * i + stepX / 2;
+    const up = c.c >= c.o;
+    const col = up ? '#f43f5e' : '#10b981';
+    ctx.strokeStyle = col;
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.moveTo(x, yOf(c.h)); ctx.lineTo(x, yOf(c.l)); ctx.stroke();
+    const y1 = yOf(c.o), y2 = yOf(c.c);
+    const bh = Math.max(1.5, Math.abs(y2 - y1));
+    ctx.fillRect(x - bw / 2, Math.min(y1, y2), bw, bh);
+    const vh = (c.v / maxV) * volH;
+    ctx.globalAlpha = 0.42;
+    ctx.fillRect(x - bw / 2, volTop + volH - vh, bw, vh);
+    ctx.globalAlpha = 1;
+  }
+
+  // MA5 & MA20
+  const drawMa = (n, color) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    let started = false;
+    let sum = 0;
+    for (let i = 0; i < cs.length; i++) {
+      sum += cs[i].c;
+      if (i >= n) sum -= cs[i - n].c;
+      if (i >= n - 1) {
+        const x = padL + stepX * i + stepX / 2;
+        const y = yOf(sum / n);
+        if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+      }
+    }
+    ctx.stroke();
+  };
+  drawMa(5, '#f59e0b');
+  drawMa(20, '#a78bfa');
+
+  // Bottom dates
+  ctx.fillStyle = '#64748b';
+  const ticks = [0, Math.floor(cs.length / 2), cs.length - 1];
+  for (const idx of ticks) {
+    const dt = new Date(cs[idx].t);
+    const lbl = kbKlineState.interval.endsWith('m')
+      ? dt.toLocaleString('zh-CN', { month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false })
+      : dt.toLocaleDateString('zh-CN', { month:'2-digit', day:'2-digit' });
+    const x = Math.min(w - padR - 42, Math.max(padL, padL + stepX * idx));
+    ctx.fillText(lbl, x, h - 6);
+  }
+
+  // Crosshair
+  if (kbKlineState.hoverIdx >= 0 && kbKlineState.hoverIdx < cs.length) {
+    const c = cs[kbKlineState.hoverIdx];
+    const x = padL + stepX * kbKlineState.hoverIdx + stepX / 2;
+    const y = yOf(c.c);
+    ctx.strokeStyle = 'rgba(226,232,240,0.45)';
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, h - padB); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+    ctx.setLineDash([]);
+    const dt = new Date(c.t);
+    const dStr = kbKlineState.interval.endsWith('m')
+      ? dt.toLocaleString('zh-CN', { month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false })
+      : dt.toLocaleDateString('zh-CN', { year:'2-digit', month:'2-digit', day:'2-digit' });
+    const chg = c.o ? ((c.c - c.o) / c.o) * 100 : 0;
+    const info = document.getElementById('kbKlineHoverInfo');
+    if (info) info.textContent = `${dStr} 开${c.o.toFixed(1)} 高${c.h.toFixed(1)} 低${c.l.toFixed(1)} 收${c.c.toFixed(1)} (${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%)`;
+  }
+}
+(function bindKlineHover() {
+  const cv = document.getElementById('kbKlineCanvas');
+  if (!cv) return;
+  const onMove = (clientX) => {
+    const d = kbKlineState.data;
+    if (!d || !d.candles || !d.candles.length) return;
+    const rect = cv.getBoundingClientRect();
+    const relX = clientX - rect.left - 8;
+    const plotW = Math.max(1, rect.width - 64);
+    const idx = Math.max(0, Math.min(d.candles.length - 1, Math.floor((relX / plotW) * d.candles.length)));
+    if (idx !== kbKlineState.hoverIdx) { kbKlineState.hoverIdx = idx; kbDrawKline(); }
+  };
+  cv.addEventListener('mousemove', (e) => onMove(e.clientX));
+  cv.addEventListener('touchmove', (e) => { if (e.touches && e.touches[0]) onMove(e.touches[0].clientX); }, { passive: true });
+  cv.addEventListener('mouseleave', () => { kbKlineState.hoverIdx = -1; kbDrawKline(); });
+})();
+
+// ==================== Floating Hakimi Stock Consult Mini-Chat ====================
+let kbAskOpen = false;
+function kbToggleAskPopup() {
+  const pop = document.getElementById('kbAskPopup');
+  if (!pop) return;
+  kbAskOpen = !kbAskOpen;
+  pop.style.display = kbAskOpen ? 'flex' : 'none';
+  if (kbAskOpen) {
+    kbRenderAskFeed();
+    if (typeof loadHakimiHistory === 'function') loadHakimiHistory(false).then(kbRenderAskFeed).catch(() => {});
+  }
+}
+function kbRenderAskFeed() {
+  const box = document.getElementById('kbAskFeed');
+  if (!box) return;
+  const list = (typeof hkMessages !== 'undefined' && Array.isArray(hkMessages)) ? hkMessages.slice(-8) : [];
+  if (!list.length) {
+    box.innerHTML = '<div class="row-sub">点上方快捷按钮或直接打字问我，我会自动带上你正在看的盘口和持仓数据回复你～</div>';
+    return;
+  }
+  box.innerHTML = list.map((m) => {
+    const isU = m.role === 'user';
+    const bg = isU ? 'rgba(37,99,235,0.28)' : 'rgba(15,23,42,0.75)';
+    const align = isU ? 'flex-end' : 'flex-start';
+    const txt = String(m.text || m.content || '').slice(0, 650);
+    return `<div style="align-self:${align};max-width:92%;padding:7px 10px;border-radius:10px;background:${bg};border:1px solid var(--line);white-space:pre-wrap;word-break:break-word;"><b>${isU ? '你' : '🐱 哈基米'}：</b>${esc(txt)}</div>`;
+  }).join('');
+  box.scrollTop = box.scrollHeight;
+}
+function kbBuildStockContextPrefix() {
+  const parts = [`[证券台咨询上下文]`];
+  if (kbKlineState && kbKlineState.symbol) parts.push(`当前K线:${kbKlineState.symbol}(${kbKlineState.range}/${kbKlineState.interval})`);
+  const obCode = (document.getElementById('kbObCode') || {}).textContent;
+  const obPrice = (document.getElementById('kbObPrice') || {}).textContent;
+  if (obCode && obPrice && obPrice !== '—') parts.push(`盘口:${obCode} 现价${obPrice}`);
+  const eq = (document.getElementById('kbKpiEquity') || {}).textContent;
+  const pnl = (document.getElementById('kbKpiPnl') || {}).textContent;
+  const mgn = (document.getElementById('kbKpiMargin') || {}).textContent;
+  if (eq && eq !== '—') parts.push(`总资产:${eq} 浮盈:${pnl} 信用余力:${mgn}`);
+  return parts.join(' | ');
+}
+function kbAskQuick(prompt) {
+  const inp = document.getElementById('kbAskInput');
+  if (inp) inp.value = prompt;
+  kbSendAsk();
+}
+async function kbSendAsk() {
+  const inp = document.getElementById('kbAskInput');
+  if (!inp) return;
+  const q = inp.value.trim();
+  if (!q) return;
+  inp.value = '';
+  const fullText = `${kbBuildStockContextPrefix()}\n${q}`;
+  const box = document.getElementById('kbAskFeed');
+  if (box) {
+    box.innerHTML += `<div style="align-self:flex-end;max-width:92%;padding:7px 10px;border-radius:10px;background:rgba(37,99,235,0.28);border:1px solid var(--line);"><b>你：</b>${esc(q)}</div><div class="row-sub" style="align-self:flex-start;">⏳ 哈基米正在结合实盘数据思考中…</div>`;
+    box.scrollTop = box.scrollHeight;
+  }
+  try {
+    const r = await apiFetch('/api/hakimi/send', {
+      method: 'POST',
+      body: JSON.stringify({ text: fullText, attachments: [], includeContext: false }),
+      timeoutMs: 15000,
+    });
+    if (r && r.ok) {
+      showToast('🐱 已发给哈基米，回复将实时显示在浮窗中');
+      setTimeout(() => { if (typeof loadHakimiHistory === 'function') loadHakimiHistory(false).then(kbRenderAskFeed).catch(() => {}); }, 2500);
+    } else {
+      showToast((r && r.error) || '发送失败');
+    }
+  } catch (e) {
+    showToast('发送异常：' + (e.message || e));
+  }
+}
+setInterval(() => { if (kbAskOpen) kbRenderAskFeed(); }, 4000);
 async function kbConfirmProposal(token) {
   try {
     const r = await apiFetch('/api/kabu/confirm', { method: 'POST', body: JSON.stringify({ token }), timeoutMs: 10000 });

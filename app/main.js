@@ -5352,6 +5352,7 @@ function startLanPowerBridge() {
                 if (act === 'freeze') return send(200, await kabuGateway.emergencyStop());
                 if (act === 'unfreeze') return send(200, kabuGateway.unfreeze());
                 if (act === 'minimize_native') return send(200, await minimizeNativeKabuStation());
+                if (act === 'show_native') return send(200, await showNativeKabuStation());
                 if (act === 'open_desktop') return send(200, openKabuDeskWindow());
                 return send(400, { ok: false, error: 'unsupported-control-action' });
               }
@@ -11849,16 +11850,34 @@ function minimizeNativeKabuStation() {
   return new Promise((resolve) => {
     if (process.platform !== 'win32') return resolve({ ok: false, error: 'win32-only' });
     const ps = [
-      'Add-Type -TypeDefinition \'using System; using System.Runtime.InteropServices; public class KabuWinCtl { [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); }\';',
+      'Add-Type -TypeDefinition \'using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text; public class KabuWinCtl { public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd); [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextLength(IntPtr hWnd); public static int HidePid(uint pid) { int n = 0; EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p); if (p == pid && IsWindowVisible(h) && GetWindowTextLength(h) > 0) { ShowWindow(h, 0); n++; } return true; }, IntPtr.Zero); return n; } }\';',
       '$procs = Get-Process -Name "KabuS" -ErrorAction SilentlyContinue;',
       '$cnt = 0;',
-      'foreach ($p in $procs) { if ($p.MainWindowHandle -ne [IntPtr]::Zero) { [KabuWinCtl]::ShowWindow($p.MainWindowHandle, 6) | Out-Null; $cnt++; } }',
+      'foreach ($p in $procs) { $cnt += [KabuWinCtl]::HidePid([uint32]$p.Id); }',
       'Write-Output $cnt;',
     ].join(' ');
-    execFile('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps], { windowsHide: true, timeout: 5000 }, (err, stdout) => {
+    execFile('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps], { windowsHide: true, timeout: 6000 }, (err, stdout) => {
       if (err) return resolve({ ok: false, error: err.message });
-      const minimized = Number(String(stdout || '').trim()) || 0;
-      resolve({ ok: true, minimized, note: minimized > 0 ? '已将原版 kabuステーション 收起至任务栏/后台，API 引擎继续运行' : '原版 kabuステーション 已处于最小化/托盘状态' });
+      const hidden = Number(String(stdout || '').trim()) || 0;
+      resolve({ ok: true, hidden, note: hidden > 0 ? '已将原版 kabuステーション 完全隐藏离开任务栏，API 引擎继续后台运行' : '原版 kabuステーション 已处于隐藏状态（不在任务栏）' });
+    });
+  });
+}
+
+function showNativeKabuStation() {
+  return new Promise((resolve) => {
+    if (process.platform !== 'win32') return resolve({ ok: false, error: 'win32-only' });
+    const ps = [
+      'Add-Type -TypeDefinition \'using System; using System.Runtime.InteropServices; using System.Text; public class KabuWinShow { public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId); [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount); public static int ShowPid(uint pid) { int n = 0; EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p); if (p == pid) { var sb = new StringBuilder(256); GetWindowText(h, sb, 256); var t = sb.ToString(); if (t.Contains("kabu") || t.Contains("ステーション") || t.Contains("ログイン")) { ShowWindow(h, 5); ShowWindow(h, 9); SetForegroundWindow(h); n++; } } return true; }, IntPtr.Zero); return n; } }\';',
+      '$procs = Get-Process -Name "KabuS" -ErrorAction SilentlyContinue;',
+      '$cnt = 0;',
+      'foreach ($p in $procs) { $cnt += [KabuWinShow]::ShowPid([uint32]$p.Id); }',
+      'Write-Output $cnt;',
+    ].join(' ');
+    execFile('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps], { windowsHide: true, timeout: 6000 }, (err, stdout) => {
+      if (err) return resolve({ ok: false, error: err.message });
+      const shown = Number(String(stdout || '').trim()) || 0;
+      resolve({ ok: true, shown, note: shown > 0 ? '已唤出原版 kabuステーション 窗口' : '未找到运行中的 kabuステーション 窗口' });
     });
   });
 }
@@ -12249,6 +12268,7 @@ ipcMain.handle('pet:kabu-control', async (_e, action) => {
   if (act === 'freeze') return await kabuGateway.emergencyStop();
   if (act === 'unfreeze') return kabuGateway.unfreeze();
   if (act === 'minimize_native') return await minimizeNativeKabuStation();
+  if (act === 'show_native') return await showNativeKabuStation();
   return { ok: false, error: 'unsupported-action' };
 });
 ipcMain.handle('pet:kabu-advisor-get', () => (typeof kabuAdvisor !== 'undefined' && kabuAdvisor ? kabuAdvisor.getState() : { ok: false }));

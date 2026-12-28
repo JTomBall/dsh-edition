@@ -5245,6 +5245,53 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         const pcRes = await proxyPcEndpoint('/api/pc/kabu/advisor/draft', 'POST', body || {}, 6000);
         return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
       }
+      if (u.pathname === '/api/kabu/kline' && req.method === 'GET') {
+        try {
+          const rawSym = String(u.searchParams.get('symbol') || '1346.T').trim().toUpperCase();
+          const range = String(u.searchParams.get('range') || '3mo').trim();
+          const interval = String(u.searchParams.get('interval') || '1d').trim();
+          const yfSym = /^[0-9A-Z]{4}$/.test(rawSym) ? `${rawSym}.T` : rawSym;
+          const allowedRange = new Set(['1d', '5d', '1mo', '3mo', '6mo', '1y', '2y']);
+          const allowedInt = new Set(['5m', '15m', '30m', '1h', '1d', '1wk']);
+          const rParam = allowedRange.has(range) ? range : '3mo';
+          const iParam = allowedInt.has(interval) ? interval : '1d';
+          const yfUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yfSym)}?range=${rParam}&interval=${iParam}&includePrePost=false`;
+          const resp = await fetch(yfUrl, {
+            headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
+            signal: AbortSignal.timeout(8000),
+          });
+          if (!resp.ok) return send(502, { ok: false, error: `yahoo-http-${resp.status}` });
+          const j = await resp.json();
+          const res0 = j && j.chart && Array.isArray(j.chart.result) && j.chart.result[0];
+          if (!res0) return send(404, { ok: false, error: 'no-chart-data' });
+          const tsArr = res0.timestamp || [];
+          const q0 = (res0.indicators && res0.indicators.quote && res0.indicators.quote[0]) || {};
+          const candles = [];
+          for (let i = 0; i < tsArr.length; i++) {
+            const o = q0.open && q0.open[i];
+            const h = q0.high && q0.high[i];
+            const l = q0.low && q0.low[i];
+            const c = q0.close && q0.close[i];
+            const v = (q0.volume && q0.volume[i]) || 0;
+            if ([o, h, l, c].every((x) => x != null && Number.isFinite(Number(x)))) {
+              candles.push({ t: tsArr[i] * 1000, o: Number(o), h: Number(h), l: Number(l), c: Number(c), v: Number(v) || 0 });
+            }
+          }
+          return send(200, {
+            ok: true,
+            symbol: yfSym,
+            shortName: (res0.meta && (res0.meta.shortName || res0.meta.longName || res0.meta.symbol)) || yfSym,
+            currency: (res0.meta && res0.meta.currency) || 'JPY',
+            regularMarketPrice: res0.meta && res0.meta.regularMarketPrice,
+            previousClose: res0.meta && (res0.meta.chartPreviousClose || res0.meta.previousClose),
+            range: rParam,
+            interval: iParam,
+            candles: candles.slice(-140),
+          });
+        } catch (err) {
+          return send(500, { ok: false, error: (err && err.message) || 'kline-fetch-failed' });
+        }
+      }
       if (u.pathname === '/api/kabu/guards' && req.method === 'GET') {
         const fresh = u.searchParams.get('fresh') === '1' ? '?fresh=1' : '';
         const pcRes = await proxyPcEndpoint('/api/pc/kabu/guards' + fresh, 'GET', null, 6000);
