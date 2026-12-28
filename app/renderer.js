@@ -13354,6 +13354,13 @@ function applyPetNameUi(rawName) {
   };
   if (card) card.addEventListener('click', openWin);
   if (openBtn) openBtn.addEventListener('click', openWin);
+  const kabuOpenBtn = document.getElementById('tdKabuDeskOpenBtn');
+  if (kabuOpenBtn && typeof window.pet.openKabuDeskWindow === 'function') {
+    kabuOpenBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      window.pet.openKabuDeskWindow().catch(() => {});
+    });
+  }
 
   window.pet.getGameCalendar().then(renderGameCalPreview).catch(() => {});
   if (typeof window.pet.onGameCalendarUpdate === 'function') {

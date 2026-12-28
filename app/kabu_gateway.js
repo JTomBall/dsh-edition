@@ -239,6 +239,198 @@ class KabuGatewayService {
     };
   }
 
+  _normalizeBoard(raw, fallbackCode = '') {
+    if (!raw || typeof raw !== 'object') return null;
+    const sells = [];
+    const buys = [];
+    for (let i = 1; i <= 10; i++) {
+      const s = raw[`Sell${i}`];
+      if (s && Number(s.Price) > 0) sells.push({ level: i, price: Number(s.Price), qty: Number(s.Qty) || 0, time: s.Time || '' });
+      const b = raw[`Buy${i}`];
+      if (b && Number(b.Price) > 0) buys.push({ level: i, price: Number(b.Price), qty: Number(b.Qty) || 0, time: b.Time || '' });
+    }
+    const price = Number(raw.CurrentPrice ?? raw.CalcPrice ?? raw.PreviousClose ?? 0) || 0;
+    const prevClose = Number(raw.PreviousClose || 0) || 0;
+    const change = raw.ChangePreviousClose != null ? Number(raw.ChangePreviousClose) : (price && prevClose ? price - prevClose : 0);
+    const changePct = raw.ChangePreviousClosePer != null ? Number(raw.ChangePreviousClosePer) : (prevClose ? (change / prevClose) * 100 : 0);
+    return {
+      symbol: String(raw.Symbol || fallbackCode || '').trim(),
+      name: String(raw.SymbolName || fallbackCode || '').trim(),
+      exchange: Number(raw.Exchange || 1),
+      exchangeName: String(raw.ExchangeName || '東証'),
+      currentPrice: price,
+      currentPriceTime: String(raw.CurrentPriceTime || ''),
+      previousClose: prevClose,
+      change,
+      changePct,
+      open: Number(raw.OpeningPrice || 0) || 0,
+      high: Number(raw.HighPrice || 0) || 0,
+      low: Number(raw.LowPrice || 0) || 0,
+      vwap: Number(raw.VWAP || 0) || 0,
+      volume: Number(raw.TradingVolume || 0) || 0,
+      tradingValue: Number(raw.TradingValue || 0) || 0,
+      bidPrice: Number(raw.BidPrice || (buys[0] && buys[0].price) || 0) || 0,
+      bidQty: Number(raw.BidQty || (buys[0] && buys[0].qty) || 0) || 0,
+      askPrice: Number(raw.AskPrice || (sells[0] && sells[0].price) || 0) || 0,
+      askQty: Number(raw.AskQty || (sells[0] && sells[0].qty) || 0) || 0,
+      overSellQty: Number(raw.OverSellQty || 0) || 0,
+      underBuyQty: Number(raw.UnderBuyQty || 0) || 0,
+      sells,
+      buys,
+    };
+  }
+
+  async fetchBoard(symbol, env = 'live') {
+    const bucket = env === 'sim' ? 'sim' : 'live';
+    const code = normalizeJpCode(symbol);
+    if (!code) return { ok: false, error: '标的编码无效' };
+    const tok = await this.getToken(bucket);
+    if (!tok.ok) return { ok: false, error: tok.error };
+    const base = this.getBaseUrl(bucket);
+    const r = await this._reqJson(`${base}/board/${encodeURIComponent(code)}@1`, {
+      headers: { 'X-API-KEY': tok.token },
+      timeoutMs: 7000,
+    });
+    if (!r.ok || !r.data || typeof r.data !== 'object') {
+      return { ok: false, status: r.status, error: (r.data && r.data.Message) || r.error || `HTTP ${r.status}` };
+    }
+    return { ok: true, env: bucket, board: this._normalizeBoard(r.data, code) };
+  }
+
+  getPendingProposals() {
+    this._cleanExpiredProposals();
+    const out = [];
+    for (const p of this.pendingProposals.values()) {
+      out.push({
+        ...p,
+        remainSec: Math.max(0, Math.round((p.expiresAt - Date.now()) / 1000)),
+      });
+    }
+    return out.sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  cancelProposal(token) {
+    const key = String(token || '').trim();
+    if (!key) return { ok: false, error: '缺少提案编号' };
+    const existed = this.pendingProposals.delete(key);
+    return { ok: existed, error: existed ? '' : '提案不存在或已过期' };
+  }
+
+  async fetchDashboard(env = 'live', extraWatchlist = []) {
+    const bucket = env === 'sim' ? 'sim' : 'live';
+    this._ensureDailyBucket();
+    this._cleanExpiredProposals();
+    const [liveP, simP] = await Promise.all([
+      this.probeOnline('live'),
+      this.probeOnline('sim'),
+    ]);
+    const guard = {
+      allowRealOrder: Boolean(this.config.allowRealOrder),
+      frozen: Boolean(this.config.frozen),
+      maxOrderJpy: Number(this.config.maxOrderJpy) || 100000,
+      maxDailyJpy: Number(this.config.maxDailyJpy) || 300000,
+      dailyUsed: { ...this.config.dailyUsed },
+      whitelist: Array.isArray(this.config.whitelist) ? [...this.config.whitelist] : [],
+      hasApiPass: Boolean(this._getApiPassword()),
+      hasTradePass: Boolean(this._getTradePassword()),
+    };
+    const targetOnline = bucket === 'sim' ? simP.online : liveP.online;
+    if (!targetOnline) {
+      return {
+        ok: false,
+        offline: true,
+        env: bucket,
+        fetchedAt: Date.now(),
+        error: `kabuステーション ${bucket === 'sim' ? '検証(18081)' : '本番(18080)'} 离线（请确认桌面软件已登录并亮起右上角 </> 绿灯）`,
+        ports: { live: liveP.online, sim: simP.online },
+        guard,
+        proposals: this.getPendingProposals(),
+        auditLog: (this.config.auditLog || []).slice(-15).reverse(),
+      };
+    }
+
+    const ov = await this.fetchOverview(bucket);
+    if (!ov.ok) {
+      return {
+        ok: false,
+        env: bucket,
+        fetchedAt: Date.now(),
+        error: ov.error || '无法拉取账户概览',
+        ports: { live: liveP.online, sim: simP.online },
+        guard,
+        proposals: this.getPendingProposals(),
+        auditLog: (this.config.auditLog || []).slice(-15).reverse(),
+      };
+    }
+
+    const watchSet = new Set();
+    for (const p of (ov.positions || [])) {
+      if (p && p.Symbol) watchSet.add(normalizeJpCode(p.Symbol));
+    }
+    for (const s of ['1346', '632A', '1698', '1489', '1571', '1357', ...(this.config.whitelist || []), ...(Array.isArray(extraWatchlist) ? extraWatchlist : [])]) {
+      const code = normalizeJpCode(s);
+      if (code) watchSet.add(code);
+    }
+
+    const tok = await this.getToken(bucket);
+    const base = this.getBaseUrl(bucket);
+    const quotes = [];
+    if (tok.ok) {
+      const syms = Array.from(watchSet).slice(0, 14);
+      const settled = await Promise.allSettled(syms.map(async (code) => {
+        const r = await this._reqJson(`${base}/board/${encodeURIComponent(code)}@1`, {
+          headers: { 'X-API-KEY': tok.token },
+          timeoutMs: 6500,
+        });
+        if (r.ok && r.data && typeof r.data === 'object' && r.data.Symbol) {
+          return this._normalizeBoard(r.data, code);
+        }
+        return null;
+      }));
+      for (const s of settled) {
+        if (s.status === 'fulfilled' && s.value) quotes.push(s.value);
+      }
+    }
+
+    const cashJpy = Number(ov.wallet && ov.wallet.StockAccountWallet) || 0;
+    let valuationJpy = 0;
+    let costJpy = 0;
+    let pnlJpy = 0;
+    for (const p of (ov.positions || [])) {
+      const val = Number(p.Valuation) || (Number(p.CurrentPrice || 0) * Number(p.LeavesQty || 0));
+      const cost = Number(p.Price || 0) * Number(p.LeavesQty || 0);
+      const pnl = p.ProfitLoss != null ? Number(p.ProfitLoss) : (val - cost);
+      valuationJpy += val;
+      costJpy += cost;
+      pnlJpy += pnl;
+    }
+    const pnlPct = costJpy > 0 ? (pnlJpy / costJpy) * 100 : 0;
+    return {
+      ok: true,
+      env: bucket,
+      fetchedAt: Date.now(),
+      ports: { live: liveP.online, sim: simP.online },
+      summary: {
+        cashJpy: Math.round(cashJpy),
+        valuationJpy: Math.round(valuationJpy),
+        costJpy: Math.round(costJpy),
+        pnlJpy: Math.round(pnlJpy),
+        pnlPct: Number(pnlPct.toFixed(2)),
+        totalEquityJpy: Math.round(cashJpy + valuationJpy),
+        positionCount: (ov.positions || []).length,
+        orderCount: (ov.orders || []).length,
+      },
+      wallet: ov.wallet,
+      positions: ov.positions || [],
+      orders: ov.orders || [],
+      quotes,
+      guard,
+      proposals: this.getPendingProposals(),
+      auditLog: (this.config.auditLog || []).slice(-15).reverse(),
+      errors: ov.errors || [],
+    };
+  }
+
   _ensureDailyBucket() {
     const today = localDayKey();
     if (!this.config.dailyUsed || this.config.dailyUsed.day !== today) {

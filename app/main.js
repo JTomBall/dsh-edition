@@ -5203,6 +5203,66 @@ function startLanPowerBridge() {
         });
         return;
       }
+      if (req.url && req.url.startsWith('/api/pc/kabu/')) {
+        const expected = deriveLanPowerToken();
+        const auth = String(req.headers.authorization || '');
+        if (!expected || auth !== 'Bearer ' + expected) {
+          return send(401, { ok: false, error: 'unauthorized' });
+        }
+        if (typeof kabuGateway === 'undefined' || !kabuGateway) {
+          return send(503, { ok: false, error: 'kabu-gateway-unavailable' });
+        }
+        const parsedUrl = new URL(req.url, 'http://127.0.0.1');
+        const pName = parsedUrl.pathname;
+        if (pName === '/api/pc/kabu/dashboard' && req.method === 'GET') {
+          const env = parsedUrl.searchParams.get('env') === 'sim' ? 'sim' : 'live';
+          kabuGateway.fetchDashboard(env)
+            .then((d) => send(200, d))
+            .catch((e) => send(500, { ok: false, error: (e && e.message) || String(e) }));
+          return;
+        }
+        if (pName === '/api/pc/kabu/board' && req.method === 'GET') {
+          const sym = parsedUrl.searchParams.get('symbol') || '1346';
+          const env = parsedUrl.searchParams.get('env') === 'sim' ? 'sim' : 'live';
+          kabuGateway.fetchBoard(sym, env)
+            .then((d) => send(d.ok ? 200 : 400, d))
+            .catch((e) => send(500, { ok: false, error: (e && e.message) || String(e) }));
+          return;
+        }
+        if (req.method === 'POST') {
+          const chunks = [];
+          req.on('data', (c) => chunks.push(c));
+          req.on('end', async () => {
+            try {
+              const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+              if (pName === '/api/pc/kabu/proposal') {
+                const res = kabuGateway.createOrderProposal(body || {});
+                return send(res.ok ? 200 : 400, { ...res, proposals: kabuGateway.getPendingProposals() });
+              }
+              if (pName === '/api/pc/kabu/confirm') {
+                const res = await kabuGateway.confirmAndSendOrder(body && body.token);
+                return send(res.ok ? 200 : 400, { ...res, proposals: kabuGateway.getPendingProposals() });
+              }
+              if (pName === '/api/pc/kabu/cancel') {
+                const res = kabuGateway.cancelProposal(body && body.token);
+                return send(res.ok ? 200 : 400, { ...res, proposals: kabuGateway.getPendingProposals() });
+              }
+              if (pName === '/api/pc/kabu/control') {
+                const act = String((body && body.action) || '').toLowerCase();
+                if (act === 'freeze') return send(200, await kabuGateway.emergencyStop());
+                if (act === 'unfreeze') return send(200, kabuGateway.unfreeze());
+                if (act === 'minimize_native') return send(200, await minimizeNativeKabuStation());
+                if (act === 'open_desktop') return send(200, openKabuDeskWindow());
+                return send(400, { ok: false, error: 'unsupported-control-action' });
+              }
+              return send(404, { ok: false, error: 'kabu-endpoint-not-found' });
+            } catch (err) {
+              return send(400, { ok: false, error: (err && err.message) || 'bad-json' });
+            }
+          });
+          return;
+        }
+      }
       send(404, { ok: false, error: 'not-found' });
     });
     lanPowerServer.on('error', (err) => {
@@ -6714,6 +6774,10 @@ function refreshTrayMenu() {
     {
       label: '🎮 二游更新日历',
       click: () => openGameCalendarWindow(),
+    },
+    {
+      label: '📈 UFJ 现代证券台',
+      click: () => openKabuDeskWindow(),
     },
     { type: 'separator' },
     {
@@ -11481,6 +11545,69 @@ function closeGameCalendarWindow() {
   gameCalendarWin = null;
 }
 
+let kabuDeskWin = null;
+
+function openKabuDeskWindow() {
+  if (kabuDeskWin && !kabuDeskWin.isDestroyed()) {
+    if (kabuDeskWin.isMinimized()) kabuDeskWin.restore();
+    kabuDeskWin.show();
+    try { kabuDeskWin.moveTop(); } catch {}
+    kabuDeskWin.focus();
+    return { ok: true, reused: true };
+  }
+  const disp = screen.getPrimaryDisplay();
+  const wa = (disp && disp.workArea) || { x: 80, y: 60, width: 1280, height: 800 };
+  const width = Math.min(1180, Math.max(920, wa.width - 120));
+  const height = Math.min(780, Math.max(620, wa.height - 90));
+  const x = Math.round(wa.x + (wa.width - width) / 2);
+  const y = Math.round(wa.y + (wa.height - height) / 2);
+  kabuDeskWin = new BrowserWindow({
+    x, y, width, height,
+    minWidth: 860, minHeight: 580,
+    frame: false,
+    transparent: false,
+    backgroundColor: '#0b101b',
+    resizable: true,
+    hasShadow: true,
+    alwaysOnTop: false,
+    skipTaskbar: false,
+    title: 'UFJ 证券台 · kabuステーション® 现代外壳',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  kabuDeskWin.on('closed', () => { kabuDeskWin = null; });
+  kabuDeskWin.loadURL(`http://127.0.0.1:${PORT}/app/kabu-desk-window.html`);
+  return { ok: true, reused: false };
+}
+
+function closeKabuDeskWindow() {
+  if (kabuDeskWin && !kabuDeskWin.isDestroyed()) {
+    try { kabuDeskWin.close(); } catch {}
+  }
+  kabuDeskWin = null;
+}
+
+function minimizeNativeKabuStation() {
+  return new Promise((resolve) => {
+    if (process.platform !== 'win32') return resolve({ ok: false, error: 'win32-only' });
+    const ps = [
+      'Add-Type -TypeDefinition \'using System; using System.Runtime.InteropServices; public class KabuWinCtl { [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); }\';',
+      '$procs = Get-Process -Name "KabuS" -ErrorAction SilentlyContinue;',
+      '$cnt = 0;',
+      'foreach ($p in $procs) { if ($p.MainWindowHandle -ne [IntPtr]::Zero) { [KabuWinCtl]::ShowWindow($p.MainWindowHandle, 6) | Out-Null; $cnt++; } }',
+      'Write-Output $cnt;',
+    ].join(' ');
+    execFile('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps], { windowsHide: true, timeout: 5000 }, (err, stdout) => {
+      if (err) return resolve({ ok: false, error: err.message });
+      const minimized = Number(String(stdout || '').trim()) || 0;
+      resolve({ ok: true, minimized, note: minimized > 0 ? '已将原版 kabuステーション 收起至任务栏/后台，API 引擎继续运行' : '原版 kabuステーション 已处于最小化/托盘状态' });
+    });
+  });
+}
+
 const priceWatch = createPriceWatch({
   dataFile: path.join(USER_ACCOUNTS_DIR, 'price-watch.json'),
   BrowserWindow,
@@ -11826,6 +11953,49 @@ ipcMain.handle('pet:parcel-to-cal', async (_e, id) => {
 
 ipcMain.handle('pet:game-cal-open', () => openGameCalendarWindow());
 ipcMain.on('pet:game-cal-close', () => closeGameCalendarWindow());
+ipcMain.handle('pet:kabu-open', () => openKabuDeskWindow());
+ipcMain.on('pet:kabu-close', () => closeKabuDeskWindow());
+ipcMain.handle('pet:kabu-win-act', (_e, act) => {
+  if (!kabuDeskWin || kabuDeskWin.isDestroyed()) return { ok: false };
+  if (act === 'min') kabuDeskWin.minimize();
+  else if (act === 'max') {
+    if (kabuDeskWin.isMaximized()) kabuDeskWin.unmaximize();
+    else kabuDeskWin.maximize();
+  } else if (act === 'close') kabuDeskWin.close();
+  return { ok: true, maximized: kabuDeskWin && !kabuDeskWin.isDestroyed() ? kabuDeskWin.isMaximized() : false };
+});
+ipcMain.handle('pet:kabu-dashboard', async (_e, env) => {
+  if (typeof kabuGateway === 'undefined' || !kabuGateway) return { ok: false, error: 'kabu-gateway-unavailable' };
+  return await kabuGateway.fetchDashboard(env === 'sim' ? 'sim' : 'live');
+});
+ipcMain.handle('pet:kabu-board', async (_e, payload) => {
+  if (typeof kabuGateway === 'undefined' || !kabuGateway) return { ok: false, error: 'kabu-gateway-unavailable' };
+  const p = payload && typeof payload === 'object' ? payload : {};
+  return await kabuGateway.fetchBoard(p.symbol || '1346', p.env === 'sim' ? 'sim' : 'live');
+});
+ipcMain.handle('pet:kabu-proposal', (_e, payload) => {
+  if (typeof kabuGateway === 'undefined' || !kabuGateway) return { ok: false, error: 'kabu-gateway-unavailable' };
+  const res = kabuGateway.createOrderProposal(payload || {});
+  return { ...res, proposals: kabuGateway.getPendingProposals() };
+});
+ipcMain.handle('pet:kabu-confirm', async (_e, token) => {
+  if (typeof kabuGateway === 'undefined' || !kabuGateway) return { ok: false, error: 'kabu-gateway-unavailable' };
+  const res = await kabuGateway.confirmAndSendOrder(token);
+  return { ...res, proposals: kabuGateway.getPendingProposals() };
+});
+ipcMain.handle('pet:kabu-cancel', (_e, token) => {
+  if (typeof kabuGateway === 'undefined' || !kabuGateway) return { ok: false, error: 'kabu-gateway-unavailable' };
+  const res = kabuGateway.cancelProposal(token);
+  return { ...res, proposals: kabuGateway.getPendingProposals() };
+});
+ipcMain.handle('pet:kabu-control', async (_e, action) => {
+  if (typeof kabuGateway === 'undefined' || !kabuGateway) return { ok: false, error: 'kabu-gateway-unavailable' };
+  const act = String(action || '').toLowerCase();
+  if (act === 'freeze') return await kabuGateway.emergencyStop();
+  if (act === 'unfreeze') return kabuGateway.unfreeze();
+  if (act === 'minimize_native') return await minimizeNativeKabuStation();
+  return { ok: false, error: 'unsupported-action' };
+});
 ipcMain.handle('pet:game-cal-get', () => gameCalendar.getSnapshot());
 ipcMain.handle('pet:game-cal-refresh', async () => await gameCalendar.refresh(true));
 ipcMain.handle('pet:game-cal-config', async (_e, patch) => await gameCalendar.updateConfig(patch || {}));

@@ -315,6 +315,37 @@
   .gcal-month-title { font-size: 15px; font-weight: 800; color: var(--text); min-width: 108px; text-align: center; }
   .gcal-wk { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; margin-bottom: 4px; }
   .gcal-wk span { text-align: center; font-size: 11px; font-weight: 700; color: var(--muted); padding: 4px 0; }
+  /* Kabu Securities Desk (A+C) */
+  .kb-kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  @media (max-width: 720px) { .kb-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kb-kpi { background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
+  .kb-kpi-lbl { font-size: 11px; color: var(--muted); font-weight: 600; }
+  .kb-kpi-val { font-size: 19px; font-weight: 800; font-variant-numeric: tabular-nums; margin-top: 2px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .kb-kpi-sub { font-size: 11px; color: var(--sub); margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .kb-up { color: #f43f5e !important; }
+  .kb-down { color: #10b981 !important; }
+  .kb-split { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(290px, 1fr); gap: 12px; align-items: start; }
+  @media (max-width: 860px) { .kb-split { grid-template-columns: 1fr; } }
+  .kb-tbl { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; font-size: 12.5px; }
+  .kb-tbl th { text-align: right; padding: 6px 6px; font-size: 11px; color: var(--muted); border-bottom: 1px solid var(--line); white-space: nowrap; }
+  .kb-tbl th:first-child, .kb-tbl td:first-child { text-align: left; }
+  .kb-tbl td { text-align: right; padding: 8px 6px; border-bottom: 1px solid var(--line); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .kb-tbl tbody tr { cursor: pointer; }
+  .kb-tbl tbody tr:hover, .kb-tbl tbody tr.active { background: rgba(56, 189, 248, 0.12); }
+  .kb-watch { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  @media (max-width: 600px) { .kb-watch { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kb-tile { text-align: left; background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; cursor: pointer; color: inherit; transition: border-color .14s; }
+  .kb-tile:hover, .kb-tile.active { border-color: var(--accent); background: rgba(56, 189, 248, 0.1); }
+  .kb-ob-list { display: flex; flex-direction: column; gap: 2px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; }
+  .kb-ob-row { position: relative; display: grid; grid-template-columns: 40px 1fr 68px; align-items: center; padding: 2.5px 6px; border-radius: 5px; overflow: hidden; }
+  .kb-ob-bar { position: absolute; top: 0; bottom: 0; right: 0; opacity: 0.2; pointer-events: none; }
+  .kb-ob-row.sell .kb-ob-bar { background: #10b981; }
+  .kb-ob-row.buy .kb-ob-bar { background: #f43f5e; }
+  .kb-ob-row.sell .kb-ob-p { color: #10b981; font-weight: 700; }
+  .kb-ob-row.buy .kb-ob-p { color: #f43f5e; font-weight: 700; }
+  .kb-ob-mid { text-align: center; padding: 5px 8px; margin: 4px 0; border-radius: 8px; background: rgba(56, 189, 248, 0.12); font: 700 12px ui-monospace, Consolas, monospace; }
+  .kb-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+  .kb-prop-card { margin-top: 8px; padding: 9px 10px; border-radius: 10px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.4); font-size: 12px; display: flex; flex-direction: column; gap: 6px; }
   .gcal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
   .gcal-cell {
     min-height: 76px; padding: 5px; border-radius: 10px; border: 1px solid var(--line);
@@ -407,6 +438,7 @@
   <button class="tn-btn" data-tab="tools" onclick="openTab('tools')">🛠️ 打印与下载</button>
   <button class="tn-btn" data-tab="life" onclick="openTab('life')">📦 生活与账单</button>
   <button class="tn-btn" data-tab="games" onclick="openTab('games')">🎮 二游日课</button>
+  <button class="tn-btn" data-tab="kabu" onclick="openTab('kabu')">📈 证券台</button>
   <button class="tn-btn" data-tab="ai" onclick="openTab('ai')">🐱 哈基米 / 对话</button>
 </nav>
 
@@ -928,6 +960,117 @@
     </div>
   </section>
 
+  <!-- ==================== 6.5 📈 UFJ 现代证券台（只读看盘 C + 资金笼子交易草案 A） ==================== -->
+  <section class="tab-pane" id="tab-kabu">
+    <div class="card">
+      <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <div class="card-title">📈 UFJ 现代证券台 <span class="tag tag-cyan" id="kbPortBadge">连接中…</span> <span class="tag tag-green" id="kbLockBadge">🔒 只读看盘</span></div>
+          <div class="card-meta" id="kbMeta">直连本机 kabuステーション® API · DPAPI 零明文加密 · 默认只读锁防误下单</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <div class="seg">
+            <button id="kbEnvLiveBtn" class="active" onclick="setKabuEnv('live')">本番 18080</button>
+            <button id="kbEnvSimBtn" onclick="setKabuEnv('sim')">検証 18081</button>
+          </div>
+          <button class="btn-ghost" onclick="kabuControl('open_desktop')" title="在 Windows 台式机打开独立现代证券台窗口">🖥️ 桌面窗口</button>
+          <button class="btn-ghost" onclick="kabuControl('minimize_native')" title="把原版 kabuステーション 缩进后台托盘">📥 收起原版</button>
+          <button class="btn-primary" style="padding:6px 12px;font-size:12px;" onclick="refreshKabuDesk(true)">🔄 刷新</button>
+        </div>
+      </div>
+      <div id="kbErrBox" class="row-sub" style="display:none;color:#f59e0b;margin-bottom:8px;"></div>
+      <div class="kb-kpi-grid">
+        <div class="kb-kpi"><div class="kb-kpi-lbl">账户总资产</div><div class="kb-kpi-val" id="kbKpiEquity">—</div><div class="kb-kpi-sub" id="kbKpiEquitySub">等待握手…</div></div>
+        <div class="kb-kpi"><div class="kb-kpi-lbl">持仓评估市值</div><div class="kb-kpi-val" id="kbKpiVal">—</div><div class="kb-kpi-sub" id="kbKpiCost">成本 —</div></div>
+        <div class="kb-kpi"><div class="kb-kpi-lbl">现物买付可能额</div><div class="kb-kpi-val" id="kbKpiCash">—</div><div class="kb-kpi-sub" id="kbKpiOrders">委托 0 笔</div></div>
+        <div class="kb-kpi"><div class="kb-kpi-lbl">持仓未实现盈亏</div><div class="kb-kpi-val" id="kbKpiPnl">—</div><div class="kb-kpi-sub" id="kbKpiPnlPct">—</div></div>
+      </div>
+    </div>
+
+    <div class="kb-split">
+      <div style="display:flex;flex-direction:column;gap:12px;min-width:0;">
+        <div class="card">
+          <div class="card-hd">
+            <div class="card-title">💼 现物持仓明细</div>
+            <div class="card-meta">点击行查看右侧实时 10 档盘口</div>
+          </div>
+          <div style="overflow-x:auto;">
+            <table class="kb-tbl">
+              <thead><tr><th>标的</th><th>数量</th><th>成本</th><th>现价</th><th>评估额</th><th>浮盈</th></tr></thead>
+              <tbody id="kbPosBody"><tr><td colspan="6" style="text-align:center;color:var(--muted);padding:14px;">正在同步实盘持仓…</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd" style="flex-wrap:wrap;gap:6px;">
+            <div class="card-title">⚡ 自选 ETF / 東証实时行情</div>
+            <div style="display:flex;gap:6px;">
+              <input id="kbSymSearch" type="text" placeholder="查代码如 7203" style="width:118px;padding:5px 8px;font-size:12px;" onkeydown="if(event.key==='Enter') kabuSearchSym()" />
+              <button class="btn-ghost" style="padding:5px 10px;font-size:12px;" onclick="kabuSearchSym()">🔍 查盘口</button>
+            </div>
+          </div>
+          <div id="kbWatchGrid" class="kb-watch">
+            <div class="row-sub" style="grid-column:1/-1;">加载实时行情…</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-hd">
+            <div class="card-title">📋 当日委托 & 网关审计</div>
+            <div class="card-meta" id="kbOrderMeta">0 笔</div>
+          </div>
+          <div id="kbOrdersBox" class="row-sub">暂无当日委托</div>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:12px;min-width:0;">
+        <div class="card">
+          <div class="card-hd" style="align-items:flex-start;">
+            <div>
+              <div class="card-title"><span id="kbObCode">1346</span> <span class="tag tag-cyan" id="kbObExch">東証</span></div>
+              <div class="card-meta" id="kbObName">10 档实时板情報</div>
+            </div>
+            <div style="text-align:right;">
+              <div style="font:800 20px ui-monospace,Consolas,monospace;" id="kbObPrice">—</div>
+              <div style="font:700 12px ui-monospace,Consolas,monospace;color:var(--sub);" id="kbObChg">—</div>
+            </div>
+          </div>
+          <div class="row-sub" id="kbObStats" style="margin-bottom:8px;font-family:ui-monospace,Consolas,monospace;">昨收 — · 高/低 — · 成交量 —</div>
+          <div id="kbObSells" class="kb-ob-list"></div>
+          <div id="kbObMid" class="kb-ob-mid">等待盘口…</div>
+          <div id="kbObBuys" class="kb-ob-list"></div>
+        </div>
+
+        <div class="card">
+          <details id="kbCageDetails">
+            <summary style="cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <span class="card-title">🛡️ 资金笼子 · 下单草案舱（默认收起只读）</span>
+              <span class="tag tag-cyan" id="kbCageBadge">展开 ▾</span>
+            </summary>
+            <div style="margin-top:8px;display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="row-sub" id="kbCageLimits">单笔 ≤ ¥100,000 ｜ 日限 ¥300,000</span>
+              <button id="kbFreezeBtn" class="btn-ghost" style="color:#f43f5e;border-color:rgba(244,63,94,0.4);padding:4px 10px;font-size:11.5px;" onclick="kabuToggleFreeze()">🛑 紧急熔断</button>
+            </div>
+            <div class="kb-form-grid">
+              <div><label class="row-sub">环境</label><select id="kbOrdEnv" style="width:100%;margin-top:3px;"><option value="sim">🧪 検証 18081（模拟）</option><option value="live">⚡ 本番 18080（受锁保护）</option></select></div>
+              <div><label class="row-sub">白名单代码</label><input id="kbOrdSym" value="1346" style="width:100%;margin-top:3px;" /></div>
+              <div><label class="row-sub">方向</label><select id="kbOrdSide" style="width:100%;margin-top:3px;"><option value="buy">🔴 买进 (現物買)</option><option value="sell">🟢 卖出 (現物売)</option></select></div>
+              <div><label class="row-sub">委托类型</label><select id="kbOrdType" style="width:100%;margin-top:3px;"><option value="market">成行 (市价)</option><option value="limit">指値 (限价)</option></select></div>
+              <div><label class="row-sub">数量（股/口）</label><input id="kbOrdQty" type="number" min="1" value="1" style="width:100%;margin-top:3px;" oninput="kbUpdateEst()" /></div>
+              <div><label class="row-sub">参考/指値价 (¥)</label><input id="kbOrdPrice" type="number" min="0" value="0" style="width:100%;margin-top:3px;" oninput="kbUpdateEst()" /></div>
+            </div>
+            <div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span id="kbOrdEst" class="row-sub" style="font-weight:700;">预估金额：—</span>
+              <button class="btn-primary" style="padding:6px 12px;font-size:12px;" onclick="kbCreateProposal()">📝 生成 3 分钟确认草案</button>
+            </div>
+            <div id="kbPropList"></div>
+          </details>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- ==================== 7. 🐱 哈基米参谋（对话 + 回复汇总 + 已完成总览） ==================== -->
   <section class="tab-pane" id="tab-ai">
     <div class="card">
@@ -1007,6 +1150,7 @@
   <button class="nav-btn" data-tab="tools" onclick="openTab('tools')"><span class="ico">🛠️</span><span>打印下载</span></button>
   <button class="nav-btn" data-tab="life" onclick="openTab('life')"><span class="ico">📦</span><span>生活账单</span></button>
   <button class="nav-btn" data-tab="games" onclick="openTab('games')"><span class="ico">🎮</span><span>二游</span></button>
+  <button class="nav-btn" data-tab="kabu" onclick="openTab('kabu')"><span class="ico">📈</span><span>证券台</span></button>
   <button class="nav-btn" data-tab="ai" onclick="openTab('ai')"><span class="ico">🐱</span><span>哈基米</span></button>
 </nav>
 
@@ -2345,7 +2489,7 @@ function toggleTheme() {
 }
 
 function openTab(name) {
-  const valid = ['hud', 'home', 'study', 'tools', 'life', 'games', 'ai'];
+  const valid = ['hud', 'home', 'study', 'tools', 'life', 'games', 'kabu', 'ai'];
   const safe = valid.includes(name) ? name : 'hud';
   document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
   document.querySelectorAll('.nav-btn, .tn-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === safe));
@@ -2360,8 +2504,251 @@ function openTab(name) {
   if (safe === 'study') loadLectureFrame();
   if (safe === 'tools') refreshDownloads();
   if (safe === 'games') refreshGameDaily();
+  if (safe === 'kabu') refreshKabuDesk(false);
   if (safe === 'ai') refreshHakimiChat(false);
 }
+
+// ==================== 📈 UFJ 现代证券台（J.A.R.V.I.S. A + C） ====================
+let kbEnv = 'live';
+let kbSelSym = '1346';
+let kbLastData = null;
+
+function kbFmtJpy(n) { return Number.isFinite(Number(n)) ? '¥' + Math.round(Number(n)).toLocaleString('en-US') : '—'; }
+function kbFmtPx(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v <= 0) return '—';
+  return v >= 100 ? v.toLocaleString('en-US', { maximumFractionDigits: 1 }) : v.toFixed(2);
+}
+function kbFmtPct(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return '—';
+  return (v > 0 ? '+' : '') + v.toFixed(2) + '%';
+}
+function setKabuEnv(env) {
+  kbEnv = env === 'sim' ? 'sim' : 'live';
+  const b1 = document.getElementById('kbEnvLiveBtn');
+  const b2 = document.getElementById('kbEnvSimBtn');
+  if (b1) b1.classList.toggle('active', kbEnv === 'live');
+  if (b2) b2.classList.toggle('active', kbEnv === 'sim');
+  refreshKabuDesk(true);
+}
+function kbUpdateEst() {
+  const q = Number((document.getElementById('kbOrdQty') || {}).value) || 0;
+  const p = Number((document.getElementById('kbOrdPrice') || {}).value) || 0;
+  const el = document.getElementById('kbOrdEst');
+  if (el) el.textContent = (q > 0 && p > 0) ? `预估金额：${kbFmtJpy(q * p)}` : '预估金额：请填写单价';
+}
+function renderKabuOrderBook(b) {
+  if (!b) return;
+  const setTxt = (id, t, cls) => { const e = document.getElementById(id); if (e) { e.textContent = t; if (cls !== undefined) e.className = cls; } };
+  setTxt('kbObCode', b.symbol || kbSelSym);
+  setTxt('kbObExch', b.exchangeName || '東証');
+  setTxt('kbObName', b.name || '10 档实时板情報');
+  const cls = b.change > 0 ? 'kb-up' : (b.change < 0 ? 'kb-down' : '');
+  setTxt('kbObPrice', '¥' + kbFmtPx(b.currentPrice), cls);
+  setTxt('kbObChg', `${b.change > 0 ? '+' : ''}${kbFmtPx(b.change)} (${kbFmtPct(b.changePct)})`, cls);
+  setTxt('kbObStats', `昨收 ${kbFmtPx(b.previousClose)} · 高/低 ${kbFmtPx(b.high)}/${kbFmtPx(b.low)} · VWAP ${kbFmtPx(b.vwap)} · 量 ${Number(b.volume || 0).toLocaleString()}`);
+  const sells = (b.sells || []).slice(0, 6).reverse();
+  const buys = (b.buys || []).slice(0, 6);
+  const maxQ = Math.max(1, ...sells.map((x) => x.qty || 0), ...buys.map((x) => x.qty || 0));
+  const sEl = document.getElementById('kbObSells');
+  const bEl = document.getElementById('kbObBuys');
+  const mEl = document.getElementById('kbObMid');
+  if (sEl) sEl.innerHTML = sells.length ? sells.map((x) => `<div class="kb-ob-row sell"><div class="kb-ob-bar" style="width:${Math.min(100, Math.round(((x.qty || 0) / maxQ) * 100))}%"></div><span style="color:var(--muted);">売${x.level}</span><span class="kb-ob-p">${kbFmtPx(x.price)}</span><span style="text-align:right;">${Number(x.qty || 0).toLocaleString()}</span></div>`).join('') : '<div class="row-sub">暂无卖盘</div>';
+  if (mEl) mEl.textContent = `现价 ¥${kbFmtPx(b.currentPrice)} · 买一 ${kbFmtPx(b.bidPrice)} / 卖一 ${kbFmtPx(b.askPrice)}`;
+  if (bEl) bEl.innerHTML = buys.length ? buys.map((x) => `<div class="kb-ob-row buy"><div class="kb-ob-bar" style="width:${Math.min(100, Math.round(((x.qty || 0) / maxQ) * 100))}%"></div><span style="color:var(--muted);">買${x.level}</span><span class="kb-ob-p">${kbFmtPx(x.price)}</span><span style="text-align:right;">${Number(x.qty || 0).toLocaleString()}</span></div>`).join('') : '<div class="row-sub">暂无买盘</div>';
+}
+function renderKabuProposals(list) {
+  const el = document.getElementById('kbPropList');
+  if (!el) return;
+  const items = Array.isArray(list) ? list : [];
+  el.innerHTML = items.map((p) => `<div class="kb-prop-card">
+    <div><b>${p.env === 'live' ? '⚡ 本番' : '🧪 検証'}</b> · ${p.side === 'buy' ? '🔴买' : '🟢卖'} <b>${esc(p.symbol)}</b> × ${p.qty}（${p.orderType === 'limit' ? '指値 ¥' + p.price : '成行'} · 约 ${kbFmtJpy(p.estAmount)}）</div>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+      <span class="row-sub">剩 ${p.remainSec}s · ${esc(p.token)}</span>
+      <div style="display:flex;gap:6px;">
+        <button class="btn-primary" style="padding:3px 9px;font-size:11.5px;" onclick="kbConfirmProposal('${esc(p.token)}')">✅ 确认发单</button>
+        <button class="btn-ghost" style="padding:3px 9px;font-size:11.5px;" onclick="kbCancelProposal('${esc(p.token)}')">✖ 取消</button>
+      </div>
+    </div>
+  </div>`).join('');
+}
+function kbSelectSymbol(sym, px) {
+  kbSelSym = String(sym || '1346').trim().toUpperCase();
+  const sIn = document.getElementById('kbOrdSym');
+  const pIn = document.getElementById('kbOrdPrice');
+  if (sIn) sIn.value = kbSelSym;
+  if (pIn && px > 0) pIn.value = Math.round(px);
+  kbUpdateEst();
+  if (kbLastData && Array.isArray(kbLastData.quotes)) {
+    const hit = kbLastData.quotes.find((q) => q.symbol === kbSelSym);
+    if (hit) renderKabuOrderBook(hit);
+  }
+  document.querySelectorAll('.kb-tile').forEach((e) => e.classList.toggle('active', e.dataset.sym === kbSelSym));
+  document.querySelectorAll('#kbPosBody tr[data-sym]').forEach((e) => e.classList.toggle('active', e.dataset.sym === kbSelSym));
+  apiFetch(`/api/kabu/board?symbol=${encodeURIComponent(kbSelSym)}&env=${encodeURIComponent(kbEnv)}`, { timeoutMs: 8500 })
+    .then((r) => { if (r && r.ok && r.board) renderKabuOrderBook(r.board); })
+    .catch(() => {});
+}
+async function kabuSearchSym() {
+  const raw = ((document.getElementById('kbSymSearch') || {}).value || '').trim();
+  if (!raw) return;
+  showToast(`正在查询 ${raw} 实时 10 档盘口…`);
+  try {
+    const r = await apiFetch(`/api/kabu/board?symbol=${encodeURIComponent(raw)}&env=${encodeURIComponent(kbEnv)}`, { timeoutMs: 8500 });
+    if (r && r.ok && r.board) {
+      kbSelSym = r.board.symbol;
+      const sIn = document.getElementById('kbOrdSym');
+      const pIn = document.getElementById('kbOrdPrice');
+      if (sIn) sIn.value = kbSelSym;
+      if (pIn) pIn.value = Math.round(r.board.currentPrice || 0);
+      kbUpdateEst();
+      renderKabuOrderBook(r.board);
+      showToast(`已加载 ${r.board.symbol} ${r.board.name}`);
+    } else showToast('查询失败：' + ((r && r.error) || '未找到'));
+  } catch (e) { showToast('查询失败：' + (e.message || e)); }
+}
+async function refreshKabuDesk(toastOnOk) {
+  try {
+    const d = await apiFetch(`/api/kabu/dashboard?env=${encodeURIComponent(kbEnv)}`, { timeoutMs: 12000 });
+    if (!d) return;
+    kbLastData = d;
+    const portBadge = document.getElementById('kbPortBadge');
+    const lockBadge = document.getElementById('kbLockBadge');
+    const errBox = document.getElementById('kbErrBox');
+    const up = kbEnv === 'sim' ? Boolean(d.ports && d.ports.sim) : Boolean(d.ports && d.ports.live);
+    if (portBadge) {
+      portBadge.textContent = up ? (kbEnv === 'sim' ? '🟢 検証 18081 在线' : '🟢 本番 18080 在线') : '⚪ 离线';
+      portBadge.className = 'tag ' + (up ? 'tag-green' : 'tag-warn');
+    }
+    const g = d.guard || {};
+    if (lockBadge) {
+      if (g.frozen) { lockBadge.textContent = '⛔ 已紧急熔断'; lockBadge.className = 'tag tag-red'; }
+      else if (g.allowRealOrder) { lockBadge.textContent = '⚡ 半自动实盘已解锁'; lockBadge.className = 'tag tag-warn'; }
+      else { lockBadge.textContent = '🔒 只读/模拟保护'; lockBadge.className = 'tag tag-cyan'; }
+    }
+    const fBtn = document.getElementById('kbFreezeBtn');
+    if (fBtn) fBtn.textContent = g.frozen ? '✅ 解除熔断' : '🛑 紧急熔断';
+    const limEl = document.getElementById('kbCageLimits');
+    if (limEl) limEl.textContent = `单笔 ≤ ${kbFmtJpy(g.maxOrderJpy)} ｜ 今日 ${kbFmtJpy(g.dailyUsed && g.dailyUsed.amountJpy)}/${kbFmtJpy(g.maxDailyJpy)} ｜ 白名单 ${(g.whitelist || []).join(' ')}`;
+    renderKabuProposals(d.proposals || []);
+    if (!d.ok) {
+      if (errBox) { errBox.style.display = 'block'; errBox.textContent = '⚠️ ' + (d.error || '无法连接 kabuステーション'); }
+      return;
+    }
+    if (errBox) errBox.style.display = 'none';
+    const s = d.summary || {};
+    const setT = (id, t, cls) => { const e = document.getElementById(id); if (e) { e.textContent = t; if (cls !== undefined) e.className = cls; } };
+    setT('kbKpiEquity', kbFmtJpy(s.totalEquityJpy));
+    setT('kbKpiEquitySub', `${d.env === 'sim' ? '検証环境' : '本番实盘'} · 持仓 ${s.positionCount || 0} 只`);
+    setT('kbKpiVal', kbFmtJpy(s.valuationJpy));
+    setT('kbKpiCost', `成本 ${kbFmtJpy(s.costJpy)}`);
+    setT('kbKpiCash', kbFmtJpy(s.cashJpy));
+    setT('kbKpiOrders', `当日委托 ${s.orderCount || 0} 笔`);
+    const pCls = (s.pnlJpy || 0) > 0 ? 'kb-up' : ((s.pnlJpy || 0) < 0 ? 'kb-down' : '');
+    setT('kbKpiPnl', `${s.pnlJpy >= 0 ? '+' : ''}${kbFmtJpy(s.pnlJpy)}`, 'kb-kpi-val ' + pCls);
+    setT('kbKpiPnlPct', `收益率 ${kbFmtPct(s.pnlPct)}`, 'kb-kpi-sub ' + pCls);
+
+    const posBody = document.getElementById('kbPosBody');
+    const positions = Array.isArray(d.positions) ? d.positions : [];
+    if (posBody) {
+      posBody.innerHTML = positions.length ? positions.map((p) => {
+        const pnl = Number(p.ProfitLoss || 0);
+        const cls = pnl > 0 ? 'kb-up' : (pnl < 0 ? 'kb-down' : '');
+        return `<tr data-sym="${esc(p.Symbol)}" class="${p.Symbol === kbSelSym ? 'active' : ''}" onclick="kbSelectSymbol('${esc(p.Symbol)}', ${Number(p.CurrentPrice) || 0})">
+          <td><b>${esc(p.Symbol)}</b><div class="row-sub" style="font-size:11px;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.SymbolName || '')}</div></td>
+          <td>${Number(p.LeavesQty || 0).toLocaleString()}</td>
+          <td>¥${kbFmtPx(p.Price)}</td>
+          <td><b>¥${kbFmtPx(p.CurrentPrice)}</b></td>
+          <td>${kbFmtJpy(p.Valuation)}</td>
+          <td class="${cls}"><b>${pnl >= 0 ? '+' : ''}${kbFmtJpy(pnl)}</b><div style="font-size:10.5px;">${kbFmtPct(p.ProfitLossRate)}</div></td>
+        </tr>`;
+      }).join('') : '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:14px;">当前无持仓</td></tr>';
+    }
+    const wGrid = document.getElementById('kbWatchGrid');
+    const quotes = Array.isArray(d.quotes) ? d.quotes : [];
+    if (wGrid) {
+      wGrid.innerHTML = quotes.length ? quotes.map((q) => {
+        const cls = q.changePct > 0 ? 'kb-up' : (q.changePct < 0 ? 'kb-down' : '');
+        return `<button class="kb-tile ${q.symbol === kbSelSym ? 'active' : ''}" data-sym="${esc(q.symbol)}" onclick="kbSelectSymbol('${esc(q.symbol)}', ${Number(q.currentPrice) || 0})">
+          <div style="display:flex;justify-content:space-between;align-items:baseline;gap:4px;"><b>${esc(q.symbol)}</b><span class="${cls}" style="font-size:11px;font-weight:700;">${kbFmtPct(q.changePct)}</span></div>
+          <div class="${cls}" style="font:800 15px ui-monospace,Consolas,monospace;margin:2px 0;">¥${kbFmtPx(q.currentPrice)}</div>
+          <div class="row-sub" style="font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(q.name || '')}</div>
+        </button>`;
+      }).join('') : '<div class="row-sub" style="grid-column:1/-1;">暂无行情</div>';
+    }
+    const hit = quotes.find((q) => q.symbol === kbSelSym) || quotes[0];
+    if (hit) {
+      kbSelSym = hit.symbol;
+      renderKabuOrderBook(hit);
+      const pIn = document.getElementById('kbOrdPrice');
+      if (pIn && Number(pIn.value) <= 0) { pIn.value = Math.round(hit.currentPrice || 0); kbUpdateEst(); }
+    }
+    const oBox = document.getElementById('kbOrdersBox');
+    const oMeta = document.getElementById('kbOrderMeta');
+    const orders = Array.isArray(d.orders) ? d.orders : [];
+    if (oMeta) oMeta.textContent = `${orders.length} 笔当日委托`;
+    if (oBox) {
+      const parts = orders.length
+        ? orders.slice(0, 8).map((o) => `<div style="padding:4px 0;border-bottom:1px solid var(--line);font-family:ui-monospace,Consolas,monospace;">${esc(o.Symbol)} ${o.Side === '2' ? '🔴買' : '🟢売'} × ${o.OrderQty} @ ${o.Price || '成行'}</div>`)
+        : ['<div>暂无当日委托</div>'];
+      if (Array.isArray(d.auditLog) && d.auditLog.length) {
+        parts.push('<div style="margin-top:6px;font-size:11px;color:var(--muted);">网关审计：' + d.auditLog.slice(0, 3).map((a) => `${a.env}:${a.side} ${a.symbol}×${a.qty}(${a.ok ? 'OK' : 'FAIL'})`).join(' · ') + '</div>');
+      }
+      oBox.innerHTML = parts.join('');
+    }
+    const metaEl = document.getElementById('kbMeta');
+    if (metaEl) metaEl.textContent = `实时握手 ${d.env === 'sim' ? '検証 18081' : '本番 18080'} · 更新于 ${new Date(d.fetchedAt || Date.now()).toLocaleTimeString('zh-CN', { hour12: false })}`;
+    if (toastOnOk) showToast(`已同步 ${d.env === 'sim' ? '検証' : '本番'} 实时证券数据`);
+  } catch (e) {
+    showToast('证券台刷新失败：' + (e.message || e));
+  }
+}
+async function kbCreateProposal() {
+  const payload = {
+    env: (document.getElementById('kbOrdEnv') || {}).value || 'sim',
+    symbol: ((document.getElementById('kbOrdSym') || {}).value || '').trim(),
+    side: (document.getElementById('kbOrdSide') || {}).value || 'buy',
+    orderType: (document.getElementById('kbOrdType') || {}).value || 'market',
+    qty: Number((document.getElementById('kbOrdQty') || {}).value),
+    price: Number((document.getElementById('kbOrdPrice') || {}).value),
+    reason: 'jarvis-kabu-tab',
+  };
+  try {
+    const r = await apiFetch('/api/kabu/proposal', { method: 'POST', body: JSON.stringify(payload), timeoutMs: 7000 });
+    if (r && r.ok) { showToast('📝 已生成 3 分钟确认草案'); renderKabuProposals(r.proposals || []); }
+    else showToast((r && r.error) || '生成草案被风控拦截');
+  } catch (e) { showToast(e.message || '请求失败'); }
+}
+async function kbConfirmProposal(token) {
+  try {
+    const r = await apiFetch('/api/kabu/confirm', { method: 'POST', body: JSON.stringify({ token }), timeoutMs: 10000 });
+    if (r && r.ok) { showToast(`✅ 发单成功（${r.orderId || 'OK'}）`); refreshKabuDesk(false); }
+    else { showToast('❌ ' + ((r && r.error) || '发单失败')); renderKabuProposals((r && r.proposals) || []); }
+  } catch (e) { showToast(e.message || '发单请求失败'); }
+}
+async function kbCancelProposal(token) {
+  try {
+    const r = await apiFetch('/api/kabu/cancel', { method: 'POST', body: JSON.stringify({ token }), timeoutMs: 6000 });
+    showToast(r && r.ok ? '已撤销草案' : '草案已过期');
+    renderKabuProposals((r && r.proposals) || []);
+  } catch (e) { showToast(e.message || '取消失败'); }
+}
+async function kabuControl(action) {
+  try {
+    const r = await apiFetch('/api/kabu/control', { method: 'POST', body: JSON.stringify({ action }), timeoutMs: 7000 });
+    showToast((r && r.note) || (r && r.ok ? '指令已执行' : (r && r.error) || '执行失败'));
+    if (action === 'freeze' || action === 'unfreeze') refreshKabuDesk(false);
+  } catch (e) { showToast(e.message || '控制指令失败'); }
+}
+function kabuToggleFreeze() {
+  const isFrozen = Boolean(kbLastData && kbLastData.guard && kbLastData.guard.frozen);
+  kabuControl(isFrozen ? 'unfreeze' : 'freeze');
+}
+setInterval(() => {
+  const pane = document.getElementById('tab-kabu');
+  if (pane && pane.classList.contains('active')) refreshKabuDesk(false);
+}, 12000);
 function loadLectureFrame() {
   const f = document.getElementById('lectureFrame');
   const cfg = getCfg();

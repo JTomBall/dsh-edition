@@ -5158,6 +5158,57 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         }
         return send(200, { ok: true, backend: 'mac-mini', triggered: Boolean(localRes && localRes.shouldNotify), reason: (localRes && localRes.reason) || 'notified' });
       }
+      if (u.pathname === '/api/kabu/dashboard' && req.method === 'GET') {
+        const env = u.searchParams.get('env') === 'sim' ? 'sim' : 'live';
+        const pcRes = await proxyPcEndpoint(`/api/pc/kabu/dashboard?env=${encodeURIComponent(env)}`, 'GET', null, 11000);
+        if (pcRes && typeof pcRes === 'object' && ('ports' in pcRes || 'summary' in pcRes || pcRes.offline)) {
+          return send(200, { ...pcRes, backend: 'windows-pc' });
+        }
+        return send(200, {
+          ok: false,
+          pcOffline: true,
+          env,
+          fetchedAt: Date.now(),
+          error: (pcRes && pcRes.error) || '台式机离线或桌面大肥鱼未在线，暂无法直连本机 kabuステーション API',
+          ports: { live: false, sim: false },
+          guard: {
+            allowRealOrder: Boolean(kabuGateway && kabuGateway.config && kabuGateway.config.allowRealOrder),
+            frozen: Boolean(kabuGateway && kabuGateway.config && kabuGateway.config.frozen),
+            maxOrderJpy: Number(kabuGateway && kabuGateway.config && kabuGateway.config.maxOrderJpy) || 100000,
+            maxDailyJpy: Number(kabuGateway && kabuGateway.config && kabuGateway.config.maxDailyJpy) || 300000,
+            dailyUsed: (kabuGateway && kabuGateway.config && kabuGateway.config.dailyUsed) || { amountJpy: 0, orderCount: 0 },
+            whitelist: (kabuGateway && kabuGateway.config && kabuGateway.config.whitelist) || [],
+          },
+          proposals: [],
+          auditLog: [],
+        });
+      }
+      if (u.pathname === '/api/kabu/board' && req.method === 'GET') {
+        const sym = u.searchParams.get('symbol') || '1346';
+        const env = u.searchParams.get('env') === 'sim' ? 'sim' : 'live';
+        const pcRes = await proxyPcEndpoint(`/api/pc/kabu/board?symbol=${encodeURIComponent(sym)}&env=${encodeURIComponent(env)}`, 'GET', null, 8500);
+        return send(pcRes && pcRes.ok ? 200 : 502, pcRes || { ok: false, error: '台式机离线' });
+      }
+      if (u.pathname === '/api/kabu/proposal' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const pcRes = await proxyPcEndpoint('/api/pc/kabu/proposal', 'POST', body || {}, 6000);
+        return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
+      }
+      if (u.pathname === '/api/kabu/confirm' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const pcRes = await proxyPcEndpoint('/api/pc/kabu/confirm', 'POST', body || {}, 10000);
+        return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
+      }
+      if (u.pathname === '/api/kabu/cancel' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const pcRes = await proxyPcEndpoint('/api/pc/kabu/cancel', 'POST', body || {}, 5000);
+        return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
+      }
+      if (u.pathname === '/api/kabu/control' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const pcRes = await proxyPcEndpoint('/api/pc/kabu/control', 'POST', body || {}, 7000);
+        return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
+      }
       if (u.pathname === '/api/sync/diff' && req.method === 'GET') {
         return send(200, { ok: true, ...syncDiffGuard.getStatus() });
       }
