@@ -1991,13 +1991,21 @@ function toggleTheme() {
 }
 
 function openTab(name) {
+  const valid = ['hud', 'home', 'study', 'tools', 'life', 'ai'];
+  const safe = valid.includes(name) ? name : 'hud';
   document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
-  document.querySelectorAll('.nav-btn, .tn-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
-  const target = document.getElementById('tab-' + name);
+  document.querySelectorAll('.nav-btn, .tn-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === safe));
+  const target = document.getElementById('tab-' + safe);
   if (target) target.classList.add('active');
-  if (name === 'study') loadLectureFrame();
-  if (name === 'tools') refreshDownloads();
-  if (name === 'ai') refreshHakimiChat(false);
+  try {
+    localStorage.setItem('jarvis_active_tab', safe);
+    if (!location.hash || /^#tab=/.test(location.hash)) {
+      history.replaceState(null, '', '#tab=' + safe);
+    }
+  } catch {}
+  if (safe === 'study') loadLectureFrame();
+  if (safe === 'tools') refreshDownloads();
+  if (safe === 'ai') refreshHakimiChat(false);
 }
 function loadLectureFrame() {
   const f = document.getElementById('lectureFrame');
@@ -2517,6 +2525,11 @@ document.getElementById('enDate').value = new Date().toISOString().slice(0, 10);
 applyTheme(localStorage.getItem('jarvis_theme_v1') || 'light');
 applyUrlBootstrap();
 initConnection();
+(function restoreSavedTab() {
+  const m = String(location.hash || '').match(/tab=(hud|home|study|tools|life|ai)/);
+  const saved = (m && m[1]) || localStorage.getItem('jarvis_active_tab') || '';
+  if (saved && saved !== 'hud') openTab(saved);
+})();
 </script>
 </body>
 </html>
