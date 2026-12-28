@@ -262,18 +262,21 @@ function bankDisplayName(bankId) {
 function classifyMerchant(merchant, kind = 'debit') {
   const m = toHalfWidth(String(merchant || ''));
   if (kind === 'refund') return '↩️ 退款冲正';
+  if (kind === 'transfer_out') return '🤝 个人转账/AA分账';
+  if (kind === 'bill_payment') return '🧾 公共料金/账单税费';
   if (/メルペイ|ペイペイ|paypay|ラクテンカ|rakuten\s*card|クレジット/i.test(m)) return '📱 电子支付/账单还款';
-  if (/国民年金|年金/i.test(m)) return '🏛 社会保险/国民年金';
+  if (/国民年金|年金|市役所|区役所|水道|ガス|電力|電気|税金|健康保険/i.test(m)) return '🏛 社保/税费/水电燃气';
   if (/トシサイセイ|UR都市|家賃|管理費/i.test(m)) return '🏠 房租/居住';
-  if (/ウニードス|ウニ-ドス|自動車学校|教習/i.test(m)) return '🚗 驾校/学费';
+  if (/ウニードス|ウニ-ドス|自動車学校|教習|大原/i.test(m)) return '🚗 驾校/学费/考试';
   if (/eスマート|イ-スマ-ト|証券|カブコム|sbi/i.test(m)) return '📈 证券投资';
   if (/整骨院|病院|クリニック|薬局|歯科|医院|医療/i.test(m)) return '🏥 医疗/整骨/医药';
+  if (/ホテル|旅館|アパ|ルートイン|東横|プラザホテル|airline|ana|jal/i.test(m)) return '🏨 酒店/旅行住宿';
   if (/アツプルジヤパン|アップル|apple\s*store|ビツクカメラ|ビックカメラ|ヨドバシ|シヤオミ|サンワ|ジヤンパラ|じゃんぱら|corsair|mac\s*mini|nintendo|任天堂/i.test(m)) return '💻 数码/电脑/大件家电';
   if (/アツプルドツト|apple\.com|icloud|netflix|ネツトフリツクス|spotify|openai|deepseek|google/i.test(m)) return '📱 订阅/应用服务';
   if (/カイガイ|海外利用/i.test(m)) return '🌐 海外外币刷卡';
-  if (/アマゾン|amazon|ラクテン|楽天|ネルカ|ベンリセイカツ|デンデン|ベルツリ|ニユ-ワン|ヒストリア|ザツカ|ニトリ|無印|ダイソー|セリア|キャンドゥ|ドンキ/i.test(m)) return '🛒 网购/家居日用';
-  if (/セブン|ローソン|ロ-ソン|ファミマ|ファミリーマート|ヤオコー|マルエツ|イオン|業務スーパー|タイラヤ|マツヤ|松屋|すき家|吉野家|サイゼ|ガスト|ソバ|サンドラツグ|マツモトキヨシ|ウエルシア|ドラッグ|スーパー|マクド|スタバ|飲食|カフェ|午饭|晚饭|早饭|外卖|吃饭/i.test(m)) return '🍱 餐饮/超市/便利店/药妆';
-  if (/パスモ|pasmo|suica|スイカ|トウホクドウ|高速|jr|電車|タクシー|交通/i.test(m)) return '🚃 交通出行';
+  if (/アマゾン|amazon|ラクテン|楽天|ネルカ|ベンリセイカツ|デンデン|ベルツリ|ニユ-ワン|ヒストリア|ザツカ|ニトリ|無印|ダイソー|セリア|キャンドゥ|ドンキ|ローソンストア|ロフト|ハンズ/i.test(m)) return '🛒 网购/家居日用';
+  if (/セブン|ローソン|ロ-ソン|ファミマ|ファミリーマート|ヤオコー|マルエツ|イオン|業務スーパー|タイラヤ|マツヤ|松屋|すき家|吉野家|サイゼ|ガスト|ソバ|焼肉|ラーメン|menya|ドーナツ|ハンバーグ|オムライス|キッチン|居酒屋|カフェ|スタバ|マクド|バーガー|寿司|すし|うどん|そば|サンドラツグ|マツモトキヨシ|ウエルシア|ドラッグ|スーパー|飲食|shisha|バー|午饭|晚饭|早饭|外卖|吃饭/i.test(m)) return '🍱 餐饮/超市/便利店/药妆';
+  if (/パスモ|pasmo|suica|スイカ|トウホクドウ|高速|jr|電車|タクシー|go\)|交通|バス/i.test(m)) return '🚃 交通出行/打车';
   if (/atm|セブンギンコウ|mics|手数料/i.test(m)) return '💵 ATM现金/手续费';
   if (/外為送金|送金|振込/i.test(m)) return '🏦 银行转账/汇款';
   return '📌 其他';

@@ -138,18 +138,25 @@ function parsePayPayCsvBuffer(buffer) {
       continue;
     }
 
-    // 2. Summarize point/cashback grants separately
-    if (/ポイント付与|ボーナス付与|キャッシュバック|還元/.test(txType)) {
+    // 2. Summarize point/cashback grants & point expirations/cancellations separately
+    if (/ポイント、残高の獲得|ポイント付与|ボーナス付与|キャッシュバック|還元/.test(txType)) {
       pointsCount += 1;
       pointsEarned += (inAmt || outAmt);
       continue;
     }
+    if (/ポイント、残高の取消|期間限定ポイントの期限切れ|ポイント失効/.test(txType)) {
+      skippedOther += 1;
+      continue;
+    }
 
-    // 3. Expense / payment / transfer out
-    if (outAmt > 0 && /支払い|支払|送る|出金|引き落とし|請求書/.test(txType)) {
+    // 3. Expense / payment / bill payment / P2P sent
+    if (outAmt > 0 && /支払い|支払|請求書|送った金額|送る|出金|引き落とし/.test(txType)) {
+      const kind = /請求書/.test(txType)
+        ? 'bill_payment'
+        : (/送った|送る/.test(txType) ? 'transfer_out' : 'debit');
       transactions.push({
         bank: 'paypay',
-        kind: /送る/.test(txType) ? 'transfer_out' : 'debit',
+        kind,
         dir: -1,
         at,
         amount: outAmt,
@@ -157,13 +164,13 @@ function parsePayPayCsvBuffer(buffer) {
         method,
         txType,
         txNo,
-        externalId: txNo ? `paypay:${txNo}` : `paypay:${at}:${outAmt}:${merchant.slice(0, 16)}`,
+        externalId: txNo ? `paypay:${txNo}:out` : `paypay:${at}:-${outAmt}:${merchant.slice(0, 16)}`,
       });
       continue;
     }
 
-    // 4. Refund / received money
-    if (inAmt > 0 && /返金|受け取り|受取|キャンセル/.test(txType)) {
+    // 4. Refund / P2P received
+    if (inAmt > 0 && /返金|受け取った金額|受け取り|受取|キャンセル/.test(txType)) {
       transactions.push({
         bank: 'paypay',
         kind: /返金|キャンセル/.test(txType) ? 'refund' : 'credit',
@@ -174,7 +181,7 @@ function parsePayPayCsvBuffer(buffer) {
         method,
         txType,
         txNo,
-        externalId: txNo ? `paypay:${txNo}` : `paypay:${at}:+${inAmt}:${merchant.slice(0, 16)}`,
+        externalId: txNo ? `paypay:${txNo}:in` : `paypay:${at}:+${inAmt}:${merchant.slice(0, 16)}`,
       });
       continue;
     }
@@ -191,7 +198,7 @@ function parsePayPayCsvBuffer(buffer) {
         method,
         txType,
         txNo,
-        externalId: txNo ? `paypay:${txNo}` : `paypay:${at}:${outAmt}:${merchant.slice(0, 16)}`,
+        externalId: txNo ? `paypay:${txNo}:out` : `paypay:${at}:-${outAmt}:${merchant.slice(0, 16)}`,
       });
     } else {
       skippedOther += 1;
