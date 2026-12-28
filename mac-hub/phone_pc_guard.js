@@ -1,0 +1,369 @@
+'use strict';
+
+/**
+ * Phone Network & Sleep-Mode PC Power Guard (Modular Mac mini Daemon)
+ * -------------------------------------------------------------------
+ * 1) Away Cellular Guard:
+ *    When owner's iPhone disconnects from ALL home Wi-Fi networks and stays on
+ *    Cellular data for >= thresholdMin (default 15 min), and the desktop PC is
+ *    running -> automatically turns off all 3 monitors (display_off) and asks
+ *    via Telegram whether to shut down / sleep / keep running.
+ * 2) Sleep-with-PC-Running Guard:
+ *    Triggered manually (sleep scene / command) or via iPhone Sleep Focus mode:
+ *    waits delaySec (default 30s), turns off all 3 monitors without killing
+ *    background downloads/tasks, and records sleep session metrics for wake brief.
+ */
+
+const fs = require('fs');
+const path = require('path');
+
+const DEFAULT_HOME_WIFI_SSIDS = [
+  'TP-Link_CF00',
+  'TP-Link_CF00_5G',
+  'xg100n-133971-1',
+  'xg100n-133971-3',
+];
+
+const DEFAULT_HOME_WIFI_PREFIXES = [
+  'TP-Link_CF00',
+  'xg100n-133971',
+];
+
+function createPhonePcGuard({
+  stateFile,
+  fetchHaStates,
+  checkPcOnline,
+  checkPcActivity,
+  controlPc,
+  notify,
+  log = () => {},
+} = {}) {
+  let state = {
+    enabled: true,
+    thresholdMin: 15,
+    homeWifiSsids: [...DEFAULT_HOME_WIFI_SSIDS],
+    homeWifiPrefixes: [...DEFAULT_HOME_WIFI_PREFIXES],
+    wasOnHomeWifi: false,
+    lastHomeWifiSsid: '',
+    lastHomeWifiAt: 0,
+    cellularSince: 0,
+    triggeredForTripAt: 0,
+    lastConnectionType: '',
+    lastSsid: '',
+    lastBattery: null,
+    lastFocusActive: false,
+    lastFocusName: '',
+    lastCheckedAt: 0,
+    sleepSession: {
+      active: false,
+      startedAt: 0,
+      source: '',
+      displayOffSentAt: 0,
+      delaySec: 30,
+    },
+  };
+
+  let pendingSleepTimer = null;
+
+  function loadState() {
+    if (!stateFile || !fs.existsSync(stateFile)) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        state = {
+          ...state,
+          ...raw,
+          homeWifiSsids: Array.isArray(raw.homeWifiSsids) && raw.homeWifiSsids.length ? raw.homeWifiSsids : [...DEFAULT_HOME_WIFI_SSIDS],
+          homeWifiPrefixes: Array.isArray(raw.homeWifiPrefixes) && raw.homeWifiPrefixes.length ? raw.homeWifiPrefixes : [...DEFAULT_HOME_WIFI_PREFIXES],
+          sleepSession: { ...state.sleepSession, ...(raw.sleepSession || {}) },
+        };
+      }
+    } catch (e) {
+      log('phone-pc-guard load err: ' + ((e && e.message) || e));
+    }
+  }
+
+  function saveState() {
+    if (!stateFile) return;
+    try {
+      fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+      fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), 'utf8');
+    } catch (e) {
+      log('phone-pc-guard save err: ' + ((e && e.message) || e));
+    }
+  }
+
+  loadState();
+
+  function isHomeWifiSsid(ssid) {
+    const s = String(ssid || '').trim();
+    if (!s || /^(not connected|unknown|unavailable|none)$/i.test(s)) return false;
+    if (state.homeWifiSsids.some((x) => x.toLowerCase() === s.toLowerCase())) return true;
+    if (state.homeWifiPrefixes.some((p) => s.toLowerCase().startsWith(p.toLowerCase()))) return true;
+    return false;
+  }
+
+  function findEntity(states, exactIds, regex) {
+    for (const id of exactIds) {
+      const hit = states.find((s) => s.entity_id === id);
+      if (hit) return hit;
+    }
+    return states.find((s) => regex.test(String(s.entity_id || ''))) || null;
+  }
+
+  function formatSpeedKBps(kbps) {
+    const v = Number(kbps) || 0;
+    if (v >= 1024) return `${(v / 1024).toFixed(1)} MB/s`;
+    return `${Math.round(v)} KB/s`;
+  }
+
+  async function startSleepMode({ delaySec = 30, source = 'manual', silent = false } = {}) {
+    const waitSec = Math.max(0, Math.min(300, Math.round(Number(delaySec) || 0)));
+    const now = Date.now();
+    state.sleepSession = {
+      active: true,
+      startedAt: now,
+      source,
+      displayOffSentAt: 0,
+      delaySec: waitSec,
+    };
+    saveState();
+
+    if (pendingSleepTimer) {
+      clearTimeout(pendingSleepTimer);
+      pendingSleepTimer = null;
+    }
+
+    const pcUp = typeof checkPcOnline === 'function' ? await checkPcOnline().catch(() => false) : false;
+    if (pcUp && typeof controlPc === 'function') {
+      const fireDisplayOff = async () => {
+        pendingSleepTimer = null;
+        try {
+          const stillUp = await checkPcOnline().catch(() => false);
+          if (!stillUp) return;
+          const res = await controlPc('display_off');
+          if (res && res.ok) {
+            state.sleepSession.displayOffSentAt = Date.now();
+            saveState();
+            log(`sleep-guard: turned off 3 PC monitors after ${waitSec}s (source=${source})`);
+          }
+        } catch (e) {
+          log('sleep-guard display_off err: ' + ((e && e.message) || e));
+        }
+      };
+      if (waitSec === 0) {
+        await fireDisplayOff();
+      } else {
+        pendingSleepTimer = setTimeout(fireDisplayOff, waitSec * 1000);
+        if (pendingSleepTimer.unref) pendingSleepTimer.unref();
+      }
+    }
+
+    if (!silent && typeof notify === 'function') {
+      await notify({
+        event: 'reminder',
+        title: '😴 睡眠护航已开启',
+        body: pcUp
+          ? `安心睡吧～台式机还在运行，我会在 ${waitSec} 秒后自动帮你关闭三块屏幕（后台任务和网课不受影响），室内常规语音已切换静音。`
+          : '安心睡吧～台式机已关机，室内常规语音已切换静音（紧急地震/防入侵警报仍保持值守）。',
+        priority: 'quiet',
+        barkCall: false,
+      });
+    }
+
+    return { ok: true, pcOnline: pcUp, delaySec: waitSec, sleepSession: { ...state.sleepSession } };
+  }
+
+  function endSleepMode(reason = 'wake') {
+    if (pendingSleepTimer) {
+      clearTimeout(pendingSleepTimer);
+      pendingSleepTimer = null;
+    }
+    const prev = { ...state.sleepSession };
+    const sleptMin = prev.active && prev.startedAt ? Math.max(1, Math.round((Date.now() - prev.startedAt) / 60000)) : 0;
+    state.sleepSession = {
+      active: false,
+      startedAt: 0,
+      source: '',
+      displayOffSentAt: 0,
+      delaySec: 30,
+    };
+    saveState();
+    log(`sleep-guard ended (${reason}), sleptMin=${sleptMin}`);
+    return { ok: true, wasSleeping: prev.active, sleptMin, startedAt: prev.startedAt };
+  }
+
+  async function pollOnce(now = Date.now()) {
+    if (!state.enabled || typeof fetchHaStates !== 'function') {
+      return { ok: false, skipped: 'disabled-or-unconfigured' };
+    }
+    const states = await fetchHaStates().catch(() => null);
+    if (!Array.isArray(states) || !states.length) {
+      return { ok: false, skipped: 'ha-unavailable' };
+    }
+
+    const connEnt = findEntity(states, ['sensor.yin_jie_noiphone_connection_type'], /^sensor\..*iphone.*connection_type$/i);
+    const ssidEnt = findEntity(states, ['sensor.yin_jie_noiphone_ssid'], /^sensor\..*iphone.*_ssid$/i);
+    const batEnt = findEntity(states, ['sensor.yin_jie_noiphone_battery_level'], /^sensor\..*iphone.*battery_level$/i);
+    const focusEnt = findEntity(states, ['binary_sensor.yin_jie_noiphone_focus'], /^binary_sensor\..*iphone.*_focus$/i);
+    const focusNameEnt = findEntity(states, ['sensor.yin_jie_noiphone_focus_name'], /^sensor\..*iphone.*_focus_name$/i);
+    const personEnt = findEntity(states, ['person.yj', 'device_tracker.yin_jie_noiphone'], /^device_tracker\..*iphone/i);
+
+    const connType = connEnt ? String(connEnt.state || '').trim() : '';
+    const ssid = ssidEnt ? String(ssidEnt.state || '').trim() : '';
+    const focusOn = focusEnt ? String(focusEnt.state || '').toLowerCase() === 'on' : false;
+    const focusName = focusNameEnt ? String(focusNameEnt.state || '').trim() : '';
+    const battery = batEnt && Number.isFinite(Number(batEnt.state)) ? Number(batEnt.state) : state.lastBattery;
+
+    state.lastConnectionType = connType;
+    state.lastSsid = ssid;
+    state.lastBattery = battery;
+    state.lastCheckedAt = now;
+
+    // Auto-detect iPhone Sleep Focus transition -> activate 30s 3-monitor sleep guard
+    const isSleepFocus = focusOn && /sleep|睡眠|おやすみ/i.test(focusName);
+    if (isSleepFocus && !state.lastFocusActive && !state.sleepSession.active) {
+      log(`iPhone Sleep Focus detected (${focusName}) -> starting 30s PC monitor sleep guard`);
+      await startSleepMode({ delaySec: 30, source: 'iphone-sleep-focus', silent: true });
+    } else if (!isSleepFocus && state.sleepSession.active && state.sleepSession.source === 'iphone-sleep-focus') {
+      endSleepMode('iphone-sleep-focus-ended');
+    }
+    state.lastFocusActive = isSleepFocus;
+    state.lastFocusName = focusName;
+
+    const isWifi = /^wi-?fi$/i.test(connType);
+    const isCellular = /^(cellular|5g|4g|lte|mobile)$/i.test(connType);
+    const onHomeWifi = isWifi && isHomeWifiSsid(ssid);
+
+    // 1. Connected to any home Wi-Fi -> reset away cellular timer cleanly
+    if (onHomeWifi) {
+      if (state.cellularSince) {
+        log(`phone-pc-guard: iPhone back on home Wi-Fi (${ssid}), resetting cellular away timer`);
+      }
+      state.wasOnHomeWifi = true;
+      state.lastHomeWifiSsid = ssid;
+      state.lastHomeWifiAt = now;
+      state.cellularSince = 0;
+      state.triggeredForTripAt = 0;
+      saveState();
+      return { ok: true, mode: 'home_wifi', ssid, battery };
+    }
+
+    // 2. Disconnected from all home Wi-Fi AND switched to Cellular data
+    if (isCellular) {
+      // Only arm timer once we have observed home Wi-Fi at least once (or owner is confirmed away & not napping)
+      const confirmedDeparture = state.wasOnHomeWifi || (personEnt && personEnt.state === 'not_home' && !state.sleepSession.active);
+      if (!confirmedDeparture) {
+        saveState();
+        return { ok: true, mode: 'cellular_standby', ssid, battery };
+      }
+      if (!state.cellularSince) {
+        state.cellularSince = now;
+        log(`phone-pc-guard: iPhone switched to Cellular (disconnected from home Wi-Fi), starting ${state.thresholdMin}m timer`);
+        saveState();
+        return { ok: true, mode: 'cellular_counting', elapsedMin: 0 };
+      }
+
+      const elapsedMs = now - state.cellularSince;
+      const elapsedMin = Math.floor(elapsedMs / 60000);
+      const thresholdMs = Math.max(1, Number(state.thresholdMin) || 15) * 60 * 1000;
+
+      if (elapsedMs >= thresholdMs && !state.triggeredForTripAt) {
+        state.triggeredForTripAt = now;
+        saveState();
+
+        const pcOnline = typeof checkPcOnline === 'function' ? await checkPcOnline().catch(() => false) : false;
+        if (!pcOnline) {
+          log(`phone-pc-guard: cellular >= ${state.thresholdMin}m, PC is already offline -> skipped quietly`);
+          return { ok: true, mode: 'triggered_pc_offline', elapsedMin };
+        }
+
+        // Turn off all 3 monitors immediately!
+        const dispRes = typeof controlPc === 'function'
+          ? await controlPc('display_off').catch((e) => ({ ok: false, error: e.message }))
+          : { ok: false, error: 'no-control-fn' };
+
+        const netAct = typeof checkPcActivity === 'function'
+          ? await checkPcActivity().catch(() => null)
+          : null;
+        const netLine = (netAct && netAct.ok && netAct.ready)
+          ? (netAct.busyDownloading
+              ? `\n⬇️ 注意：检测到台式机正在下载/传输（下行 ${formatSpeedKBps(netAct.downKBps)} / 上行 ${formatSpeedKBps(netAct.upKBps)}）`
+              : `\n📶 当前网络流量：下行 ${formatSpeedKBps(netAct.downKBps)} / 上行 ${formatSpeedKBps(netAct.upKBps)}（无下载任务）`)
+          : '';
+
+        if (typeof notify === 'function') {
+          await notify({
+            event: 'reminder',
+            title: `🌑 离家切数据满 ${elapsedMin} 分钟 · 已自动三屏息屏`,
+            body: [
+              `检测到你的 iPhone 已断开家里所有 Wi-Fi 并转为蜂窝数据超过 ${state.thresholdMin} 分钟，但主力 ASUS 台式机仍在运行。`,
+              dispRes && dispRes.ok
+                ? '✅ 已自动帮你关闭台式机三块显示器进入省电状态。'
+                : `⚠️ 尝试自动息屏未送达（${(dispRes && dispRes.error) || '请确认台式机新版大肥鱼运行中'}）。`,
+              netLine ? netLine.trim() : '',
+              '\n需要我顺手帮你远程关机吗？',
+            ].filter(Boolean).join('\n'),
+            priority: 'normal',
+            barkCall: false,
+            replyMarkup: {
+              inline_keyboard: [
+                [
+                  { text: '⏻ 确认立即关机', callback_data: 'ha:pc:shutdown_confirm' },
+                  { text: '😴 改为远程休眠', callback_data: 'ha:pc:sleep' },
+                ],
+                [{ text: '🖥️ 保持运行（不用关）', callback_data: 'ha:pc:cancel' }],
+              ],
+            },
+          });
+        }
+        log(`phone-pc-guard TRIGGERED after ${elapsedMin}m on Cellular: display_off=${Boolean(dispRes && dispRes.ok)}`);
+        return { ok: true, mode: 'triggered_pc_online', elapsedMin, displayOffOk: Boolean(dispRes && dispRes.ok) };
+      }
+
+      saveState();
+      return { ok: true, mode: 'cellular_counting', elapsedMin, triggered: Boolean(state.triggeredForTripAt) };
+    }
+
+    // 3. Connected to an outside Wi-Fi (neither home Wi-Fi nor cellular) -> pause cellular counter
+    if (isWifi && !onHomeWifi && state.cellularSince) {
+      state.cellularSince = 0;
+    }
+    saveState();
+    return { ok: true, mode: isWifi ? 'outside_wifi' : 'other', connType, ssid, battery };
+  }
+
+  function getStatus() {
+    const cellularElapsedMin = state.cellularSince ? Math.floor((Date.now() - state.cellularSince) / 60000) : 0;
+    return {
+      enabled: state.enabled,
+      thresholdMin: state.thresholdMin,
+      homeWifiSsids: state.homeWifiSsids,
+      wasOnHomeWifi: state.wasOnHomeWifi,
+      lastHomeWifiSsid: state.lastHomeWifiSsid,
+      lastConnectionType: state.lastConnectionType,
+      lastSsid: state.lastSsid,
+      lastBattery: state.lastBattery,
+      lastFocusName: state.lastFocusName,
+      cellularSince: state.cellularSince,
+      cellularElapsedMin,
+      triggeredForTripAt: state.triggeredForTripAt,
+      sleepSession: { ...state.sleepSession },
+      lastCheckedAt: state.lastCheckedAt,
+    };
+  }
+
+  return {
+    pollOnce,
+    startSleepMode,
+    endSleepMode,
+    getStatus,
+    isHomeWifiSsid,
+  };
+}
+
+module.exports = {
+  createPhonePcGuard,
+  DEFAULT_HOME_WIFI_SSIDS,
+  DEFAULT_HOME_WIFI_PREFIXES,
+};

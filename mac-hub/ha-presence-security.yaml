@@ -4,7 +4,7 @@
 # 适用硬件（SwitchBot 大单到货入 HA 后，把下方 entity_id 替换成真实实体即可启用）：
 #   - 大门门磁：binary_sensor.front_door_contact (SwitchBot 開閉センサー)
 #   - 室内人感：binary_sensor.study_presence / bedroom_presence / 4颗小米夜灯移动
-#   - iPhone 定位与网络：person.owner (HA Companion App GPS) + sensor.iphone_connection_type / device_tracker
+#   - iPhone 定位与网络：person.yj (HA Companion App GPS) + sensor.yin_jie_noiphone_connection_type / sensor.yin_jie_noiphone_ssid
 # =============================================================================
 
 input_select:
@@ -87,9 +87,9 @@ automation:
           - condition: or
             conditions:
               - condition: template
-                value_template: "{{ states('sensor.iphone_connection_type') not in ['Wi-Fi', 'wifi'] }}"
+                value_template: "{{ states('sensor.yin_jie_noiphone_connection_type') not in ['Wi-Fi', 'wifi'] }}"
               - condition: state
-                entity_id: person.owner
+                entity_id: person.yj
                 state: "not_home"
       - service: input_select.select_option
         target:
@@ -118,8 +118,8 @@ automation:
     action:
       - wait_template: >-
           {{
-            is_state('person.owner', 'home')
-            and states('sensor.iphone_connection_type') in ['Wi-Fi', 'wifi']
+            is_state('person.yj', 'home')
+            and states('sensor.yin_jie_noiphone_connection_type') in ['Wi-Fi', 'wifi']
           }}
         timeout: "00:00:30"
         continue_on_timeout: true

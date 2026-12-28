@@ -58,6 +58,7 @@ const { createKabuGateway } = require(path.join(APP_DIR, 'kabu_gateway'));
 const { createMarketRitualService } = require(path.join(APP_DIR, 'market_ritual'));
 const docScanner = require(path.join(APP_DIR, 'doc_scanner'));
 const { createMailParcelManager, parseMailParcelChatIntent } = require(path.join(APP_DIR, 'mail_parcel_manager'));
+const { createPhonePcGuard } = require('./phone_pc_guard');
 const { createExpenseLedger, parseExpenseLedgerChatIntent } = require(path.join(APP_DIR, 'expense_ledger'));
 const { createPersonaCardLoader } = require(path.join(APP_DIR, 'persona_card'));
 const { createPriceWatch, parsePriceWatchChatIntent } = require(path.join(APP_DIR, 'price_watch'));
@@ -256,6 +257,13 @@ async function speakOnMacSpeaker(text, { urgent = false, broadcastAll = false, w
   // 1) 主人已离开家 (away) -> 不做室内语音外放，只推送手机/手表；
   // 2) 若台式机未开且书房人感为 off (主人不在书房) -> 跳过书房 Mac mini 喇叭外放，只推送手机/手表
   if (!urgent && !broadcastAll) {
+    if (typeof phonePcGuard !== 'undefined' && phonePcGuard) {
+      const sl = phonePcGuard.getStatus().sleepSession;
+      if (sl && sl.active) {
+        log('speakOnMacSpeaker suppressed: owner is in sleep_guard mode');
+        return { ok: true, skippedSleeping: true };
+      }
+    }
     const mode = await queryHaEntityStateQuick('input_select.home_presence_mode');
     if (mode === 'away') {
       log('speakOnMacSpeaker suppressed: owner is away (phone/watch notify only)');
@@ -585,6 +593,10 @@ function startSafetyComfortWatcher() {
             replyMarkup: { inline_keyboard: careGuide.getCareButtons() },
           }).catch(() => {});
         }
+      }
+      // iPhone 离家断 Wi-Fi 转蜂窝数据 > 15 分钟自动三屏息屏 + 询问关机（兼 Sleep Focus 睡眠护航）
+      if (phonePcGuard) {
+        await phonePcGuard.pollOnce(now).catch(() => {});
       }
     } catch {}
   }, 60 * 1000);
@@ -954,6 +966,12 @@ function writeLocalClipboard(text) {
       const child = execFile('pbcopy');
       child.stdin.end(val, 'utf8');
     } catch {}
+    try {
+      const tmpClip = path.join(os.tmpdir(), 'fishpet-hub-clip.txt');
+      fs.writeFileSync(tmpClip, val, 'utf8');
+      const osaScript = `set the clipboard to (read POSIX file "${tmpClip.replace(/"/g, '\\"')}" as «class utf8»)`;
+      execFile('osascript', ['-e', osaScript], { timeout: 3000 }, () => {});
+    } catch {}
   }
   return clipboardStore;
 }
@@ -1002,34 +1020,106 @@ function derivePcLanPowerToken() {
   return crypto.createHash('sha256').update('fishpet-lan-power:' + botTok).digest('hex');
 }
 
+async function fetchAllHaStatesQuick() {
+  const haUrl = String((hubConfig.homeAssistant && hubConfig.homeAssistant.url) || '').replace(/\/+$/, '');
+  const haTok = String((hubConfig.homeAssistant && hubConfig.homeAssistant.token) || '').trim();
+  if (!haUrl || !haTok) return [];
+  try {
+    const r = await fetch(`${haUrl}/api/states`, {
+      headers: { Authorization: 'Bearer ' + haTok },
+      signal: AbortSignal.timeout(3500),
+    });
+    if (!r.ok) return [];
+    const j = await r.json();
+    return Array.isArray(j) ? j : [];
+  } catch {
+    return [];
+  }
+}
+
+async function resolveWindowsPcIpByMac(target) {
+  if (!target || !target.mac) return target && target.ip ? target.ip : '';
+  const wantMac = String(target.mac).toLowerCase().replace(/-/g, ':').replace(/\b0([0-9a-f])\b/g, '$1');
+  try {
+    const out = await new Promise((resolve) => {
+      execFile('arp', ['-a'], { timeout: 2500 }, (err, stdout) => resolve(err ? '' : String(stdout || '')));
+    });
+    for (const line of out.split(/\r?\n/)) {
+      const m = line.match(/\((\d+\.\d+\.\d+\.\d+)\)\s+at\s+([0-9a-f:]+)/i);
+      if (!m) continue;
+      const normMac = m[2].toLowerCase().replace(/\b0([0-9a-f])\b/g, '$1');
+      if (normMac === wantMac) {
+        if (m[1] !== target.ip) {
+          log(`resolved Windows PC IP via ARP (${target.mac}): ${target.ip} -> ${m[1]}`);
+          target.ip = m[1];
+          saveHubConfig();
+        }
+        return m[1];
+      }
+    }
+  } catch {}
+  return target.ip || '';
+}
+
+async function isWindowsPcOnlineQuick(targetArg) {
+  const target = targetArg || (hubConfig.wolTargets && hubConfig.wolTargets[0]);
+  if (!target || !target.ip) return false;
+  const port = Number(target.powerPort || hubConfig.windowsLanBridgePort || 18791);
+  const probe = async (ip) => {
+    try {
+      const r = await fetch(`http://${ip}:${port}/api/pc/health`, { signal: AbortSignal.timeout(2200) });
+      return r.ok;
+    } catch {
+      return false;
+    }
+  };
+  if (await probe(target.ip)) return true;
+  const arpIp = await resolveWindowsPcIpByMac(target);
+  if (arpIp && arpIp !== target.ip) return probe(arpIp);
+  return false;
+}
+
 async function controlWindowsPc(action, targetArg) {
   const act = String(action || '').toLowerCase();
-  if (!['sleep', 'shutdown', 'reboot', 'lock'].includes(act)) {
+  if (!['sleep', 'shutdown', 'reboot', 'lock', 'display_off'].includes(act)) {
     return { ok: false, error: '不支持的电源动作：' + act };
   }
   const target = targetArg || (hubConfig.wolTargets && hubConfig.wolTargets[0]);
   if (!target || !target.ip) return { ok: false, error: '未配置台式机 IP（hub-config.json wolTargets）' };
   const port = Number(target.powerPort || 18791);
   const token = String(target.powerToken || derivePcLanPowerToken() || '');
-  const labelMap = { sleep: '远程休眠', shutdown: '远程关机', reboot: '远程重启', lock: '远程锁屏' };
+  const labelMap = { sleep: '远程休眠', shutdown: '远程关机', reboot: '远程重启', lock: '远程锁屏', display_off: '三屏自动息屏' };
 
-  // 1. 首选局域网直连 Windows 大肥鱼电源桥（:18791，零额外配置，自动复用 Bot Token 派生签名）
+  const tryBridge = async (ip) => {
+    const r = await fetch(`http://${ip}:${port}/api/pc/power`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer ' + token,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ action: act }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (r.ok && data.ok) {
+      return { ok: true, via: 'fishpet-lan-bridge', target, text: `✅ 已向 ${target.label || target.name}（${ip}）下发「${labelMap[act]}」（${data.tip || '马上执行'}）！` };
+    }
+    return null;
+  };
+
+  // 1. 首选局域网直连 Windows 大肥鱼电源桥（:18791，带 MAC ARP 动态漂移自愈）
   if (token) {
     try {
-      const r = await fetch(`http://${target.ip}:${port}/api/pc/power`, {
-        method: 'POST',
-        headers: {
-          Authorization: 'Bearer ' + token,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ action: act }),
-        signal: AbortSignal.timeout(5000),
-      });
-      const data = await r.json().catch(() => ({}));
-      if (r.ok && data.ok) {
-        return { ok: true, via: 'fishpet-lan-bridge', target, text: `✅ 已向 ${target.label || target.name}（${target.ip}）下发「${labelMap[act]}」（${data.tip || '马上执行'}）！` };
-      }
+      const ok1 = await tryBridge(target.ip);
+      if (ok1) return ok1;
     } catch {}
+    const arpIp = await resolveWindowsPcIpByMac(target);
+    if (arpIp && arpIp !== target.ip) {
+      try {
+        const ok2 = await tryBridge(arpIp);
+        if (ok2) return ok2;
+      } catch {}
+    }
   }
 
   // 2. 备选 SSH（若 hub-config.json 的 wolTargets 配置了 sshUser）
@@ -1038,7 +1128,9 @@ async function controlWindowsPc(action, targetArg) {
       ? 'shutdown /s /t 5'
       : act === 'reboot'
         ? 'shutdown /r /t 5'
-        : 'powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState(\'Suspend\', $false, $false)"';
+        : act === 'display_off'
+          ? 'powershell -NoProfile -Command "Add-Type -TypeDefinition \'using System; using System.Runtime.InteropServices; public class D { [DllImport(\\"user32.dll\\")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint f, uint t, out IntPtr r); }\'; $r=[IntPtr]::Zero; [D]::SendMessageTimeout([IntPtr]0xFFFF,0x0112,[IntPtr]0xF170,[IntPtr]2,2,1000,[ref]$r)|Out-Null"'
+          : 'powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState(\'Suspend\', $false, $false)"';
     const sshRes = await new Promise((resolve) => {
       execFile('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', `${target.sshUser}@${target.ip}`, remoteCmd], { timeout: 10000 }, (err) => {
         resolve({ ok: !err, error: err ? err.message : '' });
@@ -1054,6 +1146,16 @@ async function controlWindowsPc(action, targetArg) {
     error: `未能连上 ${target.label || target.name}（${target.ip}:${port}），请确认台式机在线且已启动新版大肥鱼。`,
   };
 }
+
+const phonePcGuard = createPhonePcGuard({
+  stateFile: path.join(USER_ACCOUNTS_DIR, 'phone-away-pc-guard.json'),
+  fetchHaStates: fetchAllHaStatesQuick,
+  checkPcOnline: () => isWindowsPcOnlineQuick(),
+  checkPcActivity: () => checkWindowsPcActivity(),
+  controlPc: (act) => controlWindowsPc(act),
+  notify: (payload) => pushNotify(payload),
+  log,
+});
 
 let pcAutoSleepTimer = null;
 let pcAutoSleepDueAt = 0;
@@ -1150,10 +1252,13 @@ function buildPcPowerMarkup() {
     inline_keyboard: [
       [
         { text: '⚡ 远程开机 (/wol)', callback_data: 'ha:pc:wol' },
+        { text: '🌑 三屏息屏', callback_data: 'ha:pc:display_off' },
+      ],
+      [
         { text: '😴 远程休眠', callback_data: 'ha:pc:sleep' },
         { text: '⏻ 远程关机', callback_data: 'ha:pc:shutdown' },
       ],
-      [{ text: '⚡ 查4路插座功耗', callback_data: 'ha:jp:power' }],
+      [{ text: '⚡ 查6路插座功耗', callback_data: 'ha:jp:power' }],
     ],
   };
 }
@@ -3036,6 +3141,12 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
           res.online ? `✅ ${target.label || target.name} 已远程开机上线（${res.elapsedSec} 秒）！` : `⚡ 已发送魔术包，等待上线中（可稍后 /pc 查看状态）。`,
           { chatId, replyMarkup: buildPcPowerMarkup() }
         );
+        return;
+      }
+      if (pAct === 'display_off') {
+        await notifier.answerCallbackQuery(callbackQueryId, '🌑 正在关闭台式机三块屏幕…');
+        const r = await controlWindowsPc('display_off', target);
+        await notifier.sendTelegramMessage(r.ok ? r.text : `⚠️ ${r.error}`, { chatId });
         return;
       }
       if (pAct === 'sleep') {
