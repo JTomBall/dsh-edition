@@ -3791,7 +3791,7 @@ function startHubHttpServer() {
         return send(200, { ok: true, target: t.name, ...r });
       }
       if (u.pathname === '/api/health/ingest' && req.method === 'POST') {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, 15 * 1024 * 1024);
         const res = healthGuard.ingest(body);
         if (!res.ok) return send(400, res);
         log(`health ingest ok source=${res.source} keys=${res.ingestedKeys.join(',')} alerts=${res.alerts.length}`);
