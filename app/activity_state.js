@@ -24,6 +24,7 @@ const PRIVATE_RE = /(1password|bitwarden|keepass|lastpass|dashlane|keeper|nordpa
 
 const RULES = [
   { id: 'dsh', category: 'development', label: 'DeepSeek Harness', re: /^deepseek harness$/i },
+  { id: 'antigravity', category: 'development', label: 'Antigravity', re: /^(antigravity|agy)$/i },
   { id: 'chatgpt', category: 'chat', label: 'ChatGPT', re: /^(chatgpt|codex)$/i },
   { id: 'vscode', category: 'development', label: 'VS Code', re: /^(code|code - insiders|visual studio code)$/i },
   { id: 'cursor', category: 'development', label: 'Cursor', re: /^cursor$/i },

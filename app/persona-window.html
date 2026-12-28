@@ -1,0 +1,607 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>大肥鱼 · 人格卡与 DSH 调节窗</title>
+<style>
+  :root {
+    --bg: rgba(247, 251, 255, 0.95);
+    --panel: rgba(255, 255, 255, 0.86);
+    --line: rgba(188, 212, 232, 0.72);
+    --ink: #243347;
+    --muted: #667b94;
+    --accent: #5c7cfa;
+    --accent-2: #8c6ff7;
+    --ok: #198754;
+    --danger: #d64550;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%; margin: 0;
+    background: transparent; overflow: hidden;
+    font: 13px/1.55 "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+    color: var(--ink);
+  }
+  .shell {
+    position: fixed; inset: 0;
+    display: flex; flex-direction: column;
+    border-radius: 20px;
+    border: 1px solid rgba(206, 230, 240, 0.95);
+    background: linear-gradient(165deg, rgba(244, 248, 255, 0.97) 0%, rgba(251, 246, 255, 0.96) 55%, rgba(241, 251, 252, 0.96) 100%);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 12px 32px rgba(56, 78, 120, 0.14);
+    overflow: hidden;
+  }
+  .head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 12px 14px 10px;
+    background: linear-gradient(115deg, rgba(138, 166, 255, 0.20), rgba(193, 152, 255, 0.22), rgba(141, 224, 232, 0.20));
+    border-bottom: 1px solid rgba(200, 214, 238, 0.65);
+    cursor: grab; user-select: none; touch-action: none;
+  }
+  .head.is-dragging { cursor: grabbing; }
+  .head-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .head-badge {
+    width: 32px; height: 32px; border-radius: 11px; flex: 0 0 auto;
+    display: grid; place-items: center; font-size: 17px;
+    background: rgba(255, 255, 255, 0.88);
+    border: 1px solid rgba(190, 208, 240, 0.85);
+    box-shadow: 0 2px 6px rgba(92, 124, 250, 0.14);
+  }
+  .head-title { font-size: 14px; font-weight: 700; color: #22304a; line-height: 1.25; }
+  .head-sub {
+    font-size: 11px; color: var(--muted); white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; max-width: 220px;
+  }
+  .head-tools { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+  .icon-btn {
+    border: 1px solid rgba(186, 206, 234, 0.85);
+    background: rgba(255, 255, 255, 0.82);
+    color: #364b68; border-radius: 10px; padding: 4px 9px;
+    font-size: 12px; cursor: pointer; transition: all .15s ease;
+  }
+  .icon-btn:hover { background: #fff; border-color: var(--accent); color: var(--accent); }
+  .icon-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .close-btn { width: 28px; height: 28px; padding: 0; display: grid; place-items: center; font-size: 14px; }
+
+  .body {
+    flex: 1 1 auto; overflow-y: auto; padding: 12px 13px 14px;
+    display: flex; flex-direction: column; gap: 10px;
+    scrollbar-width: none;
+  }
+  .body::-webkit-scrollbar { width: 0; height: 0; }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 11px 12px;
+    box-shadow: 0 2px 10px rgba(80, 108, 152, 0.05);
+  }
+  .section-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 7px;
+  }
+  .section-title { font-size: 12.5px; font-weight: 700; color: #2b3e5a; display: flex; align-items: center; gap: 5px; }
+  .pill {
+    font-size: 10.5px; padding: 2px 8px; border-radius: 999px;
+    background: rgba(92, 124, 250, 0.11); color: #435fd4; font-weight: 600;
+  }
+
+  textarea.ai-input {
+    width: 100%; min-height: 62px; max-height: 112px; resize: vertical;
+    border-radius: 11px; border: 1px solid rgba(176, 200, 228, 0.85);
+    background: rgba(255, 255, 255, 0.94); padding: 8px 10px;
+    font: inherit; color: var(--ink); outline: none;
+    transition: border-color .15s ease, box-shadow .15s ease;
+  }
+  textarea.ai-input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(92, 124, 250, 0.14);
+  }
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+  .chip {
+    border: 1px solid rgba(182, 204, 236, 0.85);
+    background: rgba(246, 249, 255, 0.92); color: #40597c;
+    border-radius: 999px; padding: 3px 9px; font-size: 11px; cursor: pointer;
+    transition: all .14s ease;
+  }
+  .chip:hover { border-color: var(--accent); color: var(--accent); background: #fff; }
+
+  .ai-actions {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-top: 9px;
+  }
+  .auto-toggle {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 11.5px; color: var(--muted); cursor: pointer; user-select: none;
+  }
+  .auto-toggle input { accent-color: var(--accent); margin: 0; }
+  .btn-primary {
+    border: none; border-radius: 11px; padding: 7px 14px;
+    font: 600 12.5px/1.2 inherit; color: #fff; cursor: pointer;
+    background: linear-gradient(120deg, var(--accent), var(--accent-2));
+    box-shadow: 0 4px 12px rgba(98, 114, 246, 0.28);
+    transition: transform .12s ease, opacity .15s ease;
+  }
+  .btn-primary:hover { transform: translateY(-1px); }
+  .btn-primary:disabled { opacity: 0.55; cursor: wait; transform: none; }
+
+  .status-bar {
+    display: none; margin-top: 8px; padding: 7px 10px; border-radius: 10px;
+    font-size: 12px; line-height: 1.45;
+  }
+  .status-bar.show { display: block; }
+  .status-bar.info { background: rgba(92, 124, 250, 0.10); color: #3650bd; }
+  .status-bar.ok { background: rgba(25, 135, 84, 0.11); color: #166e45; }
+  .status-bar.err { background: rgba(214, 69, 80, 0.11); color: #b52d38; }
+
+  .diff-box {
+    display: none; margin-top: 9px; padding: 10px;
+    border-radius: 12px; border: 1px solid rgba(132, 158, 245, 0.65);
+    background: rgba(248, 250, 255, 0.96);
+  }
+  .diff-box.show { display: block; }
+  .diff-summary { font-size: 12px; font-weight: 600; color: #2b3f66; margin-bottom: 6px; }
+  .diff-lines {
+    max-height: 130px; overflow-y: auto; font-size: 11.5px; line-height: 1.45;
+    padding: 6px 8px; border-radius: 8px; background: rgba(255,255,255,0.9);
+    border: 1px solid rgba(206, 218, 238, 0.7);
+    font-family: "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+    scrollbar-width: none;
+  }
+  .diff-lines::-webkit-scrollbar { width: 0; height: 0; }
+  .diff-add { color: #157347; background: rgba(25, 135, 84, 0.08); padding: 1px 4px; border-radius: 4px; margin: 2px 0; }
+  .diff-del { color: #b02a37; background: rgba(220, 53, 69, 0.08); padding: 1px 4px; border-radius: 4px; margin: 2px 0; text-decoration: line-through; }
+  .diff-btns { display: flex; justify-content: flex-end; gap: 7px; margin-top: 8px; }
+  .btn-ok {
+    border: none; border-radius: 9px; padding: 6px 12px; font-size: 12px; font-weight: 600;
+    background: #198754; color: #fff; cursor: pointer;
+  }
+  .btn-ghost {
+    border: 1px solid rgba(180, 198, 224, 0.9); border-radius: 9px; padding: 5px 11px;
+    font-size: 12px; background: #fff; color: #4c607a; cursor: pointer;
+  }
+
+  .tabs {
+    display: flex; gap: 6px; padding: 3px;
+    background: rgba(226, 236, 249, 0.55); border-radius: 12px;
+  }
+  .tab {
+    flex: 1 1 0; border: none; background: transparent; color: #4c607c;
+    border-radius: 9px; padding: 6px 8px; font: 600 12px/1.2 inherit;
+    cursor: pointer; transition: all .14s ease;
+  }
+  .tab.active {
+    background: #fff; color: #3652c9;
+    box-shadow: 0 2px 6px rgba(72, 96, 158, 0.12);
+  }
+  .pane { display: none; }
+  .pane.active { display: block; }
+
+  .rule-list { display: flex; flex-direction: column; gap: 6px; }
+  .rule-item {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+    padding: 8px 10px; border-radius: 11px;
+    background: rgba(255, 255, 255, 0.92);
+    border: 1px solid rgba(198, 216, 236, 0.8);
+    font-size: 12.5px; line-height: 1.45;
+  }
+  .rule-del {
+    flex: 0 0 auto; border: none; background: transparent; color: #8b9bb2;
+    cursor: pointer; font-size: 13px; padding: 0 4px; border-radius: 6px;
+  }
+  .rule-del:hover { color: var(--danger); background: rgba(214, 69, 80, 0.1); }
+  .quick-rule-row { display: flex; gap: 6px; margin-top: 8px; }
+  .quick-rule-row input {
+    flex: 1 1 auto; border-radius: 10px; border: 1px solid rgba(180, 202, 230, 0.85);
+    padding: 6px 10px; font: inherit; background: #fff; outline: none;
+  }
+  .quick-rule-row input:focus { border-color: var(--accent); }
+
+  textarea.md-editor {
+    width: 100%; min-height: 230px; resize: vertical;
+    border-radius: 11px; border: 1px solid rgba(180, 202, 230, 0.85);
+    background: rgba(255, 255, 255, 0.95); padding: 9px 10px;
+    font: 12px/1.55 "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+    color: #203046; outline: none;
+  }
+  .editor-bar { display: flex; align-items: center; justify-content: space-between; margin-top: 7px; }
+  .meta-hint { font-size: 11px; color: var(--muted); }
+
+  .hist-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 10px; border-radius: 10px; margin-bottom: 6px;
+    background: rgba(255,255,255,0.9); border: 1px solid rgba(198, 216, 236, 0.78);
+  }
+  .hist-reason { font-size: 12px; font-weight: 600; color: #2b3f5e; }
+  .hist-time { font-size: 11px; color: var(--muted); }
+  .empty { text-align: center; padding: 18px 8px; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="head" id="dragHead">
+    <div class="head-left">
+      <div class="head-badge">🎭</div>
+      <div style="min-width:0">
+        <div class="head-title" id="cardTitle">大肥鱼 · 人格卡</div>
+        <div class="head-sub" id="cardMeta">加载中…</div>
+      </div>
+    </div>
+    <div class="head-tools">
+      <button class="icon-btn" id="btnUndo" type="button" title="撤回上一次人格卡修改">↩ 撤回</button>
+      <button class="icon-btn close-btn" id="btnClose" type="button" title="关闭窗口">✕</button>
+    </div>
+  </div>
+
+  <div class="body">
+    <div class="card">
+      <div class="section-head">
+        <div class="section-title">✨ DSH 自动修正人格卡</div>
+        <span class="pill" id="providerPill">DSH / DeepSeek</span>
+      </div>
+      <textarea class="ai-input" id="aiInstruction" placeholder="直接说你想怎么调教或新增长期规矩，例如：「以后未取和未收统一按还在路上的算」或「傲娇度降一点，语气更温柔简短」…（Ctrl+Enter 提交）"></textarea>
+      <div class="chips">
+        <button class="chip" type="button" data-preset="把这条写入长期约定：">📌 新增长期约定</button>
+        <button class="chip" type="button" data-preset="把傲娇和嘴硬程度再降低一点，平时回复更温柔直球">🍬 更温柔直球</button>
+        <button class="chip" type="button" data-preset="平时闲聊回复更精炼自然，每轮尽量控制在 1-2 句不啰嗦">✂️ 更精炼少废话</button>
+        <button class="chip" type="button" data-preset="增加一点俏皮小傲娇和护短吐槽的活人感，但不要过度">🐟 更有活人感</button>
+      </div>
+      <div class="ai-actions">
+        <label class="auto-toggle">
+          <input type="checkbox" id="autoApplyCheck">
+          <span>修正后直接写入生效</span>
+        </label>
+        <button class="btn-primary" id="btnAiRevise" type="button">✨ DSH 自动修正</button>
+      </div>
+      <div class="status-bar" id="statusBar"></div>
+      <div class="diff-box" id="diffBox">
+        <div class="diff-summary" id="diffSummary"></div>
+        <div class="diff-lines" id="diffLines"></div>
+        <div class="diff-btns">
+          <button class="btn-ghost" id="btnDiscardDraft" type="button">✕ 放弃</button>
+          <button class="btn-ok" id="btnApplyDraft" type="button">✅ 确认写入并热生效</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="tabs" role="tablist">
+      <button class="tab active" type="button" data-tab="rules" id="tabRules">📌 长期约定 (0)</button>
+      <button class="tab" type="button" data-tab="raw" id="tabRaw">📝 人格卡全文</button>
+      <button class="tab" type="button" data-tab="history" id="tabHistory">🕘 历史快照 (0)</button>
+    </div>
+
+    <div class="card pane active" id="paneRules">
+      <div class="rule-list" id="ruleList"></div>
+      <div class="quick-rule-row">
+        <input id="quickRuleInput" type="text" placeholder="直接手动加一条长期约定（立即永久生效）…">
+        <button class="icon-btn" id="btnAddRule" type="button">＋ 添加</button>
+      </div>
+    </div>
+
+    <div class="card pane" id="paneRaw">
+      <textarea class="md-editor" id="mdEditor" spellcheck="false"></textarea>
+      <div class="editor-bar">
+        <span class="meta-hint" id="editorMeta">保存后全端 0 秒热生效</span>
+        <button class="btn-primary" id="btnSaveRaw" type="button" style="padding:6px 13px;font-size:12px;">💾 保存全文</button>
+      </div>
+    </div>
+
+    <div class="card pane" id="paneHistory">
+      <div id="historyList"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const api = window.pet;
+  if (!api) return;
+
+  const $ = (id) => document.getElementById(id);
+  const headEl = $('dragHead');
+  const cardTitleEl = $('cardTitle');
+  const cardMetaEl = $('cardMeta');
+  const providerPillEl = $('providerPill');
+  const btnUndo = $('btnUndo');
+  const btnClose = $('btnClose');
+  const aiInput = $('aiInstruction');
+  const autoApplyCheck = $('autoApplyCheck');
+  const btnAiRevise = $('btnAiRevise');
+  const statusBar = $('statusBar');
+  const diffBox = $('diffBox');
+  const diffSummary = $('diffSummary');
+  const diffLines = $('diffLines');
+  const btnDiscardDraft = $('btnDiscardDraft');
+  const btnApplyDraft = $('btnApplyDraft');
+  const tabRules = $('tabRules');
+  const tabHistory = $('tabHistory');
+  const ruleListEl = $('ruleList');
+  const quickRuleInput = $('quickRuleInput');
+  const btnAddRule = $('btnAddRule');
+  const mdEditor = $('mdEditor');
+  const editorMeta = $('editorMeta');
+  const btnSaveRaw = $('btnSaveRaw');
+  const historyListEl = $('historyList');
+
+  let currentSnap = null;
+  let pendingDraft = null;
+  let dragState = null;
+
+  function showStatus(msg, kind = 'info') {
+    statusBar.textContent = msg;
+    statusBar.className = 'status-bar show ' + kind;
+  }
+  function clearStatus() {
+    statusBar.className = 'status-bar';
+    statusBar.textContent = '';
+  }
+
+  function escHtml(s) {
+    return String(s || '')
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function renderSnapshot(snap) {
+    if (!snap) return;
+    currentSnap = snap;
+    cardTitleEl.textContent = `${snap.name || '大肥鱼'} · 人格卡`;
+    const fileLabel = snap.sourceType === 'soul-card' ? 'Soul 角色卡 (dafeiyu.md)' : '本机人格卡 (dafeiyu.md)';
+    cardMetaEl.textContent = `${fileLabel} · ${snap.charCount || 0} 字 · 实时嵌入全通道`;
+    if (snap.providerLabel) providerPillEl.textContent = snap.providerLabel;
+
+    const rules = (Array.isArray(snap.rules) ? snap.rules : []).filter((r) => !/^（暂无额外约定/.test(r));
+    const hist = Array.isArray(snap.history) ? snap.history : [];
+    tabRules.textContent = `📌 长期约定 (${rules.length})`;
+    tabHistory.textContent = `🕘 历史快照 (${hist.length})`;
+    btnUndo.disabled = hist.length === 0;
+
+    if (!rules.length) {
+      ruleListEl.innerHTML = '<div class="empty">还没有额外长期约定，直接在上方告诉 DSH 或在下面添加～</div>';
+    } else {
+      ruleListEl.innerHTML = rules.map((r, i) => `
+        <div class="rule-item">
+          <span><b>${i + 1}.</b> ${escHtml(r)}</span>
+          <button class="rule-del" type="button" data-del-idx="${i}" title="删除此约定">✕</button>
+        </div>
+      `).join('');
+    }
+
+    if (document.activeElement !== mdEditor) {
+      mdEditor.value = snap.raw || '';
+    }
+    editorMeta.textContent = `路径：${snap.path ? snap.path.split(/[\\/]/).slice(-2).join('/') : 'dafeiyu.md'} · 保存即热生效`;
+
+    if (!hist.length) {
+      historyListEl.innerHTML = '<div class="empty">每次自动或手动修改都会在这里留一份快照，改歪了 1 秒恢复。</div>';
+    } else {
+      historyListEl.innerHTML = hist.map((h) => `
+        <div class="hist-item">
+          <div style="min-width:0">
+            <div class="hist-reason">${escHtml(h.reason || '修订前快照')}</div>
+            <div class="hist-time">${escHtml(h.timeText || '')} · ${h.charCount || 0} 字</div>
+          </div>
+          <button class="icon-btn" type="button" data-restore-id="${escHtml(h.id)}">恢复</button>
+        </div>
+      `).join('');
+    }
+  }
+
+  async function refresh() {
+    try {
+      const snap = await api.getPersonaCard();
+      renderSnapshot(snap);
+    } catch (e) {
+      showStatus('读取人格卡失败：' + ((e && e.message) || e), 'err');
+    }
+  }
+
+  // Tabs
+  document.querySelectorAll('.tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.tab;
+      document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b === btn));
+      $('paneRules').classList.toggle('active', key === 'rules');
+      $('paneRaw').classList.toggle('active', key === 'raw');
+      $('paneHistory').classList.toggle('active', key === 'history');
+    });
+  });
+
+  // Preset chips
+  document.querySelectorAll('.chip').forEach((ch) => {
+    ch.addEventListener('click', () => {
+      const text = ch.dataset.preset || '';
+      aiInput.value = text;
+      aiInput.focus();
+      aiInput.setSelectionRange(text.length, text.length);
+    });
+  });
+
+  // DSH Auto-Revise
+  async function runAiRevise() {
+    const instruction = aiInput.value.trim();
+    if (!instruction) {
+      showStatus('先写一句你想怎么调整她，再点修正哦～', 'err');
+      aiInput.focus();
+      return;
+    }
+    btnAiRevise.disabled = true;
+    diffBox.classList.remove('show');
+    pendingDraft = null;
+    showStatus('正在让 DSH 分析当前人格卡并生成精准修订方案，请稍候…', 'info');
+    try {
+      const res = await api.revisePersonaWithAi({
+        instruction,
+        autoApply: autoApplyCheck.checked,
+      });
+      if (!res || !res.ok) {
+        showStatus((res && res.error) || '自动修正失败', 'err');
+        return;
+      }
+      if (res.applied) {
+        aiInput.value = '';
+        if (res.snapshot) renderSnapshot(res.snapshot);
+        showStatus(`✅ 已自动修正并热生效：${res.summary || '修订完成'}（旧版已存快照，随时可撤回）`, 'ok');
+        return;
+      }
+      pendingDraft = res;
+      diffSummary.textContent = `✨ 修订摘要：${res.summary || '已完成修订'}`;
+      const added = (res.diff && res.diff.added) || [];
+      const removed = (res.diff && res.diff.removed) || [];
+      const html = [
+        ...removed.map((l) => `<div class="diff-del">- ${escHtml(l)}</div>`),
+        ...added.map((l) => `<div class="diff-add">+ ${escHtml(l)}</div>`),
+      ].join('') || '<div class="empty" style="padding:6px">仅微调了元信息或措辞细节</div>';
+      diffLines.innerHTML = html;
+      diffBox.classList.add('show');
+      clearStatus();
+    } catch (e) {
+      showStatus('修正请求出错：' + ((e && e.message) || e), 'err');
+    } finally {
+      btnAiRevise.disabled = false;
+    }
+  }
+
+  btnAiRevise.addEventListener('click', runAiRevise);
+  aiInput.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      runAiRevise();
+    }
+  });
+
+  btnDiscardDraft.addEventListener('click', () => {
+    pendingDraft = null;
+    diffBox.classList.remove('show');
+    showStatus('已放弃本次草稿，原人格卡未做任何修改。', 'info');
+  });
+
+  btnApplyDraft.addEventListener('click', async () => {
+    if (!pendingDraft || !pendingDraft.updatedMarkdown) return;
+    btnApplyDraft.disabled = true;
+    try {
+      const res = await api.savePersonaCard({
+        raw: pendingDraft.updatedMarkdown,
+        reason: `DSH自动修正：${(pendingDraft.summary || '').slice(0, 48)}`,
+        actor: 'dsh-ai',
+      });
+      if (!res || !res.ok) {
+        showStatus((res && res.error) || '写入失败', 'err');
+        return;
+      }
+      pendingDraft = null;
+      diffBox.classList.remove('show');
+      aiInput.value = '';
+      if (res.snapshot) renderSnapshot(res.snapshot);
+      showStatus('✅ 人格卡已更新并全端热生效！', 'ok');
+    } finally {
+      btnApplyDraft.disabled = false;
+    }
+  });
+
+  // Quick rule add/delete
+  async function handleAddRule() {
+    const rule = quickRuleInput.value.trim();
+    if (!rule) return;
+    const res = await api.addPersonaRule({ rule });
+    if (res && res.ok) {
+      quickRuleInput.value = '';
+      if (res.snapshot) renderSnapshot(res.snapshot);
+      showStatus(res.duplicate ? '这条约定已经在人格卡里啦～' : `✅ 已写入长期约定：「${res.rule}」`, 'ok');
+    } else {
+      showStatus((res && res.error) || '添加失败', 'err');
+    }
+  }
+  btnAddRule.addEventListener('click', handleAddRule);
+  quickRuleInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') handleAddRule(); });
+
+  ruleListEl.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-del-idx]');
+    if (!btn) return;
+    const idx = Number(btn.dataset.delIdx);
+    const res = await api.removePersonaRule({ index: idx });
+    if (res && res.ok) {
+      if (res.snapshot) renderSnapshot(res.snapshot);
+      showStatus(`🗑️ 已删除约定：「${res.removed}」`, 'info');
+    }
+  });
+
+  // Save full Markdown
+  btnSaveRaw.addEventListener('click', async () => {
+    const raw = mdEditor.value;
+    const res = await api.savePersonaCard({ raw, reason: '手动编辑全文', actor: 'user' });
+    if (res && res.ok) {
+      if (res.snapshot) renderSnapshot(res.snapshot);
+      showStatus('✅ 全文已保存并全端 0 秒热生效！', 'ok');
+    } else {
+      showStatus((res && res.error) || '保存失败', 'err');
+    }
+  });
+
+  // Undo & restore snapshot
+  btnUndo.addEventListener('click', async () => {
+    const res = await api.rollbackPersonaCard({});
+    if (res && res.ok) {
+      if (res.snapshot) renderSnapshot(res.snapshot);
+      showStatus(`↩ 已撤回到上一版快照（${res.restoredTime || ''}）`, 'ok');
+    } else {
+      showStatus((res && res.error) || '撤回失败', 'err');
+    }
+  });
+
+  historyListEl.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-restore-id]');
+    if (!btn) return;
+    const res = await api.rollbackPersonaCard({ snapshotId: btn.dataset.restoreId });
+    if (res && res.ok) {
+      if (res.snapshot) renderSnapshot(res.snapshot);
+      showStatus(`↩ 已恢复到快照 ${res.restoredTime || ''}`, 'ok');
+    } else {
+      showStatus((res && res.error) || '恢复失败', 'err');
+    }
+  });
+
+  // Close & Drag window
+  btnClose.addEventListener('click', () => {
+    if (api.dismissEmotionWindow) api.dismissEmotionWindow();
+    else if (api.closeEmotionWindow) api.closeEmotionWindow();
+  });
+
+  function finishDrag(event) {
+    if (!dragState) return;
+    if (event && event.pointerId !== dragState.pointerId) return;
+    const st = dragState;
+    dragState = null;
+    st.head.classList.remove('is-dragging');
+    try { st.head.releasePointerCapture(st.pointerId); } catch {}
+    if (api.endEmotionWindowDrag) api.endEmotionWindowDrag();
+  }
+  headEl.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || e.isPrimary === false || !api.beginEmotionWindowDrag) return;
+    if (e.target.closest('button, input, textarea, select')) return;
+    dragState = { pointerId: e.pointerId, head: headEl };
+    headEl.classList.add('is-dragging');
+    try { headEl.setPointerCapture(e.pointerId); } catch {}
+    api.beginEmotionWindowDrag({ screenX: e.screenX, screenY: e.screenY });
+    e.preventDefault();
+  });
+  headEl.addEventListener('pointermove', (e) => {
+    if (!dragState || e.pointerId !== dragState.pointerId) return;
+    if (api.moveEmotionWindowDrag) api.moveEmotionWindowDrag({ screenX: e.screenX, screenY: e.screenY });
+    e.preventDefault();
+  });
+  headEl.addEventListener('pointerup', finishDrag);
+  headEl.addEventListener('pointercancel', finishDrag);
+  headEl.addEventListener('lostpointercapture', finishDrag);
+  window.addEventListener('blur', finishDrag);
+
+  if (api.onEmotionWindowOpen) api.onEmotionWindowOpen(() => refresh());
+  if (api.onPersonaUpdated) api.onPersonaUpdated((snap) => renderSnapshot(snap));
+
+  refresh();
+})();
+</script>
+</body>
+</html>

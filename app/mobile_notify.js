@@ -784,9 +784,10 @@ class MobileNotifier {
             { command: 'pos_buy', description: '记录买入持仓（/pos_buy MX225 59480 10）' },
             { command: 'pos_sell', description: '记录卖出持仓（/pos_sell MX225 65000 5）' },
             { command: 'pos_history', description: '查看交易流水与一键撤销' },
-            { command: 'guard', description: '锁盈抛售哨兵面板（支持 /guard_add /guard_trail /guard_test）' },
+            { command: 'guard', description: '锁盈抛售哨兵面板（支持 /guard_add /guard_trail /guard_edit /guard_test）' },
             { command: 'guard_add', description: '固定门槛锁盈（/guard_add MX225 10% 9.5%）' },
             { command: 'guard_trail', description: '移动追踪止盈（/guard_trail MX225 8% 1.5%）' },
+            { command: 'guard_edit', description: '修改已有锁盈哨兵参数（/guard_edit MX225 10% 1.5%）' },
             { command: 'guard_test', description: '演练三联抛售警报（Telegram+Bark+语音）' },
             { command: 'kabu', description: 'UFJ kabuステーション 网关状态与风控笼子' },
             { command: 'kabu_sync', description: '同步 UFJ 真实持仓、买力与委托' },
@@ -847,10 +848,16 @@ class MobileNotifier {
             { command: 'agy_model', description: '查看或指定反重力模型（/agy_model 模型名|default）' },
             { command: 'agy_stop', description: '中断当前正在执行的反重力任务' },
             { command: 'agy_help', description: '查看 /agy 全部下级指令与隐藏指令桥说明' },
+            { command: 'qa', description: '四段式质量门禁面板（先本地→哈基米审→DSH修→过审直通）' },
+            { command: 'qa_pass', description: '手动标记某任务过审直通（/qa_pass 任务key）' },
+            { command: 'qa_reset', description: '重置某任务为待重审（/qa_reset 任务key）' },
+            { command: 'watch', description: 'Apple Watch 原生快捷指令对讲网关状态与接口' },
             { command: 'work', description: '切到主工作区（20分钟阶梯心跳守护，空闲10分自动解除）' },
             { command: 'work_status', description: '查看 DS 主工作区当前进度、步数与活跃状态' },
             { command: 'chat', description: '切回陪聊（严格单侧，5分钟无输入静默解除并补推）' },
             { command: 'voice', description: '开关 /chat 外部语音朗读（/voice on|off）' },
+            { command: 'theater', description: '双声线抢麦剧场概率与剧本面板（/theater_test 试演）' },
+            { command: 'theater_test', description: '立刻在电脑上试演一次哈基米×大肥鱼双声线剧场' },
             { command: 'target', description: '查看当前收发模式与单侧锁定状态' },
             { command: 'sleep', description: '电脑睡眠（需20秒内确认）' },
             { command: 'lock', description: '立即锁屏' },
@@ -1078,7 +1085,7 @@ class MobileNotifier {
         ? this.helpTextBuilder()
         : ('大肥鱼远程助手在线！\n'
           + '📋 简报与信息：/brief 综合简报；/weather [城市] 天气预报；/search 关键词 联网速查\n'
-          + '📊 行情与持仓：/market [代码|add|del|unmute] 查/管行情；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_test] 锁盈哨兵；/kabu [/kabu_sync /kabu_sim /kabu_stop] UFJ 交易网关；/ritual [/ritual_pre /ritual_post] 盘前收盘战报；/price [add 链接|refresh|del] 海外商品盯梢\n'
+          + '📊 行情与持仓：/market [代码|add|del|unmute] 查/管行情；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_edit /guard_test] 锁盈哨兵；/kabu [/kabu_sync /kabu_sim /kabu_stop] UFJ 交易网关；/ritual [/ritual_pre /ritual_post] 盘前收盘战报；/price [add 链接|refresh|del] 海外商品盯梢\n'
           + '📅 日程与单据：/today /cal [add 日期时间 标题] 查写日程；/route 起点 到 终点 [时间/几点前到] 路线规划；/scan 发单据照片一键识别入日历与提醒；/care [/care_am /care_pm /care_bottles] 护肤护发手册；/game 二游日历\n'
           + '📦 邮箱与快递：/mail [/mail_digest 12:40与18:00定时汇总 /mail_clean /mail_setup] Gmail 扫到即变已读归档与自动抓单；/pkg [/pkg_list 含发出方与货物摘要 /pkg_add 单号 /pkg_refresh /pkg_done] 双路快递追踪（重复录入语音吐槽）＋ 发置き配照片识图定位\n'
           + '💳 双银行记账对账：/ledger [/ledger_mufg /ledger_smbc /ledger_set /ledger_find /ledger_bills] MUFG/SMBC 分账管理、邮件 0-Token 自动记账、直传银行明细 PDF 自动平账到 ¥0；/chat 口语支持「记录MUFG残高 xxx」「这个月花了多少」「じゃんぱら退款查一下」\n'
@@ -1086,8 +1093,8 @@ class MobileNotifier {
           + '📦 备份保险箱：发图片/文件自动备份到电脑；/backup 文本；/backups 列表；/find 关键词 找回\n'
           + '🖥 电脑与排错：/status 温度硬件；/fan 65 调风扇；/screen 截屏；/uac 查授权；/notify 切推送；/logs 查日志；/say 说话\n'
           + '⚡ 电源管理：/lock 锁屏；/sleep 睡眠；/restart 重启桌宠（自动建回滚点）；/rollback 查看/回滚最近3次快照；/reboot 重启；/shutdown 关机；/logoff 注销（高危操作需20秒内确认）\n'
-          + '🧠 首席参谋与余额：/agy [问题|help|status|mode|usage|alert|escalate|brief|new|cwd|model|stop]（亦支持 /agy_status 等快捷斜杠）；/consult 带实时情报会诊；/balance（/dsh_balance）查 DeepSeek/DSH 实时余额与一键充值入口\n'
-          + '💬 会话模式：/agy 反重力参谋、/work 主工作区（/work_status 查进度，均带20分钟阶梯心跳守护）；/chat 陪聊（智能上下文+原声语音）；喊「大肥鱼/哈基米/主工作区」自动交接切换；/voice 开关语音；/target 查状态');
+          + '🧠 首席参谋与门禁：/agy [问题|help|status|mode|usage|alert|escalate|brief|new|cwd|model|stop]（亦支持 /agy_status 等快捷斜杠）；/consult 带实时情报会诊；/watch 查看 Apple Watch 原生对讲网关；/qa [/qa_pass /qa_reset] 四段式质量门禁（先本地→哈基米审→DSH修1次→复查过审直通）；/balance（/dsh_balance）查 DeepSeek/DSH 实时余额与一键充值入口\n'
+          + '💬 会话模式：/agy 反重力参谋、/work 主工作区（/work_status 查进度，均带20分钟阶梯心跳守护）；/chat 陪聊（智能上下文+原声语音）；喊「大肥鱼/哈基米/主工作区」自动交接切换；/voice 开关语音；/theater 双声线抢麦剧场（/theater_test 试演）；/target 查状态');
       await this.sendTelegramMessage(helpText, { chatId });
       return;
     }

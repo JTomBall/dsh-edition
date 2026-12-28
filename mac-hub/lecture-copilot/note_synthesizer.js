@@ -50,11 +50,13 @@ function createNoteSynthesizer({ aiService }) {
 
     const systemPrompt = [
       '你是一名精通日本大学/专门学校课堂教学的双语学术助教（日语授课 → 中文精炼笔记）。',
+      '学生已通过 JLPT N1，日语水平很高，完全不需要基础日语教学！',
       '核心原则：',
       '1. 学生手头已经有课本，绝不要大段复述课本原文！书上已有的内容只用一句话标明「见 P.XX」带过。',
       '2. 重点提炼「老师口头补充的例子、通俗理解、推导逻辑、易错提醒」以及「考试重点/作业/截止时间」（例如听到 テストに出る、大事、重要、線引いて、レポート、来週まで 等）。',
-      '3. 如果这一段纯属课堂杂音、点名、寒暄闲聊或无实质知识，将 status 设为 "chitchat"。',
-      '4. 严格只输出合法 JSON，不要附带任何 Markdown 说明文字。',
+      '3. 严禁在 vocab 中列出任何日常日语、通用汉字词或 JLPT N1 及以下普通日语词汇（例如 振り返る、確認、目標、復習、試験、合格、時間配分 等一律禁止收录！）。vocab 仅限真正高门槛的专业会计/税法/学科专有名词或准则术语（如 正規の簿記の原則、繰延税金資産、減損会計、圧縮記帳 等）；若本段无真正专业术语，vocab 必须返回空数组 []。',
+      '4. 如果这一段纯属课堂杂音、点名、寒暄闲聊或无实质知识，将 status 设为 "chitchat"。',
+      '5. 严格只输出合法 JSON，不要附带任何 Markdown 说明文字。',
     ].join('\n');
 
     const userPrompt = [
@@ -74,7 +76,7 @@ function createNoteSynthesizer({ aiService }) {
       '  "textbookRef": "书上已写的内容一句话带过（如：见P.32 XX定义），若完全是课外补充则留空",',
       '  "teacherExtras": ["老师口头补充的干货/例子/大白话解释（每条精炼中文，1-3条）"],',
       '  "examAlerts": ["捕捉到的考点/强调/作业/日期提醒（没有则空数组 []）"],',
-      '  "vocab": [{"jp": "専門用語", "reading": "せんもんようご", "zh": "中文释义"}]',
+      '  "vocab": [{"jp": "纯专业会计/税法术语（禁止N1及以下普通日语词，无则[]）", "reading": "专业词读音", "zh": "专业释义"}]',
       '}',
     ].join('\n');
 
@@ -128,7 +130,7 @@ function createNoteSynthesizer({ aiService }) {
     const textbookCtx = formatTextbookSnippet(matchedPages);
 
     const prompt = [
-      `学生在全日语课堂（${bookTitle || '课堂'}）上刚刚按了「没听懂」急救按钮！`,
+      `学生在全日语课堂（${bookTitle || '课堂'}）上刚刚按了「没听懂」急救按钮！（学生已通过 JLPT N1，无需解释普通日语词汇）`,
       question ? `学生追问：${question}` : '',
       '',
       '【对应课本页】',
@@ -138,9 +140,9 @@ function createNoteSynthesizer({ aiService }) {
       joined || '（暂无语音转写）',
       '',
       '请用**极其通俗、一眼看懂的中文**直接帮学生救场（控制在 250 字以内）：',
-      '1. 一句话点破：老师刚才到底在讲什么核心意思？',
-      '2. 结合课本对应页（标出 P.XX），用大白话讲透逻辑/举个生活化类比；',
-      '3. 把原话里最关键的 2~3 个日语专业词/口语表达标上假名和中文。',
+      '1. 一句话点破：老师刚才到底在讲什么核心专业逻辑？',
+      '2. 结合课本对应页（如有真实页码标出 P.XX），用大白话讲透会计/税法逻辑或举个实务类比；',
+      '3. 仅在涉及生僻专业术语时点明其专业含义，不解释普通日语词。',
     ].filter(Boolean).join('\n');
 
     const res = await aiService.complete({
@@ -183,17 +185,110 @@ function createNoteSynthesizer({ aiService }) {
     };
   }
 
-  async function synthesizeFinalNotes({ session, book }) {
+  function renderMarkdownBodyHtml(mdText) {
+    const lines = String(mdText || '').split(/\r?\n/);
+    const out = [];
+    let inUl = false;
+    let inOl = false;
+    let inTable = false;
+    let tableRows = [];
+
+    const closeLists = () => {
+      if (inUl) { out.push('</ul>'); inUl = false; }
+      if (inOl) { out.push('</ol>'); inOl = false; }
+    };
+    const flushTable = () => {
+      if (!inTable) return;
+      if (tableRows.length >= 2) {
+        const header = tableRows[0];
+        const body = tableRows.slice(2);
+        out.push('<table><thead><tr>' + header.map((c) => `<th>${inlineFmt(c)}</th>`).join('') + '</tr></thead><tbody>');
+        for (const r of body) {
+          out.push('<tr>' + r.map((c) => `<td>${inlineFmt(c)}</td>`).join('') + '</tr>');
+        }
+        out.push('</tbody></table>');
+      }
+      inTable = false;
+      tableRows = [];
+    };
+    const inlineFmt = (s) => escapeHtml(s)
+      .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+      .replace(/`([^`]+)`/g, '<code>$1</code>');
+
+    for (const rawLine of lines) {
+      const line = rawLine.trimEnd();
+      const trimmed = line.trim();
+      if (!trimmed) {
+        closeLists();
+        flushTable();
+        continue;
+      }
+      if (/^\|.*\|$/.test(trimmed)) {
+        closeLists();
+        inTable = true;
+        const cells = trimmed.replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+        tableRows.push(cells);
+        continue;
+      }
+      flushTable();
+      if (/^---+$/.test(trimmed)) {
+        closeLists();
+        out.push('<hr />');
+        continue;
+      }
+      const h1 = trimmed.match(/^#\s+(.+)/);
+      if (h1) { closeLists(); out.push(`<h1>${inlineFmt(h1[1])}</h1>`); continue; }
+      const h2 = trimmed.match(/^##\s+(.+)/);
+      if (h2) { closeLists(); out.push(`<h2>${inlineFmt(h2[1])}</h2>`); continue; }
+      const h3 = trimmed.match(/^###\s+(.+)/);
+      if (h3) { closeLists(); out.push(`<h3>${inlineFmt(h3[1])}</h3>`); continue; }
+      const bq = trimmed.match(/^>\s*(.+)/);
+      if (bq) { closeLists(); out.push(`<blockquote>${inlineFmt(bq[1])}</blockquote>`); continue; }
+      const ul = trimmed.match(/^[-*•]\s+(.+)/);
+      if (ul) {
+        if (inOl) { out.push('</ol>'); inOl = false; }
+        if (!inUl) { out.push('<ul>'); inUl = true; }
+        out.push(`<li>${inlineFmt(ul[1])}</li>`);
+        continue;
+      }
+      const ol = trimmed.match(/^\d+[.)]\s+(.+)/);
+      if (ol) {
+        if (inUl) { out.push('</ul>'); inUl = false; }
+        if (!inOl) { out.push('<ol>'); inOl = true; }
+        out.push(`<li>${inlineFmt(ol[1])}</li>`);
+        continue;
+      }
+      closeLists();
+      out.push(`<p>${inlineFmt(trimmed)}</p>`);
+    }
+    closeLists();
+    flushTable();
+    return out.join('\n');
+  }
+
+  async function synthesizeFinalNotes({ session, book, pageSnapshots = [] }) {
     const entries = (session.entries || []).filter((e) => e.status !== 'chitchat');
     const confusedList = session.confused || [];
     const boards = session.boards || [];
-    const pagesCovered = [...new Set(entries.map((e) => e.page).filter(Boolean))].sort((a, b) => a - b);
-    const pageRange = pagesCovered.length
+    const sanePage = (p) => {
+      const n = Number(p || 0);
+      return Number.isFinite(n) && n >= 1 && n <= 400 ? n : null;
+    };
+    const pagesCovered = [...new Set(entries.map((e) => sanePage(e.page)).filter(Boolean))].sort((a, b) => a - b);
+    const hasRealPages = pagesCovered.length > 0;
+    const pageRange = hasRealPages
       ? (pagesCovered.length === 1 ? `P.${pagesCovered[0]}` : `P.${pagesCovered[0]}–P.${pagesCovered[pagesCovered.length - 1]}`)
-      : '未标页';
+      : '专题精讲';
+
+    // Compute active spoken lecture duration (exclude hours of trailing silence after video ended)
+    const nonSilentChunks = (session.chunks || []).filter((c) => c && c.text && !c.silent);
+    const activeDurationSec = nonSilentChunks.length
+      ? Math.max(...nonSilentChunks.map((c) => Number(c.elapsedSec) || 0))
+      : (Number(session.durationSec) || 0);
 
     const compactFeed = entries.map((e) => {
-      const parts = [`[${formatRelTime(e.elapsedSec)}] ${e.page ? 'P.' + e.page + ' ' : ''}${e.section || ''}`];
+      const sp = sanePage(e.page);
+      const parts = [`[${formatRelTime(e.elapsedSec)}] ${sp ? 'P.' + sp + ' ' : ''}${e.section || ''}`];
       if (e.textbookRef) parts.push(`  书本对应: ${e.textbookRef}`);
       if (e.teacherExtras && e.teacherExtras.length) parts.push(`  老师补充: ${e.teacherExtras.join('；')}`);
       if (e.examAlerts && e.examAlerts.length) parts.push(`  ★考点/作业: ${e.examAlerts.join('；')}`);
@@ -203,34 +298,39 @@ function createNoteSynthesizer({ aiService }) {
     const confusedFeed = confusedList.map((c) => `[${formatRelTime(c.elapsedSec)}] ${c.question || '没听懂标记'} → ${c.explanation}`).join('\n');
     const boardFeed = boards.map((b) => `[${formatRelTime(b.elapsedSec)}] ${b.summary}`).join('\n');
 
-    // Merge unique vocabulary across chunks
+    // Merge unique specialist vocabulary across chunks (exclude basic/general Japanese words for JLPT N1 user)
+    const BASIC_JP_RE = /^(振り返る|確認|目標|目標設定|試験|税理士試験|合格|合格率|復習|予習|勉強|学習|授業|時間配分|問題|解答|回答|解説|理解|暗記|習慣|生活|体調|管理|環境|計画|準備|確認シート|面談|作文|メモ|チェック|スピード|正確性|テキスト|問題集|講義|予定|締切|宿題|注意|重要|大事)$/;
     const vocabMap = new Map();
     for (const e of entries) {
       for (const v of (e.vocab || [])) {
-        if (v && v.jp && !vocabMap.has(v.jp)) vocabMap.set(v.jp, v);
+        const jp = String((v && v.jp) || '').trim();
+        if (jp && !BASIC_JP_RE.test(jp) && !vocabMap.has(jp)) vocabMap.set(jp, v);
       }
     }
     const vocabRows = [...vocabMap.values()];
 
     const synthPrompt = [
-      `请将以下一节全日语课程的实时记录，整理成一份高质量的【课后复习精讲文档】（Markdown 格式，中文为主，保留关键日语术语+假名）。`,
-      `课程：${session.title || (book && book.title) || '日语课堂'} | 日期：${session.startedAt.slice(0, 10)} | 覆盖页码：${pageRange}`,
+      `请将以下一节全日语课程的实时记录，整理成一份高质量的【课后复习精讲文档】（Markdown 格式，中文为主，保留关键日语专业术语）。`,
+      `说明：学生已通过 JLPT N1，完全不需要基础日语词汇讲解或假名注音，请聚焦学科专业逻辑、会计/税法实务与考试策略。`,
+      `课程：${session.title || (book && book.title) || '日语课堂'} | 日期：${session.startedAt.slice(0, 10)}${hasRealPages ? ` | 覆盖页码：${pageRange}` : ' | 类型：导学/专题精讲（无特定课本页码，严禁编造或出现任何 P.XXX 页码）'}`,
       '',
       '【课中实时整理记录】',
       compactFeed.slice(0, 12000) || '（无有效片段）',
       '',
       boardFeed ? `【板书/PPT 拍照解析】\n${boardFeed.slice(0, 2500)}\n` : '',
       confusedFeed ? `【课中标记的“没听懂”难点】\n${confusedFeed.slice(0, 2500)}\n` : '',
-      '请严格按以下结构输出 Markdown：',
+      '请严格按以下结构输出 Markdown（不要在开头重复写一级标题 #）：',
       '## 1. 本节核心脉络（3~5条总览）',
-      '## 2. 按课本页码精讲（只写老师补充的干货、例子、推导和板书，每小节注明 P.XX）',
-      '## 3. ⭐ 考点预警与作业/截止清单（若无则写“本节未提及明确考试/作业安排”）',
-      '## 4. ❓ 课中难点复盘（针对标记过没听懂的地方重点巩固）',
-      '## 5. 📝 课后 5 题快速自测（附折叠/底部简明答案，帮学生 3 分钟检验是否掌握）',
+      hasRealPages
+        ? '## 2. 按课本页码精讲（只写老师补充的干货、例子、推导和板书，每小节注明真实页码 P.XX）'
+        : '## 2. 核心要点精讲（按主题分段整理老师强调的干货、策略、例子与避坑提醒，不要虚构页码）',
+      '## 3. ⭐ 考点预警与作业/要求清单（若无则写“本节未提及明确考试/作业安排”）',
+      '## 4. ❓ 课中难点与易错复盘',
+      '## 5. 📝 课后 5 题快速自测（每题附简明参考答案，帮学生 3 分钟检验是否掌握）',
     ].join('\n');
 
     const llmRes = await aiService.complete({
-      systemPrompt: '你是顶级双语学习笔记整理专家。去重合并、结构清晰、突出考试重点与书外干货，杜绝流水账。',
+      systemPrompt: '你是顶级双语学习笔记整理专家。去重合并、结构清晰、突出考试重点与书外干货，杜绝流水账，绝不虚构课本页码。',
       prompt: synthPrompt,
       maxTokens: 2800,
       temperature: 0.3,
@@ -240,7 +340,7 @@ function createNoteSynthesizer({ aiService }) {
     const bodyMd = llmRes.ok ? llmRes.text : `## 课中实时记录汇总\n\n${compactFeed || '暂无内容'}`;
 
     const vocabMd = vocabRows.length
-      ? '\n\n## 6. 🈶 本节日语核心术语表\n\n| 日语原词 | 读音（假名） | 中文释义 |\n|---|---|---|\n'
+      ? '\n\n## 6. 📘 本节核心专业术语表\n\n| 专业术语 | 读音 | 专业释义 |\n|---|---|---|\n'
         + vocabRows.map((v) => `| ${v.jp} | ${v.reading || '-'} | ${v.zh || '-'} |`).join('\n')
       : '';
 
@@ -248,38 +348,213 @@ function createNoteSynthesizer({ aiService }) {
       ? '\n\n---\n\n## 附录：带时间轴日语原声转写\n\n'
         + session.chunks
           .filter((c) => c.text)
-          .map((c) => `- **${formatRelTime(c.elapsedSec)}**${c.page ? ` (P.${c.page})` : ''}：${c.text}`)
+          .map((c) => {
+            const sp = sanePage(c.page);
+            return `- **${formatRelTime(c.elapsedSec)}**${sp ? ` (P.${sp})` : ''}：${c.text}`;
+          })
           .join('\n')
       : '';
 
+    const displayTitle = session.title || (book && book.title) || '日语课堂笔记';
+    const titleSuffix = hasRealPages ? `（${pageRange}）` : '';
     const headerMd = [
-      `# ${session.title || (book && book.title) || '日语课堂笔记'}（${pageRange}）`,
+      `# ${displayTitle}${titleSuffix}`,
       '',
-      `> 📅 日期：${session.startedAt.slice(0, 10)} ｜ ⏱ 时长：${formatRelTime(session.durationSec || 0)} ｜ 📚 课本：${(book && book.title) || '未绑定'} ｜ 🎙 有效片段：${entries.length} 段`,
+      `> 📅 日期：${session.startedAt.slice(0, 10)} ｜ ⏱ 有效讲授：${formatRelTime(activeDurationSec)} ｜ 📚 课本：${(book && book.title) || '未绑定'} ｜ 🎙 干货要点：${entries.length} 段`,
       '',
     ].join('\n');
 
     const fullMarkdown = headerMd + bodyMd + vocabMd + transcriptMd + '\n';
+    const mainBodyHtml = renderMarkdownBodyHtml(bodyMd + vocabMd);
+    const snapshotsHtml = Array.isArray(pageSnapshots) && pageSnapshots.length
+      ? `<section class="textbook-snaps">
+          <h2>📖 教材原页截图对照（共 ${pageSnapshots.length} 页）</h2>
+          ${pageSnapshots.map((sp) => `
+            <figure class="tb-snap-card">
+              <figcaption>📖 课本 P.${escapeHtml(sp.page)}${sp.section ? ` · ${escapeHtml(sp.section)}` : ''}</figcaption>
+              <img src="${sp.dataUri}" alt="教材原页 P.${escapeHtml(sp.page)}" />
+            </figure>
+          `).join('')}
+        </section>`
+      : '';
+    const appendixHtml = transcriptMd ? `<section class="appendix">${renderMarkdownBodyHtml(transcriptMd)}</section>` : '';
 
-    // Lightweight self-contained printable HTML version
+    // Print-grade A4 HTML version (ready for headless Chrome --print-to-pdf)
     const html = `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>${escapeHtml(session.title || '课堂笔记')} (${escapeHtml(pageRange)})</title>
+<title>${escapeHtml(displayTitle)}${escapeHtml(titleSuffix)}</title>
 <style>
-  body { font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "PingFang SC", sans-serif; max-width: 820px; margin: 28px auto; padding: 0 20px 60px; color: #1e293b; line-height: 1.7; }
-  pre { white-space: pre-wrap; font-family: inherit; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 20px; }
-  h1 { font-size: 1.5rem; margin-bottom: 8px; }
-  .meta { color: #64748b; font-size: 0.9rem; margin-bottom: 18px; }
-  @media print { body { margin: 0; max-width: none; } pre { border: none; background: #fff; padding: 0; } }
+  @page { size: A4; margin: 15mm 14mm 16mm 14mm; }
+  * { box-sizing: border-box; }
+  body {
+    font-family: "PingFang SC", "Hiragino Sans", "Microsoft YaHei", "Yu Gothic UI", -apple-system, sans-serif;
+    color: #0f172a;
+    background: #ffffff;
+    max-width: 820px;
+    margin: 0 auto;
+    padding: 18px 22px 40px;
+    font-size: 13.5px;
+    line-height: 1.72;
+  }
+  .doc-banner {
+    background: linear-gradient(135deg, #1d4ed8 0%, #2563eb 60%, #3b82f6 100%);
+    color: #ffffff;
+    border-radius: 12px;
+    padding: 18px 22px;
+    margin-bottom: 18px;
+  }
+  .doc-banner h1 {
+    margin: 0 0 8px 0;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+    color: #ffffff;
+    border: none;
+    padding: 0;
+  }
+  .doc-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 16px;
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.92);
+  }
+  .doc-meta span {
+    background: rgba(255, 255, 255, 0.16);
+    padding: 2px 9px;
+    border-radius: 999px;
+  }
+  h2 {
+    font-size: 15.5px;
+    font-weight: 700;
+    color: #1e3a8a;
+    margin: 20px 0 10px;
+    padding: 6px 10px;
+    background: #eff6ff;
+    border-left: 4px solid #2563eb;
+    border-radius: 0 6px 6px 0;
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+  h3 {
+    font-size: 14px;
+    font-weight: 700;
+    color: #0f172a;
+    margin: 14px 0 6px;
+    padding-bottom: 3px;
+    border-bottom: 1px dashed #cbd5e1;
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+  p { margin: 6px 0 8px; }
+  ul, ol { margin: 6px 0 10px; padding-left: 20px; }
+  li { margin: 4px 0; }
+  li strong { color: #1e293b; }
+  blockquote {
+    margin: 10px 0;
+    padding: 9px 13px;
+    background: #fefce8;
+    border-left: 4px solid #eab308;
+    border-radius: 0 8px 8px 0;
+    color: #713f12;
+    font-size: 12.8px;
+  }
+  code {
+    background: #f1f5f9;
+    color: #0f172a;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 12.2px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 10px 0 14px;
+    font-size: 12.5px;
+    break-inside: auto;
+  }
+  thead { display: table-header-group; }
+  tr { break-inside: avoid; page-break-inside: avoid; }
+  th {
+    background: #1e40af;
+    color: #ffffff;
+    text-align: left;
+    padding: 7px 10px;
+    font-weight: 600;
+  }
+  td {
+    padding: 6.5px 10px;
+    border-bottom: 1px solid #e2e8f0;
+    vertical-align: top;
+  }
+  tbody tr:nth-child(even) { background: #f8fafc; }
+  hr { border: none; border-top: 1px solid #cbd5e1; margin: 18px 0; }
+  .appendix {
+    margin-top: 22px;
+    padding-top: 8px;
+    border-top: 2px solid #e2e8f0;
+    font-size: 11.5px;
+    color: #475569;
+    line-height: 1.55;
+  }
+  .appendix h2 {
+    font-size: 13.5px;
+    background: #f1f5f9;
+    border-left-color: #64748b;
+    color: #334155;
+  }
+  .appendix ul { padding-left: 16px; }
+  .appendix li { margin: 2.5px 0; }
+  .textbook-snaps { margin-top: 22px; }
+  .tb-snap-card {
+    margin: 12px 0 18px;
+    padding: 10px 12px;
+    border: 1px solid #cbd5e1;
+    border-radius: 10px;
+    background: #f8fafc;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .tb-snap-card figcaption {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #1e3a8a;
+    margin-bottom: 8px;
+  }
+  .tb-snap-card img {
+    display: block;
+    width: 100%;
+    height: auto;
+    max-height: 225mm;
+    object-fit: contain;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    background: #ffffff;
+  }
+  @media print {
+    body { max-width: none; padding: 0; }
+    .doc-banner { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    h2, th, blockquote, tbody tr:nth-child(even) { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  }
 </style>
 </head>
 <body>
-<h1>${escapeHtml(session.title || (book && book.title) || '日语课堂笔记')}（${escapeHtml(pageRange)}）</h1>
-<div class="meta">日期：${escapeHtml(session.startedAt.slice(0, 10))} ｜ 覆盖页码：${escapeHtml(pageRange)} ｜ 有效片段：${entries.length} 段</div>
-<pre>${escapeHtml(fullMarkdown)}</pre>
+<div class="doc-banner">
+  <h1>${escapeHtml(displayTitle)}${escapeHtml(titleSuffix)}</h1>
+  <div class="doc-meta">
+    <span>📅 日期：${escapeHtml(session.startedAt.slice(0, 10))}</span>
+    <span>⏱ 有效讲授：${escapeHtml(formatRelTime(activeDurationSec))}</span>
+    <span>📚 教材：${escapeHtml((book && book.title) || '未绑定')}</span>
+    <span>🎙 干货要点：${entries.length} 段</span>
+    ${hasRealPages ? `<span>📖 范围：${escapeHtml(pageRange)}</span>` : ''}
+  </div>
+</div>
+${mainBodyHtml}
+${snapshotsHtml}
+${appendixHtml}
 </body>
 </html>`;
 
@@ -287,16 +562,18 @@ function createNoteSynthesizer({ aiService }) {
     const examList = entries.flatMap((e) => e.examAlerts || []);
     const telegramSummary = [
       `🎓 课堂精讲笔记已生成！`,
-      `📚 ${session.title || (book && book.title) || '日语课堂'}（${pageRange}）`,
-      `⏱ 时长 ${formatRelTime(session.durationSec || 0)} ｜ 有效要点 ${entries.length} 段 ｜ 难点标记 ${confusedList.length} 处`,
+      `📚 ${displayTitle}${titleSuffix}`,
+      `⏱ 有效讲授 ${formatRelTime(activeDurationSec)} ｜ 有效要点 ${entries.length} 段 ｜ 难点标记 ${confusedList.length} 处`,
       examList.length ? `\n⭐ 捕捉到的考点/作业：\n• ${examList.slice(0, 5).join('\n• ')}` : '',
-      `\n完整 Markdown 笔记已附上（并已同步本地/Google Drive 归档）。`,
+      `\n完整 PDF / Markdown 笔记已生成归档。`,
     ].filter(Boolean).join('\n');
 
     return {
       ok: true,
       pageRange,
+      hasRealPages,
       pagesCovered,
+      activeDurationSec,
       markdown: fullMarkdown,
       html,
       telegramSummary,

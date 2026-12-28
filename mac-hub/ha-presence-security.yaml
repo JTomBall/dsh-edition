@@ -1,0 +1,209 @@
+# =============================================================================
+# 401 室 · 门磁 + 人感 + iPhone 位置/Wi-Fi 三重融合「外出 / 迎宾 / 防入侵」蓝图
+# -----------------------------------------------------------------------------
+# 适用硬件（SwitchBot 大单到货入 HA 后，把下方 entity_id 替换成真实实体即可启用）：
+#   - 大门门磁：binary_sensor.front_door_contact (SwitchBot 開閉センサー)
+#   - 室内人感：binary_sensor.study_presence / bedroom_presence / 4颗小米夜灯移动
+#   - iPhone 定位与网络：person.owner (HA Companion App GPS) + sensor.iphone_connection_type / device_tracker
+# =============================================================================
+
+input_select:
+  home_presence_mode:
+    name: 401 室在离家安防状态
+    options:
+      - home
+      - away
+      - intruder_alarm
+    initial: home
+    icon: mdi:home-account
+
+input_boolean:
+  intruder_siren_enabled:
+    name: 入侵警报时启用室内灯光与音箱威慑
+    initial: true
+    icon: mdi:alarm-light
+
+rest_command:
+  fishpet_scene_leave_home:
+    url: "http://127.0.0.1:18790/api/scene"
+    method: POST
+    headers:
+      Authorization: "Bearer !secret fishpet_api_token"
+      Content-Type: "application/json"
+    payload: '{"scene":"leave_home"}'
+  fishpet_scene_welcome_home:
+    url: "http://127.0.0.1:18790/api/scene"
+    method: POST
+    headers:
+      Authorization: "Bearer !secret fishpet_api_token"
+      Content-Type: "application/json"
+    payload: '{"scene":"welcome_home"}'
+  fishpet_scene_intruder_alert:
+    url: "http://127.0.0.1:18790/api/scene"
+    method: POST
+    headers:
+      Authorization: "Bearer !secret fishpet_api_token"
+      Content-Type: "application/json"
+    payload: '{"scene":"intruder_alert","extra":"{{ extra | default(\"大门异常开启\") }}"}'
+  fishpet_scene_intruder_cleared:
+    url: "http://127.0.0.1:18790/api/scene"
+    method: POST
+    headers:
+      Authorization: "Bearer !secret fishpet_api_token"
+      Content-Type: "application/json"
+    payload: '{"scene":"intruder_cleared"}'
+
+automation:
+  # ---------------------------------------------------------------------------
+  # 1. 离家判定：大门门磁触发后观察 10 分钟
+  #    - 10 分钟室内人感全无反应 + iPhone 切为蜂窝数据(离开家庭 Wi-Fi) => 确认外出 (away)
+  #    - 否则（人感仍有人 / iPhone 在家庭 Wi-Fi）=> 判定为取外卖/拿快递，保持在家
+  # ---------------------------------------------------------------------------
+  - id: security_401_detect_real_departure
+    alias: "401安防：门磁后10分无人+iPhone切数据 -> 确认外出"
+    mode: restart
+    trigger:
+      - platform: state
+        entity_id: binary_sensor.front_door_contact
+        to: "on"
+    condition:
+      - condition: state
+        entity_id: input_select.home_presence_mode
+        state: "home"
+    action:
+      - delay:
+          minutes: 10
+      - condition: and
+        conditions:
+          # 条件 1：全部室内人感当前均为无人，且持续无触发至少 10 分钟
+          - condition: state
+            entity_id:
+              - binary_sensor.study_presence
+              - binary_sensor.bedroom_presence
+            state: "off"
+            for:
+              minutes: 10
+          # 条件 2：iPhone 已离开家庭 Wi-Fi（变为蜂窝数据 Cellular 或不在家）
+          - condition: or
+            conditions:
+              - condition: template
+                value_template: "{{ states('sensor.iphone_connection_type') not in ['Wi-Fi', 'wifi'] }}"
+              - condition: state
+                entity_id: person.owner
+                state: "not_home"
+      - service: input_select.select_option
+        target:
+          entity_id: input_select.home_presence_mode
+        data:
+          option: away
+      - service: rest_command.fishpet_scene_leave_home
+
+  # ---------------------------------------------------------------------------
+  # 2. 外出归来 / 防入侵判定：处于 away 状态时大门门磁开启
+  #    - 给予 30 秒缓冲窗口等待 iPhone 电梯/楼道重连家庭 Wi-Fi 与 GPS 刷新
+  #    - PASS（iPhone 位置在家 AND 已接上家庭网络）=> 欢迎回家模式 (welcome_home)
+  #    - FALSE（30 秒后仍未满足身份核验）=> 入侵者模式 (intruder_alarm) + 手机强报警
+  # ---------------------------------------------------------------------------
+  - id: security_401_arrival_or_intruder
+    alias: "401安防：外出后门磁开启 -> 核验iPhone位置+家庭Wi-Fi(欢迎/防入侵)"
+    mode: single
+    trigger:
+      - platform: state
+        entity_id: binary_sensor.front_door_contact
+        to: "on"
+    condition:
+      - condition: state
+        entity_id: input_select.home_presence_mode
+        state: "away"
+    action:
+      - wait_template: >-
+          {{
+            is_state('person.owner', 'home')
+            and states('sensor.iphone_connection_type') in ['Wi-Fi', 'wifi']
+          }}
+        timeout: "00:00:30"
+        continue_on_timeout: true
+      - choose:
+          # PASS：本人位置在家 + 已连家庭 Wi-Fi -> 欢迎回家
+          - conditions:
+              - condition: template
+                value_template: "{{ wait.completed }}"
+            sequence:
+              - service: input_select.select_option
+                target:
+                  entity_id: input_select.home_presence_mode
+                data:
+                  option: home
+              - service: rest_command.fishpet_scene_welcome_home
+        # FALSE：30 秒缓冲后仍未通过位置 + 家庭网络校验 -> 入侵者警报！
+        default:
+          - service: input_select.select_option
+            target:
+              entity_id: input_select.home_presence_mode
+            data:
+              option: intruder_alarm
+          - if:
+              - condition: state
+                entity_id: input_boolean.intruder_siren_enabled
+                state: "on"
+            then:
+              - service: light.turn_on
+                target:
+                  entity_id: all
+                data:
+                  brightness_pct: 100
+          - service: rest_command.fishpet_scene_intruder_alert
+            data:
+              extra: "离家状态下大门开启，30秒内未检测到主人 iPhone 位置与家庭 Wi-Fi"
+
+  # ---------------------------------------------------------------------------
+  # 3. 警报自动停止与重新布防：大门门磁已合上 + 室内人感全部无反应满 5 分钟
+  #    - 停止语音循环广播、关闭威慑强灯、恢复为 away 离家布防状态并通知主人手机
+  # ---------------------------------------------------------------------------
+  - id: security_401_intruder_auto_stop
+    alias: "401安防：门磁合上+室内人感无反应满5分钟 -> 自动停警并恢复布防"
+    mode: single
+    trigger:
+      - platform: state
+        entity_id: binary_sensor.front_door_contact
+        to: "off"
+        for:
+          minutes: 5
+      - platform: state
+        entity_id:
+          - binary_sensor.study_presence
+          - binary_sensor.bedroom_presence
+        to: "off"
+        for:
+          minutes: 5
+    condition:
+      - condition: state
+        entity_id: input_select.home_presence_mode
+        state: "intruder_alarm"
+      - condition: state
+        entity_id: binary_sensor.front_door_contact
+        state: "off"
+        for:
+          minutes: 5
+      - condition: state
+        entity_id:
+          - binary_sensor.study_presence
+          - binary_sensor.bedroom_presence
+        state: "off"
+        for:
+          minutes: 5
+    action:
+      - service: input_select.select_option
+        target:
+          entity_id: input_select.home_presence_mode
+        data:
+          option: away
+      - if:
+          - condition: state
+            entity_id: input_boolean.intruder_siren_enabled
+            state: "on"
+        then:
+          - service: light.turn_off
+            target:
+              entity_id: all
+      - service: rest_command.fishpet_scene_intruder_cleared

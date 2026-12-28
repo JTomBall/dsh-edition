@@ -291,6 +291,33 @@ function createLectureServer(overrides = {}) {
     return false;
   }
 
+  async function renderTextbookPageImage(book, rawPage, widthPx = 1180) {
+    if (!book || !book.pdfPath || !fs.existsSync(book.pdfPath)) return null;
+    const pNum = Math.max(1, Math.min(Number(book.pageCount || 9999), Math.floor(Number(rawPage) || 0)));
+    if (!pNum) return null;
+    const cacheDir = path.join(path.dirname(book.pdfPath), 'page_cache');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const w = Math.max(480, Math.min(1800, Math.floor(Number(widthPx) || 1180)));
+    const outPath = path.join(cacheDir, `p_${pNum}_${w}.jpg`);
+    if (fs.existsSync(outPath) && fs.statSync(outPath).size > 1500) return outPath;
+    const renderBin = path.join(__dirname, 'pdf_render_page');
+    if (!fs.existsSync(renderBin)) return null;
+    try {
+      await new Promise((resolve, reject) => {
+        require('child_process').execFile(
+          renderBin,
+          [book.pdfPath, String(pNum), outPath, String(w)],
+          { timeout: 15000 },
+          (err) => err ? reject(err) : resolve()
+        );
+      });
+      if (fs.existsSync(outPath) && fs.statSync(outPath).size > 1500) return outPath;
+    } catch (e) {
+      log('renderTextbookPageImage err: ' + ((e && e.message) || e));
+    }
+    return null;
+  }
+
   async function processChunkInternal(sessionId, { audioBuffer, chunkIndex, elapsedSec, ext = 'm4a' }) {
     const session = loadSession(sessionId);
     if (!session) return { ok: false, statusCode: 404, error: 'session-not-found' };
@@ -336,7 +363,17 @@ function createLectureServer(overrides = {}) {
     session.chunks = session.chunks || [];
     session.chunks.push(chunkRecord);
     session.durationSec = Math.max(Number(session.durationSec) || 0, Number(elapsedSec) || 0);
-    if (match.bestPage) session.currentPage = match.bestPage;
+    // Page-jump guard: only advance session.currentPage on explicit spoken page numbers or nearby non-chitchat matches (<=400)
+    const hasExplicitPage = Array.isArray(match.explicitPages) && match.explicitPages.length > 0;
+    const isSanePageJump = (cand) => {
+      const c = Number(cand || 0);
+      if (!c || c < 1 || c > 400) return false;
+      if (hasExplicitPage) return true;
+      const prev = Number(session.currentPage || 0);
+      if (!prev) return c <= 400;
+      return Math.abs(c - prev) <= 60;
+    };
+    if (hasExplicitPage && isSanePageJump(match.bestPage)) session.currentPage = match.bestPage;
 
     let entry = null;
     if (!chunkRecord.silent && transcript.length >= 4) {
@@ -350,12 +387,20 @@ function createLectureServer(overrides = {}) {
       });
 
       if (analyzed.ok && !analyzed.skipped) {
+        const isOrientationSection = /ガイダンス|確認シート|自己紹介|雑談|寒暄|音声確認|授業開始前|课程结束|杂音/i.test(String(analyzed.section || ''));
+        const candPage = isOrientationSection ? null : (analyzed.page || (isSanePageJump(match.bestPage) ? match.bestPage : null));
+        const safePage = (analyzed.status === 'chitchat' || isOrientationSection) ? null : (isSanePageJump(candPage) ? candPage : (isSanePageJump(session.currentPage) ? session.currentPage : null));
+        const matchedBest = safePage
+          ? ((match.pages || []).find((p) => Number(p.page) === Number(safePage)) || (match.pages && match.pages[0]))
+          : null;
+        const safeRawPage = safePage && matchedBest ? (Number(matchedBest.rawPage || matchedBest.page) || null) : null;
         entry = {
           id: 'en_' + chunkRecord.chunkIndex,
           chunkIndex: chunkRecord.chunkIndex,
           elapsedSec: chunkRecord.elapsedSec,
           status: analyzed.status,
-          page: analyzed.page || match.bestPage || null,
+          page: safePage,
+          rawPage: safeRawPage,
           section: analyzed.section || '',
           textbookRef: analyzed.textbookRef || '',
           teacherExtras: analyzed.teacherExtras || [],
@@ -364,7 +409,10 @@ function createLectureServer(overrides = {}) {
           rawJa: transcript,
           createdAt: new Date().toISOString(),
         };
-        if (entry.page) session.currentPage = entry.page;
+        if (entry.page && entry.status !== 'chitchat') session.currentPage = entry.page;
+        if (book && safeRawPage && entry.status !== 'chitchat') {
+          renderTextbookPageImage(book, safeRawPage, 1180).catch(() => {});
+        }
         session.entries = session.entries || [];
         session.entries.push(entry);
       }
@@ -461,6 +509,343 @@ function createLectureServer(overrides = {}) {
             createdAt: b.createdAt,
           },
         });
+      }
+
+      if (u.pathname === '/api/books/import-url' && req.method === 'POST') {
+        const body = await readJsonBody(req, 2 * 1024 * 1024);
+        const rawUrl = String(body.url || '').trim();
+        const customTitle = String(body.title || '').trim();
+        const mergeFolder = body.mergeFolder !== false;
+        if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+          return sendJson(400, { ok: false, error: '请输入有效的 Google Drive 文件/文件夹分享链接或 PDF 直链' });
+        }
+
+        const fetchBytes = async (targetUrl, timeoutMs = 120000) => {
+          const resp = await fetch(targetUrl, {
+            redirect: 'follow',
+            headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36' },
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          const ab = await resp.arrayBuffer();
+          return {
+            ok: resp.ok,
+            status: resp.status,
+            ct: String(resp.headers.get('content-type') || ''),
+            cd: String(resp.headers.get('content-disposition') || ''),
+            buf: Buffer.from(ab),
+          };
+        };
+
+        const downloadOneGdriveOrUrl = async (targetUrl, fileIdHint = '', fallbackName = 'imported.pdf') => {
+          let dlUrl = targetUrl;
+          let gdId = fileIdHint;
+          if (!gdId) {
+            const mf = targetUrl.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]{10,})/i)
+              || targetUrl.match(/drive\.google\.com\/(?:open|uc)\?[^#]*\bid=([a-zA-Z0-9_-]{10,})/i)
+              || targetUrl.match(/drive\.usercontent\.google\.com\/download\?[^#]*\bid=([a-zA-Z0-9_-]{10,})/i);
+            const md = targetUrl.match(/docs\.google\.com\/(document|presentation|spreadsheets)\/d\/([a-zA-Z0-9_-]{10,})/i);
+            if (mf) {
+              gdId = mf[1];
+              dlUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(gdId)}&export=download&confirm=t`;
+            } else if (md) {
+              gdId = md[2];
+              dlUrl = `https://docs.google.com/${md[1]}/d/${encodeURIComponent(gdId)}/export?format=pdf`;
+            }
+          } else {
+            dlUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(gdId)}&export=download&confirm=t`;
+          }
+
+          let dl = await fetchBytes(dlUrl);
+          if (gdId && dl.buf.length > 0 && dl.buf.subarray(0, 5).toString('ascii') !== '%PDF-') {
+            const html = dl.buf.toString('utf8', 0, Math.min(dl.buf.length, 65536));
+            const uuidM = html.match(/name="uuid"\s+value="([^"]+)"/i);
+            const confM = html.match(/name="confirm"\s+value="([^"]+)"/i);
+            if (uuidM || confM) {
+              const q = new URLSearchParams({
+                id: gdId,
+                export: 'download',
+                confirm: confM ? confM[1] : 't',
+              });
+              if (uuidM) q.set('uuid', uuidM[1]);
+              dl = await fetchBytes(`https://drive.usercontent.google.com/download?${q.toString()}`);
+            }
+          }
+          if (!dl.ok || dl.buf.length < 16 || dl.buf.subarray(0, 5).toString('ascii') !== '%PDF-') {
+            return { ok: false, status: dl.status, isPdf: false };
+          }
+          let fileName = fallbackName;
+          const fnStar = dl.cd.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i);
+          const fnPlain = dl.cd.match(/filename\s*=\s*"?([^";\r\n]+)"?/i);
+          if (fnStar) {
+            try { fileName = decodeURIComponent(fnStar[1].trim()); } catch {}
+          } else if (fnPlain) {
+            fileName = fnPlain[1].trim();
+          }
+          if (!/\.pdf$/i.test(fileName)) fileName += '.pdf';
+          return { ok: true, buf: dl.buf, fileName };
+        };
+
+        const mergePdfBuffersViaPython = async (bufList) => {
+          const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lec-merge-'));
+          try {
+            const inPaths = [];
+            for (let i = 0; i < bufList.length; i++) {
+              const p = path.join(tmpDir, `${String(i).padStart(4, '0')}.pdf`);
+              fs.writeFileSync(p, bufList[i]);
+              inPaths.push(p);
+            }
+            const outPath = path.join(tmpDir, 'merged.pdf');
+            const pyBin = process.env.LECTURE_PYTHON_BIN || 'python3';
+            const pyCode = [
+              'import sys',
+              'from pypdf import PdfWriter',
+              'w = PdfWriter()',
+              'for p in sys.argv[2:]:',
+              '    try: w.append(p)',
+              '    except Exception as e: print("skip", p, e, file=sys.stderr)',
+              'with open(sys.argv[1], "wb") as f: w.write(f)',
+            ].join('\n');
+            await new Promise((resolve, reject) => {
+              const cp = require('child_process').execFile(pyBin, ['-c', pyCode, outPath, ...inPaths], { timeout: 120000 }, (err) => {
+                if (err) reject(err); else resolve();
+              });
+              cp.on('error', reject);
+            });
+            return fs.readFileSync(outPath);
+          } finally {
+            try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+          }
+        };
+
+        // Case A: Google Drive Folder share link
+        const mFolder = rawUrl.match(/drive\.google\.com\/drive\/(?:u\/\d+\/)?folders\/([a-zA-Z0-9_-]{10,})/i);
+        if (mFolder) {
+          const folderId = mFolder[1];
+          let resourceKey = '';
+          try {
+            const parsedU = new URL(rawUrl);
+            resourceKey = parsedU.searchParams.get('resourcekey') || parsedU.searchParams.get('resourceKey') || '';
+          } catch {}
+          const rkQuery = resourceKey ? `&resourcekey=${encodeURIComponent(resourceKey)}` : '';
+
+          let html = '';
+          let lastStatus = 0;
+          let folderTitle = customTitle || '';
+          const found = [];
+          const seenIds = new Set();
+
+          // Strategy 1: embeddedfolderview (fast, clean HTML when publicly shared)
+          const listRes = await fetchBytes(`https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(folderId)}${rkQuery}#list`, 30000);
+          lastStatus = listRes.status;
+          if (listRes.ok) {
+            html = listRes.buf.toString('utf8');
+            const titleM = html.match(/<title>([^<]+)<\/title>/i);
+            if (!folderTitle && titleM) folderTitle = titleM[1].replace(/\s*-\s*Google Drive\s*$/i, '').trim();
+            const entryRe = /href="https:\/\/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]{10,})\/view[^"]*"[^>]*>[\s\S]*?<div[^>]*class="flip-entry-title"[^>]*>([^<]+)<\/div>/gi;
+            let em;
+            while ((em = entryRe.exec(html)) !== null) {
+              const fid = em[1];
+              const fname = em[2].replace(/&amp;/g, '&').replace(/&#39;/g, "'").replace(/&quot;/g, '"').trim();
+              if (!seenIds.has(fid)) {
+                seenIds.add(fid);
+                found.push({ id: fid, name: fname });
+              }
+            }
+          }
+
+          // Strategy 2: fallback to standard drive/folders page (works even when embeddedfolderview returns 401/403 on some shared folders)
+          if (!found.length) {
+            const mainUrl = `https://drive.google.com/drive/folders/${encodeURIComponent(folderId)}?usp=sharing${rkQuery}`;
+            const mainRes = await fetchBytes(mainUrl, 30000);
+            lastStatus = mainRes.status || lastStatus;
+            if (mainRes.ok) {
+              const mHtml = mainRes.buf.toString('utf8');
+              const isLoginWall = /accounts\.google\.com\/(?:v3\/signin|ServiceLogin)/i.test(mHtml);
+              if (!isLoginWall) {
+                const tM = mHtml.match(/<title>([^<]+)<\/title>/i);
+                if (!folderTitle && tM) folderTitle = tM[1].replace(/\s*-\s*Google Drive\s*$/i, '').trim();
+                // Extract pairs of [fileId, filename.pdf] from Google Drive's serialized _DRIVE_ivd JSON blob
+                const unescaped = mHtml
+                  .replace(/\\x22/g, '"')
+                  .replace(/\\x5b/g, '[')
+                  .replace(/\\x5d/g, ']')
+                  .replace(/\\u003d/g, '=')
+                  .replace(/\\u0026/g, '&');
+                const pdfPairRe = /\["([a-zA-Z0-9_-]{20,45})"\s*,\s*\[[^\]]*\]\s*,\s*"([^"\\]{1,180}\.pdf)"/gi;
+                let pm;
+                while ((pm = pdfPairRe.exec(unescaped)) !== null) {
+                  if (pm[1] !== folderId && !seenIds.has(pm[1])) {
+                    seenIds.add(pm[1]);
+                    found.push({ id: pm[1], name: pm[2].trim() });
+                  }
+                }
+                if (!found.length) {
+                  const altRe = /drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]{15,})/gi;
+                  let am;
+                  while ((am = altRe.exec(unescaped)) !== null) {
+                    if (am[1] !== folderId && !seenIds.has(am[1])) {
+                      seenIds.add(am[1]);
+                      found.push({ id: am[1], name: `file-${found.length + 1}.pdf` });
+                    }
+                  }
+                }
+              } else {
+                lastStatus = 401;
+              }
+            }
+          }
+
+          if (!folderTitle) folderTitle = `GDrive-${folderId.slice(0, 6)}`;
+
+          if (!found.length) {
+            const authHint = (lastStatus === 401 || lastStatus === 403)
+              ? `该 Google Drive 文件夹当前为「受限/私密权限」（HTTP ${lastStatus}），服务器无登录态无法读取。请在 Google Drive 右键该文件夹 →「共享」→ 将常规访问权限改为「知道链接的任何人（查看者）」后再重试，或直接点上方「📂 选整个文件夹」本地上传。`
+              : '未能从该 Google Drive 文件夹读取到 PDF 文件列表（请确认文件夹已设为「知道链接的任何人可查看」，且 PDF 直接放在该文件夹内而非嵌套子文件夹）。';
+            return sendJson(lastStatus === 401 || lastStatus === 403 ? 403 : 400, { ok: false, error: authHint });
+          }
+
+          found.sort((a, b) => a.name.localeCompare(b.name, 'ja', { numeric: true }));
+          const pdfs = [];
+          let totalBytes = 0;
+          for (const item of found.slice(0, 50)) {
+            const one = await downloadOneGdriveOrUrl('', item.id, item.name);
+            if (one.ok) {
+              totalBytes += one.buf.length;
+              if (totalBytes > 250 * 1024 * 1024) break;
+              pdfs.push({ name: one.fileName || item.name, buf: one.buf });
+            }
+          }
+          if (!pdfs.length) {
+            return sendJson(400, { ok: false, error: `文件夹里找到 ${found.length} 个项目，但均不是可公开下载的 PDF 文件` });
+          }
+
+          if (mergeFolder && pdfs.length > 1) {
+            const mergedBuf = await mergePdfBuffersViaPython(pdfs.map((x) => x.buf));
+            const result = await textbooks.ingestPdfBuffer({
+              buffer: mergedBuf,
+              fileName: `${folderTitle}.pdf`,
+              title: folderTitle,
+            });
+            if (!result.ok) return sendJson(500, result);
+            const b = result.book;
+            log(`imported merged GDrive folder ${b.id}: ${b.title} (${pdfs.length} PDFs -> ${b.pageCount} pages, ${b.glossary.length} terms)`);
+            return sendJson(200, {
+              ok: true,
+              folderMode: 'merged',
+              importedCount: pdfs.length,
+              cachedBytes: mergedBuf.length,
+              book: {
+                id: b.id, title: b.title, fileName: b.fileName,
+                pageCount: b.pageCount, ocrPendingPages: b.ocrPendingPages,
+                glossary: b.glossary, whisperPrompt: b.whisperPrompt, createdAt: b.createdAt,
+              },
+            });
+          } else {
+            const booksOut = [];
+            for (const p of pdfs) {
+              const r = await textbooks.ingestPdfBuffer({
+                buffer: p.buf,
+                fileName: p.name,
+                title: p.name.replace(/\.pdf$/i, ''),
+              });
+              if (r.ok && r.book) booksOut.push({ id: r.book.id, title: r.book.title, pageCount: r.book.pageCount, glossary: r.book.glossary });
+            }
+            log(`imported GDrive folder batch: ${booksOut.length} separate books`);
+            return sendJson(200, {
+              ok: true,
+              folderMode: 'separate',
+              importedCount: booksOut.length,
+              cachedBytes: totalBytes,
+              books: booksOut,
+              book: booksOut[0] || null,
+            });
+          }
+        }
+
+        // Case B: Single Google Drive file or direct PDF URL
+        const single = await downloadOneGdriveOrUrl(rawUrl, '', customTitle ? `${customTitle}.pdf` : 'imported.pdf');
+        if (!single.ok) {
+          return sendJson(400, {
+            ok: false,
+            error: '下载到的不是 PDF 文件（常见原因：Google Drive 链接未设为「知道链接的任何人可查看」）',
+          });
+        }
+        if (single.buf.length > 150 * 1024 * 1024) {
+          return sendJson(413, { ok: false, error: 'PDF 文件超过 150MB 限制' });
+        }
+        const title = customTitle || single.fileName.replace(/\.pdf$/i, '');
+        const result = await textbooks.ingestPdfBuffer({ buffer: single.buf, fileName: single.fileName, title });
+        if (!result.ok) return sendJson(500, result);
+        const b = result.book;
+        log(`imported textbook from URL ${b.id}: ${b.title} (${b.pageCount} pages, ${b.glossary.length} terms, ${(single.buf.length / 1048576).toFixed(1)}MB)`);
+        return sendJson(200, {
+          ok: true,
+          cachedBytes: single.buf.length,
+          book: {
+            id: b.id, title: b.title, fileName: b.fileName,
+            pageCount: b.pageCount, ocrPendingPages: b.ocrPendingPages,
+            glossary: b.glossary, whisperPrompt: b.whisperPrompt, createdAt: b.createdAt,
+          },
+        });
+      }
+
+      if (u.pathname === '/api/books/upload-merge' && req.method === 'POST') {
+        const body = await readJsonBody(req, 160 * 1024 * 1024);
+        const files = Array.isArray(body.files) ? body.files : [];
+        const customTitle = String(body.title || '').trim() || '合并课本';
+        if (!files.length) return sendJson(400, { ok: false, error: '未收到任何 PDF 文件' });
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lec-upmerge-'));
+        try {
+          const sorted = [...files].sort((a, b) => String(a.fileName || '').localeCompare(String(b.fileName || ''), 'ja', { numeric: true }));
+          const inPaths = [];
+          for (let i = 0; i < sorted.length; i++) {
+            const buf = Buffer.from(String(sorted[i].pdfBase64 || '').replace(/^data:[^;]+;base64,/, ''), 'base64');
+            if (buf.length > 16 && buf.subarray(0, 5).toString('ascii') === '%PDF-') {
+              const p = path.join(tmpDir, `${String(i).padStart(4, '0')}.pdf`);
+              fs.writeFileSync(p, buf);
+              inPaths.push(p);
+            }
+          }
+          if (!inPaths.length) return sendJson(400, { ok: false, error: '所选文件夹内没有有效的 PDF 文件' });
+          let finalBuf;
+          if (inPaths.length === 1) {
+            finalBuf = fs.readFileSync(inPaths[0]);
+          } else {
+            const outPath = path.join(tmpDir, 'merged.pdf');
+            const pyBin = process.env.LECTURE_PYTHON_BIN || 'python3';
+            const pyCode = 'import sys\nfrom pypdf import PdfWriter\nw=PdfWriter()\nfor p in sys.argv[2:]:\n  try: w.append(p)\n  except Exception: pass\nwith open(sys.argv[1],"wb") as f: w.write(f)\n';
+            await new Promise((resolve, reject) => {
+              require('child_process').execFile(pyBin, ['-c', pyCode, outPath, ...inPaths], { timeout: 120000 }, (err) => err ? reject(err) : resolve());
+            });
+            finalBuf = fs.readFileSync(outPath);
+          }
+          const result = await textbooks.ingestPdfBuffer({ buffer: finalBuf, fileName: `${customTitle}.pdf`, title: customTitle });
+          if (!result.ok) return sendJson(500, result);
+          const b = result.book;
+          log(`uploaded merged local folder ${b.id}: ${b.title} (${inPaths.length} PDFs -> ${b.pageCount} pages)`);
+          return sendJson(200, {
+            ok: true,
+            importedCount: inPaths.length,
+            book: { id: b.id, title: b.title, fileName: b.fileName, pageCount: b.pageCount, ocrPendingPages: b.ocrPendingPages, glossary: b.glossary },
+          });
+        } finally {
+          try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+        }
+      }
+
+      const bookPageImgMatch = u.pathname.match(/^\/api\/books\/([a-zA-Z0-9_-]+)\/page-image\/(\d+)$/);
+      if (bookPageImgMatch && req.method === 'GET') {
+        const [, bookId, rawPageStr] = bookPageImgMatch;
+        const book = textbooks.getBook(bookId);
+        if (!book) return sendJson(404, { ok: false, error: 'book-not-found' });
+        const widthPx = Number(u.searchParams.get('w')) || 1180;
+        const jpgPath = await renderTextbookPageImage(book, Number(rawPageStr), widthPx);
+        if (!jpgPath || !fs.existsSync(jpgPath)) return sendJson(404, { ok: false, error: 'page-render-unavailable' });
+        res.writeHead(200, {
+          'Content-Type': 'image/jpeg',
+          'Cache-Control': 'public, max-age=86400',
+        });
+        return res.end(fs.readFileSync(jpgPath));
       }
 
       const bookMatch = u.pathname.match(/^\/api\/books\/([a-zA-Z0-9_-]+)$/);
@@ -662,24 +1047,75 @@ function createLectureServer(overrides = {}) {
           const session = loadSession(sid);
           if (!session) return { ok: false, statusCode: 404, error: 'session-not-found' };
           const book = session.bookId ? textbooks.getBook(session.bookId) : null;
-          const finalRes = await synth.synthesizeFinalNotes({ session, book });
+          // Collect unique textbook original page screenshots for side-by-side reference in final PDF/HTML
+          const pageSnapshots = [];
+          if (book) {
+            const seenRaw = new Set();
+            for (const e of (session.entries || [])) {
+              if (!e || e.status === 'chitchat' || !e.page || !e.rawPage) continue;
+              const rp = Number(e.rawPage);
+              if (!rp || seenRaw.has(rp)) continue;
+              seenRaw.add(rp);
+              const jpgPath = await renderTextbookPageImage(book, rp, 1120);
+              if (jpgPath && fs.existsSync(jpgPath)) {
+                pageSnapshots.push({
+                  page: Number(e.page),
+                  rawPage: rp,
+                  section: String(e.section || '').trim(),
+                  dataUri: 'data:image/jpeg;base64,' + fs.readFileSync(jpgPath).toString('base64'),
+                });
+              }
+              if (pageSnapshots.length >= 16) break;
+            }
+            pageSnapshots.sort((a, b) => a.page - b.page);
+          }
+          const finalRes = await synth.synthesizeFinalNotes({ session, book, pageSnapshots });
 
           const dir = sessionDir(sid);
-          const safeTitle = String(session.title || 'lecture').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40);
+          const safeTitle = String(session.title || 'lecture').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 48);
           const dateTag = session.startedAt.slice(0, 10);
-          const mdName = `${dateTag}_${safeTitle}_${finalRes.pageRange.replace(/[^\w.-]/g, '')}.md`;
-          const htmlName = mdName.replace(/\.md$/, '.html');
+          const pageSuffix = finalRes.hasRealPages ? `_${finalRes.pageRange.replace(/[^\w.-]/g, '')}` : '';
+          const baseName = `${dateTag}_${safeTitle}${pageSuffix}`;
+          const mdName = `${baseName}.md`;
+          const htmlName = `${baseName}.html`;
+          const pdfName = `${baseName}.pdf`;
           const mdPath = path.join(dir, mdName);
           const htmlPath = path.join(dir, htmlName);
+          const pdfPath = path.join(dir, pdfName);
           fs.writeFileSync(mdPath, finalRes.markdown, 'utf8');
           fs.writeFileSync(htmlPath, finalRes.html, 'utf8');
+
+          // Render print-grade A4 PDF via local headless Chrome when available
+          let generatedPdfPath = '';
+          const chromeBin = [
+            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+            '/Applications/Chromium.app/Contents/MacOS/Chromium',
+          ].find((p) => fs.existsSync(p));
+          if (chromeBin) {
+            try {
+              await new Promise((resolve, reject) => {
+                require('child_process').execFile(
+                  chromeBin,
+                  ['--headless=new', '--disable-gpu', '--no-sandbox', '--no-pdf-header-footer', `--print-to-pdf=${pdfPath}`, `file://${htmlPath}`],
+                  { timeout: 30000 },
+                  (err) => err ? reject(err) : resolve()
+                );
+              });
+              if (fs.existsSync(pdfPath) && fs.statSync(pdfPath).size > 1000) {
+                generatedPdfPath = pdfPath;
+              }
+            } catch (e) {
+              log('pdf render failed: ' + ((e && e.message) || e));
+            }
+          }
 
           let gdriveSavedPath = '';
           if (config.gdriveDir) {
             try {
               fs.mkdirSync(config.gdriveDir, { recursive: true });
-              gdriveSavedPath = path.join(config.gdriveDir, mdName);
-              fs.writeFileSync(gdriveSavedPath, finalRes.markdown, 'utf8');
+              const srcToCopy = generatedPdfPath || mdPath;
+              gdriveSavedPath = path.join(config.gdriveDir, path.basename(srcToCopy));
+              fs.copyFileSync(srcToCopy, gdriveSavedPath);
             } catch (e) {
               log('gdrive export failed: ' + ((e && e.message) || e));
               gdriveSavedPath = '';
@@ -690,8 +1126,8 @@ function createLectureServer(overrides = {}) {
           if (config.autoPushTelegram) {
             telegramPush = await pushLectureToTelegram({
               summary: finalRes.telegramSummary,
-              markdownPath: mdPath,
-              fileName: mdName,
+              markdownPath: generatedPdfPath || mdPath,
+              fileName: generatedPdfPath ? pdfName : mdName,
             });
           }
 
@@ -701,14 +1137,16 @@ function createLectureServer(overrides = {}) {
             pageRange: finalRes.pageRange,
             markdownPath: mdPath,
             htmlPath,
+            pdfPath: generatedPdfPath,
             markdownFile: mdName,
+            pdfFile: generatedPdfPath ? pdfName : '',
             gdriveSavedPath,
             telegramPush,
             telegramSummary: finalRes.telegramSummary,
           };
           saveSession(session);
           emitSse(sid, 'finished', session.finalNotes);
-          log(`session finished: ${sid} -> ${mdName}`);
+          log(`session finished: ${sid} -> ${generatedPdfPath ? pdfName : mdName}`);
           return {
             ok: true,
             session,
@@ -719,15 +1157,19 @@ function createLectureServer(overrides = {}) {
         return sendJson(out.ok ? 200 : (out.statusCode || 500), out);
       }
 
-      // Export Markdown / HTML
-      const exportMatch = u.pathname.match(/^\/api\/sessions\/([a-zA-Z0-9_-]+)\/export\.(md|html)$/);
+      // Export Markdown / HTML / PDF
+      const exportMatch = u.pathname.match(/^\/api\/sessions\/([a-zA-Z0-9_-]+)\/export\.(md|html|pdf)$/);
       if (exportMatch && req.method === 'GET') {
         const [, sid, fmt] = exportMatch;
         const session = loadSession(sid);
         if (!session || !session.finalNotes) return sendJson(404, { ok: false, error: 'notes-not-ready' });
-        const target = fmt === 'md' ? session.finalNotes.markdownPath : session.finalNotes.htmlPath;
+        const target = fmt === 'md'
+          ? session.finalNotes.markdownPath
+          : (fmt === 'pdf' ? session.finalNotes.pdfPath : session.finalNotes.htmlPath);
         if (!target || !fs.existsSync(target)) return sendJson(404, { ok: false, error: 'file-missing' });
-        const ct = fmt === 'md' ? 'text/markdown; charset=utf-8' : 'text/html; charset=utf-8';
+        const ct = fmt === 'md'
+          ? 'text/markdown; charset=utf-8'
+          : (fmt === 'pdf' ? 'application/pdf' : 'text/html; charset=utf-8');
         res.writeHead(200, {
           'Content-Type': ct,
           'Content-Disposition': `inline; filename*=UTF-8''${encodeURIComponent(path.basename(target))}`,

@@ -3,70 +3,130 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
-<title>大肥鱼 · 日语课堂实时副驾驶</title>
+<title>课堂副驾驶 · 实时听课与课本索引</title>
 <style>
   :root {
-    --bg: #0f172a; --card: #1e293b; --muted: #94a3b8; --text: #f8fafc;
-    --accent: #38bdf8; --warn: #f59e0b; --danger: #fb7185; --ok: #34d399;
-    --border: #334155;
+    color-scheme: light;
+    --bg: #f4f6fb; --card: #ffffff; --panel-2: #f8fafc; --muted: #64748b; --sub: #475569; --text: #0f172a;
+    --accent: #2563eb; --accent-soft: #dbeafe; --warn: #d97706; --warn-soft: #fef3c7;
+    --danger: #dc2626; --danger-soft: #fee2e2; --ok: #16a34a; --ok-soft: #dcfce7;
+    --border: #e2e8f0; --shadow: 0 6px 24px rgba(15,23,42,.06);
   }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans", sans-serif; background: var(--bg); color: var(--text); }
-  header { position: sticky; top: 0; z-index: 10; background: rgba(15,23,42,.92); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border); padding: 12px 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-  h1 { font-size: 1rem; margin: 0; display: flex; align-items: center; gap: 8px; }
-  .pill { font-size: .75rem; padding: 3px 9px; border-radius: 999px; background: #1e293b; border: 1px solid var(--border); color: var(--muted); }
-  .pill.ok { color: var(--ok); border-color: rgba(52,211,153,.4); }
-  main { max-width: 1060px; margin: 0 auto; padding: 16px; display: grid; grid-template-columns: 330px 1fr; gap: 16px; }
-  @media (max-width: 820px) { main { grid-template-columns: 1fr; } }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px; }
-  .card h2 { font-size: .92rem; margin: 0 0 10px; color: var(--accent); display: flex; align-items: center; justify-content: space-between; }
-  input, select, button { font-family: inherit; font-size: .88rem; border-radius: 9px; border: 1px solid var(--border); }
-  input, select { width: 100%; padding: 8px 10px; background: #0f172a; color: var(--text); margin-bottom: 8px; }
-  button { cursor: pointer; padding: 8px 12px; background: #0ea5e9; color: #082f49; font-weight: 600; border: none; }
-  button.secondary { background: #334155; color: var(--text); }
-  button.warn { background: var(--warn); color: #451a03; }
-  button.danger { background: var(--danger); color: #4c0519; }
-  button:disabled { opacity: .5; cursor: not-allowed; }
+  [data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0b1120; --card: #111827; --panel-2: #1e293b; --muted: #94a3b8; --sub: #e2e8f0; --text: #f8fafc;
+    --accent: #60a5fa; --accent-soft: rgba(96,165,250,.20); --warn: #fbbf24; --warn-soft: rgba(251,191,36,.18);
+    --danger: #f87171; --danger-soft: rgba(248,113,113,.18); --ok: #4ade80; --ok-soft: rgba(74,222,128,.18);
+    --border: #334155; --shadow: 0 8px 28px rgba(0,0,0,.45);
+  }
+  * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+  *::-webkit-scrollbar { width: 6px; height: 6px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-thumb { background: var(--border); border-radius: 999px; }
+  *::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+  body { margin: 0; font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Hiragino Kaku Gothic ProN", sans-serif; background: var(--bg); color: var(--text); line-height: 1.55; transition: background-color .18s ease, color .18s ease; }
+  header { position: sticky; top: 0; z-index: 20; background: var(--card); border-bottom: 1px solid var(--border); padding: 10px 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; box-shadow: 0 2px 10px rgba(15,23,42,.04); }
+  .brand { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .brand-logo { width: 32px; height: 32px; border-radius: 9px; flex: 0 0 auto; background: linear-gradient(135deg, #2563eb, #7c3aed); color: #fff; font-weight: 900; font-size: 11px; display: flex; align-items: center; justify-content: center; letter-spacing: .3px; }
+  h1 { font-size: .95rem; margin: 0; font-weight: 800; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pill { font-size: .74rem; font-weight: 700; padding: 3px 9px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--border); color: var(--sub); }
+  .pill.ok { color: var(--ok); border-color: transparent; background: var(--ok-soft); }
+  main { max-width: 1120px; margin: 0 auto; padding: 14px; display: grid; grid-template-columns: 330px 1fr; gap: 14px; }
+  @media (max-width: 820px) { main { grid-template-columns: 1fr; padding: 10px; } }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px; box-shadow: var(--shadow); }
+  .card h2 { font-size: .92rem; margin: 0 0 10px; color: var(--text); font-weight: 800; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  input, select, button { font: inherit; font-size: .86rem; border-radius: 9px; border: 1px solid var(--border); transition: all .14s; }
+  input, select { width: 100%; padding: 8px 10px; background: var(--panel-2); color: var(--text); margin-bottom: 8px; }
+  input:focus, select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+  input::placeholder { color: var(--muted); opacity: .9; }
+  button { cursor: pointer; padding: 7px 12px; background: var(--accent); color: #fff; font-weight: 600; border: 1px solid var(--accent); }
+  button:hover:not(:disabled) { filter: brightness(1.06); }
+  button.secondary { background: var(--panel-2); color: var(--text); border-color: var(--border); }
+  button.secondary:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); filter: none; }
+  button.warn { background: var(--warn); color: #fff; border-color: var(--warn); }
+  button.danger { background: var(--danger); color: #fff; border-color: var(--danger); }
+  button.ok-btn { background: var(--ok); color: #fff; border-color: var(--ok); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
   .row { display: flex; gap: 8px; align-items: center; }
-  .list { display: flex; flex-direction: column; gap: 8px; max-height: 240px; overflow: auto; }
-  .item { padding: 9px 10px; border-radius: 10px; background: #0f172a; border: 1px solid var(--border); font-size: .84rem; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .btn-nowrap { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  body.is-embed header { padding: 8px 12px; }
+  body.is-embed .standalone-only { display: none !important; }
+  .list { display: flex; flex-direction: column; gap: 7px; max-height: 240px; overflow: auto; padding-right: 2px; }
+  .item { padding: 9px 10px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--border); font-size: .84rem; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .item small { color: var(--muted); display: block; margin-top: 2px; }
-  .feed { display: flex; flex-direction: column; gap: 10px; max-height: 70vh; overflow: auto; padding-right: 4px; }
-  .entry { background: #0f172a; border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 10px; padding: 11px 12px; }
-  .entry.confused { border-left-color: #c084fc; background: rgba(192,132,252,.08); }
-  .entry.board { border-left-color: var(--ok); background: rgba(52,211,153,.07); }
+  .feed { display: flex; flex-direction: column; gap: 10px; max-height: 68vh; overflow: auto; padding-right: 4px; }
+  .entry { background: var(--panel-2); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 10px; padding: 11px 12px; }
+  .entry.confused { border-left-color: #8b5cf6; background: rgba(139,92,246,.08); }
+  .entry.board { border-left-color: var(--ok); background: var(--ok-soft); }
+  .entry.chitchat { border-left-color: var(--border); opacity: .72; }
+  .hb-bar { display: none; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 8px 11px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--border); font-size: .8rem; color: var(--sub); }
+  .hb-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); margin-right: 6px; vertical-align: middle; }
   .entry-head { display: flex; justify-content: space-between; align-items: center; font-size: .8rem; color: var(--muted); margin-bottom: 6px; }
-  .page-badge { background: rgba(56,189,248,.16); color: var(--accent); padding: 2px 8px; border-radius: 999px; font-weight: 700; }
-  .exam-badge { background: rgba(251,113,133,.16); color: #fda4af; padding: 4px 8px; border-radius: 8px; font-size: .82rem; margin-top: 6px; }
-  ul.extras { margin: 6px 0 0 18px; padding: 0; font-size: .88rem; line-height: 1.55; }
+  .page-badge { background: var(--accent-soft); color: var(--accent); padding: 2px 9px; border-radius: 999px; font-weight: 700; font-size: .78rem; }
+  .exam-badge { background: var(--danger-soft); color: var(--danger); padding: 4px 8px; border-radius: 8px; font-size: .82rem; margin-top: 6px; font-weight: 600; }
+  ul.extras { margin: 6px 0 0 18px; padding: 0; font-size: .86rem; line-height: 1.55; }
   .vocab { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 6px; }
-  .vocab span { font-size: .76rem; background: #1e293b; border: 1px solid var(--border); padding: 2px 7px; border-radius: 6px; color: #cbd5e1; }
-  .raw-ja { margin-top: 6px; font-size: .78rem; color: var(--muted); border-top: 1px dashed #334155; padding-top: 5px; }
+  .vocab span { font-size: .76rem; background: var(--card); border: 1px solid var(--border); padding: 2px 7px; border-radius: 6px; color: var(--sub); }
+  .raw-ja { margin-top: 6px; font-size: .78rem; color: var(--muted); border-top: 1px dashed var(--border); padding-top: 5px; }
   .muted { color: var(--muted); font-size: .82rem; }
+  .tip-wrap { position: relative; width: 100%; }
+  .tip-wrap[data-tip]:hover::after,
+  .tip-wrap[data-tip]:focus-within::after {
+    content: attr(data-tip);
+    position: absolute; left: 0; bottom: calc(100% + 6px); z-index: 60;
+    max-width: 310px; padding: 7px 10px; border-radius: 9px;
+    background: var(--card); border: 1px solid var(--accent); color: var(--text);
+    font-size: .78rem; line-height: 1.45; white-space: normal;
+    box-shadow: var(--shadow); pointer-events: none;
+  }
+  .item b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 230px; }
 </style>
 </head>
 <body>
 <header>
-  <h1>🎓 大肥鱼 · M4 日语课堂副驾驶</h1>
+  <div class="brand">
+    <div class="brand-logo">LEC</div>
+    <h1>课堂副驾驶 · 实时听课与课本索引</h1>
+  </div>
   <div class="row">
-    <span id="asrStatus" class="pill">检测 M4 语音引擎…</span>
-    <button class="secondary" onclick="promptToken()">🔑 鉴权</button>
+    <span id="asrStatus" class="pill">检测语音引擎…</span>
+    <button class="secondary standalone-only" id="lecThemeBtn" onclick="toggleLecTheme()" title="切换开灯/关灯模式">🌙</button>
+    <button class="secondary standalone-only" onclick="promptToken()" title="填写或更换 Mac mini 访问密钥">🔑 密钥</button>
   </div>
 </header>
 
 <main>
   <section style="display:flex;flex-direction:column;gap:14px;">
     <div class="card">
-      <h2>📚 1. 上传 PDF 课本</h2>
-      <input id="bookTitle" placeholder="课本名称（留空自动用文件名）" />
-      <input id="pdfFile" type="file" accept="application/pdf" />
-      <button id="uploadBtn" style="width:100%;" onclick="uploadBook()">上传并建页码/术语索引</button>
+      <h2>📚 1. 导入 PDF 课本</h2>
+      <div class="tip-wrap" data-tip="课本/科目名称（留空自动使用文件名或文件夹名）">
+        <input id="bookTitle" placeholder="课本/科目名（留空用原名）" title="课本/科目名称（留空自动使用文件名或文件夹名）" />
+      </div>
+      <div class="row" style="margin-bottom:8px;">
+        <button id="btnPickFiles" class="secondary btn-nowrap" style="flex:1;" title="可一次多选多个 PDF 文件" onclick="document.getElementById('pdfFile').click()">📄 选择 PDF</button>
+        <button id="btnPickFolder" class="secondary btn-nowrap" style="flex:1;" title="选择整个课本文件夹自动导入" onclick="document.getElementById('pdfFolder').click()">📂 选择文件夹</button>
+      </div>
+      <input id="pdfFile" type="file" accept="application/pdf" multiple style="display:none;" onchange="onLocalPdfSelected(this.files, 'files')" />
+      <input id="pdfFolder" type="file" webkitdirectory directory multiple style="display:none;" onchange="onLocalPdfSelected(this.files, 'folder')" />
+      <div id="pickedInfo" class="muted" style="margin-bottom:6px;display:none;"></div>
+      <label class="muted" style="display:flex;align-items:center;gap:6px;margin-bottom:8px;cursor:pointer;">
+        <input id="mergeFolderChk" type="checkbox" checked style="width:auto;margin:0;" />
+        <span>多份 PDF 合并为同一本科目总索引</span>
+      </label>
+      <button id="uploadBtn" class="btn-nowrap" style="width:100%;" onclick="uploadBook()">📤 上传已选课本并建索引</button>
+      <div style="margin:10px 0 6px;border-top:1px dashed var(--border);padding-top:10px;">
+        <div class="tip-wrap" data-tip="支持 Google Drive 单个 PDF 或整个文件夹的分享链接（需先设为「知道链接的任何人可查看」），文件夹会自动抓取全部 PDF 并按上方勾选项合并或分别建索引。">
+          <input id="gdriveUrl" placeholder="粘贴 Google Drive 分享链接…" title="支持 Google Drive 单个 PDF 或整个文件夹分享链接（需设为「知道链接的任何人可查看」）" />
+        </div>
+        <button id="importUrlBtn" class="btn-nowrap" style="width:100%;" onclick="importBookFromUrl()">☁️ 从 Google Drive 导入</button>
+      </div>
       <div id="uploadMsg" class="muted" style="margin-top:6px;"></div>
       <div id="booksList" class="list" style="margin-top:10px;"></div>
     </div>
 
     <div class="card">
-      <h2>🗂 2. 课堂记录</h2>
+      <h2>🗂 2. 课堂记录（每讲独立）</h2>
+      <input id="sessionTitleInput" placeholder="讲次名，如 01_第1講_午前（留空用课本名）" style="margin-bottom:6px;" />
       <div class="row" style="margin-bottom:8px;">
         <select id="bookSelect" style="margin:0;"><option value="">不绑定课本</option></select>
         <button onclick="startNewSession()" style="white-space:nowrap;">新建</button>
@@ -81,22 +141,48 @@
       <span id="pageIndicator" class="page-badge" style="display:none;">P.1</span>
     </h2>
     <div id="sessionActions" class="row" style="display:none;flex-wrap:wrap;">
+      <button id="btnCapTab" onclick="startCapture('tab')">🖥️ 拾取网课标签页音频</button>
+      <button id="btnCapMic" class="ok-btn" onclick="startCapture('mic')">🎙️ 麦克风实时听课</button>
+      <button id="btnCapStop" class="danger" onclick="stopCapture()" style="display:none;">⏹ 停止采集</button>
+      <span id="capBadge" class="pill" style="display:none;">🔴 采集中</span>
       <button class="warn" onclick="triggerConfused()">❓ 刚才没听懂</button>
       <button class="danger" onclick="finishActiveSession()">✅ 结束上课并出笔记</button>
+      <button class="secondary" onclick="exportUniBankPack()" title="导出当前课堂的讲义笔记与词汇选择题为 UniBank 刷题包">📦 导出 UniBank 题库包</button>
+      <a id="exportPdfLink" target="_blank" style="display:none;color:#dc2626;font-size:.84rem;font-weight:700;text-decoration:none;padding:6px 10px;border:1px solid var(--border);border-radius:8px;">📕 下载 PDF 笔记</a>
       <a id="exportMdLink" target="_blank" style="display:none;color:var(--accent);font-size:.84rem;text-decoration:none;padding:6px 10px;border:1px solid var(--border);border-radius:8px;">📄 下载 Markdown</a>
       <a id="exportHtmlLink" target="_blank" style="display:none;color:var(--ok);font-size:.84rem;text-decoration:none;padding:6px 10px;border:1px solid var(--border);border-radius:8px;">🖨 打印/PDF 视图</a>
     </div>
+    <div id="heartbeatBar" class="hb-bar">
+      <span id="heartbeatText"><i class="hb-dot"></i>等待语音切片…</span>
+      <button id="btnToggleChitchat" class="secondary" style="padding:3px 9px;font-size:.76rem;" onclick="toggleShowChitchat()">👁 显示闲聊原文</button>
+    </div>
     <div id="liveFeed" class="feed">
-      <div class="muted">等待 iPad 后台开始上课，或在左侧点击历史课堂查看整理结果…</div>
+      <div class="muted">点击左侧「新建」开一节课，再用「🖥️ 拾取网课标签页音频」或「🎙️ 麦克风实时听课」即可直接在 Mac mini / 电脑 / iPad 浏览器挂着实时出笔记…</div>
     </div>
   </section>
 </main>
 
 <script>
-let API_TOKEN = localStorage.getItem('fishpet_lecture_token') || new URLSearchParams(location.search).get('token') || '';
-if (API_TOKEN) localStorage.setItem('fishpet_lecture_token', API_TOKEN);
+let API_TOKEN = new URLSearchParams(location.search).get('token') || localStorage.getItem('fishpet_lecture_token') || '';
+if (API_TOKEN) {
+  localStorage.setItem('fishpet_lecture_token', API_TOKEN);
+  if (new URLSearchParams(location.search).get('token')) {
+    history.replaceState(null, '', location.pathname);
+  }
+}
+const API_BASE = location.pathname.replace(/\/index\.html$/, '').replace(/\/+$/, '');
+function apiUrl(p) { return API_BASE + p; }
 let activeSessionId = '';
 let sse = null;
+let capStream = null;
+let capAudioStream = null;
+let capRecorder = null;
+let capSliceTimer = null;
+let capTickTimer = null;
+let capRunning = false;
+let capChunkIdx = 0;
+let capStartedAt = 0;
+let capModeLabel = '';
 
 function authHeaders(extra = {}) {
   return { ...extra, Authorization: 'Bearer ' + API_TOKEN };
@@ -122,10 +208,10 @@ function esc(s) {
 
 async function refreshHealth() {
   try {
-    const r = await fetch('/api/health').then(x => x.json());
+    const r = await fetch(apiUrl('/api/health')).then(x => x.json());
     const el = document.getElementById('asrStatus');
     if (r.asr && r.asr.ready) {
-      el.textContent = `M4 MLX 就绪 (${r.asr.model.split('/').pop()})`;
+      el.textContent = `MLX 就绪 (${r.asr.model.split('/').pop()})`;
       el.className = 'pill ok';
     } else {
       el.textContent = `ASR: ${(r.asr && (r.asr.error || r.asr.mode)) || '预热中'}`;
@@ -136,7 +222,7 @@ async function refreshHealth() {
 
 async function refreshBooks() {
   if (!API_TOKEN) return;
-  const r = await fetch('/api/books', { headers: authHeaders() }).then(x => x.json());
+  const r = await fetch(apiUrl('/api/books'), { headers: authHeaders() }).then(x => x.json());
   if (!r.ok) return;
   const list = document.getElementById('booksList');
   const sel = document.getElementById('bookSelect');
@@ -144,35 +230,167 @@ async function refreshBooks() {
   list.innerHTML = '';
   for (const b of r.books) {
     sel.innerHTML += `<option value="${esc(b.id)}">${esc(b.title)} (${b.pageCount}页)</option>`;
-    list.innerHTML += `<div class="item">
-      <div><b>${esc(b.title)}</b><small>${b.pageCount} 页 · ${b.glossaryCount} 个日语术语${b.ocrPendingPages ? ` · OCR队列 ${b.ocrPendingPages}页` : ''}</small></div>
+    list.innerHTML += `<div class="item" title="${esc(b.title)}">
+      <div class="tip-wrap" data-tip="${esc(b.title)}（${b.pageCount} 页 · ${b.glossaryCount} 个日语术语）"><b>${esc(b.title)}</b><small>${b.pageCount} 页 · ${b.glossaryCount} 个日语术语${b.ocrPendingPages ? ` · OCR队列 ${b.ocrPendingPages}页` : ''}</small></div>
       <button class="secondary" style="padding:4px 8px;font-size:.75rem;" onclick="deleteBook('${esc(b.id)}')">删</button>
     </div>`;
   }
 }
 
+let selectedLocalPdfs = [];
+let selectedFolderName = '';
+
+function onLocalPdfSelected(fileList, kind) {
+  const arr = Array.from(fileList || []).filter(f => /\.pdf$/i.test(f.name) || f.type === 'application/pdf');
+  arr.sort((a, b) => a.name.localeCompare(b.name, 'ja', { numeric: true }));
+  selectedLocalPdfs = arr;
+  selectedFolderName = '';
+  if (kind === 'folder' && arr.length && arr[0].webkitRelativePath) {
+    selectedFolderName = arr[0].webkitRelativePath.split('/')[0] || '';
+  }
+  const info = document.getElementById('pickedInfo');
+  if (arr.length) {
+    info.style.display = '';
+    const totalMb = (arr.reduce((s, f) => s + f.size, 0) / 1048576).toFixed(1);
+    info.textContent = `已选 ${arr.length} 份 PDF（共 ${totalMb} MB）${selectedFolderName ? ' · 文件夹：' + selectedFolderName : ''}`;
+  } else {
+    info.style.display = '';
+    info.textContent = '⚠️ 所选内容中没有检测到 PDF 文件';
+  }
+}
+
+function bufToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
 async function uploadBook() {
-  const fileInput = document.getElementById('pdfFile');
-  const file = fileInput.files && fileInput.files[0];
-  if (!file) return alert('请先选择一个 PDF 课本文件');
+  if (!selectedLocalPdfs.length) return alert('请先点上方「📄 选 PDF」或「📂 选整个文件夹」');
   const btn = document.getElementById('uploadBtn');
   const msg = document.getElementById('uploadMsg');
+  const merge = document.getElementById('mergeFolderChk').checked;
+  const titleInput = document.getElementById('bookTitle').value.trim();
   btn.disabled = true;
-  msg.textContent = '正在上传并提取页码与日语术语表…';
+  try {
+    if (selectedLocalPdfs.length === 1) {
+      const file = selectedLocalPdfs[0];
+      msg.textContent = `正在上传《${file.name}》并提取页码与日语术语表…`;
+      const res = await fetch(apiUrl('/api/books/upload'), {
+        method: 'POST',
+        headers: authHeaders({
+          'Content-Type': 'application/pdf',
+          'X-File-Name': encodeURIComponent(file.name),
+          'X-Book-Title': encodeURIComponent(titleInput || file.name.replace(/\.pdf$/i, '')),
+        }),
+        body: await file.arrayBuffer(),
+      }).then(x => x.json());
+      if (!res.ok) throw new Error(res.error || '上传失败');
+      msg.textContent = `✅ 已索引《${res.book.title}》：共 ${res.book.pageCount} 页，提取 ${res.book.glossary.length} 个术语！`;
+    } else if (merge) {
+      msg.textContent = `正在打包上传 ${selectedLocalPdfs.length} 份 PDF 并合并建科目总索引…`;
+      const payloadFiles = [];
+      for (const f of selectedLocalPdfs) {
+        payloadFiles.push({ fileName: f.name, pdfBase64: bufToBase64(await f.arrayBuffer()) });
+      }
+      const res = await fetch(apiUrl('/api/books/upload-merge'), {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ title: titleInput || selectedFolderName || '合并课本', files: payloadFiles }),
+      }).then(x => x.json());
+      if (!res.ok) throw new Error(res.error || '合并上传失败');
+      msg.textContent = `✅ 已合并 ${res.importedCount} 份 PDF 为《${res.book.title}》：共 ${res.book.pageCount} 页，提取 ${res.book.glossary.length} 个术语！`;
+    } else {
+      let okCount = 0;
+      for (let i = 0; i < selectedLocalPdfs.length; i++) {
+        const f = selectedLocalPdfs[i];
+        msg.textContent = `正在逐份上传 (${i + 1}/${selectedLocalPdfs.length})：${f.name}…`;
+        const res = await fetch(apiUrl('/api/books/upload'), {
+          method: 'POST',
+          headers: authHeaders({
+            'Content-Type': 'application/pdf',
+            'X-File-Name': encodeURIComponent(f.name),
+            'X-Book-Title': encodeURIComponent(f.name.replace(/\.pdf$/i, '')),
+          }),
+          body: await f.arrayBuffer(),
+        }).then(x => x.json());
+        if (res.ok) okCount++;
+      }
+      msg.textContent = `✅ 已批量索引 ${okCount}/${selectedLocalPdfs.length} 份 PDF！`;
+    }
+    selectedLocalPdfs = [];
+    selectedFolderName = '';
+    document.getElementById('pdfFile').value = '';
+    document.getElementById('pdfFolder').value = '';
+    document.getElementById('pickedInfo').style.display = 'none';
+    document.getElementById('bookTitle').value = '';
+    refreshBooks();
+  } catch (e) {
+    msg.textContent = '❌ ' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function showLecNotice(text, isErr = false) {
+  let el = document.getElementById('lecNoticeToast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'lecNoticeToast';
+    el.style.cssText = 'position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:99;padding:8px 14px;border-radius:999px;font-size:.82rem;font-weight:700;box-shadow:0 8px 24px rgba(0,0,0,.25);max-width:92vw;text-align:center;transition:opacity .2s;';
+    document.body.appendChild(el);
+  }
+  el.style.background = isErr ? 'var(--danger)' : 'var(--accent)';
+  el.style.color = '#fff';
+  el.textContent = text;
+  el.style.opacity = '1';
+  clearTimeout(showLecNotice._t);
+  showLecNotice._t = setTimeout(() => { el.style.opacity = '0'; }, 3200);
+}
+
+let pendingConfirmKey = '';
+let pendingConfirmAt = 0;
+function twoTapConfirm(key, hint) {
+  const now = Date.now();
+  if (pendingConfirmKey === key && now - pendingConfirmAt < 5000) {
+    pendingConfirmKey = '';
+    return true;
+  }
+  pendingConfirmKey = key;
+  pendingConfirmAt = now;
+  showLecNotice(hint + '（5 秒内再点一次确认）');
+  return false;
+}
+
+async function importBookFromUrl() {
+  const url = (document.getElementById('gdriveUrl').value || '').trim();
+  if (!url) return showLecNotice('请先粘贴 Google Drive 文件/文件夹分享链接或 PDF 直链', true);
+  const btn = document.getElementById('importUrlBtn');
+  const msg = document.getElementById('uploadMsg');
+  const mergeFolder = document.getElementById('mergeFolderChk').checked;
+  btn.disabled = true;
+  msg.textContent = '☁️ 正在由 Mac mini 从 Google Drive 拉取 PDF（支持整个文件夹批量抓取）并建索引…';
   try {
     const title = document.getElementById('bookTitle').value.trim();
-    const res = await fetch('/api/books/upload', {
+    const res = await fetch(apiUrl('/api/books/import-url'), {
       method: 'POST',
-      headers: authHeaders({
-        'Content-Type': 'application/pdf',
-        'X-File-Name': encodeURIComponent(file.name),
-        'X-Book-Title': encodeURIComponent(title || file.name.replace(/\.pdf$/i, '')),
-      }),
-      body: await file.arrayBuffer(),
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ url, title, mergeFolder }),
     }).then(x => x.json());
-    if (!res.ok) throw new Error(res.error || '上传失败');
-    msg.textContent = `✅ 已索引《${res.book.title}》：共 ${res.book.pageCount} 页，提取 ${res.book.glossary.length} 个术语！`;
-    fileInput.value = '';
+    if (!res.ok) throw new Error(res.error || '导入失败');
+    const mb = res.cachedBytes ? ` (${(res.cachedBytes / 1048576).toFixed(1)} MB)` : '';
+    if (res.folderMode === 'merged') {
+      msg.textContent = `✅ 已从文件夹拉取并合并 ${res.importedCount} 份 PDF 为《${res.book.title}》${mb}：共 ${res.book.pageCount} 页，提取 ${res.book.glossary.length} 个术语！`;
+    } else if (res.folderMode === 'separate') {
+      msg.textContent = `✅ 已从文件夹批量导入 ${res.importedCount} 本独立 PDF 课本${mb}！`;
+    } else {
+      msg.textContent = `✅ 已下载缓存并索引《${res.book.title}》${mb}：共 ${res.book.pageCount} 页，提取 ${res.book.glossary.length} 个日语术语！`;
+    }
+    document.getElementById('gdriveUrl').value = '';
     document.getElementById('bookTitle').value = '';
     refreshBooks();
   } catch (e) {
@@ -183,38 +401,57 @@ async function uploadBook() {
 }
 
 async function deleteBook(id) {
-  if (!confirm('确认删除这本课本索引？')) return;
-  await fetch('/api/books/' + encodeURIComponent(id), { method: 'DELETE', headers: authHeaders() });
+  if (!twoTapConfirm('del-book-' + id, '即将删除该课本索引')) return;
+  const r = await fetch(apiUrl('/api/books/' + encodeURIComponent(id)), { method: 'DELETE', headers: authHeaders() }).then(x => x.json()).catch(() => ({ ok: false }));
+  if (r.ok) showLecNotice('🗑 已删除课本索引');
+  else showLecNotice('删除失败：' + (r.error || '请检查访问密钥'), true);
   refreshBooks();
 }
 
 async function refreshSessions() {
   if (!API_TOKEN) return;
-  const r = await fetch('/api/sessions', { headers: authHeaders() }).then(x => x.json());
+  const r = await fetch(apiUrl('/api/sessions'), { headers: authHeaders() }).then(x => x.json());
   if (!r.ok) return;
   const el = document.getElementById('sessionsList');
   el.innerHTML = '';
   for (const s of r.sessions) {
     const badge = s.status === 'recording' ? '🔴 上课中' : '✅ 已完成';
-    el.innerHTML += `<div class="item" style="cursor:pointer;" onclick="openSession('${esc(s.id)}')">
-      <div><b>${esc(s.title)}</b><small>${badge} · ${s.startedAt.slice(5,16).replace('T',' ')} · ${s.entryCount}要点${s.currentPage ? ' · P.'+s.currentPage : ''}</small></div>
+    const isSel = s.id === activeSessionId;
+    const selStyle = isSel ? 'border-color:var(--accent);box-shadow:0 0 0 2px rgba(37,99,235,.18);' : '';
+    el.innerHTML += `<div class="item" style="cursor:pointer;${selStyle}" title="${esc(s.title)}" onclick="openSession('${esc(s.id)}')">
+      <div class="tip-wrap" data-tip="${esc(s.title)}"><b>${isSel ? '▶ ' : ''}${esc(s.title)}</b><small>${badge} · ${s.startedAt.slice(5,16).replace('T',' ')} · ${s.entryCount}要点${s.currentPage ? ' · P.'+s.currentPage : ''}</small></div>
     </div>`;
   }
   if (!activeSessionId && r.sessions.length) {
-    openSession(r.sessions[0].id);
+    const hashMatch = String(location.hash || '').match(/sid=([a-zA-Z0-9_-]+)/);
+    const savedSid = (hashMatch && hashMatch[1]) || sessionStorage.getItem('fishpet_tab_session_id') || '';
+    const pick = (savedSid && r.sessions.find((x) => x.id === savedSid)) || r.sessions[0];
+    openSession(pick.id);
   }
 }
 
 async function startNewSession() {
+  if (!API_TOKEN) return showLecNotice('请先在外层 J.A.R.V.I.S. 右上角设置中填写访问密钥', true);
+  if (capRunning) return showLecNotice('当前标签页正在采集中，请先点「⏹ 停止采集」或另开一个标签页新建课程', true);
   const bookId = document.getElementById('bookSelect').value;
-  const r = await fetch('/api/sessions/start', {
-    method: 'POST',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ bookId }),
-  }).then(x => x.json());
-  if (r.ok) {
-    refreshSessions();
-    openSession(r.session.id);
+  const titleInput = document.getElementById('sessionTitleInput');
+  const title = titleInput ? titleInput.value.trim() : '';
+  try {
+    const r = await fetch(apiUrl('/api/sessions/start'), {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ bookId, title }),
+    }).then(x => x.json());
+    if (r.ok) {
+      if (titleInput) titleInput.value = '';
+      showLecNotice('🔴 新课堂已开始！请点右侧「拾取网课标签页音频」或「麦克风」');
+      openSession(r.session.id);
+      refreshSessions();
+    } else {
+      showLecNotice('新建课堂失败：' + (r.error || '请检查连接'), true);
+    }
+  } catch (e) {
+    showLecNotice('新建课堂失败：' + (e.message || e), true);
   }
 }
 
@@ -222,6 +459,9 @@ function renderEntryCard(e) {
   const extras = (e.teacherExtras || []).map(x => `<li>${esc(x)}</li>`).join('');
   const exams = (e.examAlerts || []).map(x => `<div class="exam-badge">⭐ 考点/作业：${esc(x)}</div>`).join('');
   const vocab = (e.vocab || []).map(v => `<span>${esc(v.jp)}${v.reading ? '（'+esc(v.reading)+'）' : ''}：${esc(v.zh)}</span>`).join('');
+  const snapBtn = (e.rawPage && currentSessionObj && currentSessionObj.bookId)
+    ? `<div style="margin-top:8px;"><button class="secondary" style="padding:4px 10px;font-size:.78rem;" onclick="openTextbookPreview('${esc(currentSessionObj.bookId)}', ${Number(e.rawPage)}, ${Number(e.page || e.rawPage)})">📖 查看教材原页对照 (P.${esc(e.page || e.rawPage)})</button></div>`
+    : '';
   return `<div class="entry">
     <div class="entry-head">
       <span>${e.page ? `<span class="page-badge">P.${e.page}</span> ` : ''}<b>${esc(e.section || '课堂要点')}</b></span>
@@ -231,8 +471,49 @@ function renderEntryCard(e) {
     ${extras ? `<ul class="extras">${extras}</ul>` : ''}
     ${exams}
     ${vocab ? `<div class="vocab">${vocab}</div>` : ''}
+    ${snapBtn}
     ${e.rawJa ? `<div class="raw-ja">🇯🇵 ${esc(e.rawJa)}</div>` : ''}
   </div>`;
+}
+
+let tbPreviewState = { bookId: '', rawPage: 1, dispPage: 1 };
+function openTextbookPreview(bookId, rawPage, dispPage) {
+  tbPreviewState = { bookId, rawPage: Math.max(1, Number(rawPage) || 1), dispPage: Number(dispPage) || Number(rawPage) || 1 };
+  let modal = document.getElementById('tbPreviewModal');
+  if (!modal) {
+    modal = document.createElement('div');
+    modal.id = 'tbPreviewModal';
+    modal.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(15,23,42,.75);display:flex;align-items:center;justify-content:center;padding:14px;';
+    modal.innerHTML = `
+      <div style="background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:14px;max-width:920px;width:96vw;max-height:92vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 50px rgba(0,0,0,.45);">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid var(--border);">
+          <b id="tbPreviewTitle" style="font-size:.92rem;">📖 教材原页对照</b>
+          <div style="display:flex;gap:6px;">
+            <button class="secondary" style="padding:4px 10px;font-size:.78rem;" onclick="stepTextbookPreview(-1)">◀ 上一页</button>
+            <button class="secondary" style="padding:4px 10px;font-size:.78rem;" onclick="stepTextbookPreview(1)">下一页 ▶</button>
+            <button class="danger" style="padding:4px 10px;font-size:.78rem;" onclick="document.getElementById('tbPreviewModal').style.display='none'">关闭</button>
+          </div>
+        </div>
+        <div style="overflow:auto;padding:12px;background:#f1f5f9;text-align:center;flex:1;">
+          <img id="tbPreviewImg" style="max-width:100%;height:auto;border-radius:6px;box-shadow:0 4px 18px rgba(0,0,0,.15);background:#fff;" alt="教材原页截图" />
+        </div>
+      </div>`;
+    modal.addEventListener('click', (ev) => { if (ev.target === modal) modal.style.display = 'none'; });
+    document.body.appendChild(modal);
+  }
+  modal.style.display = 'flex';
+  renderTextbookPreviewImg();
+}
+function stepTextbookPreview(delta) {
+  tbPreviewState.rawPage = Math.max(1, tbPreviewState.rawPage + delta);
+  tbPreviewState.dispPage = Math.max(1, tbPreviewState.dispPage + delta);
+  renderTextbookPreviewImg();
+}
+function renderTextbookPreviewImg() {
+  const t = document.getElementById('tbPreviewTitle');
+  const img = document.getElementById('tbPreviewImg');
+  if (t) t.textContent = `📖 教材原页对照 · P.${tbPreviewState.dispPage}`;
+  if (img) img.src = apiUrl(`/api/books/${encodeURIComponent(tbPreviewState.bookId)}/page-image/${tbPreviewState.rawPage}?w=1240&token=${encodeURIComponent(API_TOKEN)}`);
 }
 
 function renderConfusedCard(c) {
@@ -255,40 +536,214 @@ function renderBoardCard(b) {
   </div>`;
 }
 
+let currentSessionObj = null;
+let showChitchatEntries = false;
+
+function toggleShowChitchat() {
+  showChitchatEntries = !showChitchatEntries;
+  const b = document.getElementById('btnToggleChitchat');
+  if (b) b.textContent = showChitchatEntries ? '🙈 隐藏闲聊原文' : '👁 显示闲聊原文';
+  if (currentSessionObj) renderSession(currentSessionObj);
+}
+
+function renderChitchatCard(e) {
+  return `<div class="entry chitchat">
+    <div class="entry-head">
+      <span>💬 <b>${esc(e.section || '开场/闲聊（已自动过滤）')}</b></span>
+      <span>${fmtSec(e.elapsedSec)}</span>
+    </div>
+    <div class="raw-ja" style="border-top:none;margin-top:0;padding-top:0;">🇯🇵 ${esc(e.rawJa || '')}</div>
+  </div>`;
+}
+
+function exportUniBankPack() {
+  const s = currentSessionObj;
+  if (!s) return showLecNotice('请先选择一节课再导出 UniBank 题库包', true);
+  const realEntries = (s.entries || []).filter((e) => e.status !== 'chitchat');
+  if (!realEntries.length) return showLecNotice('当前课程还没有正式干货条目，稍等几分钟再导出', true);
+
+  const safeId = 'lec-' + String(s.id || Date.now()).replace(/[^a-z0-9_-]/gi, '').toLowerCase();
+  const domainId = 'sec1';
+  const subjectName = s.title || '课堂笔记';
+
+  // 1) Collect all unique vocabulary terms to build auto-graded 4-choice MCQs
+  const vocabMap = new Map();
+  for (const e of realEntries) {
+    for (const v of (e.vocab || [])) {
+      const jp = String(v.jp || '').trim();
+      const zh = String(v.zh || '').trim();
+      if (jp && zh && !vocabMap.has(jp)) {
+        vocabMap.set(jp, { jp, reading: String(v.reading || '').trim(), zh, page: e.page || null, section: e.section || '' });
+      }
+    }
+  }
+  const vocabArr = Array.from(vocabMap.values());
+  const questions = [];
+  vocabArr.forEach((v, idx) => {
+    const distractors = vocabArr
+      .filter((x) => x.jp !== v.jp && x.zh !== v.zh)
+      .sort(() => 0.5 - Math.random())
+      .slice(0, 3)
+      .map((x) => x.zh);
+    const padPool = ['资产减值准备', '营业外费用', '递延所得税负债', '资本公积转增'];
+    while (distractors.length < 3) {
+      const p = padPool[distractors.length % padPool.length];
+      if (!distractors.includes(p) && p !== v.zh) distractors.push(p);
+      else distractors.push('其他会计科目 ' + (distractors.length + 1));
+    }
+    const choices = [v.zh, ...distractors];
+    // Deterministic shuffle per question index so answer isn't always A
+    const ansIdx = idx % 4;
+    [choices[0], choices[ansIdx]] = [choices[ansIdx], choices[0]];
+    questions.push({
+      id: `q_v_${String(idx + 1).padStart(3, '0')}`,
+      source: subjectName,
+      domain: domainId,
+      subject: subjectName,
+      chapter: v.section || (v.page ? `P.${v.page}` : '课堂术语'),
+      qType: 'mcq',
+      title: `日语术语：${v.jp}`,
+      stem: `课堂中出现的日语专业术语「${v.jp}${v.reading ? '（' + v.reading + '）' : ''}」对应的中文含义是？`,
+      choices,
+      answerIndex: ansIdx,
+      answerText: `(${ansIdx + 1}) ${v.zh}`,
+      explanation: `【术语】${v.jp}${v.reading ? '（' + v.reading + '）' : ''} ＝ ${v.zh}${v.page ? '（参考课本 P.' + v.page + '）' : ''}`,
+      images: [],
+      answerImages: [],
+      hasLatex: false,
+    });
+  });
+
+  // 2) Convert all lecture entries into clean UniBank offline notes
+  const notes = realEntries.map((e, i) => {
+    const lines = [];
+    if (e.textbookRef) lines.push(`📖 课本对应：${e.textbookRef}`);
+    if (Array.isArray(e.teacherExtras) && e.teacherExtras.length) {
+      lines.push('', '💡 老师补充要点：', ...e.teacherExtras.map((x) => `- ${x}`));
+    }
+    if (Array.isArray(e.examAlerts) && e.examAlerts.length) {
+      lines.push('', '⭐ 考点与作业提醒：', ...e.examAlerts.map((x) => `- ${x}`));
+    }
+    if (Array.isArray(e.vocab) && e.vocab.length) {
+      lines.push('', '🔤 关键术语：', ...e.vocab.map((v) => `- ${v.jp}${v.reading ? '（' + v.reading + '）' : ''}：${v.zh}`));
+    }
+    if (e.rawJa) lines.push('', `🇯🇵 课堂原话：${e.rawJa}`);
+    return {
+      title: `${String(i + 1).padStart(2, '0')}. ${e.page ? '[P.' + e.page + '] ' : ''}${e.section || '课堂要点'} (${fmtSec(e.elapsedSec)})`,
+      content: lines.join('\n').trim(),
+    };
+  });
+
+  const qCount = Math.max(1, Math.min(20, questions.length));
+  const pack = {
+    schemaVersion: 1,
+    id: safeId,
+    name: `${subjectName} · 课堂笔记与术语题库`,
+    shortBadge: 'LEC',
+    version: '1.0.0',
+    description: `由课堂副驾驶自动导出：含 ${notes.length} 条精讲笔记与 ${questions.length} 道日语术语选择题，可直接导入 UniBank 离线复习。`,
+    domains: [{ id: domainId, label: subjectName, short: subjectName.slice(0, 6), color: '#2563eb' }],
+    examConfig: {
+      title: `${subjectName} 随堂测验`,
+      durationMin: 20,
+      pointsPerQuestion: Math.max(1, Math.round(100 / qCount)),
+      maxScore: 100,
+      sections: [{ domain: domainId, label: subjectName, count: qCount }],
+      presets: [],
+      grades: [
+        { min: 90, rank: 'S', color: '#7c3aed', range: '90–100 分', correctHint: '优秀掌握', desc: '本节知识点已牢牢吃透' },
+        { min: 60, rank: 'B', color: '#059669', range: '60–89 分', correctHint: '基本合格', desc: '建议再过一遍错题本' },
+        { min: 0, rank: 'D', color: '#475569', range: '0–59 分', correctHint: '需巩固', desc: '结合讲义笔记重新梳理' },
+      ],
+    },
+    notesTitle: '📘 课堂精讲笔记',
+    notes,
+    questions,
+  };
+
+  const blob = new Blob([JSON.stringify(pack, null, 2)], { type: 'application/json;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${subjectName.replace(/[\\/:*?"<>|\s]+/g, '_')}-unibank-pack.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+  showLecNotice(`📦 已导出 UniBank 题库包：${notes.length} 条笔记 + ${questions.length} 道术语题！`);
+}
+
 function renderSession(s) {
+  currentSessionObj = s;
   document.getElementById('activeTitle').textContent = (s.status === 'recording' ? '🔴 ' : '📘 ') + s.title;
+  document.title = `${capRunning ? '🔴录 ' : (s.status === 'recording' ? '🟡 ' : '📘 ')}${s.title} · 课堂副驾驶`;
   const pEl = document.getElementById('pageIndicator');
   if (s.currentPage) { pEl.style.display = ''; pEl.textContent = '当前 P.' + s.currentPage; }
   else { pEl.style.display = 'none'; }
   document.getElementById('sessionActions').style.display = 'flex';
+  const pdfLink = document.getElementById('exportPdfLink');
   const mdLink = document.getElementById('exportMdLink');
   const htmlLink = document.getElementById('exportHtmlLink');
   if (s.finalNotes && s.finalNotes.markdownPath) {
+    if (s.finalNotes.pdfPath) {
+      pdfLink.style.display = '';
+      pdfLink.href = apiUrl(`/api/sessions/${encodeURIComponent(s.id)}/export.pdf?token=${encodeURIComponent(API_TOKEN)}`);
+    } else {
+      pdfLink.style.display = 'none';
+    }
     mdLink.style.display = '';
-    mdLink.href = `/api/sessions/${encodeURIComponent(s.id)}/export.md?token=${encodeURIComponent(API_TOKEN)}`;
+    mdLink.href = apiUrl(`/api/sessions/${encodeURIComponent(s.id)}/export.md?token=${encodeURIComponent(API_TOKEN)}`);
     htmlLink.style.display = '';
-    htmlLink.href = `/api/sessions/${encodeURIComponent(s.id)}/export.html?token=${encodeURIComponent(API_TOKEN)}`;
+    htmlLink.href = apiUrl(`/api/sessions/${encodeURIComponent(s.id)}/export.html?token=${encodeURIComponent(API_TOKEN)}`);
   } else {
+    pdfLink.style.display = 'none';
     mdLink.style.display = 'none';
     htmlLink.style.display = 'none';
   }
 
+  // Live heartbeat counter so user always knows the session is actively working even while filtering intro chitchat
+  const chunks = s.chunks || [];
+  const allEntries = s.entries || [];
+  const dryCount = allEntries.filter((e) => e.status !== 'chitchat').length;
+  const chatCount = allEntries.filter((e) => e.status === 'chitchat').length;
+  const silentCount = chunks.filter((c) => c.silent).length;
+  const lastChunk = chunks.length ? chunks[chunks.length - 1] : null;
+  const lastTime = lastChunk && lastChunk.receivedAt
+    ? new Date(lastChunk.receivedAt).toLocaleTimeString('zh-CN', { hour12: false })
+    : '';
+  const hbBar = document.getElementById('heartbeatBar');
+  const hbTxt = document.getElementById('heartbeatText');
+  if (hbBar && hbTxt) {
+    hbBar.style.display = 'flex';
+    hbTxt.innerHTML = `<i class="hb-dot"></i>已监听 <b>${chunks.length}</b> 段 · 干货 <b>${dryCount}</b> 条 · 已过滤闲聊 <b>${chatCount}</b> 段${silentCount ? ` · 静音跳过 ${silentCount} 段` : ''}${lastTime ? ` · 最近 ${lastTime}` : ''}`;
+  }
+
   const timeline = [];
-  for (const e of (s.entries || [])) if (e.status !== 'chitchat') timeline.push({ t: e.elapsedSec || 0, html: renderEntryCard(e) });
+  for (const e of allEntries) {
+    if (e.status !== 'chitchat') timeline.push({ t: e.elapsedSec || 0, html: renderEntryCard(e) });
+    else if (showChitchatEntries) timeline.push({ t: e.elapsedSec || 0, html: renderChitchatCard(e) });
+  }
   for (const c of (s.confused || [])) timeline.push({ t: (c.elapsedSec || 0) + 0.1, html: renderConfusedCard(c) });
   for (const b of (s.boards || [])) timeline.push({ t: (b.elapsedSec || 0) + 0.2, html: renderBoardCard(b) });
   timeline.sort((a, b) => b.t - a.t);
   const feed = document.getElementById('liveFeed');
-  feed.innerHTML = timeline.length ? timeline.map(x => x.html).join('') : '<div class="muted">课堂已开启，等待 iPad 上传第一段语音切片（每 40 秒自动刷新）…</div>';
+  feed.innerHTML = timeline.length
+    ? timeline.map(x => x.html).join('')
+    : `<div class="muted">${chunks.length ? `已实时监听 ${chunks.length} 段（老师正在开场/试音/闲聊，系统已自动过滤，进入正课立刻出干货；也可点右上角「👁 显示闲聊原文」查看）…` : '课堂已开启！点击上方「🖥️ 拾取网课标签页音频」或「🎙️ 麦克风实时听课」，每 30 秒自动转写并整理要点…'}</div>`;
 }
 
 function openSession(sid) {
+  if (capRunning && activeSessionId && sid !== activeSessionId) {
+    showLecNotice('当前标签页正在录制中！如需同时看/录另一门课，请另开一个 Chrome 标签页操作', true);
+    return;
+  }
   activeSessionId = sid;
+  try {
+    sessionStorage.setItem('fishpet_tab_session_id', sid);
+    history.replaceState(null, '', '#sid=' + encodeURIComponent(sid));
+  } catch {}
   if (sse) { sse.close(); sse = null; }
-  sse = new EventSource(`/api/sessions/${encodeURIComponent(sid)}/stream?token=${encodeURIComponent(API_TOKEN)}`);
-  sse.addEventListener('snapshot', (ev) => renderSession(JSON.parse(ev.data)));
+  sse = new EventSource(apiUrl(`/api/sessions/${encodeURIComponent(sid)}/stream?token=${encodeURIComponent(API_TOKEN)}`));
+  sse.addEventListener('snapshot', (ev) => { renderSession(JSON.parse(ev.data)); refreshSessions(); });
   const reload = async () => {
-    const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}`, { headers: authHeaders() }).then(x => x.json());
+    const r = await fetch(apiUrl(`/api/sessions/${encodeURIComponent(sid)}`), { headers: authHeaders() }).then(x => x.json());
     if (r.ok) renderSession(r.session);
   };
   sse.addEventListener('chunk', reload);
@@ -297,26 +752,185 @@ function openSession(sid) {
   sse.addEventListener('finished', () => { reload(); refreshSessions(); });
 }
 
+function pickAudioMime() {
+  const cands = [
+    { mime: 'audio/webm;codecs=opus', ext: 'webm' },
+    { mime: 'audio/webm', ext: 'webm' },
+    { mime: 'audio/mp4', ext: 'mp4' },
+  ];
+  for (const c of cands) {
+    if (window.MediaRecorder && MediaRecorder.isTypeSupported(c.mime)) return c;
+  }
+  return { mime: '', ext: 'webm' };
+}
+
+function updateCapUi() {
+  document.getElementById('btnCapTab').style.display = capRunning ? 'none' : '';
+  document.getElementById('btnCapMic').style.display = capRunning ? 'none' : '';
+  document.getElementById('btnCapStop').style.display = capRunning ? '' : 'none';
+  const b = document.getElementById('capBadge');
+  b.style.display = capRunning ? '' : 'none';
+  if (capRunning) {
+    const sec = Math.floor((Date.now() - capStartedAt) / 1000);
+    b.textContent = `🔴 ${capModeLabel} · 第${capChunkIdx + 1}段 · ${fmtSec(sec)}`;
+    b.className = 'pill ok';
+  }
+}
+
+async function uploadAudioSlice(blob, ext, idx, elapsedSec) {
+  if (!blob || blob.size < 1000 || !activeSessionId) return;
+  try {
+    const buf = await blob.arrayBuffer();
+    await fetch(apiUrl(`/api/sessions/${encodeURIComponent(activeSessionId)}/chunk`), {
+      method: 'POST',
+      headers: authHeaders({
+        'Content-Type': blob.type || 'audio/webm',
+        'X-Chunk-Index': String(idx),
+        'X-Elapsed-Sec': String(elapsedSec),
+        'X-File-Ext': ext,
+      }),
+      body: buf,
+    });
+  } catch (e) {
+    console.error('chunk upload err', e);
+  }
+}
+
+function recordNextSlice() {
+  if (!capRunning || !capAudioStream) return;
+  const { mime, ext } = pickAudioMime();
+  const chunks = [];
+  const sliceIdx = capChunkIdx;
+  const sliceElapsed = Math.floor((Date.now() - capStartedAt) / 1000);
+  try {
+    capRecorder = mime ? new MediaRecorder(capAudioStream, { mimeType: mime }) : new MediaRecorder(capAudioStream);
+  } catch (e) {
+    alert('浏览器录音初始化失败：' + e.message);
+    stopCapture();
+    return;
+  }
+  capRecorder.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+  };
+  capRecorder.onstop = () => {
+    const blob = new Blob(chunks, { type: mime || 'audio/webm' });
+    capChunkIdx += 1;
+    uploadAudioSlice(blob, ext, sliceIdx, sliceElapsed);
+    if (capRunning) recordNextSlice();
+  };
+  capRecorder.start();
+  capSliceTimer = setTimeout(() => {
+    if (capRecorder && capRecorder.state === 'recording') {
+      try { capRecorder.stop(); } catch {}
+    }
+  }, 30000);
+}
+
+async function startCapture(mode) {
+  if (!activeSessionId) {
+    await startNewSession();
+    if (!activeSessionId) return alert('请先新建或选择一个课堂');
+  }
+  if (!navigator.mediaDevices) {
+    return alert('当前地址非 HTTPS，浏览器禁止采集音频。请使用 Tailscale HTTPS 网址打开！');
+  }
+  try {
+    if (mode === 'tab') {
+      if (!navigator.mediaDevices.getDisplayMedia) {
+        return alert('当前浏览器不支持标签页音频采集，请在电脑 Chrome/Edge 中使用。');
+      }
+      capStream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      });
+      const aTracks = capStream.getAudioTracks();
+      if (!aTracks.length) {
+        capStream.getTracks().forEach(t => t.stop());
+        capStream = null;
+        return alert('未检测到音频轨道！请在弹窗选择网课标签页时，务必勾选左下角「同时共享标签页音频」。');
+      }
+      capAudioStream = new MediaStream(aTracks);
+      capModeLabel = '网课内录';
+      aTracks[0].onended = () => stopCapture();
+    } else {
+      capStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      capAudioStream = capStream;
+      capModeLabel = '麦克风';
+    }
+    capRunning = true;
+    capChunkIdx = 0;
+    capStartedAt = Date.now();
+    updateCapUi();
+    capTickTimer = setInterval(updateCapUi, 1000);
+    recordNextSlice();
+  } catch (e) {
+    alert('启动音频采集失败：' + (e.message || e));
+  }
+}
+
+function stopCapture() {
+  capRunning = false;
+  if (capSliceTimer) { clearTimeout(capSliceTimer); capSliceTimer = null; }
+  if (capTickTimer) { clearInterval(capTickTimer); capTickTimer = null; }
+  if (capRecorder && capRecorder.state === 'recording') {
+    try { capRecorder.stop(); } catch {}
+  }
+  capRecorder = null;
+  if (capStream) {
+    try { capStream.getTracks().forEach(t => t.stop()); } catch {}
+    capStream = null;
+  }
+  capAudioStream = null;
+  updateCapUi();
+}
+
 async function triggerConfused() {
-  if (!activeSessionId) return;
-  const q = prompt('可选：补充一句哪里没听懂（直接点确定也行）', '') || '';
-  await fetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/confused`, {
+  if (!activeSessionId) return showLecNotice('请先新建或选择一节课', true);
+  showLecNotice('❓ 正在拆解刚才没听懂的内容…');
+  const r = await fetch(apiUrl(`/api/sessions/${encodeURIComponent(activeSessionId)}/confused`), {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ question: q }),
-  });
+    body: JSON.stringify({ question: '' }),
+  }).then(x => x.json()).catch(() => ({ ok: false }));
+  if (r.ok) showLecNotice('✅ 急救拆解已推送到看板');
+  else showLecNotice('请求失败：' + (r.error || '暂无最近语音切片'), true);
 }
 
 async function finishActiveSession() {
-  if (!activeSessionId || !confirm('确认结束本节课并生成完整精讲笔记（同步推 Telegram & Google Drive）？')) return;
-  const r = await fetch(`/api/sessions/${encodeURIComponent(activeSessionId)}/finish`, {
+  if (!activeSessionId) return showLecNotice('请先选择进行中的课堂', true);
+  if (!twoTapConfirm('finish-' + activeSessionId, '即将结束本节课并生成完整笔记')) return;
+  stopCapture();
+  showLecNotice('📝 正在整理完整课堂笔记并推送 Telegram…');
+  const r = await fetch(apiUrl(`/api/sessions/${encodeURIComponent(activeSessionId)}/finish`), {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: '{}',
-  }).then(x => x.json());
-  if (r.ok) alert('🎉 完整课堂笔记已生成并推送到 Telegram！');
-  else alert('生成失败：' + (r.error || 'unknown'));
+  }).then(x => x.json()).catch(() => ({ ok: false }));
+  if (r.ok) showLecNotice('🎉 完整课堂笔记已生成并推送到 Telegram！');
+  else showLecNotice('生成失败：' + (r.error || 'unknown'), true);
 }
+
+function applyLecTheme(t) {
+  const dark = t === 'dark';
+  if (dark) document.documentElement.setAttribute('data-theme', 'dark');
+  else document.documentElement.removeAttribute('data-theme');
+  const b = document.getElementById('lecThemeBtn');
+  if (b) b.textContent = dark ? '☀️' : '🌙';
+  try { localStorage.setItem('jarvis_theme_v1', dark ? 'dark' : 'light'); } catch {}
+}
+function toggleLecTheme() {
+  const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+  applyLecTheme(isDark ? 'light' : 'dark');
+}
+window.addEventListener('message', (ev) => {
+  if (ev && ev.data && ev.data.type === 'jarvis-theme') applyLecTheme(ev.data.theme);
+});
+(() => {
+  if (window.self !== window.top) document.body.classList.add('is-embed');
+  const qTheme = new URLSearchParams(location.search).get('theme');
+  const saved = qTheme || localStorage.getItem('jarvis_theme_v1') || 'light';
+  applyLecTheme(saved);
+})();
 
 function refreshAll() {
   refreshHealth();

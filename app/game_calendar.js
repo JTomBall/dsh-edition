@@ -1036,7 +1036,94 @@ async function fetchNikke(region, bounds) {
   return out.filter(Boolean);
 }
 
-// 15 & 16. 未来预留游戏标准占位 Adapter（公测后直接替换 fetch 即可上线）
+// 15. 白银之城 Silver Palace（2026-12-14 全球同步公测；官方免登录 JSON 接口：国服 silverpalace.cn / 国际服 elementagames.com）
+async function fetchSilverPalace(region, bounds) {
+  const out = [];
+  const isGlobal = region === 'sync' || region === 'global';
+  const host = isGlobal ? 'https://silverpalace.elementagames.com' : 'https://www.silverpalace.cn';
+  const apiBase = `${host}/server/index.php/home`;
+  const regLabel = isGlobal ? '国际服' : '国服';
+  const srcTz = 8;
+
+  try {
+    const data = await fetchJson(`${apiBase}/news_list?lang=zh-cn&page=1&size=20`);
+    const list = (data && data.data && Array.isArray(data.data.list)) ? data.data.list : [];
+    let detailFetched = 0;
+
+    for (const item of list) {
+      const id = String((item && item.id) || '').trim();
+      const title = String((item && item.title) || '').trim();
+      if (!title) continue;
+      // 跳过纯违规封禁公示与合规说明
+      if (/违规账号|处罚公示|惩处公告|封禁名单|防沉迷|实名认证|用户协议|隐私政策/.test(title)) continue;
+
+      const pubDate = parseDateStr(item.publish_date || '') || (item.show_time ? new Date(Number(item.show_time) * 1000) : null);
+      let category = 'event';
+      if (/维护|停服|停机|热更|修复与优化|更新说明/.test(title)) category = 'maint';
+      else if (/卡池|UP|概率提升|调频|寻访|招募|池|角色介绍|限定/.test(title)) category = 'banner';
+      else if (/前瞻|特别节目|直播|发布会/.test(title)) category = 'preview';
+      else if (/版本|公测|定档|开服|信笺|制作人/.test(title)) category = 'version';
+
+      let evDate = pubDate;
+      let evEndDate = null;
+      let finalTitle = title;
+      const webUrl = id ? `${host}/zh-cn/newsDetail?id=${encodeURIComponent(id)}` : `${host}/zh-cn/news`;
+
+      // 对重点公告（维护/版本/卡池/前瞻/活动）拉取前 4 条详情，尝试提取精确维护窗口或活动起止日期
+      if (id && detailFetched < 4 && (category === 'maint' || category === 'banner' || category === 'version' || category === 'preview')) {
+        detailFetched += 1;
+        try {
+          const detail = await fetchJson(`${apiBase}/news_detail?id=${encodeURIComponent(id)}`);
+          const html = String((detail && detail.data && detail.data.content) || '');
+          const plain = stripHtml(html);
+          if (plain) {
+            const winM = plain.match(/(\d{4})[年/-](\d{1,2})[月/-](\d{1,2})日?\s*(\d{1,2}:\d{2})\s*[~～—–-]\s*(?:\d{4}[年/-]\d{1,2}[月/-]\d{1,2}日?\s*)?(\d{1,2}:\d{2})/);
+            if (winM && category === 'maint') {
+              const conv = convertServerWindow(winM[1], winM[2], winM[3], winM[4], winM[5], srcTz);
+              evDate = conv.startDt;
+              finalTitle = `${title}（${conv.localRange}）`;
+            } else {
+              const rangeM = plain.match(/(\d{4})[年/-](\d{1,2})[月/-](\d{1,2})日?[^\n~～-]{0,18}[~～—–-]\s*(\d{4})[年/-](\d{1,2})[月/-](\d{1,2})日?/);
+              if (rangeM) {
+                const sDt = new Date(Number(rangeM[1]), Number(rangeM[2]) - 1, Number(rangeM[3]));
+                const eDt = new Date(Number(rangeM[4]), Number(rangeM[5]) - 1, Number(rangeM[6]));
+                if (Number.isFinite(sDt.getTime())) evDate = sDt;
+                if (Number.isFinite(eDt.getTime()) && diffDays(eDt, sDt) >= 0 && diffDays(eDt, sDt) <= 60) evEndDate = eDt;
+              }
+            }
+          }
+        } catch {}
+      }
+
+      if (evDate) {
+        out.push(makeEvent('silverpalace', region, {
+          title: finalTitle,
+          date: evDate,
+          endDate: evEndDate,
+          category,
+          source: 'live',
+          url: webUrl,
+        }));
+      }
+    }
+  } catch {}
+
+  // 兜底锚点：2026-12-14 全球公测
+  const launch = parseDateStr('2026-12-14');
+  if (launch && !out.some((e) => e.date === '2026-12-14' && /公测/.test(e.title))) {
+    out.push(makeEvent('silverpalace', region, {
+      title: `1.0版本 全球公测开启（${regLabel}）`,
+      date: launch,
+      category: 'version',
+      source: 'anchor',
+      url: `${host}/zh-cn/news`,
+    }));
+  }
+
+  return out.filter(Boolean);
+}
+
+// 16. 未来预留游戏标准占位 Adapter（公测后直接替换 fetch 即可上线）
 async function fetchUpcomingStub() {
   return [];
 }
@@ -1078,11 +1165,11 @@ const GAME_CATALOG = [
     defaultRegion: 'jp', defaultEnabled: true, hasPeriodic: true, periodicLabel: '总力战 / 大决战', status: 'live', fetch: fetchBlueArchive,
   },
 
-  // 四、即将上线（按首字母：B 白银之城 → W 无限大）
+  // 四、新游 & 即将上线（按首字母：B 白银之城 → W 无限大）
   {
     id: 'silverpalace', name: '白银之城', shortName: '白银之城', color: '#64748B', regionMode: 'selectable',
-    regions: [{ id: 'cn', label: '国服' }, { id: 'sync', label: '同步服' }],
-    defaultRegion: 'cn', defaultEnabled: false, hasPeriodic: false, status: 'upcoming', note: '已预留适配器接口，公测后接入', fetch: fetchUpcomingStub,
+    regions: [{ id: 'cn', label: '国服' }, { id: 'sync', label: '国际服' }],
+    defaultRegion: 'cn', defaultEnabled: false, hasPeriodic: false, status: 'live', note: '已接入官网免登录公告接口（国服 / 国际服）', fetch: fetchSilverPalace,
   },
   {
     id: 'ananta', name: '无限大', shortName: '无限大', color: '#6366F1', regionMode: 'selectable',
@@ -1587,28 +1674,82 @@ function createGameCalendarService({ userDataDir, log = () => {}, onUpdate = () 
     }
   }
 
+  const GAME_ALIAS_MAP = [
+    { id: 'genshin', re: /原神|genshin/i },
+    { id: 'starrail', re: /崩铁|星铁|星穹铁道|スターレイル|hsr|star\s*rail/i },
+    { id: 'zzz', re: /绝区零|ゼンゼロ|zzz/i },
+    { id: 'hi3', re: /崩坏3|崩3|崩壊3rd|hi3/i },
+    { id: 'petitplanet', re: /星布谷地|petit\s*planet/i },
+    { id: 'wuwa', re: /鸣潮|鳴潮|wuthering|wuwa/i },
+    { id: 'arknights', re: /明日方舟(?!.*终末地)|方舟|アークナイツ|arknights/i },
+    { id: 'endfield', re: /终末地|エンドフィールド|endfield/i },
+    { id: 'nikke', re: /nikke|妮姬|ニケ/i },
+    { id: 'gf2', re: /少前2|少女前线|ドルフロ|gf2/i },
+    { id: 'reverse1999', re: /重返未来|1999|リバース/i },
+    { id: 'nte', re: /异环|nte/i },
+    { id: 'azurpromilia', re: /蓝色星原|旅谣|蓝色旅谣|azur\s*promilia/i },
+    { id: 'bluearchive', re: /蔚蓝档案|ブルーアーカイブ|ブルアカ|blue\s*archive|\bba\b/i },
+    { id: 'silverpalace', re: /白银之城|白銀の城|silver\s*palace|silverpalace/i },
+    { id: 'ananta', re: /无限大|ananta/i },
+  ];
+
+  function resolveGameId(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    const lower = s.toLowerCase();
+    const direct = GAME_CATALOG.find((g) => g.id === lower || g.name.toLowerCase() === lower || g.shortName.toLowerCase() === lower);
+    if (direct) return direct.id;
+    const matched = GAME_ALIAS_MAP.find((a) => a.re.test(s));
+    return matched ? matched.id : '';
+  }
+
+  async function setGameSubscription({ game, enabled, region } = {}) {
+    const gid = resolveGameId(game);
+    const meta = GAME_CATALOG.find((g) => g.id === gid);
+    if (!meta) {
+      return { ok: false, error: `未找到游戏「${String(game || '').trim()}」` };
+    }
+    const patch = {};
+    if (typeof enabled === 'boolean') {
+      patch.enabledGames = { [gid]: enabled };
+    }
+    if (region) {
+      const rStr = String(region).trim().toLowerCase();
+      let mapped = rStr;
+      if (/^(?:global|intl|国际服|海外服|同步服)$/.test(rStr)) {
+        mapped = meta.regions.some((r) => r.id === 'sync') ? 'sync' : (meta.regions.some((r) => r.id === 'asia') ? 'asia' : meta.defaultRegion);
+      } else if (/^(?:国服|大陆服|cn)$/.test(rStr)) {
+        mapped = meta.regions.some((r) => r.id === 'cn') ? 'cn' : meta.defaultRegion;
+      } else if (/^(?:日服|jp)$/.test(rStr)) {
+        mapped = meta.regions.some((r) => r.id === 'jp') ? 'jp' : meta.defaultRegion;
+      } else if (/^(?:亚服|asia)$/.test(rStr)) {
+        mapped = meta.regions.some((r) => r.id === 'asia') ? 'asia' : meta.defaultRegion;
+      } else if (/^(?:台服|tw)$/.test(rStr)) {
+        mapped = meta.regions.some((r) => r.id === 'tw') ? 'tw' : meta.defaultRegion;
+      }
+      if (meta.regions.some((r) => r.id === mapped)) {
+        patch.regions = { [gid]: [mapped] };
+      }
+    }
+    const snap = await updateConfig(patch);
+    return {
+      ok: true,
+      gameId: gid,
+      gameName: meta.name,
+      enabled: Boolean(snap && snap.config && snap.config.enabledGames && snap.config.enabledGames[gid]),
+      regions: (snap && snap.config && snap.config.regions && snap.config.regions[gid]) || [meta.defaultRegion],
+      configFile,
+    };
+  }
+
   async function formatBriefForChat(queryText = '') {
     const q = String(queryText || '');
-    const aliasMap = [
-      { id: 'genshin', re: /原神|genshin/i },
-      { id: 'starrail', re: /崩铁|星铁|星穹铁道|スターレイル|hsr|star\s*rail/i },
-      { id: 'zzz', re: /绝区零|ゼンゼロ|zzz/i },
-      { id: 'hi3', re: /崩坏3|崩3|崩壊3rd|hi3/i },
-      { id: 'petitplanet', re: /星布谷地|petit\s*planet/i },
-      { id: 'wuwa', re: /鸣潮|鳴潮|wuthering|wuwa/i },
-      { id: 'arknights', re: /明日方舟(?!.*终末地)|方舟|アークナイツ|arknights/i },
-      { id: 'endfield', re: /终末地|エンドフィールド|endfield/i },
-      { id: 'nikke', re: /nikke|妮姬|ニケ/i },
-      { id: 'gf2', re: /少前2|少女前线|ドルフロ|gf2/i },
-      { id: 'reverse1999', re: /重返未来|1999|リバース/i },
-      { id: 'nte', re: /异环|nte/i },
-      { id: 'azurpromilia', re: /蓝色星原|旅谣|蓝色旅谣/i },
-      { id: 'bluearchive', re: /蔚蓝档案|ブルーアーカイブ|ブルアカ|blue\s*archive|\bba\b/i },
-    ];
-    const matchedIds = aliasMap.filter((a) => a.re.test(q)).map((a) => a.id);
+    const matchedIds = GAME_ALIAS_MAP.filter((a) => a.re.test(q)).map((a) => a.id);
     const wantRegion = /日服|jp|日本|ブルーアーカイブ|ブルアカ/i.test(q)
       ? 'jp'
-      : (/亚服|国际服|global|asia/i.test(q) ? 'asia' : (/国服|cn/i.test(q) ? 'cn' : (/台服|tw/i.test(q) ? 'tw' : '')));
+      : (/国际服|全球服|海外服|global|sync/i.test(q)
+        ? (matchedIds.includes('silverpalace') ? 'sync' : 'asia')
+        : (/亚服|asia/i.test(q) ? 'asia' : (/国服|cn/i.test(q) ? 'cn' : (/台服|tw/i.test(q) ? 'tw' : ''))));
 
     // 若缓存过期超过 30 分钟或所问游戏尚无槽位，按需实时刷新
     const targetPairs = [];
@@ -1676,6 +1817,8 @@ function createGameCalendarService({ userDataDir, log = () => {}, onUpdate = () 
     getSnapshot: snapshot,
     refresh,
     updateConfig,
+    resolveGameId,
+    setGameSubscription,
     speakSummaryNow,
     formatBriefForChat,
     buildVoiceBrief: (opts) => buildVoiceBrief(collectAllCachedEvents(), config, opts),

@@ -1718,32 +1718,31 @@ function createMailParcelManager(options = {}) {
     const accounts = getActiveAccounts();
     if (liveScan && accounts.length) {
       for (const acc of accounts) {
+        const client = buildImapClient(acc, 16000);
         try {
-          const res = await fetchRecentGmail({
-            email: acc.email,
-            appPassword: acc.appPassword,
-            imapHost: acc.imapHost,
-            imapPort: acc.imapPort,
-            days,
-            maxMessages: maxPerAccount,
-            includeAllMail: keywords.length > 0,
-          });
-          if (res && res.ok && Array.isArray(res.messages)) {
-            for (const m of res.messages) {
-              const cleanBody = String(m.text || '').replace(/\r/g, '').replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').trim();
-              pushItem({
-                ts: m.date ? (Date.parse(m.date) || Date.now()) : Date.now(),
-                dateText: String(m.date || '').slice(0, 25),
-                account: acc.alias || acc.email.split('@')[0],
-                uid: m.uid || '',
-                from: String(m.from || '').replace(/<[^>]+>/g, '').replace(/"/g, '').trim().slice(0, 40),
-                subject: String(m.subject || '(无主题)').trim().slice(0, 110),
-                snippet: cleanBody.slice(0, 360),
-              });
-            }
+          await client.connect();
+          await client.login();
+          await client.selectBox('INBOX');
+          const allUids = await client.searchRecentUids(days);
+          const uids = allUids.slice(-maxPerAccount).reverse();
+          for (const uid of uids) {
+            const m = await client.fetchMessageByUid(uid).catch(() => null);
+            if (!m) continue;
+            const cleanBody = String(m.text || '').replace(/\r/g, '').replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').trim();
+            pushItem({
+              ts: m.date ? (Date.parse(m.date) || Date.now()) : Date.now(),
+              dateText: String(m.date || '').slice(0, 25),
+              account: acc.alias || acc.email.split('@')[0],
+              uid: m.uid || uid,
+              from: String(m.from || '').replace(/<[^>]+>/g, '').replace(/"/g, '').trim().slice(0, 40),
+              subject: String(m.subject || '(无主题)').trim().slice(0, 110),
+              snippet: cleanBody.slice(0, 360),
+            });
           }
         } catch (err) {
           log('searchRecentMailsForChat fetch err: ' + ((err && err.message) || err));
+        } finally {
+          try { await client.close(); } catch {}
         }
       }
     }

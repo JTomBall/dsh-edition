@@ -145,6 +145,17 @@ contextBridge.exposeInMainWorld('pet', {
     return () => { ipcRenderer.removeListener('pet:emotion-window-open', handler); };
   },
   dismissEmotionWindow: () => ipcRenderer.send('pet:emotion-window-dismissed'),
+  getPersonaCard: () => ipcRenderer.invoke('pet:persona-get'),
+  savePersonaCard: (payload) => ipcRenderer.invoke('pet:persona-save', payload),
+  addPersonaRule: (payload) => ipcRenderer.invoke('pet:persona-rule-add', payload),
+  removePersonaRule: (payload) => ipcRenderer.invoke('pet:persona-rule-remove', payload),
+  revisePersonaWithAi: (payload) => ipcRenderer.invoke('pet:persona-ai-revise', payload),
+  rollbackPersonaCard: (payload) => ipcRenderer.invoke('pet:persona-rollback', payload),
+  onPersonaUpdated: (cb) => {
+    const handler = (_e, snap) => { try { cb(snap); } catch {} };
+    ipcRenderer.on('pet:persona-updated', handler);
+    return () => { ipcRenderer.removeListener('pet:persona-updated', handler); };
+  },
   getAppleCaldav: () => ipcRenderer.invoke('pet:apple-caldav-get'),
   saveAppleCaldav: (patch) => ipcRenderer.invoke('pet:apple-caldav-save', patch),
   discoverAppleCaldav: (payload) => ipcRenderer.invoke('pet:apple-caldav-discover', payload),

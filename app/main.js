@@ -39,9 +39,12 @@ const { AgentTransport, readBridgeDiscovery } = require('./agent_transport');
 const { createAgentState, reduceAgentState } = require('./agent_state');
 const { createActivityMonitor } = require('./activity_monitor');
 const { createVoiceTts } = require('./voice_tts');
+const { createVoiceTheater } = require('./voice_theater');
 const { createMobileNotifier } = require('./mobile_notify');
 const { createTelegramBotExt } = require('./telegram_bot_ext');
-const { createAgyBridge } = require('./agy_bridge');
+const { createAgyBridge, extractDirectives } = require('./agy_bridge');
+const { createQaGateService } = require('./qa_gate');
+const { createWatchIntercomServer } = require('./watch_intercom');
 const { createDeepSeekBalance } = require('./deepseek_balance');
 const { detectAgentHandoff, getTargetLabel, buildSwitchBackMarkup } = require('./agent_handoff');
 const { createPriceWatch, parsePriceWatchChatIntent } = require('./price_watch');
@@ -443,6 +446,12 @@ const voiceTts = createVoiceTts({
   configFile: VOICE_CONFIG_FILE,
   log: (line) => log('voice ' + line),
 });
+const voiceTheater = createVoiceTheater({
+  stateFile: path.join(USER_ACCOUNTS_DIR, 'voice-theater-state.json'),
+  customScriptsFile: path.join(USER_ACCOUNTS_DIR, 'voice-theater-scripts.json'),
+  log: (line) => log(line),
+});
+let nextTheaterForceRequest = null; // { eventId: string, at: number }
 
 function voiceStatus() {
   const status = voiceTts.status(petPrefs.voiceEnabled !== false);
@@ -1035,7 +1044,7 @@ function guardFutureCalendarDates(startDate, endDate, rawTextContext = '') {
 
 async function executeAssistantCalendarTags(rawText, turnKey = '') {
   const src = String(rawText || '');
-  const tagRe = /\[\[(CAL_UPDATE|CAL_DELETE|CAL_CREATE|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b([^\]]*)\]\]/gi;
+  const tagRe = /\[\[(CAL_UPDATE|CAL_DELETE|CAL_CREATE|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC|RULE_ADD|RULE_DEL|GAME_CAL_SET|ASK_AGY)\b([^\]]*)\]\]/gi;
   const matches = [...src.matchAll(tagRe)];
   if (!matches.length) return false;
   const proseWithoutTags = src.replace(tagRe, ' ');
@@ -1105,6 +1114,93 @@ async function executeAssistantCalendarTags(rawText, turnKey = '') {
               ? `✅ 已执行邮箱安全归档（移动 ${r.moved || 0} 封，0 删信）`
               : `⚠️ 执行归档失败：${(r && r.error) || '归档预览已过期，可重新扫一次邮箱'}`);
           }
+        }
+        continue;
+      }
+      if (action === 'RULE_ADD') {
+        const ruleText = String(attrs.rule || attrs.text || attrs.content || '').trim();
+        if (ruleText && typeof fishPersonaCard !== 'undefined' && fishPersonaCard) {
+          const r = fishPersonaCard.addRule(ruleText, { actor: 'chat-auto' });
+          if (r && r.ok) {
+            notifyPersonaWindowUpdated();
+            notices.push(r.duplicate
+              ? `📌 这条约定已在人格卡里啦：「${r.rule}」`
+              : `🎭 已永久写入人格卡约定：「${r.rule}」`);
+          }
+        }
+        continue;
+      }
+      if (action === 'RULE_DEL') {
+        const kw = String(attrs.keyword || attrs.rule || attrs.text || '').trim();
+        if (kw && typeof fishPersonaCard !== 'undefined' && fishPersonaCard) {
+          const r = fishPersonaCard.removeRule({ keyword: kw }, { actor: 'chat-auto' });
+          if (r && r.ok) {
+            notifyPersonaWindowUpdated();
+            notices.push(`🗑️ 已从人格卡移除约定：「${r.removed}」`);
+          }
+        }
+        continue;
+      }
+      if (action === 'GAME_CAL_SET') {
+        const gameRaw = String(attrs.game || attrs.id || attrs.name || '').trim();
+        const enabledRaw = String(attrs.enabled || attrs.on || attrs.state || '').trim().toLowerCase();
+        const regionRaw = String(attrs.region || attrs.server || '').trim();
+        const enabledVal = /^(?:true|1|yes|on|open|enable|开启|打开|订阅)$/i.test(enabledRaw)
+          ? true
+          : (/^(?:false|0|no|off|close|disable|stop|停|关闭|停用|停推|取消)$/i.test(enabledRaw) ? false : undefined);
+        if (gameRaw && typeof gameCalendar !== 'undefined' && gameCalendar && typeof gameCalendar.setGameSubscription === 'function') {
+          const r = await gameCalendar.setGameSubscription({ game: gameRaw, enabled: enabledVal, region: regionRaw || undefined });
+          if (r && r.ok) {
+            const actLbl = r.enabled ? '已开启订阅' : '已停用推送';
+            const regLbl = Array.isArray(r.regions) && r.regions.length ? `（区服：${r.regions.join('/')}）` : '';
+            notices.push(`🎮 二游日历已落盘更新：${r.gameName}${regLbl} — ${actLbl}`);
+            // 规则 #15：首次未过审时走一遍哈基米审核，过审后以后同类操作直走本地/DSH
+            getQaGate().runGate({
+              taskKey: 'game_cal:toggle',
+              title: '二游日历聊天直改配置',
+              localSummary: `大肥鱼通过 [[GAME_CAL_SET]] 将「${r.gameName}」设为 enabled=${r.enabled} regions=${(r.regions || []).join(',')}`,
+              evidence: JSON.stringify(r),
+            }).catch(() => {});
+          } else {
+            notices.push(`⚠️ 更新二游日历失败：${(r && r.error) || '未匹配到该游戏'}`);
+          }
+        }
+        continue;
+      }
+      if (action === 'ASK_AGY') {
+        const taskText = String(attrs.task || attrs.prompt || attrs.question || attrs.query || '').trim();
+        const taskKey = String(attrs.key || '').trim();
+        if (taskText) {
+          recordPartnerJournal('fish', 'ask_agy', `${getPetName()}向哈基米发起真实援助申请：「${taskText.slice(0, 72)}」`);
+          notices.push(`📨 已真实派单给后台哈基米处理：「${taskText.slice(0, 48)}${taskText.length > 48 ? '…' : ''}」（完成后会自动播报并推送）`);
+          const bridge = getAgyBridge();
+          const wrappedPrompt = `[${getPetName()}发起的真实反向援助申请]\n`
+            + `主人刚刚与${getPetName()}对话时产生了需要你调查/核验/处理的事项，请给出准确可验证的结果：\n${taskText}\n`
+            + (taskKey ? `（关联门禁键：${taskKey}；遵循规则#15：先本地→哈基米审核→明显错误交DSH修1次→再复查→通过后以后直走本地或DSH）` : '');
+          bridge.ask(wrappedPrompt, { includeContext: true }).then(async (res) => {
+            if (!res || !res.ok) {
+              const errMsg = `⚠️ 哈基米援助申请未完成：${(res && res.error) || '未知原因'}`;
+              emitChatTurn(errMsg);
+              if (mobileNotifier && mobileNotifier.telegramReady()) {
+                mobileNotifier.sendTelegramMessage(errMsg).catch(() => {});
+              }
+              return;
+            }
+            const parsed = extractDirectives(res.text || '');
+            const cleanReply = (parsed.cleanText || res.text || '').trim();
+            if (cleanReply) {
+              const card = `🧠 哈基米已完成${getPetName()}提交的援助申请：\n\n${cleanReply}`;
+              if (mobileNotifier && mobileNotifier.telegramReady()) {
+                mobileNotifier.sendTelegramMessage(card.slice(0, 3900)).catch(() => {});
+              }
+              const plainHead = stripPathsAndLinksForVoice(cleanReply).slice(0, 100);
+              const fact = `请用俏皮自然的口语告诉主人：哈基米刚才把你托我查的那件事搞定啦，核心结果是：${plainHead}（严禁提文件路径或网址）`;
+              const spoken = await polishAgyVoiceLine(fact).catch(() => '');
+              emitChatTurn(spoken || `主人，哈基米把刚才那件事查完啦：${plainHead}`);
+            }
+          }).catch((e) => {
+            log('ASK_AGY dispatch err: ' + ((e && e.message) || e));
+          });
         }
         continue;
       }
@@ -1351,7 +1447,7 @@ function handleAgentMessage(message) {
         pushRecentChatTurn('user', tagged.data.text);
       } else if (tagged.type === 'assistant/message') {
         const rawTxt = String(tagged.data.text || '');
-        if (/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b/i.test(rawTxt)) {
+        if (/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC|RULE_ADD|RULE_DEL|GAME_CAL_SET|ASK_AGY)\b/i.test(rawTxt)) {
           if (pendingUserChatTurn) pendingUserChatTurn.rescued = true;
           executeAssistantCalendarTags(rawTxt, String(tagged.seq || tagged.data.turn || Date.now())).catch(() => {});
         }
@@ -1989,26 +2085,28 @@ function showEmotionWindow(anchor) {
     emotionWin.webContents.on('did-finish-load', () => {
       if (!emotionWin || emotionWin.isDestroyed()) return;
       emotionWin.webContents.send('pet:emotion-window-open');
-      emotionWin.showInactive();
+      emotionWin.show();
+      emotionWin.focus();
       sendEmotionWindowState(true);
     });
     emotionWin.webContents.on('did-fail-load', (_e, code, desc, url) => {
-      log('emotion-window fail-load ' + code + ' ' + desc + ' ' + url);
+      log('persona-window fail-load ' + code + ' ' + desc + ' ' + url);
       hideEmotionWindow();
     });
     emotionWin.webContents.on('console-message', (_e, level, message, line, sourceId) => {
-      log('EMOTION[' + level + '] ' + message + ' @' + (sourceId || '') + ':' + line);
+      log('PERSONA[' + level + '] ' + message + ' @' + (sourceId || '') + ':' + line);
     });
     emotionWin.on('closed', () => {
       emotionWin = null;
       sendEmotionWindowState(false);
     });
-    emotionWin.loadURL(`http://127.0.0.1:${PORT}/app/emotion-window.html`);
+    emotionWin.loadURL(`http://127.0.0.1:${PORT}/app/persona-window.html`);
   } else {
     setEmotionWindowBounds(bounds);
     if (emotionWin.webContents.isLoading()) return bounds;
     emotionWin.webContents.send('pet:emotion-window-open');
-    emotionWin.showInactive();
+    emotionWin.show();
+    emotionWin.focus();
     sendEmotionWindowState(true);
   }
   applyWindowLayer(petPrefs.windowLayer);
@@ -2482,7 +2580,7 @@ ipcMain.handle('pet:get-activity', () => activityMonitor.snapshot());
 // 「状态」分页：硬件快照（CPU / 内存 / 主板热区），数据来自本机，不依赖 DSH。
 ipcMain.handle('pet:hwmon', async () => {
   try {
-    const hw = await hwmon.readSnapshot();
+    const hw = await hwmon.readSnapshot({ pumpChannel: hwConfigStore.get().pumpChannel });
     return { ok: true, value: hw, line: hwmon.formatSnapshot(hw) };
   } catch (error) {
     return { ok: false, error: (error && error.message) || 'hwmon-failed' };
@@ -2491,7 +2589,6 @@ ipcMain.handle('pet:hwmon', async () => {
 
 const hwConfigStore = createHwConfigStore({
   filePath: path.join(app.getPath('userData'), 'hw-alert-config.json'),
-  defaults: { cpuTempAlertC: 99 },
 });
 
 ipcMain.handle('pet:hw-config-get', () => ({ ok: true, config: hwConfigStore.get() }));
@@ -2793,7 +2890,7 @@ ipcMain.handle('pet:set-voice-enabled', (_event, enabled) => {
   if (!petPrefs.voiceEnabled) log('voice disabled by user');
   return voiceStatus();
 });
-ipcMain.handle('pet:tts-synthesize', (event, payload) => {
+ipcMain.handle('pet:tts-synthesize', async (event, payload) => {
   if (!win || win.isDestroyed() || event.sender !== win.webContents) {
     return { ok: false, reason: 'invalid-sender' };
   }
@@ -2803,11 +2900,70 @@ ipcMain.handle('pet:tts-synthesize', (event, payload) => {
   const emotion = payload && typeof payload === 'object'
     ? String(payload.emotion || '')
     : '';
+  const enabled = petPrefs.voiceEnabled !== false;
+  if (!enabled) return { ok: false, reason: 'disabled' };
+
+  const skipTheater = Boolean(payload && typeof payload === 'object' && payload.skipTheater);
+  let forceTheater = Boolean(payload && typeof payload === 'object' && payload.forceTheater);
+  let forceEventId = payload && typeof payload === 'object' ? String(payload.forceEventId || '') : '';
+  if (!skipTheater && nextTheaterForceRequest && (Date.now() - nextTheaterForceRequest.at) < 15000) {
+    forceTheater = true;
+    forceEventId = nextTheaterForceRequest.eventId || forceEventId;
+    nextTheaterForceRequest = null;
+  }
+
+  if (!skipTheater && voiceTheater) {
+    try {
+      const plan = voiceTheater.rollAndPlan({ text: value, force: forceTheater, forceEventId });
+      if (plan && plan.triggered && Array.isArray(plan.beats) && plan.beats.length) {
+        const readyBeats = [];
+        for (const b of plan.beats) {
+          const synth = await voiceTts.synthesize(b.text, {
+            enabled: true,
+            emotion: b.emotion || emotion,
+            voiceIdOverride: b.voiceId || '',
+            speedOverride: b.speed || 0,
+          });
+          if (synth && synth.ok && synth.audio) {
+            readyBeats.push({
+              audio: synth.audio,
+              mime: synth.mime || 'audio/mpeg',
+              durationEstimate: synth.durationEstimate || 2.0,
+              speaker: b.speaker,
+              speakerLabel: b.speakerLabel || b.speaker,
+              voiceId: b.voiceId || '',
+              text: b.text,
+              bubblePrefix: b.bubblePrefix || '',
+              emotion: b.emotion || '',
+              lipSync: b.lipSync !== false,
+              pauseAfterMs: Number(b.pauseAfterMs) || 0,
+            });
+          }
+        }
+        if (readyBeats.length) {
+          const totalEst = readyBeats.reduce((sum, x) => sum + (x.durationEstimate || 2) + ((x.pauseAfterMs || 0) / 1000), 0);
+          return {
+            ok: true,
+            theater: true,
+            eventId: plan.eventId,
+            eventTitle: plan.eventTitle,
+            beats: readyBeats,
+            durationEstimate: totalEst,
+          };
+        }
+      }
+    } catch (err) {
+      log('voice-theater synth fallback: ' + ((err && err.message) || err));
+    }
+  }
+
   return voiceTts.synthesize(value, {
-    enabled: petPrefs.voiceEnabled !== false,
+    enabled: true,
     emotion,
   });
 });
+ipcMain.handle('pet:voice-theater-status', () => voiceTheater ? voiceTheater.getStatus() : null);
+ipcMain.handle('pet:voice-theater-config', (_event, patch) => voiceTheater ? voiceTheater.updateConfig(patch) : null);
 
 // 透明窗口可以有一部分伸出显示器；界面层据此夹回当前屏幕的可用区域。
 ipcMain.handle('pet:display-layout', () => {
@@ -3234,6 +3390,9 @@ const CALENDAR_DELETE_PATTERN = /(?:删掉|删除|移除|去掉|取消).*(?:日�
 function matchesCalendarEventWriteIntent(rawText) {
   const s = String(rawText || '').trim();
   if (!s) return null;
+  // 复合邮箱/查件/核对问句（例如“扫一下邮箱好像访问又推迟了看看时间对不对”）必须放行给 AI/DSH 结合实时扫描结果一并处理，绝不误拦截为盲改日历
+  if (/(?:邮箱|邮件|gmail|扫一?下|翻一?下|快递|包裹|账单|账本)/i.test(s)) return null;
+  if (/(?:对不对|是不是|有没有|好像.{0,8}(?:推迟|延后|提前|改了)|看看.{0,12}(?:时间|对不对))/.test(s) && !/^(?:帮我|请|麻烦)?(?:把|删掉|删除|取消|修改|改一下|改下|调到|改到)/.test(s)) return null;
   // 排除本机闹钟提醒与纯询问句
   if (/(?:闹钟|吃药|喝水|本机提醒)/.test(s) && !/(?:日历|日程|行程|iCloud|苹果日历)/i.test(s)) return null;
   if (/(?:还能|能|可以|能不能|可不可以|怎么)(?:改|修改|删|删除|触发).*?[吗？?]?$/.test(s)) return null;
@@ -4081,7 +4240,7 @@ let hwAlertLastAt = 0;
 
 async function hwmonReply() {
   try {
-    const hw = await hwmon.readSnapshot();
+    const hw = await hwmon.readSnapshot({ pumpChannel: hwConfigStore.get().pumpChannel });
     const line = hwmon.formatSnapshot(hw);
     if (line) emitChatTurn('硬件状态：' + line + '。');
     else emitChatTurn('硬件传感器读不出来呢……');
@@ -4119,6 +4278,20 @@ function ensureLhmTask() {
 }
 let thermalFanBoostActive = false;
 let thermalSavedFanSpeeds = {};
+let lastKnownPumpName = '';
+let pumpLowStreak = 0;
+let pumpAlertActive = false;
+let pumpAlertLastAt = 0;
+
+function isProtectedPumpChannel(name) {
+  const n = String(name || '').trim().toLowerCase();
+  if (!n) return false;
+  if (/\b(?:aio|water|liquid|w_?pump|pump)\b/i.test(n)) return true;
+  const cfgChan = String((hwConfigStore && hwConfigStore.get().pumpChannel) || '').trim().toLowerCase();
+  if (cfgChan && cfgChan !== 'auto' && n === cfgChan) return true;
+  if (lastKnownPumpName && n === lastKnownPumpName.toLowerCase()) return true;
+  return false;
+}
 
 async function setAllFansPercent(targetPct, perChannelMap = null) {
   const listRes = await runFanCtl(['list']);
@@ -4128,6 +4301,8 @@ async function setAllFansPercent(targetPct, perChannelMap = null) {
   const applied = [];
   for (const f of fans) {
     if (!f || !f.name) continue;
+    // 水泵通道受保护，禁止随高温散热升降速（尤其禁止恢复时被拉低到 50%）
+    if (isProtectedPumpChannel(f.name)) continue;
     if (f.value != null && Number.isFinite(Number(f.value))) {
       saved[f.name] = Math.round(Number(f.value));
     }
@@ -4142,15 +4317,67 @@ async function setAllFansPercent(targetPct, perChannelMap = null) {
 function startHwAlerts() {
   setInterval(async () => {
     try {
-      const hw = await hwmon.readSnapshot();
-      if (!hw || hw.ok !== true) return;
       const cfg = hwConfigStore.get();
+      const hw = await hwmon.readSnapshot({ pumpChannel: cfg.pumpChannel });
+      if (!hw || hw.ok !== true) return;
       const now = Date.now();
       const cpu = Number(hw.cpuLoad);
       const memRatio = Number(hw.memUsedGB) / Math.max(1, Number(hw.memTotalGB));
       const memPct = Number.isFinite(memRatio) ? memRatio * 100 : NaN;
       const cpuTemp = Number(hw.maxTemp);
       const gpuTemp = Number(hw.gpuTemp);
+
+      // 水泵停转 / 掉速独立最高优先级守护（不受 10 分钟常规冷却限制）
+      if (hw.pump && hw.pump.name) {
+        lastKnownPumpName = hw.pump.name;
+        const pumpRpm = Number(hw.pump.rpm);
+        const minRpm = Number(cfg.pumpMinRpm) || 1200;
+        if (cfg.pumpAlertEnabled && Number.isFinite(pumpRpm)) {
+          if (pumpRpm <= 0 || pumpRpm < minRpm) {
+            pumpLowStreak += 1;
+            if (pumpLowStreak >= 2 && (now - pumpAlertLastAt >= 3 * 60 * 1000)) {
+              pumpAlertLastAt = now;
+              pumpAlertActive = true;
+              const isStopped = pumpRpm <= 0;
+              const msg = isStopped
+                ? `🚨 紧急警报！水冷泵（${hw.pump.name}）转速已掉到 0 RPM（疑似停转），当前 CPU ${Number.isFinite(cpuTemp) ? Math.round(cpuTemp) + '°C' : '--'}，请立刻检查水冷供电或停机防干烧！`
+                : `⚠️ 警报！水冷泵（${hw.pump.name}）转速异常偏低（当前 ${Math.round(pumpRpm)} RPM，阈值 ${minRpm} RPM），CPU ${Number.isFinite(cpuTemp) ? Math.round(cpuTemp) + '°C' : '--'}，请立即检查水冷！`;
+              const title = isStopped ? '大肥鱼 · 🚨 水泵停转紧急警报' : '大肥鱼 · ⚠️ 水泵低速警报';
+              emitChatTurn(msg);
+              showWindowsSystemNotification(title, msg);
+              dispatchWithAgyEscalation(
+                {
+                  event: 'hardwareAlert',
+                  title,
+                  body: msg,
+                  priority: 'urgent',
+                  barkCall: isStopped,
+                },
+                {
+                  category: 'hardware',
+                  dedupeKey: 'hw:pump_stall',
+                  title,
+                  summary: msg,
+                  details: `水泵通道: ${hw.pump.name}，当前转速: ${Math.round(pumpRpm)} RPM（阈值 ${minRpm} RPM），CPU: ${Number.isFinite(cpuTemp) ? Math.round(cpuTemp) + '°C' : '-'}，GPU: ${Number.isFinite(gpuTemp) ? Math.round(gpuTemp) + '°C' : '-'}`,
+                  severe: true,
+                  ignoreQuietHours: true,
+                  timeoutSec: 25,
+                }
+              );
+              log(`hw pump alert: channel=${hw.pump.name} rpm=${pumpRpm} min=${minRpm} cpu=${cpuTemp}C`);
+            }
+          } else {
+            if (pumpAlertActive) {
+              const recMsg = `✅ 水冷泵（${hw.pump.name}）转速已恢复正常（${Math.round(pumpRpm)} RPM），CPU ${Number.isFinite(cpuTemp) ? Math.round(cpuTemp) + '°C' : '--'}。`;
+              emitChatTurn(recMsg);
+              pushMobileNotification({ event: 'hardwareAlert', title: '大肥鱼 · 水泵已恢复正常', body: recMsg, priority: 'normal' });
+              log(`hw pump recovered: channel=${hw.pump.name} rpm=${pumpRpm}`);
+            }
+            pumpLowStreak = 0;
+            pumpAlertActive = false;
+          }
+        }
+      }
 
       if (thermalFanBoostActive) {
         const cpuSafe = !Number.isFinite(cpuTemp) || cpuTemp <= cfg.autoFanCpuRestoreC;
@@ -4301,6 +4528,9 @@ function handleReminderManage(text, opts = {}) {
     return true;
   };
   if (!raw || raw.length > 60) return false;
+  // 复合跨模块请求（同时涉及邮箱/邮件/快递/账本/行情/持仓/天气/路线等）或纯核对问句，交给 AI/DSH 结合全量实时上下文统一处理，绝不硬拦
+  if (/(?:邮箱|邮件|gmail|快递|包裹|账单|账本|残高|余额|盯梢|商品|持仓|哨兵|备份|行情|天气|路线|扫一?下|查一?下|翻一?下)/i.test(raw)) return false;
+  if (/(?:对不对|是不是|有没有|好像|看看.{0,12}(?:时间|对不对|有没有|是不是))/.test(raw) && !/^(?:帮我|请|麻烦)?(?:把|取消|删掉|删除|修改|改)/.test(raw)) return false;
   // 排除日程/盯梢/哨兵/备份/快递/账单等非提醒对象，避免无「提醒」二字时误拦截
   if (!/提醒|闹钟/.test(raw)) {
     if (/(?:日程|日历|盯梢|商品|哨兵|备份|快递|包裹|账单|订单|交易|持仓|邮件)/.test(raw)) return false;
@@ -4336,6 +4566,7 @@ function handleReminderManage(text, opts = {}) {
   const changeText = hintMatch[2].trim();
   const hits = matchUpcomingReminders(hint);
   if (!hits.length) {
+    if (hint.length > 12 || /(?:\s|，|,|。)/.test(hint) || !/(?:提醒|闹钟)/.test(raw)) return false;
     return respond(hint
       ? ('没找到「' + hint + '」相关的提醒，先告诉我有哪些、或者先把提醒设好再来改吧～')
       : '现在没有待触发的提醒可以改哦。');
@@ -4377,6 +4608,7 @@ const POWER_ACTIONS = {
   logoff: { label: '注销', cmd: ['/l'], tip: '马上注销' },
   sleep: { label: '休眠/睡眠', cmd: null, tip: '马上进入休眠睡眠' },
   lock: { label: '锁屏', cmd: null, tip: '马上锁屏' },
+  display_off: { label: '全屏息屏', cmd: null, tip: '立即关闭全部显示器省电' },
 };
 
 function deriveLanPowerToken() {
@@ -4482,6 +4714,29 @@ function startLanPowerBridge() {
         }
         return send(200, { ok: true, host: os.hostname(), ...getPcNetworkActivitySnapshot() });
       }
+      if (req.url === '/api/pc/speak' && req.method === 'POST') {
+        const expected = deriveLanPowerToken();
+        const auth = String(req.headers.authorization || '');
+        if (!expected || auth !== 'Bearer ' + expected) {
+          return send(401, { ok: false, error: 'unauthorized' });
+        }
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            const speakText = String(body.text || '').trim();
+            if (!speakText) return send(400, { ok: false, error: 'empty-text' });
+            // 经由桌面大肥鱼原生管线：自动调用 BreezeBlue 外部声源 API + Live2D 口型同步 + 台式机有线 MR3 出声
+            emitChatTurn(speakText);
+            log(`lan speak relay ok len=${speakText.length} urgent=${Boolean(body.urgent)}`);
+            return send(200, { ok: true, relayed: true, length: speakText.length });
+          } catch (err) {
+            return send(400, { ok: false, error: (err && err.message) || 'bad-json' });
+          }
+        });
+        return;
+      }
       if (req.url === '/api/pc/power' && req.method === 'POST') {
         const expected = deriveLanPowerToken();
         const auth = String(req.headers.authorization || '');
@@ -4494,7 +4749,7 @@ function startLanPowerBridge() {
           try {
             const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
             const act = String(body.action || '').toLowerCase();
-            if (!['sleep', 'shutdown', 'reboot', 'lock'].includes(act)) {
+            if (!['sleep', 'shutdown', 'reboot', 'lock', 'display_off'].includes(act)) {
               return send(400, { ok: false, error: 'invalid-action' });
             }
             const def = POWER_ACTIONS[act];
@@ -4528,6 +4783,7 @@ function matchPowerAction(text) {
   if (/^(?:执行)?注销(?:指令)?$/.test(s)) return 'logoff';
   if (/^(?:执行)?(?:睡眠|休眠)(?:电脑|指令)?$/.test(s)) return 'sleep';
   if (/^(?:执行)?锁屏(?:指令)?$/.test(s)) return 'lock';
+  if (/^(?:执行)?(?:息屏|关屏幕|关闭显示器)(?:指令)?$/.test(s)) return 'display_off';
   return '';
 }
 
@@ -4538,6 +4794,11 @@ function executePowerAction(action) {
   try {
     if (action === 'lock') {
       execFile('rundll32.exe', ['user32.dll,LockWorkStation'], { windowsHide: true });
+    } else if (action === 'display_off') {
+      execFile('powershell.exe', [
+        '-NoProfile', '-WindowStyle', 'Hidden', '-Command',
+        'Add-Type -TypeDefinition \'using System; using System.Runtime.InteropServices; public class FishPetDispOff { [DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult); }\'; $r=[IntPtr]::Zero; [FishPetDispOff]::SendMessageTimeout([IntPtr]0xFFFF, 0x0112, [IntPtr]0xF170, [IntPtr]2, 2, 1000, [ref]$r) | Out-Null',
+      ], { windowsHide: true });
     } else if (action === 'sleep') {
       execFile('powershell.exe', [
         '-NoProfile', '-WindowStyle', 'Hidden', '-Command',
@@ -5382,6 +5643,14 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
 
         }
     const injected = [formatCurrentTimeTag()];
+    try {
+      const personaCtx = fishPersonaCard.buildDesktopContextTag({
+        charName: getPetName(),
+        userLabel: '主人',
+        includeRuleProtocol: true,
+      });
+      if (personaCtx) injected.push(personaCtx);
+    } catch {}
     let domainInjected = false;
     if (payload && payload._preExecutedCalWriteNote) {
       injected.push(payload._preExecutedCalWriteNote);
@@ -5569,16 +5838,22 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
       }
     }
 
-    // 7.6 二游更新 / 维护实时查询 → 注入官方实时日历事实，避免模型凭记忆误报维护日期与时区
-    const GAME_CAL_QUERY_RE = /(?:蔚蓝档案|ブルーアーカイブ|ブルアカ|blue\s*archive|原神|崩铁|星铁|星穹铁道|绝区零|鸣潮|崩坏3|崩3|明日方舟|终末地|少前2|重返未来|1999|nikke|妮姬|星布谷地|异环|蓝色星原|旅谣|二游|游戏日历).*(?:维护|更新|停服|开服|卡池|版本|活动|前瞻|总力战|大决战|合同火力|深渊|日历|メンテ|アプデ|ガチャ)|(?:维护|更新|停服|开服|卡池|前瞻|总力战|大决战|メンテ).*(?:蔚蓝档案|ブルーアーカイブ|ブルアカ|blue\s*archive|原神|崩铁|星铁|绝区零|鸣潮|崩坏3|方舟|终末地|少前2|1999|nikke|二游|日服|亚服|国服)/i;
+    // 7.6 二游更新 / 维护实时查询与订阅开关 → 注入官方实时日历事实 + [[GAME_CAL_SET]] 真落盘指令
+    const GAME_CAL_QUERY_RE = /(?:蔚蓝档案|ブルーアーカイブ|ブルアカ|blue\s*archive|原神|崩铁|星铁|星穹铁道|绝区零|鸣潮|崩坏3|崩3|明日方舟|终末地|少前2|重返未来|1999|nikke|妮姬|星布谷地|异环|蓝色星原|旅谣|白银之城|白銀の城|silver\s*palace|无限大|二游|游戏日历).*(?:维护|更新|停服|开服|卡池|版本|活动|前瞻|总力战|大决战|合同火力|深渊|日历|推送|订阅|停掉|停推|不再推送|停用|关闭|开启|打开|区服|api|メンテ|アプデ|ガチャ)|(?:维护|更新|停服|开服|卡池|前瞻|总力战|大决战|不再推送|停掉|停推|订阅|メンテ).*(?:蔚蓝档案|ブルーアーカイブ|ブルアカ|blue\s*archive|原神|崩铁|星铁|绝区零|鸣潮|崩坏3|方舟|终末地|少前2|1999|nikke|白银之城|二游|日服|亚服|国服|国际服)/i;
     if (!forceNormalChat && !forcedIntent && GAME_CAL_QUERY_RE.test(rawText)) {
       domainInjected = true;
       try {
         const gBrief = await gameCalendar.formatBriefForChat(rawText);
-        if (gBrief) {
-          injected.push('[背景参考 · 二游官方实时更新日历（严格以此处的真实日期与标注时区为准，切勿凭印象猜测或混淆北京时间与日本时间）：\n' + gBrief + '\n用平时大肥鱼聊天的口吻自然回答主人即可，不要提及此系统提示。]');
-          log('game calendar context injected');
-        }
+        injected.push(
+          '[背景参考 · 二游官方实时更新日历与真落盘协议：\n'
+          + (gBrief ? (gBrief + '\n') : '')
+          + '• 严禁空口答应“我先停了/开启了”却不发指令！若主人要求停用/开启/切区服某款游戏日历，必须在回复末尾附隐藏指令（可附多条）：'
+          + '[[GAME_CAL_SET game="游戏名如蔚蓝档案或nikke或白银之城" enabled="true或false" region="可选cn/sync/jp/asia/tw"]]。\n'
+          + '• 若主人要查尚未支持的新游 API 或需要哈基米深入调查，严禁空口说“回头让哈基米查”，必须在回复末尾附隐藏指令：'
+          + '[[ASK_AGY task="具体要哈基米调查或处理的事项"]]。\n'
+          + '用平时大肥鱼聊天的口吻自然回答主人即可，不要提及此系统提示。]'
+        );
+        log('game calendar context injected');
       } catch (error) {
         log('game calendar context inject failed: ' + ((error && error.message) || 'unknown'));
       }
@@ -5601,6 +5876,13 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
               const idxLines = known.slice(0, 6).map((e, i) => `#${i + 1} ${e.start}「${e.subject}」(${e.feedName || 'iCloud'})`).join('；');
               injected.push('[背景参考 · 当前 iCloud 日程列表（需要同步改时间时直接输出 [[CAL_UPDATE idx=编号 start="YYYY-MM-DD HH:MM" end="YYYY-MM-DD HH:MM" subject="标题"]]）：' + idxLines + '。不要提及此提示。]');
             }
+          }
+          if (/(?:提醒|闹钟|日程|时间|对不对|推迟|延后|提前|改到)/.test(rawText)) {
+            const upRems = reminderCenter.listUpcoming().slice(0, 8);
+            const remLines = upRems.length
+              ? upRems.map((r, i) => `${i + 1}. ${formatReminderWhen(r)}「${r.label}」`).join('；')
+              : '当前本机无待触发的本地提醒';
+            injected.push('[背景参考 · 当前本机待触发提醒列表（用于与刚扫出的邮件时间逐条核对；如需补设本机提醒可附 [[REMIND_ADD time="YYYY-MM-DD HH:MM" label="内容" urgent="false"]]）：' + remLines + '。不要提及此提示。]');
           }
           log(`mail chat-context injected count=${mr.count} matched=${mr.matchedCount}`);
         }
@@ -6137,6 +6419,7 @@ function restartPetApp(reason = 'manual') {
 
   try { if (typeof reminderCenter !== 'undefined' && reminderCenter) reminderCenter.stop(); priceWatch.stop(); if (typeof mailParcel !== 'undefined' && mailParcel) mailParcel.stop(); gameCalendar.stop(); closeGameCalendarWindow(); } catch (e) {}
   try { if (_agyBridge) _agyBridge.stopUsageWatcher(); } catch (e) {}
+  try { if (_watchIntercom) _watchIntercom.stop(); } catch (e) {}
   try { if (_deepSeekBalance) _deepSeekBalance.stopWatcher(); } catch (e) {}
   try { if (typeof megaBackup !== 'undefined' && megaBackup) megaBackup.dispose(); } catch (e) {}
   try { if (typeof mobileNotifier !== 'undefined' && mobileNotifier) mobileNotifier.dispose(); } catch (e) {}
@@ -6271,8 +6554,9 @@ function buildAgyPartnerContextForFish() {
     ? '\n近期参谋动态：\n' + agyItems.map((x) => `• [${formatJournalHm(x.at)}] ${x.text}`).join('\n')
     : '';
   return (
-    `[背景参考 · 幕后搭档「哈基米（Google Antigravity 首席参谋，紫毛四芒星猫猫）」共享记忆：`
-    + `你和哈基米是搭档，你们之间已打通双向桥——你负责日常陪伴、闹钟、行情/商品盯梢与语音执行，哈基米负责在后台出谋划策、看图诊断与写代码，并通过隐藏指令桥直接托你播报/设提醒/写日历/管盯梢，行情/商品/高温异动也会联动哈基米做快评。`
+    `[背景参考 · 幕后搭档「哈基米（Google Antigravity 首席参谋，紫毛四芒星猫猫）」共享记忆与协作规矩：`
+    + `你和哈基米是搭档，你们之间已打通双向桥——协作规矩：常规事优先先本地完成；未过审新能力先交哈基米审核，若发现明显错误由 DSH 处理一次再交哈基米复查，复查通过后以后同类任务只走本地或 DSH，不反复打扰哈基米。`
+    + `重要红线：若你真的需要哈基米去查资料/找 API/排错/审核，严禁只嘴上说“回头让哈基米查”，必须在回复末尾附隐藏指令 [[ASK_AGY task="具体任务描述"]]，本体才会真正派单给哈基米；若要改二游日历订阅开关，必须附 [[GAME_CAL_SET game="游戏名" enabled="true或false" region="可选区服"]]。`
     + recentLines
     + `（自然知情即可，主人提到哈基米/参谋/双向桥或以上事项时请自然接话互动，切勿生硬复述本提示。）]`
   );
@@ -6348,8 +6632,20 @@ function parseAgyDirectiveDateTime(raw, nowMs = Date.now()) {
   return null;
 }
 
+function stripPathsAndLinksForVoice(rawText) {
+  return String(rawText || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/\[([^\]]{1,60})\]\((?:file|https?):\/\/[^)]+\)/gi, '$1')
+    .replace(/(?:file|https?):\/\/\S+/gi, ' ')
+    .replace(/\b[A-Za-z]:[\\/][^\s，。！？,;:)\]】"']+/g, ' ')
+    .replace(/\/(?:Users|home|var|tmp|etc|opt)\/[^\s，。！？,;:)\]】"']+/g, ' ')
+    .replace(/[*#_`>\[\]()]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 async function polishAgyVoiceLine(rawText) {
-  const clean = String(rawText || '').trim();
+  const clean = stripPathsAndLinksForVoice(rawText);
   if (!clean) return '';
   if (!aiService || typeof aiService.complete !== 'function') return clean;
   try {
@@ -6358,7 +6654,7 @@ async function polishAgyVoiceLine(rawText) {
         '你是桌面宠物「大肥鱼」（活泼、带一点傲娇又贴心照顾主人的小蓝鱼女仆）。',
         {
           charName: typeof getPetName === 'function' ? getPetName() : '大肥鱼',
-          taskInstruction: '请把参谋转达给你的事实播报，改写成一段自然俏皮的大肥鱼口语台词，供外部云端语音 API 直接朗读：1) 严格保留真实日期、时间、标的、价格等核心事实，绝不编造或遗漏；2) 避免数字粘连和 Markdown/星号/括号/颜文字；3) 精炼顺口（100字以内），只输出最终要说出来的台词。',
+          taskInstruction: '请把参谋转达给你的事实播报，改写成一段自然俏皮的大肥鱼口语台词，供外部云端语音 API 直接朗读：1) 严格保留真实日期、时间、标的、价格等核心事实，绝不编造或遗漏；2) 避免数字粘连和 Markdown/星号/括号/颜文字；3) 绝对禁止朗读任何网址、本地文件路径（如 file:///、C:\\Users\\...）、冒号斜杠或残缺英文路径，提到文件只说简短名称即可；4) 遇到生僻外文/罗马音品牌名或商品型号编码（如 NELUKA、TW-DVK10A、ERGB-F020TV-H 等）时，不要硬塞全大写英文串进中文句子，直接用自然中文品类称呼（如「那个大号抱枕」「那台洗衣机」）替代，避免云端中文语音卡壳或逐字母拼读；5) 精炼顺口（80字以内），只输出最终要说出来的台词。',
         }
       ),
       prompt: clean,
@@ -6367,7 +6663,7 @@ async function polishAgyVoiceLine(rawText) {
       temperature: 0.65,
     });
     if (res && res.ok && res.text && res.text.trim()) {
-      return res.text.trim();
+      return stripPathsAndLinksForVoice(res.text.trim());
     }
   } catch (e) {
     log('agy directive polish voice err: ' + ((e && e.message) || e));
@@ -6502,7 +6798,13 @@ async function handleAgyDirective(dir, ctx = {}) {
         if (!ev || !ev.eventUrl) return false;
         if (targetUrl && ev.eventUrl === targetUrl) return true;
         if (targetUid && String(ev.uid || '') === targetUid) return true;
-        if (dateFilter && !String(ev.start || '').startsWith(dateFilter)) return false;
+        if (dateFilter) {
+          const evDt = ev.start instanceof Date ? ev.start : new Date(String(ev.start || '').replace(' ', 'T'));
+          const evDay = !isNaN(evDt.getTime())
+            ? `${evDt.getFullYear()}-${String(evDt.getMonth() + 1).padStart(2, '0')}-${String(evDt.getDate()).padStart(2, '0')}`
+            : String(ev.start || '').slice(0, 10);
+          if (evDay !== dateFilter) return false;
+        }
         return kw && String(ev.subject || '').toLowerCase().includes(kw);
       });
       if (!matched.length) {
@@ -6980,6 +7282,117 @@ function dispatchWithAgyEscalation(notifyPayload, escSpec) {
   });
 }
 
+let _watchIntercom = null;
+function getWatchIntercom() {
+  if (!_watchIntercom) {
+    _watchIntercom = createWatchIntercomServer({
+      configFile: path.join(app.getPath('userData'), 'user-accounts', 'watch-intercom.json'),
+      petName: getPetName(),
+      log,
+      askAgy: (prompt, opts) => getAgyBridge().ask(prompt, opts),
+      askFish: async (prompt) => {
+        try {
+          if (aiService && typeof aiService.chat === 'function') {
+            const personaSys = (typeof fishPersonaCard !== 'undefined' && fishPersonaCard && typeof fishPersonaCard.buildSystemPrompt === 'function')
+              ? fishPersonaCard.buildSystemPrompt({ charName: getPetName(), userLabel: '主人' })
+              : `你是桌面宠物${getPetName()}，用简洁可爱的口语回复主人的手表对讲。`;
+            const res = await aiService.chat({
+              system: personaSys,
+              prompt,
+              timeoutMs: 22000,
+              maxTokens: 320,
+              temperature: 0.7,
+            });
+            if (res && res.ok && res.text) return stripDsmlArtifacts(res.text);
+          }
+        } catch (e) {
+          log('watch_intercom askFish err: ' + ((e && e.message) || e));
+        }
+        return '收到啦，但我这边大模型刚才打了个盹，你再说一遍嘛～';
+      },
+      synthesizeAudio: (txt) => synthesizeBreezeOnlyAudio(txt),
+      deliverAsyncResult: async ({ target, question, reply }) => {
+        const head = target === 'chat' ? `⌚ 🐟 ${getPetName()}回信` : '⌚ 🧠 哈基米回信';
+        const fullMsg = `${head}（问：${String(question || '').slice(0, 36)}${String(question || '').length > 36 ? '…' : ''}）\n\n${reply}`;
+        if (mobileNotifier && mobileNotifier.telegramReady()) {
+          await mobileNotifier.sendTelegramMessage(fullMsg.slice(0, 3900)).catch(() => {});
+        }
+        if (mobileNotifier && typeof mobileNotifier.barkConfigured === 'function' && mobileNotifier.barkConfigured()) {
+          await mobileNotifier.sendBark({
+            title: head,
+            body: String(reply || '').slice(0, 240),
+          }).catch(() => {});
+        }
+      },
+      emitDesktopChat: (txt) => {
+        if (txt) emitChatTurn(txt);
+      },
+    });
+  }
+  return _watchIntercom;
+}
+
+let _qaGate = null;
+function getQaGate() {
+  if (!_qaGate) {
+    _qaGate = createQaGateService({
+      stateFile: path.join(app.getPath('userData'), 'user-accounts', 'qa-gate-state.json'),
+      log,
+      auditWithAgy: (spec) => getAgyBridge().auditLocalWork(spec),
+      fixWithDsh: async ({ taskKey, title, localSummary, evidence, issues, fixInstruction }) => {
+        const prompt = [
+          `[质量门禁 · DSH 一次性纠偏任务]`,
+          `任务：${title}（${taskKey}）`,
+          `原本地结果：${localSummary}`,
+          `哈基米初审指出的明显错误：${issues}`,
+          `修复指引：${fixInstruction}`,
+          evidence ? `当前证据：\n${String(evidence).slice(0, 1200)}` : '',
+          `请只针对上述明显错误做一次干净的排查/修复或修正说明，输出简明处理结果供哈基米复查。`,
+        ].filter(Boolean).join('\n');
+        // 优先走本地内置大模型 / DSH 生成可执行修复结论；如 work 桥在线也发给 DSH 主工作区落盘
+        try {
+          if (typeof agentTransport !== 'undefined' && agentTransport && typeof agentTransport.send === 'function') {
+            const st = await agentTransport.status().catch(() => null);
+            if (st && st.connected) {
+              agentTransport.send('work', { type: 'user/message', text: prompt });
+              return { ok: true, summary: `已自动将明显错误转交 DSH 主工作区处理（指引：${String(fixInstruction || issues).slice(0, 90)}）`, evidence };
+            }
+          }
+        } catch {}
+        try {
+          if (typeof aiService !== 'undefined' && aiService && typeof aiService.chat === 'function') {
+            const r = await aiService.chat({
+              system: '你是 DSH 纠偏助手，针对审核指出的明显错误给出简洁明确的修正结果（≤200字）。',
+              prompt,
+              timeoutMs: 20000,
+              maxTokens: 320,
+            });
+            if (r && r.ok && r.text) {
+              return { ok: true, summary: r.text.trim(), evidence };
+            }
+          }
+        } catch {}
+        return { ok: false, summary: 'DSH 当前未连接，已记录待主人或下次联机处理', evidence };
+      },
+      notify: ({ level, title, text }) => {
+        if (!text) return;
+        log(`qa_gate notify level=${level} title=${title}`);
+        if (mobileNotifier && mobileNotifier.telegramReady()) {
+          mobileNotifier.sendTelegramMessage(text, {
+            replyMarkup: {
+              inline_keyboard: [[
+                { text: '🛡 查看门禁面板', callback_data: 'qa:status' },
+                { text: '🧠 参谋状态', callback_data: 'agy:status' },
+              ]],
+            },
+          }).catch(() => {});
+        }
+      },
+    });
+  }
+  return _qaGate;
+}
+
 let _agyBridge = null;
 function getAgyBridge() {
   if (!_agyBridge) {
@@ -7029,15 +7442,31 @@ function getAgyBridge() {
           return;
         }
         if (Number(durationSec) >= 12) {
-          const plainHead = String(replyText || '')
-            .replace(/```[\s\S]*?```/g, ' ')
-            .replace(/https?:\/\/\S+/g, ' ')
-            .replace(/[*#_`>\[\]()]/g, ' ')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 54);
+          let focused = false;
+          try {
+            if (win && !win.isDestroyed() && win.isFocused()) {
+              focused = true;
+            } else if (activityMonitor && typeof activityMonitor.snapshot === 'function') {
+              const snap = activityMonitor.snapshot();
+              if (snap && snap.state !== 'idle' && snap.state !== 'locked' && Number(snap.idleSec || 0) < 45 && snap.app) {
+                const tag = `${snap.app.id || ''} ${snap.app.label || ''}`.toLowerCase();
+                if (/\b(telegram|antigravity|fishpet)\b|大肥鱼/.test(tag)) focused = true;
+              }
+            }
+          } catch {}
+          log(`agy voice announce duration=${durationSec}s focused=${focused}`);
+          if (focused) {
+            const shortLines = [
+              '哈基米做好啦～',
+              '搞定啦，刚发给你咯～',
+              '好啦，哈基米回完咯～',
+            ];
+            emitChatTurn(shortLines[Math.floor(Math.random() * shortLines.length)]);
+            return;
+          }
+          const plainHead = stripPathsAndLinksForVoice(replyText).slice(0, 96);
           const fact = plainHead
-            ? `请用俏皮简洁的口语提醒切在后台的主人：哈基米刚才那件事已经处理完了，结果大概是：${plainHead}，让主人回来看一下`
+            ? `请用俏皮简洁的口语提醒切在后台的主人：哈基米刚才那件事已经处理完了，核心结论是：${plainHead}，让主人回来看一下（严禁提文件路径或网址）`
             : '请用俏皮简洁的口语提醒切在后台的主人：哈基米刚才那件事已经处理完啦，快回来看一眼吧';
           polishAgyVoiceLine(fact)
             .then((spoken) => { if (spoken) emitChatTurn(spoken); })
@@ -7097,7 +7526,8 @@ function getAgyBridge() {
         try {
           const hw = await hwmon.readSnapshot();
           if (hw && hw.ok) {
-            parts.push(`主力机状态：CPU ${hw.maxTemp != null ? Math.round(hw.maxTemp) + '°C' : '-'} / ${hw.cpuLoad != null ? Math.round(hw.cpuLoad) + '%' : '-'}，GPU ${hw.gpuTemp != null ? Math.round(hw.gpuTemp) + '°C' : '-'}`);
+            const pumpPart = hw.pump && Number.isFinite(Number(hw.pump.rpm)) ? `，水泵 ${Math.round(hw.pump.rpm)} RPM` : '';
+            parts.push(`主力机状态：CPU ${hw.maxTemp != null ? Math.round(hw.maxTemp) + '°C' : '-'} / ${hw.cpuLoad != null ? Math.round(hw.cpuLoad) + '%' : '-'}，GPU ${hw.gpuTemp != null ? Math.round(hw.gpuTemp) + '°C' : '-'}${pumpPart}`);
           }
         } catch {}
         try {
@@ -7701,7 +8131,7 @@ function captureTelegramChatFrame(frame) {
       chatTurnPassiveBuffer = { turn: null, messages: [], delta: '' };
       const rawJoined = pending.messages.length ? pending.messages.join('\n\n') : pending.delta;
       const replyText = stripDsmlArtifacts(rawJoined)
-        .replace(/\[\[(?:CAL_UPDATE|CAL_DELETE|CAL_CREATE|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b[^\]]*\]\]/gi, '')
+        .replace(/\[\[(?:CAL_UPDATE|CAL_DELETE|CAL_CREATE|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC|RULE_ADD|RULE_DEL|GAME_CAL_SET|ASK_AGY)\b[^\]]*\]\]/gi, '')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
       if (replyText) {
@@ -7731,7 +8161,7 @@ function captureTelegramChatFrame(frame) {
   } else if (type === 'turn/end') {
     const turnNum = Number(data.turn) || chatTurnPassiveBuffer.turn || 0;
     const replyText = stripDsmlArtifacts(chatTurnPassiveBuffer.messages.length ? chatTurnPassiveBuffer.messages.join('\n\n') : chatTurnPassiveBuffer.delta)
-      .replace(/\[\[(?:CAL_UPDATE|CAL_DELETE|CAL_CREATE|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b[^\]]*\]\]/gi, '')
+      .replace(/\[\[(?:CAL_UPDATE|CAL_DELETE|CAL_CREATE|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC|RULE_ADD|RULE_DEL|GAME_CAL_SET|ASK_AGY)\b[^\]]*\]\]/gi, '')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
     chatTurnPassiveBuffer = { turn: null, messages: [], delta: '' };
@@ -7766,8 +8196,11 @@ function captureTelegramChatFrame(frame) {
 
 async function formatRemoteHwStatus() {
   const parts = [];
+  let hwSnap = null;
   try {
-    const hw = await hwmon.readSnapshot();
+    const cfg = hwConfigStore.get();
+    const hw = await hwmon.readSnapshot({ pumpChannel: cfg.pumpChannel });
+    hwSnap = hw;
     if (hw && hw.ok) {
       if (hw.maxTemp != null) parts.push(`CPU 温度：${Math.round(hw.maxTemp)}°C`);
       if (hw.cpuLoad != null) parts.push(`CPU 占用：${Math.round(hw.cpuLoad)}%`);
@@ -7775,6 +8208,14 @@ async function formatRemoteHwStatus() {
       if (hw.gpuTemp != null) parts.push(`显卡温度：${Math.round(hw.gpuTemp)}°C`);
       if (hw.gpuLoad != null) parts.push(`显卡占用：${Math.round(hw.gpuLoad)}%`);
       if (hw.gpuPower != null) parts.push(`显卡功耗：${Math.round(hw.gpuPower)}W`);
+      if (hw.pump && Number.isFinite(Number(hw.pump.rpm))) {
+        lastKnownPumpName = hw.pump.name;
+        const pRpm = Math.round(Number(hw.pump.rpm));
+        const minRpm = Number(cfg.pumpMinRpm) || 1200;
+        const statusTag = pRpm <= 0 ? '🚨 停转!' : (pRpm < minRpm ? '⚠️ 偏低' : '✅ 正常');
+        const pctPart = hw.pump.controlPct != null ? ` / ${Math.round(hw.pump.controlPct)}%` : '';
+        parts.push(`💧 水冷泵（${hw.pump.name}）：${pRpm} RPM${pctPart}（${statusTag}）`);
+      }
       if (hw.memUsedGB != null && hw.memTotalGB != null) {
         parts.push(`内存：${hw.memUsedGB} / ${hw.memTotalGB} GB`);
       }
@@ -7783,15 +8224,29 @@ async function formatRemoteHwStatus() {
   try {
     const fanRes = await runFanCtl(['list']);
     if (fanRes && fanRes.ok && Array.isArray(fanRes.value) && fanRes.value.length) {
-      const fanLines = fanRes.value.map((f) => {
-        const rpm = f.rpm != null ? `${Math.round(f.rpm)} RPM` : '';
-        const pct = f.value != null ? `${Math.round(f.value)}%` : '';
-        return `• ${f.name}: ${[rpm, pct].filter(Boolean).join(' / ') || '在线'}`;
-      });
-      parts.push('ASUS 风扇：\n' + fanLines.join('\n'));
+      const fanLines = fanRes.value
+        .filter((f) => f && (Number(f.rpm) > 0 || isProtectedPumpChannel(f.name)))
+        .map((f) => {
+          const rpm = f.rpm != null ? `${Math.round(f.rpm)} RPM` : '';
+          const pct = f.value != null ? `${Math.round(f.value)}%` : '';
+          const tag = isProtectedPumpChannel(f.name) ? ' [💧水泵·受保护]' : '';
+          return `• ${f.name}${tag}: ${[rpm, pct].filter(Boolean).join(' / ') || '在线'}`;
+        });
+      if (fanLines.length) parts.push('ASUS 风扇：\n' + fanLines.join('\n'));
       // 聊天里问温度/风扇时，把「为什么现在是满转」说清楚（自动拉满是静默的，只在被问到时解释）。
       if (thermalFanBoostActive) {
-        parts.push('（刚才 CPU 超过 90°C，风扇已经被自动拉满到 100% 了；温度降到 86°C 以下会自己恢复）');
+        const curCfg = hwConfigStore.get();
+        parts.push(`（刚才温度超过 ${curCfg.autoFanCpuTriggerC}°C，风扇已经被自动拉满到 ${curCfg.autoFanTargetPct}% 了；降到 ${curCfg.autoFanCpuRestoreC}°C 以下会自己恢复）`);
+      }
+    } else if (hwSnap && Array.isArray(hwSnap.fans)) {
+      const pumpKey = hwSnap.pump ? String(hwSnap.pump.name || '').toLowerCase() : '';
+      const activeFans = hwSnap.fans.filter((f) => f && Number(f.value) > 0 && String(f.name || '').toLowerCase() !== pumpKey);
+      if (activeFans.length) {
+        const fanLines = activeFans.map((f) => {
+          const pct = f.controlPct != null ? ` / ${Math.round(f.controlPct)}%` : '';
+          return `• ${f.name}: ${Math.round(Number(f.value))} RPM${pct}`;
+        });
+        parts.push('主板风扇：\n' + fanLines.join('\n'));
       }
     }
   } catch {}
@@ -7801,7 +8256,53 @@ async function formatRemoteHwStatus() {
 // 2026-12-22：/agy 对话模式下隔离文件/图片自动存档，持久化到磁盘防重启丢失，待用户手动确认后再决定给参谋看或交给大肥鱼备份
 const PENDING_AGY_ATTACHMENTS_FILE = path.join(app.getPath('userData'), 'pending-agy-attachments.json');
 const pendingAgyAttachments = new Map(); // token -> { chatId, isDoc, fileId, originalName, ext, mime, capText, fileSize, items, expiresAt }
+const pendingAgyAttachmentNote = new Map(); // chatId -> { token, messageId, origText, expiresAt }
 const AGY_ATTACHMENT_TTL_MS = 30 * 60 * 1000;
+
+async function deliverPendingAgyAttachmentToBridge(entry, { chatId, notifier, messageId = null, origText = '' }) {
+  const entryItems = Array.isArray(entry.items) && entry.items.length ? entry.items : [entry];
+  const savedList = [];
+  for (const it of entryItems) {
+    const dl = await notifier.downloadTelegramFile(it.fileId);
+    if (!dl || !dl.ok) continue;
+    const originalName = it.isDoc ? it.originalName : path.basename(dl.filePath || it.originalName || 'photo.jpg');
+    const ext = path.extname(originalName) || path.extname(dl.filePath || '') || it.ext;
+    try {
+      const tmpPath = saveTempAgyAttachment(dl.buffer, originalName, ext);
+      savedList.push({ tmpPath, originalName, isDoc: it.isDoc });
+    } catch {}
+  }
+  if (!savedList.length) {
+    await notifier.sendTelegramMessage('下载或保存附件失败，暂时无法交给参谋查看。', { chatId });
+    return;
+  }
+  const notePreview = entry.capText ? `\n• 补充备注：${String(entry.capText).slice(0, 120)}` : '';
+  if (messageId) {
+    await notifier.editTelegramMessageText(
+      chatId,
+      messageId,
+      (origText || '附件处理') + `${notePreview}\n\n🧠 已一次性转交 ${savedList.length} 份附件给哈基米（反重力参谋）统一分析（未写入备份箱）`
+    ).catch(() => {});
+  }
+  let prompt = '';
+  if (savedList.length === 1) {
+    const one = savedList[0];
+    const kindWord = one.isDoc ? `文件（${one.originalName}）` : '图片';
+    prompt = entry.capText
+      ? `[主人通过 Telegram 发来一张/一份${kindWord}，已临时保存在本机路径：${one.tmpPath}，请先用 read_file 读取该文件再结合主人的附言回复]\n主人附言：${entry.capText}`
+      : `[主人通过 Telegram 发来一张/一份${kindWord}，已临时保存在本机路径：${one.tmpPath}，请先用 read_file 查看内容并给出你的分析或回应]`;
+  } else {
+    const pathLines = savedList.map((s, idx) => `${idx + 1}. ${s.tmpPath}`).join('\n');
+    prompt = `[主人通过 Telegram 组团发来共 ${savedList.length} 份图片/附件，已全部临时保存在以下本机路径，请并行用 read_file 一次性读取全部文件并统一整合分析回复]\n${pathLines}`
+      + (entry.capText ? `\n主人附言：${entry.capText}` : '');
+  }
+  await getAgyBridge().runAndDeliver({
+    chatId,
+    prompt,
+    notifier,
+    isLocked: getTelegramChatTarget() === 'agy',
+  });
+}
 
 function loadPendingAgyAttachmentsFromDisk() {
   try {
@@ -7934,6 +8435,36 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     if (await getTelegramBotExt().handleCommand({ chatId, text: '', voice, notifier })) return;
   }
 
+  // 0. 若主人刚点了附件截停卡的「✍️ 补备注再发」，自动把下一条文字拼到待发附件上一起发给哈基米
+  if (trimmed && !photo && !document && !(Array.isArray(attachments) && attachments.length)) {
+    const waitNote = pendingAgyAttachmentNote.get(String(chatId));
+    if (waitNote) {
+      if (waitNote.expiresAt < Date.now()) {
+        pendingAgyAttachmentNote.delete(String(chatId));
+      } else if (/^\/(?:cancel|取消)$/i.test(trimmed)) {
+        pendingAgyAttachmentNote.delete(String(chatId));
+        await notifier.sendTelegramMessage('已取消补充备注，附件仍保留在原确认卡中（可直接点按钮处理）。', { chatId });
+        return;
+      } else if (!trimmed.startsWith('/')) {
+        pendingAgyAttachmentNote.delete(String(chatId));
+        const attEntry = pendingAgyAttachments.get(waitNote.token);
+        if (attEntry && attEntry.chatId === String(chatId)) {
+          pendingAgyAttachments.delete(waitNote.token);
+          savePendingAgyAttachmentsToDisk();
+          attEntry.capText = attEntry.capText ? `${attEntry.capText}\n${trimmed}` : trimmed;
+          await notifier.sendTelegramMessage(`✍️ 已附加上备注并连同附件一起交给哈基米查看～`, { chatId, silent: true });
+          await deliverPendingAgyAttachmentToBridge(attEntry, {
+            chatId,
+            notifier,
+            messageId: waitNote.messageId,
+            origText: waitNote.origText,
+          });
+          return;
+        }
+      }
+    }
+  }
+
   // A. 收到图片或文件（支持 Telegram 组团多图 media_group_id 合并为一次确认与一次转发）：
   //    - 处于 /agy（反重力参谋）对话模式时：严格隔离自动备份与云端上传，先询问用户要给参谋查看还是交给大肥鱼存档
   //    - 其他模式（/chat、/work）：保持原有本机安全备份回路（绝不传给外部 AI/视觉模型）
@@ -8005,7 +8536,8 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
         ? '\n• ⏳ 哈基米正在处理上一轮，点「发给哈基米查看」会自动进入插话队列（重启不丢）'
         : '';
       const capLine = (effectiveCapText ? `\n• 附言：${effectiveCapText.slice(0, 120)}` : '') + busyTip;
-      const sendBtnText = isBatch ? `🧠 全部发给哈基米查看（${items.length} 份）` : '🧠 发给哈基米（参谋）查看';
+      const sendBtnText = isBatch ? `🧠 全部直接发（${items.length} 份）` : '🧠 直接发给哈基米';
+      const noteBtnText = isBatch ? `✍️ 补备注再发（${items.length} 份）` : '✍️ 添加备注再发';
       const backupBtnText = isBatch ? `📦 全部交给大肥鱼存档（${items.length} 份）` : '📦 交给大肥鱼上传存档';
       await notifier.sendTelegramMessage(
         `📎 已隔离自动存档（当前正与反重力参谋对话，未写入备份箱也未传给 AI）\n`
@@ -8015,7 +8547,10 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
           chatId,
           replyMarkup: {
             inline_keyboard: [
-              [{ text: sendBtnText, callback_data: 'agyfile:send:' + token }],
+              [
+                { text: sendBtnText, callback_data: 'agyfile:send:' + token },
+                { text: noteBtnText, callback_data: 'agyfile:note:' + token },
+              ],
               ...(!isDoc ? [[{ text: isBatch ? '📄 识别首张生活单据入日历' : '📄 识别生活单据入日历/提醒', callback_data: 'agyfile:scan:' + token }]] : []),
               [
                 { text: backupBtnText, callback_data: 'agyfile:backup:' + token },
@@ -8258,6 +8793,57 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       },
     });
     if (handledAgy) return;
+  }
+
+  // A2.5 /qa 四段式质量门禁管理（先本地 → 哈基米审 → DSH修1次 → 哈基米复查 → 过审直通）
+  if (/^\/qa(?:_(pass|reset|list|status))?(?:@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const qm = trimmed.match(/^\/qa(?:_(pass|reset|list|status))?(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    const subCmd = String((qm && qm[1]) || '').toLowerCase();
+    const restArg = String((qm && qm[2]) || '').trim();
+    const gate = getQaGate();
+    const markup = {
+      inline_keyboard: [[
+        { text: '🔄 刷新门禁面板', callback_data: 'qa:status' },
+        { text: '🧠 参谋状态', callback_data: 'agy:status' },
+      ]],
+    };
+    const [firstTok, ...otherToks] = restArg.split(/\s+/).filter(Boolean);
+    const effectiveSub = subCmd || (/^(pass|reset|list|status)$/i.test(firstTok || '') ? firstTok.toLowerCase() : '');
+    const targetKey = subCmd ? restArg : otherToks.join(' ').trim();
+    if (effectiveSub === 'pass') {
+      if (!targetKey) {
+        await notifier.sendTelegramMessage('用法：/qa_pass <任务key>\n示例：/qa_pass game_cal:silverpalace', { chatId, replyMarkup: markup });
+        return;
+      }
+      const r = gate.certify(targetKey, { note: '主人通过 /qa_pass 手动过审，以后直走本地/DSH' });
+      await notifier.sendTelegramMessage(`✅ 已将 [${r.record.key}] 标记为过审白名单，以后直走本地 / DSH！`, { chatId, replyMarkup: markup });
+      return;
+    }
+    if (effectiveSub === 'reset') {
+      if (!targetKey) {
+        await notifier.sendTelegramMessage('用法：/qa_reset <任务key>\n示例：/qa_reset game_cal:silverpalace', { chatId, replyMarkup: markup });
+        return;
+      }
+      const r = gate.revoke(targetKey, '主人通过 /qa_reset 重置，下次执行将重新走哈基米审核');
+      await notifier.sendTelegramMessage(`🔄 已重置 [${r.record.key}] 为未过审，下次执行将重新走「先本地 → 哈基米审核」流程。`, { chatId, replyMarkup: markup });
+      return;
+    }
+    await notifier.sendTelegramMessage(gate.formatStatusText(), { chatId, replyMarkup: markup });
+    return;
+  }
+
+  // A2.6 /watch Apple Watch 原生快捷指令对讲网关状态
+  if (/^\/watch(?:@\w+)?(?:\s+.*)?$/i.test(trimmed)) {
+    await notifier.sendTelegramMessage(getWatchIntercom().formatStatusText(), {
+      chatId,
+      replyMarkup: {
+        inline_keyboard: [[
+          { text: '🔄 刷新对讲网关', callback_data: 'watch:status' },
+          { text: '🧠 参谋状态', callback_data: 'agy:status' },
+        ]],
+      },
+    });
+    return;
   }
 
   // A3. DeepSeek / DSH 实时余额与低余额充值预警（/balance 在全模式生效；自然口语仅在 /chat 模式生效且绝不抢银行残高）
@@ -8957,6 +9543,72 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       return;
     }
   }
+  // 0.2 /theater 双声线互动剧场（大肥鱼+哈基米保底递增抢麦引擎）
+  {
+    const thCmd = trimmed.match(/^\/theater(?:_(test|on|off|set|status))?(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    if (thCmd && voiceTheater) {
+      const sub = String(thCmd[1] || '').toLowerCase();
+      const rest = String(thCmd[2] || '').trim();
+      const formatTheaterStatus = () => {
+        const st = voiceTheater.getStatus();
+        const cfg = st.config;
+        const pct = Math.round(st.currentChance * 100);
+        const listLines = (st.scripts || []).map((s, idx) => `  ${idx + 1}. ${s.title}（\`${s.id}\` · ${s.beats}段）`).join('\n');
+        return [
+          `🎭 双声线抢麦剧场（${st.enabled ? '已开启 ✅' : '已关闭 ⏸'}）`,
+          `• 当前下次抢麦概率：${pct}%（连续正常播报 ${st.missCount} 次，满 ${cfg.hardPityCount} 次保底必触发）`,
+          `• 概率曲线：起始 ${Math.round(cfg.baseChance * 100)}% → 每次 +${Math.round(cfg.stepIncrease * 100)}% → 上限 ${Math.round(cfg.maxChance * 100)}%（冷却 ${cfg.cooldownSec} 秒）`,
+          `• 累计统计：正常播报 ${st.totalNormalCount} 次 · 触发剧场 ${st.totalTriggeredCount} 次`,
+          `• 已装载剧本（${st.scriptsCount} 套）：\n${listLines}`,
+          `\n💡 调参：/theater_set 10 8 90（起始10% / 步进+8% / 上限90%）\n💡 试演：/theater_test 或点下方按钮在电脑 MR3 现场演一遍`,
+        ].join('\n');
+      };
+      const buildTheaterMarkup = () => {
+        const st = voiceTheater.getStatus();
+        return {
+          inline_keyboard: [
+            [
+              { text: '🎭 电脑现场试演一次', callback_data: 'theater:test' },
+              { text: st.enabled ? '⏸ 暂停剧场' : '▶️ 开启剧场', callback_data: 'theater:toggle' },
+            ],
+            [{ text: '🔄 刷新当前概率', callback_data: 'theater:status' }],
+          ],
+        };
+      };
+      if (sub === 'on' || /^(on|1|开|开启)$/i.test(rest)) {
+        voiceTheater.updateConfig({ enabled: true });
+        await notifier.sendTelegramMessage('🎭 已开启「哈基米 × 大肥鱼」双声线抢麦剧场！\n\n' + formatTheaterStatus(), { chatId, replyMarkup: buildTheaterMarkup() });
+        return;
+      }
+      if (sub === 'off' || /^(off|0|关|关闭)$/i.test(rest)) {
+        voiceTheater.updateConfig({ enabled: false });
+        await notifier.sendTelegramMessage('⏸ 已暂停双声线抢麦剧场（恢复大肥鱼纯单声线播报）。', { chatId, replyMarkup: buildTheaterMarkup() });
+        return;
+      }
+      if (sub === 'set' || /^set\s+/i.test(rest)) {
+        const nums = rest.replace(/^set\s+/i, '').match(/\d+(?:\.\d+)?/g) || [];
+        if (nums.length < 2) {
+          await notifier.sendTelegramMessage('用法：/theater_set <起始%> <每次递增%> [上限%]\n示例：/theater_set 10 8 90', { chatId, replyMarkup: buildTheaterMarkup() });
+          return;
+        }
+        const toProb = (x) => (Number(x) > 1 ? Number(x) / 100 : Number(x));
+        const patch = { baseChance: toProb(nums[0]), stepIncrease: toProb(nums[1]) };
+        if (nums[2] != null) patch.maxChance = toProb(nums[2]);
+        voiceTheater.updateConfig(patch);
+        await notifier.sendTelegramMessage('✅ 已更新抢麦剧场概率曲线！\n\n' + formatTheaterStatus(), { chatId, replyMarkup: buildTheaterMarkup() });
+        return;
+      }
+      if (sub === 'test' || /^test(?:\s|$)/i.test(rest)) {
+        const evArg = rest.replace(/^test\s*/i, '').trim();
+        nextTheaterForceRequest = { eventId: evArg, at: Date.now() };
+        emitChatTurn('主人，今天记得按时喝水歇一歇眼睛哦～');
+        await notifier.sendTelegramMessage('🎭 已向台式机桌宠下发一次双声线抢麦试演，听一下书房 MR3 和 Live2D 表情吧～', { chatId, replyMarkup: buildTheaterMarkup() });
+        return;
+      }
+      await notifier.sendTelegramMessage(formatTheaterStatus(), { chatId, replyMarkup: buildTheaterMarkup() });
+      return;
+    }
+  }
   // 0. /work（含 /work_status 分支）、/chat 与 /target 双向模式切换（严格单侧接收；仅 /work 满 10 分钟空闲自动解除）
   {
     if (/^\/work_status(@\w+)?$/i.test(trimmed) || /^\/work(@\w+)?\s+status$/i.test(trimmed)) {
@@ -9104,13 +9756,19 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     if (numOnly) {
       const target = Math.max(0, Math.min(100, Number(numOnly[1])));
       const okNames = [];
+      const skippedPumps = [];
       for (const f of fans) {
         if (!f || !f.name) continue;
+        if (isProtectedPumpChannel(f.name)) {
+          skippedPumps.push(f.name);
+          continue;
+        }
         const r = await runFanCtl(['set', f.name, String(target)]);
         if (r && r.ok) okNames.push(f.name);
       }
+      const skipNote = skippedPumps.length ? `（已自动保护水泵 ${skippedPumps.join('、')} 不降速）` : '';
       await notifier.sendTelegramMessage(
-        okNames.length ? `已把 ${okNames.join('、')} 调整到 ${target}% 啦～` : '风扇调整失败，请检查管理员权限。',
+        okNames.length ? `已把 ${okNames.join('、')} 调整到 ${target}% 啦～${skipNote}` : '风扇调整失败，请检查管理员权限。',
         { chatId }
       );
       return;
@@ -9480,6 +10138,32 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       }
       return;
     }
+    if (afAct === 'note') {
+      entry.expiresAt = Date.now() + AGY_ATTACHMENT_TTL_MS;
+      savePendingAgyAttachmentsToDisk();
+      pendingAgyAttachmentNote.set(String(chatId), {
+        token: afToken,
+        messageId: messageId || null,
+        origText: text || '附件处理',
+        expiresAt: entry.expiresAt,
+      });
+      await notifier.answerCallbackQuery(callbackQueryId, '✍️ 请直接发送备注文字');
+      await notifier.sendTelegramMessage(
+        '✍️ 请直接回复你要补充的备注或问题（下一条消息会自动附在这份附件上一起发给哈基米；发送 /cancel 可取消）：',
+        {
+          chatId,
+          replyMarkup: {
+            inline_keyboard: [[
+              { text: '🧠 不加备注直接发', callback_data: 'agyfile:send:' + afToken },
+              { text: '❌ 取消丢弃', callback_data: 'agyfile:cancel:' + afToken },
+            ]],
+          },
+        }
+      );
+      return;
+    }
+    const existingWait = pendingAgyAttachmentNote.get(String(chatId));
+    if (existingWait && existingWait.token === afToken) pendingAgyAttachmentNote.delete(String(chatId));
     pendingAgyAttachments.delete(afToken);
     savePendingAgyAttachmentsToDisk();
     if (afAct === 'cancel') {
@@ -9577,49 +10261,43 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
     if (afAct === 'send') {
       const entryItems = Array.isArray(entry.items) && entry.items.length ? entry.items : [entry];
       await notifier.answerCallbackQuery(callbackQueryId, `🧠 正在把 ${entryItems.length} 份附件交给哈基米查看…`);
-      const savedList = [];
-      for (const it of entryItems) {
-        const dl = await notifier.downloadTelegramFile(it.fileId);
-        if (!dl || !dl.ok) continue;
-        const originalName = it.isDoc ? it.originalName : path.basename(dl.filePath || it.originalName || 'photo.jpg');
-        const ext = path.extname(originalName) || path.extname(dl.filePath || '') || it.ext;
-        try {
-          const tmpPath = saveTempAgyAttachment(dl.buffer, originalName, ext);
-          savedList.push({ tmpPath, originalName, isDoc: it.isDoc });
-        } catch {}
-      }
-      if (!savedList.length) {
-        await notifier.sendTelegramMessage('下载或保存附件失败，暂时无法交给参谋查看。', { chatId });
-        return;
-      }
-      if (messageId) {
-        await notifier.editTelegramMessageText(
-          chatId,
-          messageId,
-          (text || '附件处理') + `\n\n🧠 已一次性转交 ${savedList.length} 份附件给哈基米（反重力参谋）统一分析（未写入备份箱）`
-        );
-      }
-      let prompt = '';
-      if (savedList.length === 1) {
-        const one = savedList[0];
-        const kindWord = one.isDoc ? `文件（${one.originalName}）` : '图片';
-        prompt = entry.capText
-          ? `[主人通过 Telegram 发来一张/一份${kindWord}，已临时保存在本机路径：${one.tmpPath}，请先用 read_file 读取该文件再结合主人的附言回复]\n主人附言：${entry.capText}`
-          : `[主人通过 Telegram 发来一张/一份${kindWord}，已临时保存在本机路径：${one.tmpPath}，请先用 read_file 查看内容并给出你的分析或回应]`;
-      } else {
-        const pathLines = savedList.map((s, idx) => `${idx + 1}. ${s.tmpPath}`).join('\n');
-        prompt = `[主人通过 Telegram 组团发来共 ${savedList.length} 份图片/附件，已全部临时保存在以下本机路径，请并行用 read_file 一次性读取全部文件并统一整合分析回复]\n${pathLines}`
-          + (entry.capText ? `\n主人附言：${entry.capText}` : '');
-      }
-      await getAgyBridge().runAndDeliver({
+      await deliverPendingAgyAttachmentToBridge(entry, {
         chatId,
-        prompt,
         notifier,
-        isLocked: getTelegramChatTarget() === 'agy',
+        messageId,
+        origText: text || '附件处理',
       });
       return;
     }
     await notifier.answerCallbackQuery(callbackQueryId);
+    return;
+  }
+
+  if (data === 'watch:status') {
+    await notifier.answerCallbackQuery(callbackQueryId, '已刷新手表对讲网关状态');
+    await notifier.sendTelegramMessage(getWatchIntercom().formatStatusText(), {
+      chatId,
+      replyMarkup: {
+        inline_keyboard: [[
+          { text: '🔄 刷新对讲网关', callback_data: 'watch:status' },
+          { text: '🧠 参谋状态', callback_data: 'agy:status' },
+        ]],
+      },
+    });
+    return;
+  }
+
+  if (data === 'qa:status') {
+    await notifier.answerCallbackQuery(callbackQueryId, '已刷新质量门禁面板');
+    await notifier.sendTelegramMessage(getQaGate().formatStatusText(), {
+      chatId,
+      replyMarkup: {
+        inline_keyboard: [[
+          { text: '🔄 刷新门禁面板', callback_data: 'qa:status' },
+          { text: '🧠 参谋状态', callback_data: 'agy:status' },
+        ]],
+      },
+    });
     return;
   }
 
@@ -9820,6 +10498,89 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       if (messageId) {
         await notifier.editTelegramMessageText(chatId, messageId, (text || '备份') + (ok ? '\n\n🗑 已从家里电脑删除' : ''));
       }
+      return;
+    }
+    await notifier.answerCallbackQuery(callbackQueryId);
+    return;
+  }
+  if (parts[0] === 'theater' && voiceTheater) {
+    const tAct = String(parts[1] || '').toLowerCase();
+    const buildMarkup = () => {
+      const st = voiceTheater.getStatus();
+      return {
+        inline_keyboard: [
+          [
+            { text: '🎭 电脑现场试演一次', callback_data: 'theater:test' },
+            { text: st.enabled ? '⏸ 暂停剧场' : '▶️ 开启剧场', callback_data: 'theater:toggle' },
+          ],
+          [{ text: '🔄 刷新当前概率', callback_data: 'theater:status' }],
+        ],
+      };
+    };
+    if (tAct === 'test') {
+      nextTheaterForceRequest = { eventId: '', at: Date.now() };
+      emitChatTurn('主人，今天记得按时喝水歇一歇眼睛哦～');
+      await notifier.answerCallbackQuery(callbackQueryId, '🎭 已触发电脑现场试演！');
+      return;
+    }
+    if (tAct === 'toggle') {
+      const cur = voiceTheater.getStatus();
+      voiceTheater.updateConfig({ enabled: !cur.enabled });
+      await notifier.answerCallbackQuery(callbackQueryId, !cur.enabled ? '已开启抢麦剧场 🎭' : '已暂停抢麦剧场 ⏸');
+    } else {
+      await notifier.answerCallbackQuery(callbackQueryId, '已刷新剧场概率 🔄');
+    }
+    const st = voiceTheater.getStatus();
+    const pct = Math.round(st.currentChance * 100);
+    await notifier.sendTelegramMessage(
+      `🎭 双声线抢麦剧场（${st.enabled ? '已开启 ✅' : '已关闭 ⏸'}）\n• 当前下次抢麦概率：${pct}%（已连续正常播报 ${st.missCount} 次，满 ${st.config.hardPityCount} 次保底）\n• 已装载剧本：${st.scriptsCount} 套`,
+      { chatId, replyMarkup: buildMarkup() }
+    );
+    return;
+  }
+  if (parts[0] === 'ha' && parts[1] === 'pc') {
+    const pAct = String(parts[2] || '').toLowerCase();
+    if (pAct === 'cancel' || pAct === 'stay_awake') {
+      await notifier.answerCallbackQuery(callbackQueryId, '🖥️ 已保持台式机运行');
+      if (messageId) {
+        await notifier.editTelegramMessageText(chatId, messageId, (text || '台式机电源提醒') + '\n\n🖥️ 好的，台式机继续保持运行。').catch(() => {});
+      }
+      return;
+    }
+    if (pAct === 'display_off') {
+      await notifier.answerCallbackQuery(callbackQueryId, '🌑 正在关闭全部显示器…');
+      executePowerAction('display_off');
+      await notifier.sendTelegramMessage('🌑 已为你关闭台式机全部显示器进入息屏省电状态。', { chatId });
+      return;
+    }
+    if (pAct === 'sleep') {
+      await notifier.answerCallbackQuery(callbackQueryId, '😴 正在让台式机进入休眠…');
+      if (messageId) {
+        await notifier.editTelegramMessageText(chatId, messageId, (text || '台式机电源提醒') + '\n\n😴 已下发休眠指令，台式机马上休眠。').catch(() => {});
+      }
+      setTimeout(() => { try { executePowerAction('sleep'); } catch {} }, 800);
+      return;
+    }
+    if (pAct === 'shutdown') {
+      await notifier.answerCallbackQuery(callbackQueryId, '请二次确认关机');
+      await notifier.sendTelegramMessage('⚠️ 确认要立即关闭 ASUS 台式机吗？', {
+        chatId,
+        replyMarkup: {
+          inline_keyboard: [[
+            { text: '✅ 确认立即关机', callback_data: 'ha:pc:shutdown_confirm' },
+            { text: '😴 改为休眠', callback_data: 'ha:pc:sleep' },
+            { text: '❌ 取消', callback_data: 'ha:pc:cancel' },
+          ]],
+        },
+      });
+      return;
+    }
+    if (pAct === 'shutdown_confirm') {
+      await notifier.answerCallbackQuery(callbackQueryId, '⏻ 正在关闭台式机（8秒后关机）…');
+      if (messageId) {
+        await notifier.editTelegramMessageText(chatId, messageId, (text || '台式机电源提醒') + '\n\n⏻ 已确认关机，台式机将在 8 秒后关闭。').catch(() => {});
+      }
+      setTimeout(() => { try { executePowerAction('shutdown'); } catch {} }, 800);
       return;
     }
     await notifier.answerCallbackQuery(callbackQueryId);
@@ -10118,10 +10879,166 @@ const fishPersonaCard = createPersonaCardLoader({
   dataDir: app.getPath('userData'),
   log,
 });
+
+function buildPersonaWindowSnapshot() {
+  const full = fishPersonaCard.getFullCard({ charName: getPetName(), userLabel: '主人' });
+  let providerLabel = 'DSH / DeepSeek';
+  try {
+    const st = aiService && typeof aiService.getStatus === 'function' ? aiService.getStatus() : null;
+    if (st && st.primaryTextProvider === 'zhipu-glm') providerLabel = 'GLM 兜底';
+    else if (st && st.primaryTextProvider === 'custom-api') providerLabel = '自定义 API';
+  } catch {}
+  return { ...full, providerLabel };
+}
+
+function notifyPersonaWindowUpdated() {
+  try {
+    if (emotionWin && !emotionWin.isDestroyed()) {
+      emotionWin.webContents.send('pet:persona-updated', buildPersonaWindowSnapshot());
+    }
+  } catch {}
+}
+
+function extractPersonaRevisionJson(rawText) {
+  const s = String(rawText || '').trim();
+  if (!s) return null;
+  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const cand = fenced ? fenced[1].trim() : s;
+  const first = cand.indexOf('{');
+  const last = cand.lastIndexOf('}');
+  if (first >= 0 && last > first) {
+    try {
+      const obj = JSON.parse(cand.slice(first, last + 1));
+      if (obj && typeof obj.updatedMarkdown === 'string') return obj;
+    } catch {}
+  }
+  return null;
+}
+
+ipcMain.handle('pet:persona-get', () => buildPersonaWindowSnapshot());
+ipcMain.handle('pet:persona-save', (_e, payload = {}) => {
+  const raw = String((payload && payload.raw) || '');
+  const reason = String((payload && payload.reason) || '手动编辑保存').trim();
+  const actor = String((payload && payload.actor) || 'user').trim();
+  const res = fishPersonaCard.saveRawCard(raw, { reason, actor });
+  if (res && res.ok) notifyPersonaWindowUpdated();
+  return { ...res, snapshot: buildPersonaWindowSnapshot() };
+});
+ipcMain.handle('pet:persona-rule-add', (_e, payload = {}) => {
+  const rule = String((payload && payload.rule) || '').trim();
+  const res = fishPersonaCard.addRule(rule, { actor: 'studio' });
+  if (res && res.ok) notifyPersonaWindowUpdated();
+  return { ...res, snapshot: buildPersonaWindowSnapshot() };
+});
+ipcMain.handle('pet:persona-rule-remove', (_e, payload = {}) => {
+  const index = Number.isInteger(payload && payload.index) ? payload.index : -1;
+  const keyword = String((payload && payload.keyword) || '').trim();
+  const res = fishPersonaCard.removeRule({ index, keyword }, { actor: 'studio' });
+  if (res && res.ok) notifyPersonaWindowUpdated();
+  return { ...res, snapshot: buildPersonaWindowSnapshot() };
+});
+ipcMain.handle('pet:persona-rollback', (_e, payload = {}) => {
+  const snapshotId = String((payload && payload.snapshotId) || '').trim();
+  const res = fishPersonaCard.rollbackTo(snapshotId);
+  if (res && res.ok) notifyPersonaWindowUpdated();
+  return { ...res, snapshot: buildPersonaWindowSnapshot() };
+});
+ipcMain.handle('pet:persona-ai-revise', async (_e, payload = {}) => {
+  const instruction = String((payload && payload.instruction) || '').trim();
+  const autoApply = Boolean(payload && payload.autoApply);
+  if (!instruction) return { ok: false, error: '请先输入你想如何修正人格卡' };
+  const current = fishPersonaCard.getFullCard({ charName: getPetName(), userLabel: '主人' });
+  if (!current || !current.raw) return { ok: false, error: '当前人格卡未就绪' };
+  const sysPrompt = [
+    '你是专业的人格卡修订器，负责根据主人的自然语言微调要求，精准修订一份 Markdown 格式的 AI 角色卡（dafeiyu.md）。',
+    '严格遵守以下硬性规则：',
+    '1. 保留原有 YAML Frontmatter（--- ... ---）的全部字段结构（schemaVersion/id/kind/name/tagline/avatar/anchor/tags/createdAt/updatedAt），仅在主人要求改性格定位时微调 tagline/anchor/tags；',
+    '2. 保留 {{char}} 和 {{user}} 占位符，不要随意删减主人未要求改动的人设段落与对话示例；',
+    '3. 如果主人提出的是日常习惯、偏好、用词约定或行为规则（如「以后未取和未收统一模糊化处理」），必须精炼写入或更新在「### 主人长期约定与习惯」段落的无序列表（- 条目）中；',
+    '4. 如果主人要求调整性格尺度（如更软萌、少傲娇、回复更简洁），精准改写「### 形象与气质」「### 说话风格」对应条目，使风格前后一致不自相矛盾；',
+    '5. 严禁输出任何解释性废话，只返回严格合法的 JSON 对象：{"summary":"1-2句简明中文变更摘要","updatedMarkdown":"修订后的完整Markdown全文"}。',
+  ].join('\n');
+  const userPrompt = [
+    `【主人的修正要求】\n${instruction}`,
+    `【当前人格卡完整原文】\n${current.raw}`,
+  ].join('\n\n');
+  try {
+    const res = await aiService.complete({
+      systemPrompt: sysPrompt,
+      userPrompt,
+      temperature: 0.25,
+      maxTokens: 2800,
+      timeoutMs: 38000,
+    });
+    if (!res || !res.ok || !res.text) {
+      return { ok: false, error: `DSH 自动修正调用失败：${(res && res.error) || '模型无返回'}` };
+    }
+    const parsed = extractPersonaRevisionJson(res.text);
+    if (!parsed || !parsed.updatedMarkdown || parsed.updatedMarkdown.trim().length < 60) {
+      return { ok: false, error: '模型返回格式不完整，未修改原人格卡，请换种说法重试' };
+    }
+    const updatedMarkdown = String(parsed.updatedMarkdown).replace(/\r\n/g, '\n').trim() + '\n';
+    const summary = String(parsed.summary || `已按「${instruction.slice(0, 28)}」完成修订`).trim();
+    const diff = fishPersonaCard.computeSimpleLineDiff(current.raw, updatedMarkdown);
+    if (autoApply) {
+      const saved = fishPersonaCard.saveRawCard(updatedMarkdown, {
+        reason: `DSH自动修正：${summary.slice(0, 48)}`,
+        actor: 'dsh-ai',
+      });
+      if (!saved || !saved.ok) return { ok: false, error: (saved && saved.error) || '保存失败' };
+      notifyPersonaWindowUpdated();
+      return {
+        ok: true,
+        applied: true,
+        provider: res.provider || 'deepseek',
+        model: res.model || '',
+        summary,
+        updatedMarkdown: saved.raw,
+        diff,
+        snapshot: buildPersonaWindowSnapshot(),
+      };
+    }
+    return {
+      ok: true,
+      applied: false,
+      provider: res.provider || 'deepseek',
+      model: res.model || '',
+      summary,
+      updatedMarkdown,
+      diff,
+    };
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || 'DSH 自动修正异常' };
+  }
+});
 const expenseLedger = createExpenseLedger({
   dataFile: path.join(USER_ACCOUNTS_DIR, 'expense-ledger.json'),
   log,
 });
+let _parcelVoiceQueue = [];
+let _parcelVoiceTimer = null;
+function queueParcelVoiceLine(rawLine) {
+  const s = String(rawLine || '').trim();
+  if (!s) return;
+  _parcelVoiceQueue.push(s);
+  if (_parcelVoiceTimer) clearTimeout(_parcelVoiceTimer);
+  _parcelVoiceTimer = setTimeout(async () => {
+    const batch = _parcelVoiceQueue.splice(0, _parcelVoiceQueue.length);
+    _parcelVoiceTimer = null;
+    if (!batch.length) return;
+    try {
+      const mergedRaw = batch.length === 1
+        ? batch[0]
+        : `刚刚同时有 ${batch.length} 条快递动态，请用大肥鱼口癖合并成一句自然精炼的播报：\n` + batch.map((x, i) => `${i + 1}. ${x}`).join('\n');
+      const spoken = await polishAgyVoiceLine(mergedRaw);
+      if (spoken) emitChatTurn(spoken);
+    } catch (e) {
+      log('mail-parcel voice coalesce err: ' + ((e && e.message) || e));
+    }
+  }, 3500);
+  if (_parcelVoiceTimer && typeof _parcelVoiceTimer.unref === 'function') _parcelVoiceTimer.unref();
+}
+
 const mailParcel = createMailParcelManager({
   dataFile: path.join(USER_ACCOUNTS_DIR, 'mail-parcel.json'),
   photoDir: path.join(USER_ACCOUNTS_DIR, 'parcel-photos'),
@@ -10139,8 +11056,7 @@ const mailParcel = createMailParcelManager({
     try {
       log('mail-parcel alert kind=' + (alert.kind || 'info'));
       if (alert.speak && alert.voiceRaw) {
-        const spoken = await polishAgyVoiceLine(alert.voiceRaw);
-        emitChatTurn(spoken);
+        queueParcelVoiceLine(alert.voiceRaw);
       }
       if (alert.pushTitle && alert.pushBody) {
         const pId = alert.parcel && alert.parcel.id ? alert.parcel.id : '';
@@ -10700,6 +11616,7 @@ app.whenReady().then(async () => {
   priceWatch.start();
   mailParcel.start();
   gameCalendar.start();
+  getWatchIntercom().start();
   getDeepSeekBalance().startWatcher({
     onLowAlert: async (ev) => {
       try {

@@ -1,0 +1,1805 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="J.A.R.V.I.S." />
+<meta name="theme-color" content="#2563eb" id="metaThemeColor" />
+<link rel="manifest" href="./manifest.json" />
+<title>J.A.R.V.I.S. · 智能中枢与生活工作台</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f4f6fb;
+    --panel: #ffffff;
+    --panel-2: #f8fafc;
+    --line: #e2e8f0;
+    --text: #0f172a;
+    --sub: #475569;
+    --muted: #64748b;
+    --accent: #2563eb;
+    --accent-soft: #dbeafe;
+    --teal: #0d9488;
+    --purple: #7c3aed;
+    --amber: #d97706;
+    --amber-soft: #fef3c7;
+    --rose: #dc2626;
+    --rose-soft: #fee2e2;
+    --green: #16a34a;
+    --green-soft: #dcfce7;
+    --shadow: 0 6px 24px rgba(15, 23, 42, 0.06);
+    --radius: 14px;
+    --safe-b: env(safe-area-inset-bottom, 0px);
+    --safe-t: env(safe-area-inset-top, 0px);
+  }
+  [data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0b1120;
+    --panel: #111827;
+    --panel-2: #1e293b;
+    --line: #334155;
+    --text: #f8fafc;
+    --sub: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #60a5fa;
+    --accent-soft: rgba(96, 165, 250, 0.20);
+    --teal: #2dd4bf;
+    --purple: #a78bfa;
+    --amber: #fbbf24;
+    --amber-soft: rgba(251, 191, 36, 0.18);
+    --rose: #f87171;
+    --rose-soft: rgba(248, 113, 113, 0.18);
+    --green: #4ade80;
+    --green-soft: rgba(74, 222, 128, 0.18);
+    --shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+  *::-webkit-scrollbar { width: 6px; height: 6px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-thumb { background: var(--line); border-radius: 999px; }
+  *::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+  html, body {
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Hiragino Kaku Gothic ProN", sans-serif;
+    line-height: 1.55;
+    overflow-x: hidden;
+    transition: background-color 0.18s ease, color 0.18s ease;
+  }
+  button, input, select, textarea { font: inherit; color: var(--text); }
+  input::placeholder, textarea::placeholder { color: var(--muted); opacity: 0.9; }
+  select option { background: var(--panel); color: var(--text); }
+
+  /* Top Bar (UniBank unified design language) */
+  .topbar {
+    position: sticky; top: 0; z-index: 40;
+    padding: calc(10px + var(--safe-t)) 16px 10px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .brand-logo {
+    width: 38px; height: 38px; border-radius: 11px; flex: 0 0 auto;
+    background: linear-gradient(135deg, #2563eb, #7c3aed);
+    color: #fff; font-weight: 900; font-size: 13px; letter-spacing: 0.3px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .brand-title { font-size: 15px; font-weight: 800; color: var(--text); line-height: 1.25; }
+  .brand-sub { font-size: 11.5px; color: var(--muted); margin-top: 1px; }
+  .top-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+  .pill {
+    font-size: 11.5px; font-weight: 700; padding: 4px 10px; border-radius: 999px;
+    border: 1px solid var(--line); background: var(--panel-2); color: var(--sub); white-space: nowrap;
+  }
+  .pill.lan { color: var(--green); border-color: transparent; background: var(--green-soft); }
+  .pill.ts  { color: var(--accent); border-color: transparent; background: var(--accent-soft); }
+  .pill.err { color: var(--rose); border-color: transparent; background: var(--rose-soft); }
+  .icon-btn {
+    height: 32px; padding: 0 10px; border-radius: 9px;
+    border: 1px solid var(--line); background: var(--panel); color: var(--text);
+    font-size: 13px; font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    transition: all 0.14s;
+  }
+  .icon-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .icon-btn:active { transform: scale(0.96); }
+
+  /* Desktop Top Nav Bar (matches UniBank) + Mobile Bottom Nav */
+  .top-nav {
+    background: var(--panel); border-bottom: 1px solid var(--line);
+    padding: 6px 16px; display: none; gap: 6px; overflow-x: auto; scrollbar-width: none;
+    justify-content: center;
+  }
+  .top-nav::-webkit-scrollbar { display: none; }
+  .top-nav .tn-btn {
+    border: 1px solid transparent; background: transparent; color: var(--sub);
+    padding: 7px 14px; border-radius: 10px; cursor: pointer; font-size: 13px; font-weight: 700;
+    transition: all 0.14s; white-space: nowrap;
+  }
+  .top-nav .tn-btn:hover { background: var(--panel-2); color: var(--text); }
+  .top-nav .tn-btn.active { background: var(--accent-soft); color: var(--accent); border-color: rgba(37, 99, 235, 0.25); }
+  @media (min-width: 760px) {
+    .top-nav { display: flex; }
+    .bottom-nav { display: none !important; }
+    main { padding-bottom: 36px !important; }
+  }
+
+  main { max-width: 1120px; margin: 0 auto; padding: 14px 14px calc(84px + var(--safe-b)); }
+  .tab-pane { display: none; animation: fadeIn 0.14s ease; }
+  .tab-pane.active { display: block; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: var(--radius); padding: 16px; margin-bottom: 14px;
+    box-shadow: var(--shadow);
+  }
+  .card-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+  .card-title { font-size: 14px; font-weight: 800; color: var(--text); display: flex; align-items: center; gap: 6px; }
+  .card-meta { font-size: 12px; color: var(--muted); }
+
+  .stats-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  @media (min-width: 640px) { .stats-grid { grid-template-columns: repeat(4, 1fr); } }
+  .stat { background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 11px 12px; }
+  .stat-k { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+  .stat-v { font-size: 18px; font-weight: 800; color: var(--text); margin-top: 2px; }
+  .stat-s { font-size: 11.5px; color: var(--sub); margin-top: 2px; }
+
+  .btn-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 9px; }
+  @media (min-width: 640px) { .btn-grid { grid-template-columns: repeat(4, 1fr); } }
+  .cmd-btn {
+    border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
+    border-radius: 12px; padding: 11px 12px; font-size: 13px; font-weight: 700;
+    cursor: pointer; display: flex; flex-direction: column; align-items: flex-start; gap: 3px; text-align: left;
+    transition: all 0.14s;
+  }
+  .cmd-btn:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .cmd-btn:active { transform: scale(0.97); }
+  .cmd-btn .em { font-size: 18px; }
+  .cmd-btn .sub { font-size: 11px; color: var(--muted); font-weight: 500; }
+  .cmd-btn.warn { border-color: rgba(217, 119, 6, 0.38); }
+  .cmd-btn.ok   { border-color: rgba(22, 163, 74, 0.38); }
+  .cmd-btn.purp { border-color: rgba(124, 58, 237, 0.35); }
+  .cmd-btn.night { border-color: rgba(37, 99, 235, 0.38); background: var(--accent-soft); }
+
+  .row-list { display: flex; flex-direction: column; gap: 8px; }
+  .row-item {
+    background: var(--panel-2); border: 1px solid var(--line);
+    border-radius: 11px; padding: 10px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .row-main { min-width: 0; flex: 1; }
+  .row-title { font-size: 13.5px; font-weight: 700; color: var(--text); word-break: break-word; }
+  .row-sub { font-size: 12px; color: var(--muted); margin-top: 2px; line-height: 1.45; }
+  .tag { font-size: 11.5px; font-weight: 700; padding: 3px 9px; border-radius: 999px; white-space: nowrap; flex-shrink: 0; }
+  .tag-cyan  { background: var(--accent-soft); color: var(--accent); }
+  .tag-green { background: var(--green-soft); color: var(--green); }
+  .tag-amber { background: var(--amber-soft); color: var(--amber); }
+  .tag-rose  { background: var(--rose-soft); color: var(--rose); }
+  .tag-purp  { background: rgba(124, 58, 237, 0.14); color: var(--purple); }
+
+  .input-row { display: flex; gap: 8px; margin-top: 8px; align-items: center; }
+  input, select, textarea {
+    background: var(--panel-2); border: 1px solid var(--line);
+    border-radius: 10px; color: var(--text); padding: 8px 11px; font-size: 13.5px;
+    outline: none; width: 100%; transition: all 0.14s;
+  }
+  input:focus, textarea:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .btn-primary {
+    background: var(--accent); color: #fff; border: 1px solid var(--accent);
+    border-radius: 10px; padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    transition: all 0.14s;
+  }
+  .btn-primary:hover { filter: brightness(1.07); }
+  .btn-primary:active { transform: scale(0.97); }
+  .btn-ghost {
+    background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    border-radius: 9px; padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    transition: all 0.14s;
+  }
+  .btn-ghost:hover { border-color: var(--accent); color: var(--accent); }
+  .btn-ok {
+    background: var(--green); color: #fff; border: 1px solid var(--green);
+    border-radius: 9px; padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  }
+  .btn-danger {
+    background: var(--rose); color: #fff; border: 1px solid var(--rose);
+    border-radius: 9px; padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  }
+
+  .seg { display: inline-flex; background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; padding: 3px; gap: 3px; }
+  .seg button { border: none; background: transparent; color: var(--sub); padding: 5px 11px; border-radius: 7px; font-size: 12px; font-weight: 700; cursor: pointer; transition: all 0.14s; }
+  .seg button.active { background: var(--accent); color: #fff; }
+
+  /* 40A Gauge + Washer layout */
+  .power-grid { display: grid; grid-template-columns: 1fr; gap: 12px; }
+  @media (min-width: 640px) { .power-grid { grid-template-columns: 1.05fr 1fr; } }
+  .gauge-box { background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 12px; text-align: center; }
+  .gauge-svg { width: 100%; max-width: 240px; height: auto; display: block; margin: 0 auto; }
+  .washer-steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
+  .w-step {
+    padding: 6px 4px; border-radius: 8px; text-align: center; font-size: 11.5px; font-weight: 700;
+    border: 1px solid var(--line); background: var(--panel); color: var(--sub); cursor: pointer;
+  }
+  .w-step.active { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+
+  /* Chart SVG */
+  .chart-wrap { background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 12px 10px 8px; overflow: hidden; }
+  .chart-legend { display: flex; gap: 14px; font-size: 11.5px; color: var(--sub); justify-content: flex-end; margin-bottom: 4px; flex-wrap: wrap; }
+  .leg-dot { display: inline-block; width: 16px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+
+  /* Floorplan SVG */
+  .fp-wrap { background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+  .fp-svg { width: 100%; max-width: 560px; height: auto; display: block; margin: 0 auto; }
+  .fp-room { cursor: pointer; }
+  .fp-room:hover rect { stroke: var(--accent); stroke-width: 2.2; }
+  .fp-room.selected rect { stroke: var(--accent); stroke-width: 2.5; fill: var(--accent-soft); }
+
+  /* Progress bar */
+  .pbar { width: 100%; height: 7px; border-radius: 99px; background: var(--line); overflow: hidden; margin-top: 6px; }
+  .pbar > i { display: block; height: 100%; background: var(--accent); border-radius: 99px; transition: width 0.25s; }
+
+  /* Receipt thermal preview */
+  .receipt-pre {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 12px; line-height: 1.5; padding: 12px; border-radius: 10px;
+    white-space: pre-wrap; margin-top: 10px; max-height: 280px; overflow-y: auto; display: none;
+  }
+
+  .chat-box { max-height: 54vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 6px 2px 12px; }
+  .msg { max-width: 88%; padding: 10px 13px; border-radius: 13px; font-size: 13.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+  .msg.user { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
+  .msg.bot  { align-self: flex-start; background: var(--panel-2); border: 1px solid var(--line); color: var(--text); border-bottom-left-radius: 4px; }
+
+  .iframe-wrap { width: 100%; height: 72vh; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); background: var(--panel-2); }
+  .iframe-wrap iframe { width: 100%; height: 100%; border: none; display: block; }
+
+  .bottom-nav {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 50;
+    padding: 7px 4px calc(7px + var(--safe-b));
+    background: var(--panel); border-top: 1px solid var(--line);
+    display: grid; grid-template-columns: repeat(6, 1fr); gap: 2px;
+    box-shadow: 0 -2px 10px rgba(15, 23, 42, 0.05);
+  }
+  .nav-btn {
+    background: none; border: none; color: var(--sub); font-size: 10.5px; font-weight: 700;
+    display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 5px 2px; cursor: pointer; border-radius: 10px;
+  }
+  .nav-btn .ico { font-size: 17px; line-height: 1; }
+  .nav-btn.active { color: var(--accent); background: var(--accent-soft); }
+
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(15, 23, 42, 0.58); backdrop-filter: blur(4px);
+    z-index: 80; display: none; align-items: center; justify-content: center; padding: 14px;
+  }
+  .modal-bg.open { display: flex; }
+  .modal {
+    width: 100%; max-width: 460px; max-height: 88vh; overflow-y: auto;
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 18px; padding: 18px 20px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.28);
+  }
+  .modal h3 { font-size: 15.5px; color: var(--text); font-weight: 800; margin-bottom: 12px; }
+  .field { margin-bottom: 11px; }
+  .field label { display: block; font-size: 12px; color: var(--sub); font-weight: 600; margin-bottom: 4px; }
+  .toast {
+    position: fixed; top: calc(64px + var(--safe-t)); left: 50%; transform: translateX(-50%) translateY(-12px);
+    background: var(--text); color: var(--panel);
+    padding: 8px 16px; border-radius: 999px; font-size: 12.5px; font-weight: 700;
+    opacity: 0; pointer-events: none; transition: all 0.2s; z-index: 100; max-width: 92vw; text-align: center;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .empty { font-size: 12.5px; color: var(--muted); padding: 12px 4px; text-align: center; }
+  .details-toggle { font-size: 12px; color: var(--accent); font-weight: 600; cursor: pointer; user-select: none; margin-top: 8px; display: inline-block; }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-logo">JVS</div>
+    <div>
+      <div class="brand-title">J.A.R.V.I.S. 智能中枢</div>
+      <div class="brand-sub" id="subStatus">401 室中枢 · 准备就绪</div>
+    </div>
+  </div>
+  <div class="top-actions">
+    <span class="pill" id="netPill">检测中…</span>
+    <button class="icon-btn" id="btnTheme" title="切换开灯/关灯模式">🌙</button>
+    <button class="icon-btn" id="btnRefresh" title="刷新数据">⟳</button>
+    <button class="icon-btn" id="btnSettings" title="连接设置">⚙ 设置</button>
+  </div>
+</header>
+
+<nav class="top-nav" id="topNav">
+  <button class="tn-btn active" data-tab="hud" onclick="openTab('hud')">⚡ 总控</button>
+  <button class="tn-btn" data-tab="home" onclick="openTab('home')">🏠 家居与能耗</button>
+  <button class="tn-btn" data-tab="study" onclick="openTab('study')">📚 题库刷题 & 副驾</button>
+  <button class="tn-btn" data-tab="tools" onclick="openTab('tools')">🛠️ 打印与下载</button>
+  <button class="tn-btn" data-tab="life" onclick="openTab('life')">📦 生活与账单</button>
+  <button class="tn-btn" data-tab="ai" onclick="openTab('ai')">🤖 双核对话</button>
+</nav>
+
+<div class="toast" id="toast"></div>
+
+<main>
+  <!-- ==================== 1. HUD 总控 ==================== -->
+  <section class="tab-pane active" id="tab-hud">
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">⚡ 核心态势</div>
+        <div class="card-meta" id="lastSync">未同步</div>
+      </div>
+      <div class="stats-grid" id="coreStats">
+        <div class="stat"><div class="stat-k">Mac mini / Windows</div><div class="stat-v">--</div><div class="stat-s">等待连接</div></div>
+        <div class="stat"><div class="stat-k">📈 证券今日收益 / 浮盈</div><div class="stat-v">--</div><div class="stat-s">--</div></div>
+        <div class="stat"><div class="stat-k">🐱 哈基米 / 🐟 大肥鱼</div><div class="stat-v">--</div><div class="stat-s">--</div></div>
+        <div class="stat"><div class="stat-k">京葉ガス本月预估</div><div class="stat-v">--</div><div class="stat-s">--</div></div>
+      </div>
+      <div id="hudFinanceStrip" style="margin-top:10px;display:none;"></div>
+    </div>
+
+    <!-- 40A Live Power Gauge + TCL Washer Card -->
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">⚡ 40A 全屋实时负载 & 洗衣机进度</div>
+        <div class="card-meta" id="powerSourceMeta">Tapo P110M / B-Route</div>
+      </div>
+      <div class="power-grid">
+        <div class="gauge-box">
+          <svg class="gauge-svg" viewBox="0 0 220 132" id="gauge40A">
+            <path d="M 24 114 A 86 86 0 0 1 196 114" fill="none" stroke="var(--line)" stroke-width="14" stroke-linecap="round"/>
+            <path id="gaugeArc" d="M 24 114 A 86 86 0 0 1 196 114" fill="none" stroke="var(--green)" stroke-width="14" stroke-linecap="round" stroke-dasharray="270" stroke-dashoffset="270"/>
+            <text id="gaugeAmpsTxt" x="110" y="84" text-anchor="middle" fill="var(--text)" font-size="28" font-weight="800">0.0 A</text>
+            <text id="gaugeWattsTxt" x="110" y="104" text-anchor="middle" fill="var(--muted)" font-size="11">0 W / 4000 W</text>
+            <text x="22" y="128" fill="var(--muted)" font-size="10">0A</text>
+            <text x="110" y="20" text-anchor="middle" fill="var(--muted)" font-size="10">20A</text>
+            <text x="198" y="128" text-anchor="end" fill="var(--rose)" font-size="10">40A</text>
+          </svg>
+          <div class="row-sub" id="hairDryerAdvice" style="margin-top:4px;">余量充足 · 可安心开吹风机</div>
+        </div>
+        <div style="display:flex;flex-direction:column;justify-content:space-between;gap:8px;">
+          <div class="stat" style="flex:1;">
+            <div class="stat-k">🧺 TCL 洗衣机实况</div>
+            <div class="stat-v" id="washerTitle" style="font-size:15px;">待机中</div>
+            <div class="stat-s" id="washerAdvice">检查白井雨云雷达中…</div>
+            <div class="washer-steps" id="washerSteps">
+              <button class="w-step" onclick="setWasher('washing')">洗涤</button>
+              <button class="w-step" onclick="setWasher('spinning')">脱水</button>
+              <button class="w-step" onclick="setWasher('drying')">烘干</button>
+              <button class="w-step" onclick="setWasher('done')">✅完结</button>
+            </div>
+          </div>
+          <div id="powerDeviceList" class="row-sub" style="padding:0 4px;">等待接入 Tapo P110M 功耗实体…</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Command Matrix -->
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">🎛️ 一键指令矩阵</div>
+        <div class="card-meta">内外网直达</div>
+      </div>
+      <div class="btn-grid">
+        <button class="cmd-btn night" onclick="runGoodnight()"><span class="em">🌙</span><span>晚安一键总控</span><span class="sub">关灯+熄屏+睡前播报</span></button>
+        <button class="cmd-btn ok" onclick="runWol()"><span class="em">⚡</span><span>远程开台式机</span><span class="sub">/wol 魔术包</span></button>
+        <button class="cmd-btn warn" onclick="runHairGuard()"><span class="em">💨</span><span>40A 吹发护闸</span><span class="sub">暂关空调防跳闸</span></button>
+        <button class="cmd-btn purp" onclick="runScene('leave_home')"><span class="em">🚪</span><span>离家模式</span><span class="sub">播电车+雨云雷达</span></button>
+        <button class="cmd-btn" onclick="runXbox('on')"><span class="em">🎮</span><span>唤醒 Xbox</span><span class="sub">影院/游戏直启</span></button>
+        <button class="cmd-btn" onclick="printDailyReceipt()"><span class="em">🧾</span><span>今日行动小票</span><span class="sub">58mm 热敏打印</span></button>
+        <button class="cmd-btn" onclick="quickAction('restart_sunshine')"><span class="em">🖥️</span><span>重启 Sunshine</span><span class="sub">修复串流卡顿</span></button>
+        <button class="cmd-btn" onclick="runPcPower('sleep')"><span class="em">😴</span><span>台式机休眠</span><span class="sub">远程一键省电</span></button>
+      </div>
+    </div>
+
+    <!-- Room Climate -->
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">🌡️ 全屋环境实况</div>
+        <div class="card-meta" id="haCount">--</div>
+      </div>
+      <div class="stats-grid" id="hudClimate"><div class="empty">连接中枢后显示实时温湿度</div></div>
+    </div>
+
+    <!-- XiaoAi -->
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">🔊 让小爱音箱开口说话</div>
+        <div class="card-meta">HA 局域网直控</div>
+      </div>
+      <div class="input-row">
+        <input id="xiaoaiInput" placeholder="输入想让小爱播报的话…" onkeydown="if(event.key==='Enter')sendXiaoAi()" />
+        <button class="btn-primary" onclick="sendXiaoAi()">播报</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 2. 家居 & 401户型 & 京葉ガス双折线 ==================== -->
+  <section class="tab-pane" id="tab-home">
+    <!-- 401 Interactive 2D Floorplan -->
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">🗺️ 401 室交互式 2D 户型实况图</div>
+        <div class="card-meta">点击任意房间控灯/查传感</div>
+      </div>
+      <div class="fp-wrap">
+        <svg class="fp-svg" viewBox="0 0 360 382" id="floorplanSvg"></svg>
+      </div>
+      <div id="roomDrawer" style="margin-top:10px;">
+        <div class="empty">👆 点击上方任意房间查看该屋实时设备、夜灯移动与一键开关</div>
+      </div>
+    </div>
+
+    <!-- Keiyo Gas + Electric Predicted vs Actual Dual-Line Chart -->
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">🔥⚡ 京葉ガス（电+气）预测 vs 实际 双折线图</div>
+        <div class="seg">
+          <button id="enKindE" class="active" onclick="setEnergyView('kind','electric')">⚡ 电力</button>
+          <button id="enKindG" onclick="setEnergyView('kind','gas')">🔥 燃气</button>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+        <div class="seg">
+          <button id="enRangeD" class="active" onclick="setEnergyView('range','daily')">当月逐日</button>
+          <button id="enRangeM" onclick="setEnergyView('range','monthly')">年度12月</button>
+        </div>
+        <div class="seg">
+          <button id="enMetricU" class="active" onclick="setEnergyView('metric','usage')">用量</button>
+          <button id="enMetricY" onclick="setEnergyView('metric','yen')">¥ 费用</button>
+        </div>
+        <input id="enMonthPick" type="month" style="width:136px;padding:5px 8px;font-size:12px;" onchange="reloadEnergyMonth()" />
+      </div>
+
+      <div class="stats-grid" id="energySummaryGrid" style="margin-bottom:8px;"></div>
+
+      <div class="chart-wrap">
+        <div class="chart-legend">
+          <span><i class="leg-dot" style="background:repeating-linear-gradient(90deg,var(--accent) 0 5px,transparent 5px 8px);"></i>预测线（虚线）</span>
+          <span><i class="leg-dot" style="background:var(--green);"></i>实际线（实线）</span>
+        </div>
+        <svg id="keiyoChartSvg" viewBox="0 0 600 220" style="width:100%;height:auto;display:block;"></svg>
+      </div>
+      <div class="row-sub" id="keiyoApiNote" style="margin-top:6px;"></div>
+
+      <!-- Quick Reading Entry -->
+      <div class="input-row" style="flex-wrap:wrap;margin-top:10px;">
+        <input id="enDate" type="date" style="width:142px;" />
+        <input id="enVal" type="number" step="0.01" placeholder="实测 kWh 或 m³" style="flex:1;min-width:110px;" />
+        <input id="enYen" type="number" placeholder="实付¥(可选)" style="width:105px;" />
+        <button class="btn-primary" onclick="submitEnergyReading()">录入实绩</button>
+      </div>
+      <div style="display:flex;gap:12px;flex-wrap:wrap;">
+        <span class="details-toggle" onclick="toggleBox('csvImportBox')">📥 批量粘贴 ウィズ京葉ガス CSV</span>
+        <span class="details-toggle" onclick="toggleBox('tariffEditBox')">⚙️ 调整京葉ガス 40A 单价/燃料调整费</span>
+      </div>
+      <div id="csvImportBox" style="display:none;margin-top:8px;">
+        <textarea id="enCsvText" rows="3" placeholder="每行一条：2027-01-05, 11.4  或  2027-01, 295, 8650"></textarea>
+        <div style="text-align:right;margin-top:6px;"><button class="btn-ok" onclick="submitEnergyCsv()">批量导入当前类型</button></div>
+      </div>
+      <div id="tariffEditBox" style="display:none;margin-top:8px;">
+        <div class="input-row" style="flex-wrap:wrap;">
+          <input id="tfFuelAdj" type="number" step="0.01" placeholder="电燃料调整(円/kWh)" style="flex:1;min-width:120px;" />
+          <input id="tfBaseE" type="number" step="0.1" placeholder="日均基准 kWh" style="flex:1;min-width:110px;" />
+          <input id="tfBaseG" type="number" step="0.05" placeholder="日均基准 m³" style="flex:1;min-width:110px;" />
+          <button class="btn-ok" onclick="saveEnergyTariff()">保存费率</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Xbox + Nightlights + HA Controls + Services -->
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">🎮 游戏主机 & 晚安控制</div>
+        <div class="card-meta" id="xboxMeta">Xbox Series X</div>
+      </div>
+      <div class="btn-grid">
+        <button class="cmd-btn ok" onclick="runXbox('on')"><span class="em">🟢</span><span>Xbox 开机</span><span class="sub">HA 远程唤醒</span></button>
+        <button class="cmd-btn" onclick="runXbox('off')"><span class="em">⚫</span><span>Xbox 休眠</span><span class="sub">省电待机</span></button>
+        <button class="cmd-btn night" onclick="runGoodnight()"><span class="em">🌙</span><span>晚安场景</span><span class="sub">全屋关灯+熄屏</span></button>
+        <button class="cmd-btn" onclick="runScene('laundry_check')"><span class="em">🧺</span><span>洗衣问天</span><span class="sub">查白井雨云</span></button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">🌙 4 颗小米夜灯 2 · 移动与光照</div>
+        <div class="card-meta">Xiaomi Home</div>
+      </div>
+      <div class="row-list" id="nightlightList"><div class="empty">暂无数据</div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">💡 可控设备开关</div>
+        <div class="card-meta">点击切换</div>
+      </div>
+      <div class="row-list" id="haControls"><div class="empty">连接 HA 开关/灯光/风扇后自动出现</div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">🎬 直达 Mac mini 服务</div>
+        <div class="card-meta">局域网 / Tailscale</div>
+      </div>
+      <div class="btn-grid" id="serviceLinks"></div>
+    </div>
+  </section>
+
+  <!-- ==================== 3. 📚 题库刷题 & 课堂副驾驶 ==================== -->
+  <section class="tab-pane" id="tab-study">
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">📚 题库刷题（通用版 · UniBank + 课堂知识库）</div>
+        <a id="unibankBtn" class="btn-primary" style="text-decoration:none;padding:6px 12px;font-size:12px;" href="https://jtomball.github.io/unibank-trainer/" target="_blank">打开 UniBank 刷题 ↗</a>
+      </div>
+      <div class="stats-grid" id="studyStats" style="margin-bottom:10px;"></div>
+      <div class="input-row">
+        <input id="solvedAddInput" type="number" min="0" placeholder="今天刷了多少题？（可留空直接打卡）" />
+        <button class="btn-ok" onclick="studyCheckin()">✅ 今日打卡</button>
+      </div>
+      <div class="input-row" style="flex-wrap:wrap;margin-top:8px;">
+        <input id="goalTitle" placeholder="新增目标/考试倒计时（不限科目）" style="flex:1;min-width:150px;" />
+        <input id="goalDate" type="date" style="width:142px;" />
+        <button class="btn-ghost" onclick="addStudyGoal()">+ 倒计时</button>
+      </div>
+      <div class="row-list" id="studyGoalsList" style="margin-top:8px;"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">🔍 课堂讲义 & 课本全文检索</div>
+        <div class="card-meta" id="lecIndexMeta">检索副驾驶全部笔记与 PDF</div>
+      </div>
+      <div class="input-row">
+        <input id="studySearchInput" placeholder="输入任意知识点、术语或关键词（如 減価償却 / リース）…" onkeydown="if(event.key==='Enter')runStudySearch()" />
+        <button class="btn-primary" onclick="runStudySearch()">搜索</button>
+      </div>
+      <div class="row-list" id="studySearchResults" style="margin-top:10px;">
+        <div class="empty">输入关键词即可秒查课堂副驾驶历史笔记与已上传课本原句</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">🎓 实时课堂副驾驶</div>
+        <div style="display:flex;gap:6px;">
+          <button class="btn-ghost" onclick="loadLectureFrame()">刷新</button>
+          <button class="btn-ghost" onclick="openLectureExternal()">新窗口打开</button>
+        </div>
+      </div>
+      <div class="iframe-wrap">
+        <iframe id="lectureFrame" allow="microphone; display-capture; clipboard-write" src="about:blank"></iframe>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 4. 🛠️ 打印机 / yt-dlp / 单据拍照 ==================== -->
+  <section class="tab-pane" id="tab-tools">
+    <!-- Dual Printer Station -->
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">🖨️ 双打印机远程台（Epson EW-056A + 58mm 热敏机）</div>
+        <button class="btn-ghost" onclick="refreshAll()">刷新状态</button>
+      </div>
+      <div class="row-sub" id="printerStatusLine" style="margin-bottom:8px;">检测 Mac mini CUPS 打印队列中…</div>
+      <div class="btn-grid" style="margin-bottom:10px;">
+        <button class="cmd-btn ok" onclick="printDailyReceipt()"><span class="em">🧾</span><span>今日行动小票</span><span class="sub">日程+快递+刷题+能耗</span></button>
+        <button class="cmd-btn" onclick="triggerPrintFilePicker()"><span class="em">📄</span><span>彩打 PDF / 图片</span><span class="sub">传给 Epson EW-056A</span></button>
+        <button class="cmd-btn warn" onclick="printNozzleClean()"><span class="em">🎨</span><span>喷头防堵养护页</span><span class="sub">四色喷墨自保</span></button>
+        <button class="cmd-btn" onclick="syncClipRead()"><span class="em">📋</span><span>取 Mac 剪贴板</span><span class="sub">跨端秒复制</span></button>
+      </div>
+      <input type="file" id="printFileInput" accept=".pdf,image/*" style="display:none;" onchange="handlePrintFileSelect(event)" />
+      <div class="input-row">
+        <input id="printNoteInput" placeholder="输入短文本便签直接打印…" />
+        <button class="btn-primary" onclick="printQuickNote()">打印便签</button>
+      </div>
+      <pre class="receipt-pre" id="receiptPreview"></pre>
+    </div>
+
+    <!-- Remote yt-dlp Download Queue -->
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">⬇️ 远程视频 / 资料直下队列（yt-dlp → 2TB 硬盘）</div>
+        <button class="btn-ghost" onclick="refreshDownloads()">刷新进度</button>
+      </div>
+      <div class="input-row" style="flex-wrap:wrap;">
+        <input id="dlUrl" placeholder="粘贴 YouTube / B站 / X / 公开课链接…" style="flex:1;min-width:180px;" />
+        <select id="dlCat" style="width:118px;">
+          <option value="Downloads">Downloads</option>
+          <option value="Movies">Movies</option>
+          <option value="TV">TV</option>
+          <option value="Anime">Anime</option>
+        </select>
+        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:4px;white-space:nowrap;">
+          <input type="checkbox" id="dlAudioOnly" style="width:auto;" />仅MP3
+        </label>
+        <button class="btn-primary" onclick="enqueueDownload()">开下</button>
+      </div>
+      <div class="row-list" id="downloadList" style="margin-top:10px;"><div class="empty">暂无下载任务 · 下载完成后 Jellyfin 自动可见</div></div>
+    </div>
+
+    <!-- Photo Document Scan -> Calendar / Ledger -->
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">📸 拍照单据 / 信件识别入日历 & 账本</div>
+        <div class="card-meta">市役所信件 / 缴费单 / 不在票</div>
+      </div>
+      <div class="input-row" style="flex-wrap:wrap;">
+        <input type="file" id="docScanInput" accept="image/*" capture="environment" style="flex:1;" />
+        <input id="docScanCaption" placeholder="补充备注（可选，如 国民年金缴费单）" style="flex:1;min-width:140px;" />
+        <button class="btn-primary" id="btnDocScan" onclick="runDocScan()">AI 识别</button>
+      </div>
+      <div id="docScanResult" style="display:none;margin-top:10px;background:var(--panel-2);border:1px solid var(--line);border-radius:12px;padding:12px;">
+        <div class="row-title" style="margin-bottom:6px;">识别结果核对（可修改后入库）</div>
+        <div class="input-row" style="flex-wrap:wrap;">
+          <input id="scTitle" placeholder="事项标题 / 商户" style="flex:1;min-width:150px;" />
+          <input id="scDate" type="date" style="width:142px;" />
+          <input id="scTime" type="time" value="09:00" style="width:104px;" />
+          <input id="scAmount" type="number" placeholder="金额(円)" style="width:105px;" />
+        </div>
+        <textarea id="scNotes" rows="2" placeholder="备注详情…" style="margin-top:7px;"></textarea>
+        <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;">
+          <button class="btn-ok" onclick="commitDocScan(true, false)">📅 写入 iCloud 日历</button>
+          <button class="btn-primary" onclick="commitDocScan(false, true)">💳 写入账本</button>
+          <button class="btn-ghost" onclick="commitDocScan(true, true)">✨ 日历 + 账本双写入</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 5. 📦 生活 / 快递核销 / 订阅哨兵 / 健康金融 ==================== -->
+  <section class="tab-pane" id="tab-life">
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">📦 在途快递（一键核销）</div>
+        <button class="btn-ghost" onclick="quickAction('refresh_parcels')">立即刷新</button>
+      </div>
+      <div class="row-list" id="parcelList"><div class="empty">无待收快递</div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">💰 订阅 / AI 额度 & 固定账单哨兵</div>
+        <div class="card-meta" id="sentinelTotalMeta">--</div>
+      </div>
+      <div class="stats-grid" id="sentinelAiGrid" style="margin-bottom:10px;"></div>
+      <div class="row-list" id="subList"></div>
+      <div class="input-row" style="flex-wrap:wrap;margin-top:8px;">
+        <input id="subName" placeholder="新增订阅/账单名" style="flex:1;min-width:120px;" />
+        <input id="subDay" type="number" min="1" max="31" placeholder="扣款日(1-31)" style="width:100px;" />
+        <input id="subYen" type="number" placeholder="金额(円)" style="width:96px;" />
+        <button class="btn-ghost" onclick="addSubscription()">+ 添加</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">📅 近 7 日 iCloud 日程 & 提醒</div>
+        <div class="card-meta" id="calCount">--</div>
+      </div>
+      <div class="row-list" id="calList"><div class="empty">暂无日程</div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">💳 SMBC × MUFG 双账本</div>
+        <div class="card-meta" id="ledgerMonth">--</div>
+      </div>
+      <div class="stats-grid" id="ledgerTotals" style="margin-bottom:10px;"></div>
+      <div class="input-row" style="flex-wrap:wrap;">
+        <select id="lgBank" style="width:88px;"><option value="mufg">MUFG</option><option value="smbc">SMBC</option></select>
+        <input id="lgAmount" type="number" placeholder="金额(円)" style="width:105px;" />
+        <input id="lgMerchant" placeholder="商户 / 备注" style="flex:1;min-width:120px;" />
+        <button class="btn-primary" onclick="addQuickLedger()">记账</button>
+      </div>
+      <div class="row-list" id="ledgerList" style="margin-top:10px;"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd"><div class="card-title">🌋 日本生活雷达 & 🩺 健康金融</div></div>
+      <div class="row-list" id="jpLifeList"></div>
+      <div class="row-list" id="healthBox" style="margin-top:8px;"></div>
+      <div class="row-list" id="financeList" style="margin-top:8px;"></div>
+    </div>
+  </section>
+
+  <!-- ==================== 6. 🤖 双核 AI 对话 ==================== -->
+  <section class="tab-pane" id="tab-ai">
+    <div class="card">
+      <div class="card-hd">
+        <div class="card-title">🤖 双核 AI 终端</div>
+        <div class="seg">
+          <button id="aiFishBtn" class="active" onclick="setAiMode('fish')">🐟 大肥鱼</button>
+          <button id="aiHakiBtn" onclick="setAiMode('hakimi')">🐱 哈基米</button>
+        </div>
+      </div>
+      <div class="chat-box" id="chatBox">
+        <div class="msg bot">J.A.R.V.I.S. 2.0 双核通信链路就绪。可随时切换「🐟 大肥鱼（日常快答）」或「🐱 哈基米（Mac mini 首席参谋）」。</div>
+      </div>
+      <div class="input-row">
+        <input id="chatInput" placeholder="输入指令或问题…" onkeydown="if(event.key==='Enter')sendChat()" />
+        <button class="btn-primary" id="chatSendBtn" onclick="sendChat()">发送</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<nav class="bottom-nav">
+  <button class="nav-btn active" data-tab="hud" onclick="openTab('hud')"><span class="ico">⚡</span><span>总控</span></button>
+  <button class="nav-btn" data-tab="home" onclick="openTab('home')"><span class="ico">🏠</span><span>家居能耗</span></button>
+  <button class="nav-btn" data-tab="study" onclick="openTab('study')"><span class="ico">📚</span><span>刷题副驾</span></button>
+  <button class="nav-btn" data-tab="tools" onclick="openTab('tools')"><span class="ico">🛠️</span><span>打印下载</span></button>
+  <button class="nav-btn" data-tab="life" onclick="openTab('life')"><span class="ico">📦</span><span>生活账单</span></button>
+  <button class="nav-btn" data-tab="ai" onclick="openTab('ai')"><span class="ico">🤖</span><span>对话</span></button>
+</nav>
+
+<!-- Settings Modal -->
+<div class="modal-bg" id="settingsModal">
+  <div class="modal">
+    <h3>⚙ J.A.R.V.I.S. 中枢连接配置</h3>
+    <div class="field">
+      <label>外网 / Tailscale HTTPS 地址（推荐，教室开麦必须 HTTPS）</label>
+      <input id="cfgRemote" placeholder="https://your-macmini.tailxxxx.ts.net" />
+    </div>
+    <div class="field">
+      <label>局域网内网地址（在家自动优先 1ms 直连）</label>
+      <input id="cfgLan" placeholder="http://192.168.1.x:18790" />
+    </div>
+    <div class="field">
+      <label>私有 apiToken（仅保存在本机浏览器 localStorage）</label>
+      <input id="cfgToken" type="password" placeholder="输入 Mac mini hub-config.json 中的 apiToken" />
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;">
+      <button class="btn-ghost" onclick="closeSettings()">取消</button>
+      <button class="btn-primary" onclick="saveSettings()">保存并重连</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const STORE_KEY = 'jarvis_hub_cfg_v1';
+let activeBase = '';
+let activeMode = '';
+let aiMode = 'fish';
+let lastOverview = null;
+let selectedRoomId = 'bedroom';
+let energyView = { kind: 'electric', range: 'daily', metric: 'usage' };
+let energyDataCache = null;
+let dlPollTimer = null;
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.remove('show'), 2800);
+}
+function toggleBox(id) {
+  const el = document.getElementById(id);
+  if (el) el.style.display = el.style.display === 'none' ? 'block' : 'none';
+}
+
+function getCfg() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
+    return {
+      remote: (raw.remote || '').replace(/\/+$/, ''),
+      lan: (raw.lan || '').replace(/\/+$/, ''),
+      token: (raw.token || '').trim(),
+    };
+  } catch { return { remote: '', lan: '', token: '' }; }
+}
+function applyUrlBootstrap() {
+  if (!location.hash || location.hash.length < 3) return;
+  const sp = new URLSearchParams(location.hash.slice(1));
+  const cur = getCfg();
+  let changed = false;
+  if (sp.get('remote')) { cur.remote = sp.get('remote').replace(/\/+$/, ''); changed = true; }
+  if (sp.get('lan')) { cur.lan = sp.get('lan').replace(/\/+$/, ''); changed = true; }
+  if (sp.get('token')) { cur.token = sp.get('token').trim(); changed = true; }
+  if (changed) {
+    localStorage.setItem(STORE_KEY, JSON.stringify(cur));
+    history.replaceState(null, '', location.pathname + location.search);
+    showToast('已自动导入中枢连接配置 ✅');
+  }
+}
+function openSettings() {
+  const c = getCfg();
+  document.getElementById('cfgRemote').value = c.remote;
+  document.getElementById('cfgLan').value = c.lan;
+  document.getElementById('cfgToken').value = c.token;
+  document.getElementById('settingsModal').classList.add('open');
+}
+function closeSettings() { document.getElementById('settingsModal').classList.remove('open'); }
+function saveSettings() {
+  const next = {
+    remote: document.getElementById('cfgRemote').value.trim().replace(/\/+$/, ''),
+    lan: document.getElementById('cfgLan').value.trim().replace(/\/+$/, ''),
+    token: document.getElementById('cfgToken').value.trim(),
+  };
+  localStorage.setItem(STORE_KEY, JSON.stringify(next));
+  closeSettings();
+  activeBase = '';
+  initConnection();
+}
+
+async function probeEndpoint(base, timeoutMs) {
+  if (!base) return false;
+  try {
+    const r = await fetch(base + '/api/health', { signal: AbortSignal.timeout(timeoutMs) });
+    if (!r.ok) return false;
+    const j = await r.json();
+    return Boolean(j && j.ok);
+  } catch { return false; }
+}
+
+async function resolveBaseUrl() {
+  const cfg = getCfg();
+  const isHostedOnHub = !location.hostname.endsWith('github.io') && location.protocol.startsWith('http');
+  if (isHostedOnHub) {
+    if (await probeEndpoint(location.origin, 2500)) {
+      activeBase = location.origin;
+      activeMode = location.hostname.endsWith('.ts.net') || location.hostname.startsWith('100.') ? 'ts' : 'lan';
+      return activeBase;
+    }
+  }
+  const candidates = location.protocol === 'https:'
+    ? [{ url: cfg.remote, mode: 'ts' }, { url: cfg.lan, mode: 'lan' }]
+    : [{ url: cfg.lan, mode: 'lan' }, { url: cfg.remote, mode: 'ts' }];
+  for (const c of candidates) {
+    if (!c.url) continue;
+    if (await probeEndpoint(c.url, c.mode === 'lan' ? 1400 : 3500)) {
+      activeBase = c.url;
+      activeMode = c.mode;
+      return activeBase;
+    }
+  }
+  activeBase = cfg.remote || cfg.lan || '';
+  activeMode = 'err';
+  return activeBase;
+}
+
+async function apiFetch(path, opts = {}) {
+  const cfg = getCfg();
+  if (!activeBase) await resolveBaseUrl();
+  if (!activeBase) throw new Error('请先点击右上角 ⚙ 填写中枢地址和 Token');
+  const headers = { ...(opts.headers || {}) };
+  if (cfg.token) headers['Authorization'] = 'Bearer ' + cfg.token;
+  if (opts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+  const r = await fetch(activeBase + path, { ...opts, headers, signal: AbortSignal.timeout(opts.timeoutMs || 30000) });
+  const j = await r.json().catch(() => ({ ok: false, error: 'HTTP ' + r.status }));
+  if (r.status === 401) { showToast('鉴权失败，请检查右上角 ⚙ apiToken'); openSettings(); }
+  return j;
+}
+
+function updateNetPill() {
+  const pill = document.getElementById('netPill');
+  if (activeMode === 'lan') { pill.className = 'pill lan'; pill.textContent = '● LAN 局域网'; }
+  else if (activeMode === 'ts') { pill.className = 'pill ts'; pill.textContent = '● TAILSCALE'; }
+  else { pill.className = 'pill err'; pill.textContent = '● 未连接'; }
+}
+function fmtUptime(sec) {
+  sec = Number(sec || 0);
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  return h > 0 ? `${h}h ${m}m` : `${m}m`;
+}
+
+// ==================== 1. Render 40A Gauge + Washer ====================
+function renderPowerAndWasher(p) {
+  if (!p) return;
+  const maxA = Number(p.contractAmps || 40);
+  const curA = Math.min(maxA, Math.max(0, Number(p.totalAmps || 0)));
+  const ratio = curA / maxA;
+  const arcLen = 270;
+  const arc = document.getElementById('gaugeArc');
+  arc.setAttribute('stroke-dashoffset', String((arcLen * (1 - ratio)).toFixed(1)));
+  arc.setAttribute('stroke', p.level === 'danger' ? 'var(--rose)' : (p.level === 'warn' ? 'var(--amber)' : 'var(--green)'));
+  document.getElementById('gaugeAmpsTxt').textContent = `${curA.toFixed(1)} A`;
+  document.getElementById('gaugeWattsTxt').textContent = `${Math.round(p.totalWatts || 0)} W / ${maxA * 100} W`;
+  document.getElementById('powerSourceMeta').textContent = p.source === 'smart_meter_b_route'
+    ? '智能电表 B-Route'
+    : (p.source === 'tapo_plugs' ? `Tapo 实时 (${p.devices.length}路)` : '待接入 Tapo P110M');
+  const hdEl = document.getElementById('hairDryerAdvice');
+  hdEl.innerHTML = p.hairDryerSafe
+    ? `<span style="color:var(--green)">✅ 余量 ${p.headroomAmps}A (${p.headroomWatts}W) · 吹头发不会跳闸</span>`
+    : `<span style="color:var(--rose)">⚠️ 仅剩 ${p.headroomAmps}A · 建议先点「40A 吹发护闸」</span>`;
+
+  const w = p.washer || {};
+  const stageMap = { idle: '待机中', washing: '💧 洗涤中', spinning: '🌀 脱水中', drying: '🔥 烘干中', done: '✅ 已洗完待取' };
+  document.getElementById('washerTitle').textContent = (stageMap[w.stage] || '待机中') + (w.watts != null ? ` (${Math.round(w.watts)}W)` : '');
+  document.getElementById('washerAdvice').textContent = w.balconyAdvice || '';
+  const btns = document.querySelectorAll('#washerSteps .w-step');
+  ['washing', 'spinning', 'drying', 'done'].forEach((st, i) => {
+    if (btns[i]) btns[i].classList.toggle('active', w.stage === st);
+  });
+
+  const devEl = document.getElementById('powerDeviceList');
+  if (p.devices && p.devices.length) {
+    devEl.innerHTML = p.devices.slice(0, 6).map((d) => `<span class="tag tag-cyan" style="margin:2px;display:inline-block;">${esc(d.name)} ${d.watts}W</span>`).join('');
+  } else {
+    devEl.textContent = '把 6 个 Tapo P110M 接进 Home Assistant 后，各电器瓦数会自动点亮这里。';
+  }
+}
+
+// ==================== 2. Render 401 2D Interactive Floorplan ====================
+function renderFloorplan(fp) {
+  if (!fp || !Array.isArray(fp.rooms)) return;
+  const svg = document.getElementById('floorplanSvg');
+  svg.innerHTML = fp.rooms.map((r) => {
+    const isSel = r.id === selectedRoomId;
+    const hasTemp = r.temp !== null && r.temp !== undefined;
+    const hasMotion = (r.nightlights || []).some((n) => n.lastMotion && (Date.now() - new Date(n.lastMotion).getTime() < 15 * 60000));
+    const onCount = (r.controls || []).filter((c) => c.state === 'on' || c.state === 'heat' || c.state === 'cool').length;
+    const fill = isSel ? 'var(--accent-soft)' : (onCount > 0 ? 'var(--green-soft)' : 'var(--panel)');
+    const stroke = isSel ? 'var(--accent)' : (onCount > 0 ? 'var(--green)' : 'var(--line)');
+    const cy = r.y + r.h / 2;
+    return `<g class="fp-room ${isSel ? 'selected' : ''}" onclick="selectRoom('${esc(r.id)}')">
+      <rect x="${r.x}" y="${r.y}" width="${r.w}" height="${r.h}" rx="10" fill="${fill}" stroke="${stroke}" stroke-width="${isSel ? 2.4 : 1.4}"/>
+      <text x="${r.x + 10}" y="${r.y + 18}" fill="var(--text)" font-size="11.5" font-weight="700">${esc(r.name)}</text>
+      ${hasTemp ? `<text x="${r.x + r.w / 2}" y="${cy + 6}" text-anchor="middle" fill="var(--accent)" font-size="15" font-weight="800">${esc(r.temp)}°C</text>` : ''}
+      ${r.hum ? `<text x="${r.x + r.w / 2}" y="${cy + 22}" text-anchor="middle" fill="var(--teal)" font-size="10.5">💧 ${esc(r.hum)}%</text>` : ''}
+      ${hasMotion ? `<circle cx="${r.x + r.w - 14}" cy="${r.y + 14}" r="4.5" fill="var(--amber)"><animate attributeName="opacity" values="1;0.3;1" dur="1.6s" repeatCount="indefinite"/></circle>` : ''}
+      ${(r.nightlights && r.nightlights.length) ? `<text x="${r.x + 10}" y="${r.y + r.h - 8}" fill="var(--amber)" font-size="9.5">🌙×${r.nightlights.length}</text>` : ''}
+      ${(r.controls && r.controls.length) ? `<text x="${r.x + r.w - 8}" y="${r.y + r.h - 8}" text-anchor="end" fill="var(--green)" font-size="9.5">💡${onCount}/${r.controls.length}</text>` : ''}
+    </g>`;
+  }).join('');
+  renderRoomDrawer(fp);
+}
+
+function selectRoom(id) {
+  selectedRoomId = id;
+  if (lastOverview && lastOverview.floorplan) renderFloorplan(lastOverview.floorplan);
+}
+
+function renderRoomDrawer(fp) {
+  const drawer = document.getElementById('roomDrawer');
+  const room = (fp.rooms || []).find((r) => r.id === selectedRoomId) || (fp.rooms || [])[0];
+  if (!room) return;
+  const rows = [];
+  for (const s of (room.sensors || [])) {
+    rows.push(`<div class="row-item">
+      <div class="row-main"><div class="row-title">🌡️ ${esc(s.name)}</div><div class="row-sub">温度 ${esc(s.temp ?? '--')}°C · 湿度 ${esc(s.hum ?? '--')}%</div></div>
+      <select style="width:105px;padding:4px 6px;font-size:11px;" onchange="bindDeviceRoom('${esc(s.key)}', this.value)">
+        ${fp.rooms.map((rm) => `<option value="${esc(rm.id)}" ${rm.id === room.id ? 'selected' : ''}>归属:${esc(rm.name.split(' ')[0])}</option>`).join('')}
+      </select>
+    </div>`);
+  }
+  for (const n of (room.nightlights || [])) {
+    const mot = n.lastMotion ? new Date(n.lastMotion).toLocaleTimeString('zh-CN', { hour12: false }) : '--';
+    rows.push(`<div class="row-item"><div class="row-main"><div class="row-title">🌙 ${esc(n.name)}</div><div class="row-sub">最近移动 ${esc(mot)} · 光照 ${esc(n.lux || '--')}lx</div></div><span class="tag tag-green">🔋${esc(n.battery || '--')}%</span></div>`);
+  }
+  for (const c of (room.controls || [])) {
+    const isOn = c.state === 'on' || c.state === 'heat' || c.state === 'cool';
+    rows.push(`<div class="row-item"><div class="row-main"><div class="row-title">💡 ${esc(c.name)}</div><div class="row-sub">${esc(c.entityId)}</div></div><button class="${isOn ? 'btn-ok' : 'btn-ghost'}" onclick="toggleHa('${esc(c.domain)}','${esc(c.entityId)}')">${isOn ? '● 开启' : '○ 关闭'}</button></div>`);
+  }
+  drawer.innerHTML = `<div class="card-hd" style="margin-bottom:6px;"><div class="card-title">📍 ${esc(room.name)}</div><div class="card-meta">${room.temp != null ? (room.temp + '°C / ' + (room.hum || '--') + '%') : '暂未绑定温湿度计'}</div></div>
+    <div class="row-list">${rows.length ? rows.join('') : '<div class="empty">该房间暂无已绑定设备（接入 SwitchBot / Tapo 后可直接在此分配房间与一键开关）</div>'}</div>`;
+}
+
+async function bindDeviceRoom(deviceKey, roomId) {
+  const r = await apiFetch('/api/jarvis/floorplan/bind', { method: 'POST', body: JSON.stringify({ deviceKey, roomId }) });
+  if (r.ok) { showToast('已更新设备房间归属 ✅'); refreshAll(); }
+}
+
+// ==================== 3. Render Keiyo Gas Predicted vs Actual Dual-Line SVG Chart ====================
+function setEnergyView(field, val) {
+  energyView[field] = val;
+  document.getElementById('enKindE').classList.toggle('active', energyView.kind === 'electric');
+  document.getElementById('enKindG').classList.toggle('active', energyView.kind === 'gas');
+  document.getElementById('enRangeD').classList.toggle('active', energyView.range === 'daily');
+  document.getElementById('enRangeM').classList.toggle('active', energyView.range === 'monthly');
+  document.getElementById('enMetricU').classList.toggle('active', energyView.metric === 'usage');
+  document.getElementById('enMetricY').classList.toggle('active', energyView.metric === 'yen');
+  if (energyDataCache) renderKeiyoChart(energyDataCache);
+}
+
+function renderKeiyoChart(en) {
+  energyDataCache = en;
+  if (!en) return;
+  const mp = document.getElementById('enMonthPick');
+  if (!mp.value) mp.value = en.month || '';
+  document.getElementById('keiyoApiNote').textContent = en.apiNote || '';
+  const tfE = en.electricTariff || {};
+  const tfG = en.gasTariff || {};
+  if (!document.getElementById('tfFuelAdj').value) document.getElementById('tfFuelAdj').value = tfE.fuelAdjRate ?? -5.32;
+  if (!document.getElementById('tfBaseE').value) document.getElementById('tfBaseE').value = tfE.dailyBaselineKwh ?? 9.5;
+  if (!document.getElementById('tfBaseG').value) document.getElementById('tfBaseG').value = tfG.dailyBaselineM3 ?? 1.15;
+
+  const block = energyView.kind === 'gas' ? en.gas : en.electric;
+  const unit = energyView.metric === 'yen' ? '¥' : block.unit;
+  const daily = block.daily;
+  const isDaily = energyView.range === 'daily';
+  const rows = isDaily ? daily.points : block.monthly;
+
+  const predVals = rows.map((p) => {
+    if (isDaily) return energyView.metric === 'yen' ? p.predCumYen : p.predCum;
+    return energyView.metric === 'yen' ? p.predYen : p.predVal;
+  });
+  const actVals = rows.map((p) => {
+    if (isDaily) return energyView.metric === 'yen' ? p.actCumYen : p.actCum;
+    return energyView.metric === 'yen' ? p.actYen : p.actVal;
+  });
+
+  // Summary stats
+  document.getElementById('energySummaryGrid').innerHTML = `
+    <div class="stat"><div class="stat-k">${energyView.kind === 'gas' ? '燃气' : '电力'}当月预测</div><div class="stat-v">${daily.monthPredVal} ${block.unit}</div><div class="stat-s">约 ¥${Number(daily.monthPredYen || 0).toLocaleString()}</div></div>
+    <div class="stat"><div class="stat-k">已录入实绩</div><div class="stat-v" style="color:var(--green)">${daily.actualSoFarVal} ${block.unit}</div><div class="stat-s">${daily.actualDays} 天实测数据</div></div>
+    <div class="stat"><div class="stat-k">当前日均速率</div><div class="stat-v">${daily.dailyEst} ${block.unit}/日</div><div class="stat-s">${daily.hasAnyActual ? '已按实绩自校准' : '按基准模型估算'}</div></div>
+    <div class="stat"><div class="stat-k">气+电本月合计估算</div><div class="stat-v" style="color:var(--amber)">¥${Number(en.combinedMonthPredYen || 0).toLocaleString()}</div><div class="stat-s">京葉ガス 40A + 一般料金</div></div>
+  `;
+
+  // Draw crisp dual-line SVG
+  const W = 600, H = 220, padL = 52, padR = 16, padT = 18, padB = 30;
+  const cw = W - padL - padR, ch = H - padT - padB;
+  const allNums = [...predVals, ...actVals.filter((v) => v !== null && v !== undefined)];
+  const maxV = Math.max(10, ...allNums) * 1.12;
+  const xAt = (i) => padL + (rows.length > 1 ? (i / (rows.length - 1)) * cw : cw / 2);
+  const yAt = (v) => padT + ch - (Math.max(0, Number(v || 0)) / maxV) * ch;
+
+  // Grid lines
+  let gridHtml = '';
+  for (let g = 0; g <= 4; g++) {
+    const val = (maxV / 4) * g;
+    const y = yAt(val);
+    gridHtml += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--line)" stroke-width="1"/>`;
+    const lbl = energyView.metric === 'yen' ? ('¥' + Math.round(val)) : val.toFixed(0);
+    gridHtml += `<text x="${padL - 6}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="10">${lbl}</text>`;
+  }
+
+  // X labels
+  const stepX = isDaily ? Math.ceil(rows.length / 7) : 1;
+  let xLblHtml = '';
+  rows.forEach((r, i) => {
+    if (i % stepX === 0 || i === rows.length - 1) {
+      xLblHtml += `<text x="${xAt(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="var(--muted)" font-size="10">${esc(r.label)}</text>`;
+    }
+  });
+
+  // Predicted polyline (dashed accent) + soft area
+  const predPts = predVals.map((v, i) => `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(' ');
+  const predArea = `${padL},${padT + ch} ${predPts} ${xAt(rows.length - 1).toFixed(1)},${padT + ch}`;
+
+  // Actual polyline (solid green segments + dots)
+  let actPath = '';
+  let actDots = '';
+  let penDown = false;
+  actVals.forEach((v, i) => {
+    if (v === null || v === undefined) { penDown = false; return; }
+    const x = xAt(i).toFixed(1), y = yAt(v).toFixed(1);
+    actPath += (penDown ? ` L ${x} ${y}` : ` M ${x} ${y}`);
+    penDown = true;
+    actDots += `<circle cx="${x}" cy="${y}" r="3.8" fill="var(--green)" stroke="var(--panel)" stroke-width="1.4"><title>${esc(rows[i].label)} 实际: ${v} ${unit}</title></circle>`;
+  });
+
+  const predEnd = predVals[predVals.length - 1] ?? 0;
+  const endTag = `<text x="${W - padR - 2}" y="${Math.max(padT + 10, yAt(predEnd) - 6).toFixed(1)}" text-anchor="end" fill="var(--accent)" font-size="10.5" font-weight="700">预测 ${energyView.metric === 'yen' ? ('¥' + Math.round(predEnd)) : (predEnd + ' ' + block.unit)}</text>`;
+
+  document.getElementById('keiyoChartSvg').innerHTML = `
+    <defs>
+      <linearGradient id="predGrad" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#2563eb" stop-opacity="0.18"/>
+        <stop offset="100%" stop-color="#2563eb" stop-opacity="0.01"/>
+      </linearGradient>
+    </defs>
+    ${gridHtml}
+    ${xLblHtml}
+    <polygon points="${predArea}" fill="url(#predGrad)"/>
+    <polyline points="${predPts}" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-dasharray="6 4"/>
+    ${actPath ? `<path d="${actPath}" fill="none" stroke="var(--green)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>` : ''}
+    ${actDots}
+    ${endTag}
+  `;
+}
+
+async function reloadEnergyMonth() {
+  const m = document.getElementById('enMonthPick').value;
+  const r = await apiFetch('/api/jarvis/energy/series?month=' + encodeURIComponent(m || ''));
+  if (r.ok && r.energy) renderKeiyoChart(r.energy);
+}
+async function submitEnergyReading() {
+  const date = document.getElementById('enDate').value || new Date().toISOString().slice(0, 10);
+  const value = Number(document.getElementById('enVal').value);
+  const yenRaw = document.getElementById('enYen').value;
+  if (Number.isNaN(value) || value < 0 || document.getElementById('enVal').value === '') return showToast('请填写用量数值');
+  const r = await apiFetch('/api/jarvis/energy/reading', {
+    method: 'POST',
+    body: JSON.stringify({
+      kind: energyView.kind,
+      date,
+      value,
+      yen: yenRaw !== '' ? Number(yenRaw) : null,
+      month: document.getElementById('enMonthPick').value || '',
+    }),
+  });
+  if (r.ok) {
+    document.getElementById('enVal').value = '';
+    document.getElementById('enYen').value = '';
+    showToast('✅ 实际读数已写入并刷新双折线图');
+    if (r.energy) renderKeiyoChart(r.energy);
+  } else showToast('录入失败：' + (r.error || ''));
+}
+async function submitEnergyCsv() {
+  const csvText = document.getElementById('enCsvText').value.trim();
+  if (!csvText) return showToast('请先粘贴 CSV 数据');
+  const r = await apiFetch('/api/jarvis/energy/import-csv', {
+    method: 'POST',
+    body: JSON.stringify({ kind: energyView.kind, csvText, month: document.getElementById('enMonthPick').value || '' }),
+  });
+  if (r.ok) {
+    document.getElementById('enCsvText').value = '';
+    showToast(`✅ 成功导入 ${r.imported} 条实际数据`);
+    if (r.energy) renderKeiyoChart(r.energy);
+  } else showToast(r.error || '导入失败');
+}
+async function saveEnergyTariff() {
+  const fuelAdjRate = Number(document.getElementById('tfFuelAdj').value);
+  const dailyBaselineKwh = Number(document.getElementById('tfBaseE').value);
+  const dailyBaselineM3 = Number(document.getElementById('tfBaseG').value);
+  const r = await apiFetch('/api/jarvis/energy/config', {
+    method: 'POST',
+    body: JSON.stringify({ electricTariff: { fuelAdjRate, dailyBaselineKwh }, gasTariff: { dailyBaselineM3 } }),
+  });
+  if (r.ok && r.energy) { showToast('⚙️ 京葉ガス费率已更新'); renderKeiyoChart(r.energy); }
+}
+
+// ==================== 4. Render Full Overview ====================
+function formatDeepSeekSummary(ds) {
+  if (!ds) return { text: '未绑定', sub: '未配置查账 Key', color: 'var(--muted)', low: false };
+  if (!ds.ok) return { text: '查询异常', sub: ds.error || '稍后重试', color: 'var(--rose)', low: true };
+  const cny = ds.cny && Number.isFinite(Number(ds.cny.total)) ? Number(ds.cny.total) : null;
+  const usd = ds.usd && Number.isFinite(Number(ds.usd.total)) ? Number(ds.usd.total) : 0;
+  let text = cny !== null ? `¥${cny.toFixed(2)}` : (usd > 0 ? `$${usd.toFixed(2)}` : '--');
+  if (cny !== null && usd > 0) text += ` / $${usd.toFixed(2)}`;
+  const color = !ds.isAvailable ? 'var(--rose)' : (ds.isLow ? 'var(--amber)' : 'var(--green)');
+  const sub = !ds.isAvailable
+    ? '⚠️ 余额耗尽已停用'
+    : (ds.isLow ? `🟠 偏低（≤¥${ds.lowThresholdCny ?? 5} 预警）` : `充值 ¥${Number((ds.cny && ds.cny.toppedUp) || 0).toFixed(2)} + 赠 ¥${Number((ds.cny && ds.cny.granted) || 0).toFixed(2)}`);
+  return { text, sub, color, low: Boolean(ds.isLow || !ds.isAvailable) };
+}
+
+function fmtSignedMoney(val, cur = 'JPY') {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return '--';
+  const sym = cur === 'USD' ? '$' : (cur === 'CNY' ? '¥' : '¥');
+  const sign = n > 0 ? '+' : (n < 0 ? '-' : '');
+  return `${sign}${sym}${Math.abs(Math.round(n)).toLocaleString()}`;
+}
+
+async function refreshMarketNow() {
+  showToast('📈 正在拉取最新证券行情…');
+  const r = await apiFetch('/api/jarvis/quick', { method: 'POST', body: JSON.stringify({ action: 'refresh_market' }) });
+  if (r && r.ok) { showToast('📈 行情与收益已更新'); refreshAll(); }
+  else showToast('刷新行情失败');
+}
+
+function renderOverview(d) {
+  lastOverview = d;
+  document.getElementById('lastSync').textContent = '同步于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  document.getElementById('subStatus').textContent = `${d.system.hostname || 'Mac mini'} · 在线运行中`;
+
+  const q5 = d.system.agyQuota && d.system.agyQuota['gemini-5h'];
+  const qw = d.system.agyQuota && d.system.agyQuota['gemini-weekly'];
+  const dsInfo = formatDeepSeekSummary(d.sentinel && d.sentinel.deepSeek);
+  const topUpUrl = (d.sentinel && d.sentinel.deepSeekTopUpUrl) || 'https://platform.deepseek.com/top_up';
+  const enPred = d.energy ? d.energy.combinedMonthPredYen : 0;
+
+  const finSum = d.finance && d.finance.summary;
+  const dayPnl = finSum ? Number(finSum.dayPnl || 0) : null;
+  const unPnl = finSum ? Number(finSum.unrealizedPnl || 0) : null;
+  const unPct = finSum && finSum.unrealizedPct !== null ? Number(finSum.unrealizedPct) : null;
+  const finCur = (finSum && finSum.currency) || 'JPY';
+  const dayColor = dayPnl == null ? 'var(--muted)' : (dayPnl > 0 ? 'var(--green)' : (dayPnl < 0 ? 'var(--rose)' : 'var(--text)'));
+  const unColor = unPnl == null ? 'var(--muted)' : (unPnl > 0 ? 'var(--green)' : (unPnl < 0 ? 'var(--rose)' : 'var(--text)'));
+
+  document.getElementById('coreStats').innerHTML = `
+    <div class="stat">
+      <div class="stat-k" style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+        <span>📈 证券今日收益</span>
+        <button class="btn-ghost" style="padding:1px 6px;font-size:10.5px;" onclick="refreshMarketNow()">⟳</button>
+      </div>
+      <div class="stat-v" style="color:${dayColor}">${finSum ? esc(fmtSignedMoney(dayPnl, finCur)) : '--'}</div>
+      <div class="stat-s" style="color:${unColor};font-weight:700;">总浮盈 ${finSum ? esc(fmtSignedMoney(unPnl, finCur)) : '--'}${unPct !== null ? ` (${unPct >= 0 ? '+' : ''}${unPct.toFixed(2)}%)` : ''}</div>
+    </div>
+    <div class="stat">
+      <div class="stat-k" style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+        <span>🐟 大肥鱼 / DSH</span>
+        <a href="${esc(topUpUrl)}" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;font-weight:700;font-size:11px;">💳 充值 ↗</a>
+      </div>
+      <div class="stat-v" style="color:${dsInfo.color}">${esc(dsInfo.text)}</div>
+      <div class="stat-s">🐱 哈基米 ${q5 ? q5.lastPct + '%' : '--'} · 周 ${qw ? qw.lastPct + '%' : '--'}</div>
+    </div>
+    <div class="stat">
+      <div class="stat-k">Mac mini / Windows</div>
+      <div class="stat-v" style="color:var(--green)">在线 <span style="font-size:12px;font-weight:700;color:${d.system.windowsAlive ? 'var(--accent)' : 'var(--amber)'}">· PC ${d.system.windowsAlive ? '在线' : '离线'}</span></div>
+      <div class="stat-s">运行 ${fmtUptime(d.system.uptimeSec)} · 剩 ${d.system.freeMemGb}GB</div>
+    </div>
+    <div class="stat">
+      <div class="stat-k">京葉ガス本月预估</div>
+      <div class="stat-v" style="color:var(--amber)">¥${Number(enPred || 0).toLocaleString()}</div>
+      <div class="stat-s">40A 电力 + 燃气</div>
+    </div>
+  `;
+
+  // Compact live position strip right under core stats
+  const hudFinEl = document.getElementById('hudFinanceStrip');
+  const posList = (d.finance && d.finance.positions) || [];
+  if (posList.length) {
+    hudFinEl.style.display = 'block';
+    hudFinEl.innerHTML = posList.map((p) => {
+      const pDayCol = p.dayPnl > 0 ? 'var(--green)' : (p.dayPnl < 0 ? 'var(--rose)' : 'var(--sub)');
+      const pUnCol = p.unrealizedPnl > 0 ? 'var(--green)' : (p.unrealizedPnl < 0 ? 'var(--rose)' : 'var(--sub)');
+      const chg = Number.isFinite(Number(p.changePct)) ? `${p.changePct >= 0 ? '+' : ''}${Number(p.changePct).toFixed(2)}%` : '';
+      return `<div class="row-item">
+        <div class="row-main">
+          <div class="row-title">💼 ${esc(p.name)} <span style="font-weight:500;color:var(--muted);font-size:12px;">(${esc(p.symbol)} · ${esc(p.qty)}${esc(p.unit || '')}${p.marketPhaseLabel ? ' · ' + esc(p.marketPhaseLabel) : ''})</span></div>
+          <div class="row-sub">现价 ¥${Number(p.livePrice || 0).toLocaleString()} ${chg ? '(' + chg + ')' : ''} · 成本 ¥${Number(p.avgCost || 0).toLocaleString()} · 市值 ¥${Number(p.marketValue || 0).toLocaleString()}</div>
+        </div>
+        <div style="text-align:right;flex-shrink:0;">
+          <div style="font-size:13px;font-weight:800;color:${pDayCol};">今日 ${esc(fmtSignedMoney(p.dayPnl, p.currency))}</div>
+          <div style="font-size:11.5px;font-weight:700;color:${pUnCol};">浮盈 ${esc(fmtSignedMoney(p.unrealizedPnl, p.currency))} (${p.unrealizedPct >= 0 ? '+' : ''}${Number(p.unrealizedPct || 0).toFixed(2)}%)</div>
+        </div>
+      </div>`;
+    }).join('');
+  } else {
+    hudFinEl.style.display = 'none';
+  }
+
+  // 40A Power & Washer
+  renderPowerAndWasher(d.power);
+
+  // Climate (paired by deviceKey)
+  const ha = d.home || {};
+  document.getElementById('haCount').textContent = ha.ok ? `HA 在线 · ${ha.totalEntities} 实体` : 'HA 未连接';
+  const temps = (ha.climateSensors || []).filter((x) => x.kind === 'temperature');
+  const hums = (ha.climateSensors || []).filter((x) => x.kind === 'humidity');
+  const humByKey = new Map(hums.map((h) => [h.deviceKey || h.name, h]));
+  document.getElementById('hudClimate').innerHTML = temps.length ? temps.map((t, idx) => {
+    const h = humByKey.get(t.deviceKey || t.name) || hums[idx];
+    const label = (t.name || '').replace(/温度|相对湿度|湿度/g, '').trim() || ('房间 ' + (idx + 1));
+    return `<div class="stat"><div class="stat-k">${esc(label)}</div><div class="stat-v">${esc(t.state)}°C</div><div class="stat-s">${h ? ('湿度 ' + esc(h.state) + '%') : ''}</div></div>`;
+  }).join('') : '<div class="empty">暂无温湿度传感器读数</div>';
+
+  // Floorplan + Keiyo Dual-Line Chart
+  renderFloorplan(d.floorplan);
+  renderKeiyoChart(d.energy);
+
+  // Xbox status
+  const xb = (ha.xbox || [])[0];
+  document.getElementById('xboxMeta').textContent = xb ? `${xb.name} · ${xb.state}${xb.mediaTitle ? (' · ' + xb.mediaTitle) : ''}` : '待在 HA 接入 Xbox 集成';
+
+  // Nightlights
+  const nls = ha.nightlights || [];
+  document.getElementById('nightlightList').innerHTML = nls.length ? nls.map((n) => {
+    const mot = n.lastMotion ? new Date(n.lastMotion).toLocaleTimeString('zh-CN', { hour12: false }) : '--';
+    return `<div class="row-item"><div class="row-main"><div class="row-title">${esc(n.name)}</div><div class="row-sub">最近移动：${esc(mot)} · 光照：${esc(n.lux || '--')} lx</div></div><span class="tag tag-green">🔋 ${esc(n.battery || '--')}%</span></div>`;
+  }).join('') : '<div class="empty">未检测到小米夜灯</div>';
+
+  // HA Controls
+  const ctrls = ha.controls || [];
+  document.getElementById('haControls').innerHTML = ctrls.length ? ctrls.map((c) => {
+    const isOn = c.state === 'on' || c.state === 'heat' || c.state === 'cool';
+    return `<div class="row-item"><div class="row-main"><div class="row-title">${esc(c.name)}</div><div class="row-sub">${esc(c.entityId)}${c.temp !== null ? (' · ' + c.temp + '°C') : ''}</div></div>
+      <button class="${isOn ? 'btn-ok' : 'btn-ghost'}" onclick="toggleHa('${esc(c.domain)}','${esc(c.entityId)}')">${isOn ? '● 已开启' : '○ 已关闭'}</button></div>`;
+  }).join('') : '<div class="empty">后续接上 SwitchBot / Tapo / 灯泡后将自动出现在这里</div>';
+
+  // Services
+  let hostIp = location.hostname;
+  try { hostIp = new URL(activeBase).hostname || hostIp; } catch {}
+  document.getElementById('serviceLinks').innerHTML = `
+    <a class="cmd-btn" style="text-decoration:none;" href="http://${hostIp}:8123" target="_blank"><span class="em">🏡</span><span>Home Assistant</span><span class="sub">:8123</span></a>
+    <a class="cmd-btn" style="text-decoration:none;" href="http://${hostIp}:8096" target="_blank"><span class="em">🎬</span><span>Jellyfin 影音库</span><span class="sub">:8096</span></a>
+    <a class="cmd-btn" style="text-decoration:none;" href="http://${hostIp}:5244" target="_blank"><span class="em">☁️</span><span>OpenList 网盘</span><span class="sub">:5244</span></a>
+    <a class="cmd-btn" style="text-decoration:none;" href="${esc(activeBase)}/lecture/" target="_blank"><span class="em">🎓</span><span>课堂副驾驶</span><span class="sub">/lecture/</span></a>
+  `;
+
+  // Study / Question Bank
+  renderStudy(d.study);
+
+  // Printers & Downloads
+  const pr = d.printers || {};
+  document.getElementById('printerStatusLine').textContent = pr.note || 'CUPS 就绪';
+  renderDownloads(d.downloads || []);
+
+  // Parcels with 1-tap Sign-Off button
+  const ps = d.parcels || [];
+  document.getElementById('parcelList').innerHTML = ps.length ? ps.map((p) => `
+    <div class="row-item">
+      <div class="row-main">
+        <div class="row-title">${esc(p.item)}</div>
+        <div class="row-sub">${esc(p.carrier.toUpperCase())} ${esc(p.trackingNo)} · ${esc(p.statusText || p.status)}</div>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+        <span class="tag ${p.status === 'delivered' ? 'tag-green' : 'tag-amber'}">${esc(p.etaDate || p.status)}</span>
+        <button class="btn-ok" onclick="markParcelDone('${esc(p.id || p.trackingNo)}')">✅ 已收</button>
+      </div>
+    </div>
+  `).join('') : '<div class="empty">当前没有在途快递</div>';
+
+  // Sentinel (DeepSeek + AGY + Subscriptions)
+  renderSentinel(d.sentinel, d.system.agyQuota);
+
+  // Calendar + Reminders
+  const cals = d.calendar || [];
+  const rems = d.reminders || [];
+  document.getElementById('calCount').textContent = `${cals.length} 日程 · ${rems.length} 提醒`;
+  const mergedCal = [
+    ...cals.map((c) => {
+      const dt = new Date(c.start);
+      const t = isNaN(dt) ? c.start : dt.toLocaleString('zh-CN', { month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false });
+      return `<div class="row-item"><div class="row-main"><div class="row-title">${esc(c.subject)}</div><div class="row-sub">${esc(c.location || 'iCloud 日历')}</div></div><span class="tag tag-cyan">${esc(t)}</span></div>`;
+    }),
+    ...rems.map((r) => {
+      const t = new Date(r.at).toLocaleString('zh-CN', { month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false });
+      return `<div class="row-item"><div class="row-main"><div class="row-title">⏰ ${esc(r.label)}</div><div class="row-sub">本地提醒</div></div><span class="tag tag-purp">${esc(t)}</span></div>`;
+    }),
+  ];
+  document.getElementById('calList').innerHTML = mergedCal.length ? mergedCal.join('') : '<div class="empty">近 7 天暂无日程或提醒</div>';
+
+  // Ledger
+  const lg = d.ledger || {};
+  const mt = lg.monthTotals || { mufg: 0, smbc: 0 };
+  document.getElementById('ledgerMonth').textContent = lg.month || '--';
+  document.getElementById('ledgerTotals').innerHTML = `
+    <div class="stat"><div class="stat-k">MUFG 本月支出</div><div class="stat-v">¥${Number(mt.mufg||0).toLocaleString()}</div></div>
+    <div class="stat"><div class="stat-k">SMBC 本月支出</div><div class="stat-v">¥${Number(mt.smbc||0).toLocaleString()}</div></div>
+  `;
+  document.getElementById('ledgerList').innerHTML = (lg.recent || []).map((e) => `
+    <div class="row-item"><div class="row-main"><div class="row-title">${esc(e.merchant)}</div><div class="row-sub">${esc(e.at)} · ${esc((e.bank||'').toUpperCase())} · ${esc(e.category||'')}</div></div>
+    <span class="tag ${e.dir < 0 ? 'tag-rose' : 'tag-green'}">${e.dir < 0 ? '-' : '+'}¥${Number(e.amount||0).toLocaleString()}</span></div>
+  `).join('') || '<div class="empty">暂无账目</div>';
+
+  // JP Life + Health + Finance
+  const jp = d.jpLife || {};
+  document.getElementById('jpLifeList').innerHTML = `
+    <div class="row-item"><div class="row-main"><div class="row-title">🌧️ 降雨雷达</div><div class="row-sub">${esc(jp.rain || '暂无雨云告警')}</div></div></div>
+    <div class="row-item"><div class="row-main"><div class="row-title">🚃 关东电车</div><div class="row-sub">${esc(jp.train || '运行正常')}</div></div></div>
+    <div class="row-item"><div class="row-main"><div class="row-title">🌋 地震监测</div><div class="row-sub">${esc(jp.quake || 'P2P 地震实时监听中')}</div></div></div>
+  `;
+  const h = d.health || {};
+  document.getElementById('healthBox').innerHTML = `<div class="row-item"><div class="row-main"><div class="row-title">🩺 体征摘要</div><div class="row-sub">${esc(h.summary || '尚未收到 Apple Watch / 快捷指令推送')}</div></div></div>`;
+  const fin = d.finance || {};
+  const finRows = [];
+  for (const p of (fin.positions || [])) {
+    finRows.push(`<div class="row-item"><div class="row-main"><div class="row-title">💼 ${esc(p.name || p.symbol)} (${esc(p.qty || '--')}${esc(p.unit || '')})</div><div class="row-sub">现价 ¥${Number(p.livePrice || 0).toLocaleString()} · 均价 ¥${Number(p.avgCost || 0).toLocaleString()} · 今日 ${esc(fmtSignedMoney(p.dayPnl, p.currency))}</div></div><span class="tag ${p.unrealizedPnl >= 0 ? 'tag-green' : 'tag-rose'}">浮盈 ${esc(fmtSignedMoney(p.unrealizedPnl, p.currency))}</span></div>`);
+  }
+  for (const g of (fin.guards || [])) {
+    const modeLbl = g.mode === 'trailing' ? `追踪止盈(回撤${g.trailDrop}%)` : '固定锁盈';
+    finRows.push(`<div class="row-item"><div class="row-main"><div class="row-title">🛡️ 哨兵 ${esc(g.name || g.symbol)} · ${esc(modeLbl)}</div><div class="row-sub">当前 ${Number(g.lastMetric || 0).toFixed(2)}% · 激活 +${g.armValue}% · 预计保护线 +${Number(g.floorValue || 0).toFixed(2)}%</div></div><span class="tag tag-amber">${esc(g.state || 'watching')}</span></div>`);
+  }
+  for (const w of (fin.watches || [])) {
+    finRows.push(`<div class="row-item"><div class="row-main"><div class="row-title">👀 盯盘 ${esc(w.name || w.symbol || w)}</div><div class="row-sub">${w.price ? ('现价 ' + Number(w.price).toLocaleString() + (Number.isFinite(w.changePct) ? ` (${w.changePct >= 0 ? '+' : ''}${w.changePct.toFixed(2)}%)` : '')) : '实时盯梢'}</div></div><span class="tag tag-purp">WATCH</span></div>`);
+  }
+  document.getElementById('financeList').innerHTML = finRows.join('');
+}
+
+// ==================== 5. Study / Question Bank ====================
+function renderStudy(st) {
+  if (!st) return;
+  document.getElementById('unibankBtn').href = st.unibankUrl || 'https://jtomball.github.io/unibank-trainer/';
+  const ls = st.lectureStats || { sessionCount: 0, bookCount: 0 };
+  document.getElementById('lecIndexMeta').textContent = `已索引 ${ls.sessionCount} 场课堂 · ${ls.bookCount} 本课本`;
+  document.getElementById('studyStats').innerHTML = `
+    <div class="stat"><div class="stat-k">连续打卡</div><div class="stat-v" style="color:var(--green)">${st.streak || 0} 天</div><div class="stat-s">${st.checkedInToday ? '✅ 今日已打卡' : '今日尚未打卡'}</div></div>
+    <div class="stat"><div class="stat-k">累计刷题</div><div class="stat-v">${Number(st.totalSolved || 0).toLocaleString()} 题</div><div class="stat-s">UniBank 通用题库</div></div>
+    <div class="stat"><div class="stat-k">课堂笔记库</div><div class="stat-v">${ls.sessionCount} 份</div><div class="stat-s">支持全文秒查</div></div>
+    <div class="stat"><div class="stat-k">已入库课本</div><div class="stat-v">${ls.bookCount} 本</div><div class="stat-s">PDF 术语对齐</div></div>
+  `;
+  const goals = st.goals || [];
+  document.getElementById('studyGoalsList').innerHTML = goals.length ? goals.map((g) => `
+    <div class="row-item">
+      <div class="row-main"><div class="row-title">🎯 ${esc(g.title)}</div><div class="row-sub">目标日：${esc(g.targetDate)}</div></div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <span class="tag ${g.daysLeft <= 30 ? 'tag-rose' : 'tag-cyan'}">${g.daysLeft >= 0 ? ('剩 ' + g.daysLeft + ' 天') : '已到期'}</span>
+        <button class="btn-ghost" onclick="removeStudyGoal('${esc(g.id)}')">✕</button>
+      </div>
+    </div>
+  `).join('') : '<div class="empty">可自由添加任何考试或刷题目标倒计时</div>';
+}
+async function studyCheckin() {
+  const cnt = Number(document.getElementById('solvedAddInput').value || 0);
+  const r = await apiFetch('/api/jarvis/study/action', { method: 'POST', body: JSON.stringify({ action: 'checkin', solvedCount: cnt }) });
+  if (r.ok) { document.getElementById('solvedAddInput').value = ''; showToast('📚 今日打卡成功！'); renderStudy(r.study); }
+}
+async function addStudyGoal() {
+  const title = document.getElementById('goalTitle').value.trim();
+  const targetDate = document.getElementById('goalDate').value;
+  if (!title || !targetDate) return showToast('请填写目标名和日期');
+  const r = await apiFetch('/api/jarvis/study/action', { method: 'POST', body: JSON.stringify({ action: 'add_goal', title, targetDate }) });
+  if (r.ok) { document.getElementById('goalTitle').value = ''; showToast('🎯 已添加目标倒计时'); renderStudy(r.study); }
+}
+async function removeStudyGoal(id) {
+  const r = await apiFetch('/api/jarvis/study/action', { method: 'POST', body: JSON.stringify({ action: 'remove_goal', id }) });
+  if (r.ok) renderStudy(r.study);
+}
+async function runStudySearch() {
+  const q = document.getElementById('studySearchInput').value.trim();
+  if (!q) return;
+  const r = await apiFetch('/api/jarvis/study/search?q=' + encodeURIComponent(q));
+  const box = document.getElementById('studySearchResults');
+  const items = [];
+  for (const s of (r.sessions || [])) {
+    items.push(`<div class="row-item"><div class="row-main"><div class="row-title">🎙️ ${esc(s.title)}</div><div class="row-sub">${esc(s.snippet)}</div></div><span class="tag tag-cyan">课堂笔记</span></div>`);
+  }
+  for (const b of (r.books || [])) {
+    items.push(`<div class="row-item"><div class="row-main"><div class="row-title">📖 ${esc(b.title)} · P.${esc(b.page)}</div><div class="row-sub">${esc(b.snippet)}</div></div><span class="tag tag-purp">课本原句</span></div>`);
+  }
+  box.innerHTML = items.length ? items.join('') : `<div class="empty">未在已存课堂笔记与课本中找到「${esc(q)}」</div>`;
+}
+
+// ==================== 6. Printers, Downloads & Doc Scan ====================
+async function printDailyReceipt() {
+  showToast('🧾 正在生成今日行动小票…');
+  const r = await apiFetch('/api/jarvis/print/daily-receipt', { method: 'POST', body: '{}' });
+  if (r.ok) {
+    const pre = document.getElementById('receiptPreview');
+    pre.textContent = r.receiptText || '';
+    pre.style.display = 'block';
+    openTab('tools');
+    showToast(r.printed ? '🧾 已发往热敏/默认打印机！' : '🧾 已生成小票预览（接上打印机即可实打）');
+  } else showToast('生成失败：' + (r.error || ''));
+}
+function triggerPrintFilePicker() { document.getElementById('printFileInput').click(); }
+function handlePrintFileSelect(ev) {
+  const file = ev.target.files && ev.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    showToast('📄 正在发送给 Mac mini 打印机…');
+    const r = await apiFetch('/api/jarvis/print/file', {
+      method: 'POST',
+      body: JSON.stringify({ mode: 'file', filename: file.name, base64: reader.result, copies: 1 }),
+      timeoutMs: 60000,
+    });
+    showToast(r.ok ? '🖨️ 已提交 Epson 打印任务！' : ('打印失败：' + (r.error || '')));
+  };
+  reader.readAsDataURL(file);
+  ev.target.value = '';
+}
+async function printQuickNote() {
+  const text = document.getElementById('printNoteInput').value.trim();
+  if (!text) return;
+  const r = await apiFetch('/api/jarvis/print/file', { method: 'POST', body: JSON.stringify({ mode: 'text', text }) });
+  if (r.ok) { document.getElementById('printNoteInput').value = ''; showToast('🖨️ 便签已提交打印！'); }
+  else showToast(r.error || '打印失败');
+}
+async function printNozzleClean() {
+  const r = await apiFetch('/api/jarvis/print/file', { method: 'POST', body: JSON.stringify({ mode: 'clean' }) });
+  showToast(r.ok ? '🎨 已触发四色喷头养护页！' : (r.error || '提交失败'));
+}
+
+function renderDownloads(list) {
+  const box = document.getElementById('downloadList');
+  if (!list || !list.length) { box.innerHTML = '<div class="empty">暂无下载任务 · 下载完成后 Jellyfin 自动可见</div>'; return; }
+  const hasRunning = list.some((j) => j.status === 'running');
+  clearTimeout(dlPollTimer);
+  if (hasRunning) dlPollTimer = setTimeout(refreshDownloads, 3000);
+  box.innerHTML = list.map((j) => {
+    const stTag = j.status === 'done' ? 'tag-green' : (j.status === 'running' ? 'tag-cyan' : 'tag-rose');
+    const stTxt = j.status === 'done' ? '✅ 完成' : (j.status === 'running' ? `${j.progress}%` : j.status);
+    return `<div class="row-item" style="flex-direction:column;align-items:stretch;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <div class="row-main"><div class="row-title">${esc(j.title)}</div><div class="row-sub">${esc(j.category)}${j.audioOnly ? ' · MP3' : ' · MP4'}${j.speed ? (' · ' + esc(j.speed)) : ''}${j.eta ? (' · ETA ' + esc(j.eta)) : ''}${j.error ? (' · ' + esc(j.error)) : ''}</div></div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span class="tag ${stTag}">${esc(stTxt)}</span>
+          ${j.status === 'running' ? `<button class="btn-danger" onclick="cancelDownload('${esc(j.id)}')">停</button>` : ''}
+        </div>
+      </div>
+      ${j.status === 'running' ? `<div class="pbar"><i style="width:${Math.max(4, j.progress || 0)}%"></i></div>` : ''}
+    </div>`;
+  }).join('');
+}
+async function refreshDownloads() {
+  const r = await apiFetch('/api/jarvis/downloads');
+  if (r.ok) renderDownloads(r.downloads);
+}
+async function enqueueDownload() {
+  const url = document.getElementById('dlUrl').value.trim();
+  const category = document.getElementById('dlCat').value;
+  const audioOnly = document.getElementById('dlAudioOnly').checked;
+  if (!url) return showToast('请先粘贴视频或音频链接');
+  const r = await apiFetch('/api/jarvis/downloads/add', { method: 'POST', body: JSON.stringify({ url, category, audioOnly }) });
+  if (r.ok) { document.getElementById('dlUrl').value = ''; showToast('⬇️ 已加入 2TB 硬盘下载队列！'); refreshDownloads(); }
+  else showToast('添加失败：' + (r.error || ''));
+}
+async function cancelDownload(id) {
+  const r = await apiFetch('/api/jarvis/downloads/cancel', { method: 'POST', body: JSON.stringify({ id }) });
+  if (r.ok) { showToast('已停止下载任务'); refreshDownloads(); }
+}
+
+async function runDocScan() {
+  const inp = document.getElementById('docScanInput');
+  const file = inp.files && inp.files[0];
+  if (!file) return showToast('请先拍照或选择单据图片');
+  const btn = document.getElementById('btnDocScan');
+  btn.disabled = true; btn.textContent = '识别中…';
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const r = await apiFetch('/api/jarvis/doc/scan', {
+        method: 'POST',
+        body: JSON.stringify({ imageBase64: reader.result, mime: file.type || 'image/jpeg', caption: document.getElementById('docScanCaption').value.trim() }),
+        timeoutMs: 60000,
+      });
+      if (r.ok && r.parsed) {
+        const p = r.parsed;
+        document.getElementById('scTitle').value = p.title || '';
+        document.getElementById('scDate').value = p.date || new Date().toISOString().slice(0, 10);
+        document.getElementById('scTime').value = p.time || '09:00';
+        document.getElementById('scAmount').value = p.amount || '';
+        document.getElementById('scNotes').value = p.summary || p.notes || '';
+        document.getElementById('docScanResult').style.display = 'block';
+        showToast('📸 单据识别成功，请核对后写入！');
+      } else {
+        // Fallback manual form even if vision API isn't configured
+        document.getElementById('scTitle').value = document.getElementById('docScanCaption').value.trim() || '单据事项';
+        document.getElementById('scDate').value = new Date().toISOString().slice(0, 10);
+        document.getElementById('docScanResult').style.display = 'block';
+        showToast('视觉识别提示：' + (r.error || '可手动填好后一键写入'));
+      }
+    } finally {
+      btn.disabled = false; btn.textContent = 'AI 识别';
+    }
+  };
+  reader.readAsDataURL(file);
+}
+async function commitDocScan(addToCalendar, addToLedger) {
+  const title = document.getElementById('scTitle').value.trim();
+  const date = document.getElementById('scDate').value;
+  const time = document.getElementById('scTime').value || '09:00';
+  const amount = Number(document.getElementById('scAmount').value || 0);
+  const notes = document.getElementById('scNotes').value.trim();
+  const r = await apiFetch('/api/jarvis/doc/commit', {
+    method: 'POST',
+    body: JSON.stringify({ title, date, time, amount, notes, addToCalendar, addToLedger }),
+  });
+  if (r.ok) {
+    document.getElementById('docScanResult').style.display = 'none';
+    showToast('✅ 已写入完成！');
+    refreshAll();
+  } else showToast('写入失败：' + (r.error || ''));
+}
+
+// ==================== 7. Sentinel & Parcels & Actions ====================
+function renderSentinel(sent, agyQuota) {
+  if (!sent) return;
+  document.getElementById('sentinelTotalMeta').textContent = `月固定 ¥${Number(sent.monthlyFixedYen || 0).toLocaleString()}`;
+  const dsInfo = formatDeepSeekSummary(sent.deepSeek);
+  const topUpUrl = sent.deepSeekTopUpUrl || 'https://platform.deepseek.com/top_up';
+  const q5 = agyQuota && agyQuota['gemini-5h'];
+  const qw = agyQuota && agyQuota['gemini-weekly'];
+  const q5Reset = q5 && q5.resetTime ? new Date(q5.resetTime).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }) : '';
+  document.getElementById('sentinelAiGrid').innerHTML = `
+    <div class="stat" style="grid-column:span 2;">
+      <div class="stat-k" style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+        <span>🐟 大肥鱼 / DSH 余额（DeepSeek）</span>
+        <span style="display:flex;gap:6px;">
+          <button class="btn-ghost" style="padding:3px 8px;font-size:11px;" onclick="refreshDeepSeekNow()">🔄 刷余额</button>
+          <a class="btn-primary" style="text-decoration:none;padding:3px 9px;font-size:11px;" href="${esc(topUpUrl)}" target="_blank" rel="noopener">💳 DSH 快捷充值 ↗</a>
+        </span>
+      </div>
+      <div class="stat-v" style="font-size:18px;color:${dsInfo.color}">${esc(dsInfo.text)}</div>
+      <div class="stat-s">${esc(dsInfo.sub)}</div>
+    </div>
+    <div class="stat" style="grid-column:span 2;">
+      <div class="stat-k">🐱 哈基米额度（Antigravity）</div>
+      <div class="stat-v" style="font-size:17px;">5h ${q5 ? q5.lastPct + '%' : '--'} · 周 ${qw ? qw.lastPct + '%' : '--'}</div>
+      <div class="stat-s">${q5Reset ? ('5h 窗口预计 ' + esc(q5Reset) + ' 重置') : '自动追踪重置时间'}</div>
+    </div>
+  `;
+  document.getElementById('subList').innerHTML = (sent.subscriptions || []).map((s) => `
+    <div class="row-item">
+      <div class="row-main"><div class="row-title">${esc(s.name)}</div><div class="row-sub">每月 ${s.dayOfMonth} 日 · ${esc(s.bank || '')}${s.amountYen ? (' · ¥' + Number(s.amountYen).toLocaleString()) : ''}</div></div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <span class="tag ${s.daysUntil <= 3 ? 'tag-rose' : 'tag-amber'}">${s.daysUntil === 0 ? '今天扣款' : ('剩 ' + s.daysUntil + ' 天')}</span>
+        <button class="btn-ghost" onclick="removeSubscription('${esc(s.id)}')">✕</button>
+      </div>
+    </div>
+  `).join('');
+}
+async function refreshDeepSeekNow() {
+  showToast('正在实时查询 DeepSeek / DSH 余额…');
+  const r = await apiFetch('/api/jarvis/balance/refresh', { method: 'POST', body: '{}' });
+  if (r && r.ok) {
+    showToast(`🐟 DSH 最新余额：¥${Number((r.cny && r.cny.total) || 0).toFixed(2)}`);
+    refreshAll();
+  } else {
+    showToast('查账失败：' + ((r && r.error) || '未知错误'));
+  }
+}
+async function addSubscription() {
+  const name = document.getElementById('subName').value.trim();
+  const dayOfMonth = Number(document.getElementById('subDay').value || 27);
+  const amountYen = Number(document.getElementById('subYen').value || 0);
+  if (!name) return showToast('请填订阅/账单名');
+  const r = await apiFetch('/api/jarvis/subscriptions', { method: 'POST', body: JSON.stringify({ action: 'add', name, dayOfMonth, amountYen }) });
+  if (r.ok) { document.getElementById('subName').value = ''; document.getElementById('subYen').value = ''; showToast('已加入账单哨兵'); refreshAll(); }
+}
+async function removeSubscription(id) {
+  const r = await apiFetch('/api/jarvis/subscriptions', { method: 'POST', body: JSON.stringify({ action: 'remove', id }) });
+  if (r.ok) refreshAll();
+}
+async function markParcelDone(id) {
+  const r = await apiFetch('/api/jarvis/parcel/done', { method: 'POST', body: JSON.stringify({ id }) });
+  if (r.ok) { showToast('📦 已一键核销签收！'); refreshAll(); }
+  else showToast('核销失败：' + (r.error || ''));
+}
+async function setWasher(stage) {
+  const r = await apiFetch('/api/jarvis/washer', { method: 'POST', body: JSON.stringify({ stage }) });
+  if (r.ok) { showToast('🧺 已更新洗衣机阶段'); refreshAll(); }
+}
+async function runGoodnight() {
+  showToast('🌙 正在执行晚安一键总控…');
+  const r = await apiFetch('/api/jarvis/goodnight', { method: 'POST', body: '{}' });
+  showToast(r.ok ? ('🌙 ' + (r.steps || []).join(' · ')) : ('执行失败：' + (r.error || '')));
+}
+async function runXbox(action) {
+  const r = await apiFetch('/api/jarvis/xbox', { method: 'POST', body: JSON.stringify({ action }) });
+  showToast(r.ok ? ('🎮 Xbox 指令已执行：' + action) : ('Xbox 提示：' + (r.error || '请先在 HA 接入 Xbox')));
+}
+
+// ==================== 8. Core Navigation & Existing Actions ====================
+async function refreshAll() {
+  try {
+    const d = await apiFetch('/api/jarvis/overview');
+    if (d && d.ok) renderOverview(d);
+    else showToast('刷新失败：' + (d && d.error || '未知错误'));
+  } catch (e) { showToast(e.message || '连接中枢失败'); }
+}
+async function initConnection() {
+  await resolveBaseUrl();
+  updateNetPill();
+  const cfg = getCfg();
+  if (!cfg.token) { openSettings(); return; }
+  await refreshAll();
+}
+function getTheme() {
+  return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+}
+function applyTheme(theme) {
+  const dark = theme === 'dark';
+  if (dark) document.documentElement.setAttribute('data-theme', 'dark');
+  else document.documentElement.removeAttribute('data-theme');
+  try { localStorage.setItem('jarvis_theme_v1', dark ? 'dark' : 'light'); } catch {}
+  const btn = document.getElementById('btnTheme');
+  if (btn) btn.textContent = dark ? '☀️' : '🌙';
+  const meta = document.getElementById('metaThemeColor');
+  if (meta) meta.setAttribute('content', dark ? '#0b1120' : '#2563eb');
+  const f = document.getElementById('lectureFrame');
+  if (f && f.contentWindow) {
+    try { f.contentWindow.postMessage({ type: 'jarvis-theme', theme: dark ? 'dark' : 'light' }, '*'); } catch {}
+  }
+}
+function toggleTheme() {
+  applyTheme(getTheme() === 'dark' ? 'light' : 'dark');
+}
+
+function openTab(name) {
+  document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
+  document.querySelectorAll('.nav-btn, .tn-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+  const target = document.getElementById('tab-' + name);
+  if (target) target.classList.add('active');
+  if (name === 'study') loadLectureFrame();
+  if (name === 'tools') refreshDownloads();
+}
+function loadLectureFrame() {
+  const f = document.getElementById('lectureFrame');
+  const cfg = getCfg();
+  if (!activeBase) return;
+  const qp = new URLSearchParams();
+  if (cfg.token) qp.set('token', cfg.token);
+  qp.set('theme', getTheme());
+  const u = activeBase + '/lecture/?' + qp.toString();
+  if (f.src !== u) f.src = u;
+}
+function openLectureExternal() {
+  const cfg = getCfg();
+  if (!activeBase) return showToast('请先配置连接');
+  window.open(activeBase + '/lecture/' + (cfg.token ? ('?token=' + encodeURIComponent(cfg.token)) : ''), '_blank');
+}
+async function runWol() {
+  showToast('正在向 ASUS 台式机发送 WOL 魔术包…');
+  const r = await apiFetch('/api/wol', { method: 'POST', body: '{}' });
+  showToast(r.ok ? '⚡ WOL 魔术包已发送！' : ('发送失败：' + r.error));
+}
+async function runPcPower(action) {
+  showToast('正在发送台式机指令…');
+  const r = await apiFetch('/api/pc/power', { method: 'POST', body: JSON.stringify({ action }) });
+  showToast(r.ok ? '✅ 指令已执行' : ('执行失败：' + (r.error || '台式机可能已离线')));
+}
+async function runHairGuard() {
+  const r = await apiFetch('/api/hair', { method: 'POST', body: JSON.stringify({ action: 'start' }) });
+  showToast(r.ok ? '💨 40A 吹发护闸已触发！' : ('触发失败：' + r.error));
+}
+async function runScene(scene) {
+  const r = await apiFetch('/api/scene', { method: 'POST', body: JSON.stringify({ scene }) });
+  showToast(r.ok ? ('✅ 场景已触发：' + scene) : ('失败：' + r.error));
+}
+async function quickAction(action) {
+  showToast('执行中…');
+  const r = await apiFetch('/api/jarvis/quick', { method: 'POST', body: JSON.stringify({ action }) });
+  showToast(r.ok ? '✅ 执行完成' : ('失败：' + (r.error || '')));
+  if (action === 'refresh_parcels') setTimeout(refreshAll, 1500);
+}
+async function toggleHa(domain, entityId) {
+  const r = await apiFetch('/api/jarvis/ha-call', { method: 'POST', body: JSON.stringify({ domain, service: 'toggle', data: { entity_id: entityId } }) });
+  showToast(r.ok ? '✅ 已切换设备状态' : ('切换失败：' + (r.error || '')));
+  setTimeout(refreshAll, 800);
+}
+async function sendXiaoAi() {
+  const inp = document.getElementById('xiaoaiInput');
+  const text = inp.value.trim();
+  if (!text) return;
+  inp.value = '';
+  const r = await apiFetch('/api/jarvis/quick', { method: 'POST', body: JSON.stringify({ action: 'xiaoai_say', text }) });
+  showToast(r.ok ? '🔊 小爱已开始播报！' : ('播报失败：' + (r.error || '')));
+}
+async function syncClipRead() {
+  const r = await apiFetch('/api/clip');
+  if (r.ok && r.text) {
+    try { await navigator.clipboard.writeText(r.text); showToast('📋 已复制 Mac 剪贴板：' + r.text.slice(0, 24)); }
+    catch { prompt('Mac 剪贴板内容：', r.text); }
+  } else showToast('剪贴板为空或读取失败');
+}
+async function addQuickLedger() {
+  const bank = document.getElementById('lgBank').value;
+  const amount = Number(document.getElementById('lgAmount').value);
+  const merchant = document.getElementById('lgMerchant').value.trim();
+  if (!amount || amount <= 0 || !merchant) return showToast('请填金额和商户');
+  const r = await apiFetch('/api/jarvis/quick', { method: 'POST', body: JSON.stringify({ action: 'add_ledger', bank, amount, merchant, dir: -1 }) });
+  if (r.ok) { document.getElementById('lgAmount').value = ''; document.getElementById('lgMerchant').value = ''; showToast('💳 记账成功！'); refreshAll(); }
+  else showToast('记账失败：' + (r.error || ''));
+}
+
+function setAiMode(m) {
+  aiMode = m;
+  document.getElementById('aiFishBtn').classList.toggle('active', m === 'fish');
+  document.getElementById('aiHakiBtn').classList.toggle('active', m === 'hakimi');
+}
+function appendMsg(role, text) {
+  const box = document.getElementById('chatBox');
+  const div = document.createElement('div');
+  div.className = 'msg ' + role;
+  div.textContent = text;
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+  return div;
+}
+async function sendChat() {
+  const inp = document.getElementById('chatInput');
+  const btn = document.getElementById('chatSendBtn');
+  const text = inp.value.trim();
+  if (!text) return;
+  inp.value = '';
+  appendMsg('user', text);
+  const holder = appendMsg('bot', aiMode === 'hakimi' ? '🐱 哈基米思考中…' : '🐟 大肥鱼思考中…');
+  btn.disabled = true;
+  try {
+    const endpoint = aiMode === 'hakimi' ? '/api/agy' : '/api/ask';
+    const r = await apiFetch(endpoint, { method: 'POST', body: JSON.stringify({ text, includeContext: true }), timeoutMs: 120000 });
+    holder.textContent = r.ok ? (r.reply || r.text || '（空回复）') : ('错误：' + (r.error || '请求失败'));
+  } catch (e) { holder.textContent = '请求失败：' + (e.message || e); }
+  finally { btn.disabled = false; }
+}
+
+document.getElementById('btnTheme').onclick = toggleTheme;
+document.getElementById('btnRefresh').onclick = refreshAll;
+document.getElementById('btnSettings').onclick = openSettings;
+document.getElementById('enDate').value = new Date().toISOString().slice(0, 10);
+applyTheme(localStorage.getItem('jarvis_theme_v1') || 'light');
+applyUrlBootstrap();
+initConnection();
+</script>
+</body>
+</html>

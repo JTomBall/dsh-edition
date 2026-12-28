@@ -120,7 +120,55 @@ function readNvidiaSmi() {
   });
 }
 
-async function readSnapshot() {
+let lastDetectedPumpChannel = '';
+
+function detectWaterPump(fans, preferredChannel = 'auto') {
+  const list = Array.isArray(fans) ? fans : [];
+  if (!list.length) return null;
+  const pref = String(preferredChannel || '').trim();
+  const findByName = (target) => list.find((f) => f && String(f.name || '').toLowerCase() === String(target || '').toLowerCase());
+
+  // 1. 显式指定的水泵通道（即便转速跌到 0 也能持续监控停转）
+  if (pref && pref.toLowerCase() !== 'auto') {
+    const exact = findByName(pref);
+    if (exact) {
+      lastDetectedPumpChannel = exact.name;
+      return { name: exact.name, rpm: Number(exact.value), controlPct: exact.controlPct != null ? Number(exact.controlPct) : null };
+    }
+  }
+  // 2. 传感器名直接含 Pump / AIO / Water / Liquid
+  const named = list.find((f) => f && /\b(?:aio|water|liquid|w_?pump|pump)\b/i.test(String(f.name || '')));
+  if (named) {
+    lastDetectedPumpChannel = named.name;
+    return { name: named.name, rpm: Number(named.value), controlPct: named.controlPct != null ? Number(named.controlPct) : null };
+  }
+  // 3. 已锁定的历史水泵通道（防止水泵突然掉到 0 RPM 时自动识别丢失目标）
+  if (lastDetectedPumpChannel) {
+    const locked = findByName(lastDetectedPumpChannel);
+    if (locked) {
+      return { name: locked.name, rpm: Number(locked.value), controlPct: locked.controlPct != null ? Number(locked.controlPct) : null };
+    }
+  }
+  // 4. 自动识别 AIO_PUMP 特征：控制占空比 >= 95% 且转速 >= 2000 RPM（如华硕 B760M 的 Fan #6 @ 100% ~2800 RPM）
+  const fullSpeedPump = list
+    .filter((f) => f && Number(f.value) >= 2000 && f.controlPct != null && Number(f.controlPct) >= 95)
+    .sort((a, b) => Number(b.value) - Number(a.value))[0];
+  if (fullSpeedPump) {
+    lastDetectedPumpChannel = fullSpeedPump.name;
+    return { name: fullSpeedPump.name, rpm: Number(fullSpeedPump.value), controlPct: Number(fullSpeedPump.controlPct) };
+  }
+  // 5. 兜底：存在 >= 2200 RPM 的高速通道（常见一体水冷泵速 2200–3600 RPM）
+  const highRpm = list
+    .filter((f) => f && Number(f.value) >= 2200)
+    .sort((a, b) => Number(b.value) - Number(a.value))[0];
+  if (highRpm) {
+    lastDetectedPumpChannel = highRpm.name;
+    return { name: highRpm.name, rpm: Number(highRpm.value), controlPct: highRpm.controlPct != null ? Number(highRpm.controlPct) : null };
+  }
+  return null;
+}
+
+async function readSnapshot(options = {}) {
   const mem = readNodeMemory();
   let sensors = null;
   try {
@@ -155,6 +203,11 @@ async function readSnapshot() {
   const maxTemp = (sensors && sensors.maxTemp != null) ? Number(sensors.maxTemp) : null;
   const cpuPower = (sensors && sensors.cpuPower != null && Number(sensors.cpuPower) > 0) ? Number(sensors.cpuPower) : null;
   const fans = (sensors && Array.isArray(sensors.fans)) ? sensors.fans : [];
+  const pump = detectWaterPump(fans, options && options.pumpChannel);
+  const pumpKey = pump ? String(pump.name || '').toLowerCase() : '';
+  const activeFan = fans.find((f) => f && Number(f.value) > 0 && String(f.name || '').toLowerCase() !== pumpKey)
+    || fans.find((f) => f && Number(f.value) > 0)
+    || null;
 
   const merged = {
     ok: true,
@@ -168,7 +221,9 @@ async function readSnapshot() {
     gpuMemUsedMB,
     gpuMemTotalMB,
     fans,
-    fanRpm: fans.length ? fans[0].value : null,
+    pump,
+    pumpRpm: pump ? pump.rpm : null,
+    fanRpm: activeFan ? Number(activeFan.value) : null,
     memUsedGB: mem.memUsedGB,
     memTotalGB: mem.memTotalGB,
   };
@@ -179,7 +234,8 @@ async function readSnapshot() {
   if (merged.cpuPower != null) parts.push('CPU 功耗 ' + merged.cpuPower.toFixed(0) + 'W');
   if (merged.gpuTemp != null) parts.push('显卡温度 ' + merged.gpuTemp.toFixed(1) + '°C');
   if (merged.gpuPower != null) parts.push('显卡功耗 ' + merged.gpuPower.toFixed(0) + 'W');
-  if (merged.fans.length) parts.push('风扇 ' + Number(merged.fans[0].value).toFixed(0) + ' RPM');
+  if (merged.pump && Number.isFinite(merged.pump.rpm)) parts.push('水泵 ' + Math.round(merged.pump.rpm) + ' RPM');
+  if (merged.fanRpm != null) parts.push('风扇 ' + Math.round(merged.fanRpm) + ' RPM');
   if (merged.memUsedGB != null) parts.push('内存 ' + merged.memUsedGB + '/' + merged.memTotalGB + ' GB');
   merged.line = parts.join('，');
   return merged;

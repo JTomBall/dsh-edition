@@ -47,6 +47,7 @@ function log(line) {
 const { createMobileNotifier } = require(path.join(APP_DIR, 'mobile_notify'));
 const { createTelegramBotExt } = require(path.join(APP_DIR, 'telegram_bot_ext'));
 const { createAgyBridge } = require(path.join(APP_DIR, 'agy_bridge'));
+const { createQaGateService } = require(path.join(APP_DIR, 'qa_gate'));
 const { createDeepSeekBalance } = require(path.join(APP_DIR, 'deepseek_balance'));
 const { detectAgentHandoff, getTargetLabel, buildSwitchBackMarkup } = require(path.join(APP_DIR, 'agent_handoff'));
 const careGuide = require(path.join(APP_DIR, 'care_guide'));
@@ -77,6 +78,7 @@ const { createSmartHomeClient } = require('./smart_home');
 const { createPrinterController } = require('./printer');
 const { createJpLifeGuard } = require('./jp_life_guard');
 const { createHealthGuard } = require('./health_guard');
+const { createJarvisModules } = require('./jarvis_modules');
 
 function readJsonSafe(file, fallback = {}) {
   try {
@@ -116,6 +118,10 @@ function loadHubConfig() {
     },
     dailyBriefCronHm: String(raw.dailyBriefCronHm || ''), // e.g. "08:00"
     telegramTarget: raw.telegramTarget === 'agy' ? 'agy' : 'chat',
+    telegramPollingMode: ['active', 'standby', 'auto-failover'].includes(String(raw.telegramPollingMode || ''))
+      ? String(raw.telegramPollingMode)
+      : 'auto-failover',
+    windowsLanBridgePort: Number(raw.windowsLanBridgePort) || 18791,
   };
   if (dirty || !fs.existsSync(HUB_CONFIG_FILE)) {
     fs.writeFileSync(HUB_CONFIG_FILE, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
@@ -197,19 +203,111 @@ function registerTtsClip(buffer, mime = 'audio/mpeg') {
   return { clipId, url: `http://${lanIp}:${port}/api/tts-clip/${clipId}.${ext}` };
 }
 
-async function speakOnMacSpeaker(text, { urgent = false } = {}) {
-  // 夜间 23:00–07:30 全局静音锁：除紧急警报（如地震速报 EEW）外不通过音箱突然外放扰眠
+async function relaySpeakToWindowsPc(text, { urgent = false } = {}) {
+  const target = hubConfig.wolTargets && hubConfig.wolTargets[0];
+  if (!target || !target.ip) return { ok: false, reason: 'no-pc-target' };
+  const port = Number(target.powerPort || hubConfig.windowsLanBridgePort || 18791);
+  const token = String(target.powerToken || derivePcLanPowerToken() || '');
+  if (!token) return { ok: false, reason: 'no-token' };
+  try {
+    const r = await fetch(`http://${target.ip}:${port}/api/pc/speak`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer ' + token,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ text: String(text || ''), urgent: Boolean(urgent), source: 'mac-hub' }),
+      signal: AbortSignal.timeout(1800),
+    });
+    if (!r.ok) return { ok: false, status: r.status };
+    const j = await r.json().catch(() => ({ ok: true }));
+    log(`lan speech relay -> Windows FishPet (${target.ip}:${port}) OK`);
+    return { ok: Boolean(j && j.ok), relayed: true };
+  } catch (e) {
+    return { ok: false, reason: (e && e.message) || 'pc-offline' };
+  }
+}
+
+async function queryHaEntityStateQuick(entityId) {
+  const haUrl = String((hubConfig.homeAssistant && hubConfig.homeAssistant.url) || '').replace(/\/+$/, '');
+  const haTok = String((hubConfig.homeAssistant && hubConfig.homeAssistant.token) || '').trim();
+  if (!haUrl || !haTok || !entityId) return null;
+  try {
+    const r = await fetch(`${haUrl}/api/states/${encodeURIComponent(entityId)}`, {
+      headers: { Authorization: 'Bearer ' + haTok },
+      signal: AbortSignal.timeout(1200),
+    });
+    if (!r.ok) return null;
+    const j = await r.json();
+    return j && j.state ? String(j.state) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function speakOnMacSpeaker(text, { urgent = false, broadcastAll = false, waitForEnd = false, preferLocalOnly = false, includeXiaoaiNotify = false } = {}) {
+  // 夜间 23:00–07:30 全局静音锁：除紧急警报（如地震速报 EEW / 防入侵警报）外不通过音箱突然外放扰眠
   if (!urgent && isNightQuietHours()) {
     log('speakOnMacSpeaker suppressed during night quiet hours (23:00-07:30)');
     return { ok: true, skippedNightQuiet: true };
   }
-  const voiceRes = await synthesizeExternalVoice(text);
-  if (!voiceRes || !voiceRes.audio) return { ok: false, error: '外部声源 API 未就绪' };
 
-  // 优先通过 Home Assistant media_player.play_media 将 BreezeBlue 外部原声直推小爱音箱 Play 增强版（走 Wi-Fi，不抢蓝牙 Mesh 网关）
+  // 在家/书房存在感静默规则（仅针对常规非紧急播报）：
+  // 1) 主人已离开家 (away) -> 不做室内语音外放，只推送手机/手表；
+  // 2) 若台式机未开且书房人感为 off (主人不在书房) -> 跳过书房 Mac mini 喇叭外放，只推送手机/手表
+  if (!urgent && !broadcastAll) {
+    const mode = await queryHaEntityStateQuick('input_select.home_presence_mode');
+    if (mode === 'away') {
+      log('speakOnMacSpeaker suppressed: owner is away (phone/watch notify only)');
+      return { ok: true, skippedAway: true };
+    }
+  }
+
+  // 1. 局域网语音接力给在线的 Windows 台式机大肥鱼（让其调用 BreezeBlue 外部音源 API 从有线 Edifier MR3 0 延迟播放）
+  let relayedToPc = false;
+  if (!preferLocalOnly) {
+    const pcRelay = await relaySpeakToWindowsPc(text, { urgent }).catch(() => ({ ok: false }));
+    relayedToPc = Boolean(pcRelay && pcRelay.ok);
+    // 普通播报：台式机在线且已成功走有线 MR3 接力播放，不再重复从 Mac mini 3.5mm 叠加播报（防双声道回声）
+    if (relayedToPc && !broadcastAll) {
+      return { ok: true, played: true, relayedToPc: true, playedOnMac: false };
+    }
+  }
+
+  // 若普通播报未接力到台式机，准备走 Mac mini 书房 3.5mm 时：检查书房人体感应（有人才播，不在书房则静默改只推手机手表）
+  if (!urgent && !broadcastAll && !relayedToPc) {
+    const studyOcc = await queryHaEntityStateQuick('binary_sensor.study_presence');
+    if (studyOcc === 'off') {
+      log('speakOnMacSpeaker suppressed: owner not in study (phone/watch notify only)');
+      return { ok: true, skippedNotInStudy: true };
+    }
+  }
+
+  // 紧急阵列表演（如防入侵三语警报）：同步触发小爱音箱 Play 增强版加入全屋广播阵列
   let playedOnXiaoai = false;
+  if (includeXiaoaiNotify || broadcastAll) {
+    const haUrl = String((hubConfig.homeAssistant && hubConfig.homeAssistant.url) || '').replace(/\/+$/, '');
+    const haTok = String((hubConfig.homeAssistant && hubConfig.homeAssistant.token) || '').trim();
+    if (haUrl && haTok) {
+      fetch(`${haUrl}/api/services/notify/send_message`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + haTok, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entity_id: 'notify.xiaomi_cn_986618023_l05c_play_text_a_5_3', message: String(text || '') }),
+        signal: AbortSignal.timeout(4000),
+      }).then((r) => { if (r.ok) playedOnXiaoai = true; }).catch(() => {});
+    }
+  }
+
+  const voiceRes = await synthesizeExternalVoice(text);
+  if (!voiceRes || !voiceRes.audio) {
+    return relayedToPc
+      ? { ok: true, played: true, relayedToPc: true, playedOnMac: false }
+      : { ok: false, error: '外部声源 API 未就绪' };
+  }
+
+  // 2. 可选通过 Home Assistant media_player.play_media 推小爱音箱 Play 增强版
   const xCfg = hubConfig.xiaoaiSpeaker || {};
-  if (xCfg.enabled && xCfg.entityId && typeof smartHome !== 'undefined' && smartHome && smartHome.isConfigured()) {
+  if (!playedOnXiaoai && xCfg.enabled && xCfg.entityId && typeof smartHome !== 'undefined' && smartHome && smartHome.isConfigured()) {
     try {
       const clip = registerTtsClip(voiceRes.audio, voiceRes.mime);
       await smartHome.callService('media_player', 'play_media', {
@@ -224,16 +322,25 @@ async function speakOnMacSpeaker(text, { urgent = false } = {}) {
     }
   }
 
-  const shouldPlayMac = (xCfg.alsoPlayOnMac !== false) || !playedOnXiaoai;
+  const shouldPlayMac = broadcastAll || (xCfg.alsoPlayOnMac !== false) || !playedOnXiaoai;
   if (process.platform !== 'darwin' || !shouldPlayMac) {
-    return { ok: true, played: playedOnXiaoai, playedOnXiaoai, skippedLocalPlay: !shouldPlayMac, audio: voiceRes.audio, mime: voiceRes.mime };
+    return { ok: true, played: playedOnXiaoai || relayedToPc, relayedToPc, playedOnXiaoai, skippedLocalPlay: !shouldPlayMac, audio: voiceRes.audio, mime: voiceRes.mime };
   }
-  const tmpMp3 = path.join(os.tmpdir(), 'fishpet-hub-say-' + Date.now() + '.mp3');
+  const tmpMp3 = path.join(os.tmpdir(), 'fishpet-hub-say-' + Date.now() + '-' + crypto.randomBytes(2).toString('hex') + '.mp3');
   fs.writeFileSync(tmpMp3, voiceRes.audio);
-  execFile('afplay', [tmpMp3], { timeout: 60000 }, () => {
-    try { fs.unlinkSync(tmpMp3); } catch {}
-  });
-  return { ok: true, played: true, playedOnXiaoai, audio: voiceRes.audio, mime: voiceRes.mime };
+  if (waitForEnd) {
+    await new Promise((resolve) => {
+      execFile('/usr/bin/afplay', [tmpMp3], { timeout: 60000 }, () => {
+        try { fs.unlinkSync(tmpMp3); } catch {}
+        resolve();
+      });
+    });
+  } else {
+    execFile('/usr/bin/afplay', [tmpMp3], { timeout: 60000 }, () => {
+      try { fs.unlinkSync(tmpMp3); } catch {}
+    });
+  }
+  return { ok: true, played: true, relayedToPc, playedOnMac: true, playedOnXiaoai, audio: voiceRes.audio, mime: voiceRes.mime };
 }
 
 // 2. 日历配置加载（Apple iCloud CalDAV + ICS，强制关闭 Windows Outlook COM）
@@ -311,13 +418,50 @@ async function dispatchHealthAlerts(alerts, { source = '', isTest = false } = {}
   });
 }
 
+// 紧急警报（真实地震速报 / 非法入侵警报）自动 WOL 唤醒台式机：让显示器通电亮屏 + 唤醒桌面大肥鱼激活有线 Edifier MR3 语音接力阵列
+async function wakePcForEmergencyAlert(reason = 'emergency', followUpText = '') {
+  const target = hubConfig.wolTargets && hubConfig.wolTargets[0];
+  if (!target || !target.mac) return { ok: false, reason: 'no-wol-target' };
+  const port = Number(target.powerPort || hubConfig.windowsLanBridgePort || 18791);
+  // 若台式机已在线直接跳过 WOL，避免无谓发包
+  try {
+    const alive = await fetch(`http://${target.ip}:${port}/api/pc/health`, { signal: AbortSignal.timeout(1200) });
+    if (alive.ok) return { ok: true, alreadyOnline: true };
+  } catch {}
+
+  try {
+    await wol.sendMagicPacket(target.mac, { subnetBroadcast: hubConfig.subnetBroadcast });
+    log(`emergency WOL sent (${reason}) -> ${target.name} (${target.mac})`);
+  } catch (e) {
+    log(`emergency WOL failed (${reason}): ` + ((e && e.message) || e));
+    return { ok: false, error: (e && e.message) || 'wol-failed' };
+  }
+
+  // 若提供跟进播报文案（如地震速报单次警报），后台轮询等待台式机大肥鱼 :18791 上线后立刻经 MR3 补播一次（最多等 45 秒）
+  if (followUpText) {
+    (async () => {
+      const deadline = Date.now() + 45000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 3000));
+        const relayed = await relaySpeakToWindowsPc(followUpText, { urgent: true }).catch(() => ({ ok: false }));
+        if (relayed && relayed.ok) {
+          log(`emergency WOL follow-up speech relayed to PC MR3 (${reason})`);
+          return;
+        }
+      }
+    })().catch(() => {});
+  }
+  return { ok: true, wolSent: true };
+}
+
 async function handleQuakeEmergency(ev) {
   if (!ev) return;
   if (ev.isEew && !ev.isTest) {
-    // 真实紧急地震速报：毫秒拉满全屋应急照明
+    // 真实紧急地震速报：毫秒拉满全屋应急照明 + 同步 WOL 唤醒台式机通电亮屏并准备 MR3 播报
     smartHome.triggerEmergencyLightsOn().catch(() => {});
+    wakePcForEmergencyAlert('quake-eew', ev.voiceText || ev.title).catch(() => {});
   }
-  speakOnMacSpeaker(ev.voiceText || ev.title, { urgent: true }).catch(() => {});
+  speakOnMacSpeaker(ev.voiceText || ev.title, { urgent: true, broadcastAll: true }).catch(() => {});
   pushNotify({
     event: 'hardwareAlert',
     title: ev.title,
@@ -333,7 +477,7 @@ const jpLifeGuard = createJpLifeGuard({
   log,
   onQuakeAlert: (ev) => { handleQuakeEmergency(ev).catch(() => {}); },
   onTrainDelayAlert: (ev) => {
-    speakOnMacSpeaker(ev.voiceText || ev.title, { urgent: true }).catch(() => {});
+    speakOnMacSpeaker(ev.voiceText || ev.title, { urgent: true, broadcastAll: true }).catch(() => {});
     pushNotify({
       event: 'reminder',
       title: ev.title,
@@ -686,6 +830,31 @@ const deepSeekBalance = createDeepSeekBalance({
   configFile: path.join(USER_ACCOUNTS_DIR, 'deepseek-balance.json'),
   hostLabel: 'Mac mini 永续家庭中枢',
   log,
+});
+
+const jarvisModules = createJarvisModules({
+  dataDir: DATA_DIR,
+  printerCtrl,
+  deepSeekBalance,
+  log,
+});
+
+const qaGate = createQaGateService({
+  stateFile: path.join(USER_ACCOUNTS_DIR, 'qa-gate-state.json'),
+  log,
+  auditWithAgy: (spec) => agyBridge.auditLocalWork(spec),
+  notify: ({ text }) => {
+    if (text && mobileNotifier && mobileNotifier.telegramReady()) {
+      mobileNotifier.sendTelegramMessage(text, {
+        replyMarkup: {
+          inline_keyboard: [[
+            { text: '🛡 查看门禁面板', callback_data: 'qa:status' },
+            { text: '🧠 参谋状态', callback_data: 'agy:status' },
+          ]],
+        },
+      }).catch(() => {});
+    }
+  },
 });
 
 const agyBridge = createAgyBridge({
@@ -1272,8 +1441,8 @@ const expenseLedger = createExpenseLedger({
   log,
 });
 const mailParcel = createMailParcelManager({
-  dataFile: path.join(DATA_DIR, 'mail-parcel.json'),
-  photoDir: path.join(DATA_DIR, 'parcel-photos'),
+  dataFile: path.join(USER_ACCOUNTS_DIR, 'mail-parcel.json'),
+  photoDir: path.join(USER_ACCOUNTS_DIR, 'parcel-photos'),
   aiService,
   log,
   onBankEmail: (msg) => {
@@ -1506,6 +1675,31 @@ async function executeHairGuard(action = 'start', opts = {}) {
 
 // 8. Telegram 指令与回调总路由
 const hubPendingAgyAttachments = new Map();
+const hubPendingAgyAttachmentNote = new Map();
+async function deliverHubPendingAgyAttachment(entry, { chatId, notifier, messageId = null, origText = '' }) {
+  const savedList = [];
+  for (const it of entry.items) {
+    const dl = await notifier.downloadTelegramFile(it.fileId);
+    if (!dl || !dl.ok) continue;
+    const originalName = it.isDoc ? it.originalName : path.basename(dl.filePath || it.originalName || 'photo.jpg');
+    const ext = path.extname(originalName) || it.ext;
+    try {
+      savedList.push({ tmpPath: saveHubTempAgyAttachment(dl.buffer, originalName, ext), originalName, isDoc: it.isDoc });
+    } catch {}
+  }
+  if (!savedList.length) {
+    await notifier.sendTelegramMessage('下载或保存附件失败，无法转交参谋。', { chatId });
+    return;
+  }
+  const notePreview = entry.capText ? `\n• 补充备注：${String(entry.capText).slice(0, 120)}` : '';
+  if (messageId) {
+    await notifier.editTelegramMessageText(chatId, messageId, (origText || '附件处理') + `${notePreview}\n\n🧠 已一次性转交 ${savedList.length} 份给哈基米统一分析`).catch(() => {});
+  }
+  const prompt = savedList.length === 1
+    ? `[主人通过 Telegram 发来一张/一份${savedList[0].isDoc ? '文件' : '图片'}，已临时保存在本机路径：${savedList[0].tmpPath}，请先用 read_file 读取后再回复]${entry.capText ? '\n主人附言：' + entry.capText : ''}`
+    : `[主人通过 Telegram 组团发来共 ${savedList.length} 份图片/附件，已临时保存在以下本机路径，请并行用 read_file 一次性读取全部文件并统一分析回复]\n${savedList.map((s, i) => `${i + 1}. ${s.tmpPath}`).join('\n')}${entry.capText ? '\n主人附言：' + entry.capText : ''}`;
+  await agyBridge.runAndDeliver({ chatId, prompt, notifier, isLocked: getHubTelegramTarget() === 'agy' });
+}
 function saveHubTempAgyAttachment(buffer, originalName, ext) {
   const inboxDir = path.join(os.tmpdir(), 'fishpet-agy-inbox');
   fs.mkdirSync(inboxDir, { recursive: true });
@@ -1592,6 +1786,35 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     return;
   }
 
+  // 若主人刚点了附件截停卡的「✍️ 添加备注再发」，自动把下一条文字/语音转写拼到附件上一起发给哈基米
+  if (trimmed && !photo && !document && !(Array.isArray(attachments) && attachments.length)) {
+    const waitNote = hubPendingAgyAttachmentNote.get(String(chatId));
+    if (waitNote) {
+      if (waitNote.expiresAt < Date.now()) {
+        hubPendingAgyAttachmentNote.delete(String(chatId));
+      } else if (/^\/(?:cancel|取消)$/i.test(trimmed)) {
+        hubPendingAgyAttachmentNote.delete(String(chatId));
+        await notifier.sendTelegramMessage('已取消补充备注，附件仍保留在原确认卡中。', { chatId });
+        return;
+      } else if (!trimmed.startsWith('/')) {
+        hubPendingAgyAttachmentNote.delete(String(chatId));
+        const attEntry = hubPendingAgyAttachments.get(waitNote.token);
+        if (attEntry && attEntry.chatId === String(chatId)) {
+          hubPendingAgyAttachments.delete(waitNote.token);
+          attEntry.capText = attEntry.capText ? `${attEntry.capText}\n${trimmed}` : trimmed;
+          await notifier.sendTelegramMessage('✍️ 已附加上备注并连同附件一起交给哈基米查看～', { chatId, silent: true });
+          await deliverHubPendingAgyAttachment(attEntry, {
+            chatId,
+            notifier,
+            messageId: waitNote.messageId,
+            origText: waitNote.origText,
+          });
+          return;
+        }
+      }
+    }
+  }
+
   // 附件自动备份 / 单据识别 / 组团多图一次确认（支持 media_group_id）
   if (photo || document || (Array.isArray(attachments) && attachments.length)) {
     const items = (Array.isArray(attachments) && attachments.length)
@@ -1638,7 +1861,10 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
           chatId,
           replyMarkup: {
             inline_keyboard: [
-              [{ text: isBatch ? `🧠 全部发给哈基米查看（${items.length} 份）` : '🧠 发给哈基米（参谋）查看', callback_data: 'hubagyfile:send:' + token }],
+              [
+                { text: isBatch ? `🧠 全部直接发（${items.length} 份）` : '🧠 直接发给哈基米', callback_data: 'hubagyfile:send:' + token },
+                { text: isBatch ? `✍️ 补备注再发（${items.length} 份）` : '✍️ 添加备注再发', callback_data: 'hubagyfile:note:' + token },
+              ],
               [
                 { text: isBatch ? `📦 全部交给大肥鱼存档（${items.length} 份）` : '📦 交给大肥鱼上传存档', callback_data: 'hubagyfile:backup:' + token },
                 { text: '❌ 取消丢弃', callback_data: 'hubagyfile:cancel:' + token },
@@ -1979,6 +2205,58 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
       setTarget: setHubTelegramTarget,
     });
     if (handled) return;
+  }
+
+  // /qa 四段式质量门禁（先本地 → 哈基米审 → DSH修1次 → 复查通过后直走本地/DSH）
+  if (/^\/qa(?:_(pass|reset|list|status))?(?:@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const qm = trimmed.match(/^\/qa(?:_(pass|reset|list|status))?(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    const subCmd = String((qm && qm[1]) || '').toLowerCase();
+    const restArg = String((qm && qm[2]) || '').trim();
+    const markup = {
+      inline_keyboard: [[
+        { text: '🔄 刷新门禁面板', callback_data: 'qa:status' },
+        { text: '🧠 参谋状态', callback_data: 'agy:status' },
+      ]],
+    };
+    const [firstTok, ...otherToks] = restArg.split(/\s+/).filter(Boolean);
+    const effectiveSub = subCmd || (/^(pass|reset|list|status)$/i.test(firstTok || '') ? firstTok.toLowerCase() : '');
+    const targetKey = subCmd ? restArg : otherToks.join(' ').trim();
+    if (effectiveSub === 'pass') {
+      if (!targetKey) {
+        await notifier.sendTelegramMessage('用法：/qa_pass <任务key>\n示例：/qa_pass game_cal:silverpalace', { chatId, replyMarkup: markup });
+        return;
+      }
+      const r = qaGate.certify(targetKey, { note: '主人通过 /qa_pass 手动过审，以后直走本地/DSH' });
+      await notifier.sendTelegramMessage(`✅ 已将 [${r.record.key}] 标记为过审白名单，以后直走本地 / DSH！`, { chatId, replyMarkup: markup });
+      return;
+    }
+    if (effectiveSub === 'reset') {
+      if (!targetKey) {
+        await notifier.sendTelegramMessage('用法：/qa_reset <任务key>\n示例：/qa_reset game_cal:silverpalace', { chatId, replyMarkup: markup });
+        return;
+      }
+      const r = qaGate.revoke(targetKey, '主人通过 /qa_reset 重置，下次执行将重新走哈基米审核');
+      await notifier.sendTelegramMessage(`🔄 已重置 [${r.record.key}] 为未过审，下次执行将重新走「先本地 → 哈基米审核」流程。`, { chatId, replyMarkup: markup });
+      return;
+    }
+    await notifier.sendTelegramMessage(qaGate.formatStatusText(), { chatId, replyMarkup: markup });
+    return;
+  }
+
+  // /watch Apple Watch 原生快捷指令对讲网关状态（Mac mini 永续版）
+  if (/^\/watch(?:@\w+)?(?:\s+.*)?$/i.test(trimmed)) {
+    const port = Number(hubConfig.httpPort || hubConfig.port || 18790);
+    const masked = hubConfig.apiToken ? `${hubConfig.apiToken.slice(0, 4)}…${hubConfig.apiToken.slice(-4)}` : '未配置';
+    const msg = [
+      '⌚ Apple Watch 原生快捷指令对讲网关（Mac mini 永续中枢）',
+      `• 当前接听对象：${watchVoiceTarget === 'agy' ? '🧠 哈基米（喊「大肥鱼…」可随时切 0 消耗）' : `🐟 ${hubConfig.petName}（喊「哈基米…」可随时切换）`}`,
+      `• 异步防超时接口（推荐）：POST http://<Mac mini IP>:${port}/api/watch/coach?async=1`,
+      `• 同步原声对讲接口（短答）：POST http://<Mac mini IP>:${port}/api/watch/coach`,
+      `• 直连哈基米接口：POST http://<Mac mini IP>:${port}/api/agy?async=1`,
+      `• Bearer 令牌：${masked}（存在 Mac mini ~/fishpet-hub-data/hub-config.json）`,
+    ].join('\n');
+    await notifier.sendTelegramMessage(msg, { chatId });
+    return;
   }
 
   // /balance（/dsh_balance）DeepSeek / DSH 实时余额与一键充值入口（口语仅 /chat 模式生效且绝不抢银行残高）
@@ -2543,6 +2821,20 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
     setTimeout(() => process.exit(0), 700);
     return;
   }
+  if (data === 'qa:status') {
+    await notifier.answerCallbackQuery(callbackQueryId, '已刷新质量门禁面板');
+    await notifier.sendTelegramMessage(qaGate.formatStatusText(), {
+      chatId,
+      replyMarkup: {
+        inline_keyboard: [[
+          { text: '🔄 刷新门禁面板', callback_data: 'qa:status' },
+          { text: '🧠 参谋状态', callback_data: 'agy:status' },
+        ]],
+      },
+    });
+    return;
+  }
+
   if (await agyBridge.handleTelegramCallback({
     chatId,
     messageId,
@@ -2571,6 +2863,31 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       await notifier.answerCallbackQuery(callbackQueryId, '该附件选择已过期或已处理 ⌛');
       return;
     }
+    if (act === 'note') {
+      entry.expiresAt = Date.now() + 10 * 60 * 1000;
+      hubPendingAgyAttachmentNote.set(String(chatId), {
+        token: tok,
+        messageId: messageId || null,
+        origText: text || '附件处理',
+        expiresAt: entry.expiresAt,
+      });
+      await notifier.answerCallbackQuery(callbackQueryId, '✍️ 请直接发送备注文字（支持语音）');
+      await notifier.sendTelegramMessage(
+        '✍️ 请直接回复你要补充的备注或问题（文字或语音条均可，会自动附在这份附件上一起发给哈基米；发送 /cancel 可取消）：',
+        {
+          chatId,
+          replyMarkup: {
+            inline_keyboard: [[
+              { text: '🧠 不加备注直接发', callback_data: 'hubagyfile:send:' + tok },
+              { text: '❌ 取消丢弃', callback_data: 'hubagyfile:cancel:' + tok },
+            ]],
+          },
+        }
+      );
+      return;
+    }
+    const existingWait = hubPendingAgyAttachmentNote.get(String(chatId));
+    if (existingWait && existingWait.token === tok) hubPendingAgyAttachmentNote.delete(String(chatId));
     hubPendingAgyAttachments.delete(tok);
     if (act === 'cancel') {
       await notifier.answerCallbackQuery(callbackQueryId, '已取消');
@@ -2609,30 +2926,36 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
     }
     if (act === 'send') {
       await notifier.answerCallbackQuery(callbackQueryId, `🧠 正在一次性转交 ${entry.items.length} 份给哈基米…`);
-      const savedList = [];
-      for (const it of entry.items) {
-        const dl = await notifier.downloadTelegramFile(it.fileId);
-        if (!dl || !dl.ok) continue;
-        const originalName = it.isDoc ? it.originalName : path.basename(dl.filePath || it.originalName || 'photo.jpg');
-        const ext = path.extname(originalName) || it.ext;
-        try {
-          savedList.push({ tmpPath: saveHubTempAgyAttachment(dl.buffer, originalName, ext), originalName, isDoc: it.isDoc });
-        } catch {}
-      }
-      if (!savedList.length) {
-        await notifier.sendTelegramMessage('下载或保存附件失败，无法转交参谋。', { chatId });
-        return;
-      }
-      if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || '附件处理') + `\n\n🧠 已一次性转交 ${savedList.length} 份给哈基米统一分析`).catch(() => {});
-      const prompt = savedList.length === 1
-        ? `[主人通过 Telegram 发来一张/一份${savedList[0].isDoc ? '文件' : '图片'}，已临时保存在本机路径：${savedList[0].tmpPath}，请先用 read_file 读取后再回复]${entry.capText ? '\n主人附言：' + entry.capText : ''}`
-        : `[主人通过 Telegram 组团发来共 ${savedList.length} 份图片/附件，已临时保存在以下本机路径，请并行用 read_file 一次性读取全部文件并统一分析回复]\n${savedList.map((s, i) => `${i + 1}. ${s.tmpPath}`).join('\n')}${entry.capText ? '\n主人附言：' + entry.capText : ''}`;
-      await agyBridge.runAndDeliver({ chatId, prompt, notifier, isLocked: getHubTelegramTarget() === 'agy' });
+      await deliverHubPendingAgyAttachment(entry, {
+        chatId,
+        notifier,
+        messageId,
+        origText: text || '附件处理',
+      });
       return;
     }
   }
 
   if (parts[0] === 'ha') {
+    if (parts[1] === 'sec' && parts[2] === 'dismiss') {
+      stopIntruderSirenLoop();
+      const haUrl = String((hubConfig.homeAssistant && hubConfig.homeAssistant.url) || '').replace(/\/+$/, '');
+      const haTok = String((hubConfig.homeAssistant && hubConfig.homeAssistant.token) || '').trim();
+      if (haUrl && haTok) {
+        await fetch(`${haUrl}/api/services/input_select/select_option`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + haTok, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ entity_id: 'input_select.home_presence_mode', option: 'home' }),
+          signal: AbortSignal.timeout(5000),
+        }).catch(() => {});
+      }
+      speakOnMacSpeaker('已收到主人确认，入侵警报已解除，欢迎回家。').catch(() => {});
+      await notifier.answerCallbackQuery(callbackQueryId, '✅ 已解除警报并切回在家模式');
+      if (messageId) {
+        await notifier.editTelegramMessageText(chatId, messageId, (text || '安防警报') + '\n\n✅ 已由主人一键解除警报，切回「在家」模式。').catch(() => {});
+      }
+      return;
+    }
     if (parts[1] === 'jp') {
       const act = parts[2] || '';
       if (act === 'quake') {
@@ -2850,14 +3173,44 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
   await notifier.answerCallbackQuery(callbackQueryId);
 }
 
+// 401 室防入侵三语循环广播（严格按 日 -> 英 -> 中 顺序播报，门磁合上+室内无人 5 分钟或主人解除时立即停止，硬上限 15 分钟防扰民）
+let intruderSirenSessionId = 0;
+const INTRUDER_TRILINGUAL_WARNINGS = [
+  { lang: 'ja', pauseAfterMs: 1200, text: '不審者の侵入を確認！現在、映像はクラウドへ自動録画中であり、警察および所有者に即時通報した。直ちに立ち去れ！' },
+  { lang: 'en', pauseAfterMs: 1200, text: 'Intruder detected! Video is currently being recorded to the cloud, and both the police and the owner have been notified immediately. Leave the premises at once!' },
+  { lang: 'zh', pauseAfterMs: 4000, text: '检测到非法入侵！当前画面正在自动云端录像，并已立即通知警方与屋主，请立刻离开！' },
+];
+
+function stopIntruderSirenLoop() {
+  intruderSirenSessionId += 1;
+}
+
+function startIntruderSirenLoop() {
+  stopIntruderSirenLoop();
+  const mySession = intruderSirenSessionId;
+  const startedAt = Date.now();
+  (async () => {
+    let idx = 0;
+    while (intruderSirenSessionId === mySession && (Date.now() - startedAt) < 15 * 60 * 1000) {
+      const item = INTRUDER_TRILINGUAL_WARNINGS[idx % INTRUDER_TRILINGUAL_WARNINGS.length];
+      idx += 1;
+      try {
+        await speakOnMacSpeaker(item.text, { urgent: true, broadcastAll: true, waitForEnd: true });
+      } catch {}
+      if (intruderSirenSessionId !== mySession) break;
+      await new Promise((resolve) => setTimeout(resolve, item.pauseAfterMs));
+    }
+  })().catch(() => {});
+}
+
 // 9. 本机 / Tailscale HTTP API（iPhone 背面轻点剪贴板 + 嘿 Siri 问大肥鱼 + 快捷 WoL）
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = 1024 * 1024) {
   return new Promise((resolve) => {
     const chunks = [];
     let total = 0;
     req.on('data', (c) => {
       total += c.length;
-      if (total <= 1024 * 1024) chunks.push(c);
+      if (total <= maxBytes) chunks.push(c);
     });
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8');
@@ -2889,15 +3242,399 @@ function resolveWatchHandoff(rawText, petName = '大肥鱼') {
   return null;
 }
 
+const telegramFailoverState = {
+  mode: hubConfig.telegramPollingMode || 'auto-failover',
+  pollingActive: false,
+  windowsAlive: null,
+  consecutiveDown: 0,
+  lastProbeAt: 0,
+  conflictYieldUntil: 0,
+  winTarget: '',
+};
+
+function probeWindowsAlive(host, port, timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    // 优先用系统签名 /usr/bin/curl 探测，避开 macOS launchd 下非签名二进制局域网隐私拦截
+    execFile('/usr/bin/curl', ['-sS', '--max-time', String(Math.max(1, Math.ceil(timeoutMs / 1000))), '-o', '/dev/null', '-w', '%{http_code}', `http://${host}:${port}/api/ping`], { timeout: timeoutMs + 800 }, (err, stdout) => {
+      const code = Number(String(stdout || '').trim());
+      if (!err && Number.isFinite(code) && code >= 100) {
+        return resolve(true);
+      }
+      const net = require('net');
+      let settled = false;
+      const sock = net.createConnection({ host, port });
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        try { sock.destroy(); } catch {}
+        resolve(ok);
+      };
+      sock.setTimeout(timeoutMs);
+      sock.once('connect', () => done(true));
+      sock.once('timeout', () => done(false));
+      sock.once('error', () => done(false));
+    });
+  });
+}
+
+function proxyHttpToLocal(req, res, targetPort, targetPath) {
+  const headers = { ...req.headers };
+  delete headers.host;
+  const proxyReq = http.request({
+    hostname: '127.0.0.1',
+    port: targetPort,
+    path: targetPath,
+    method: req.method,
+    headers,
+  }, (proxyRes) => {
+    const outHeaders = { ...proxyRes.headers };
+    outHeaders['Access-Control-Allow-Origin'] = req.headers.origin || '*';
+    outHeaders['Access-Control-Allow-Headers'] = 'Authorization, Content-Type, X-FishPet-Token';
+    outHeaders['Access-Control-Allow-Methods'] = 'GET, POST, PUT, DELETE, OPTIONS';
+    outHeaders['Access-Control-Allow-Private-Network'] = 'true';
+    res.writeHead(proxyRes.statusCode || 502, outHeaders);
+    proxyRes.pipe(res);
+  });
+  proxyReq.on('error', (err) => {
+    if (!res.headersSent) {
+      res.writeHead(502, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': req.headers.origin || '*',
+      });
+      res.end(JSON.stringify({ ok: false, error: 'proxy-upstream-error: ' + ((err && err.message) || 'offline') }));
+    }
+  });
+  req.pipe(proxyReq);
+}
+
+async function fetchLiveHaStatesForJarvis() {
+  const haUrl = String((hubConfig.homeAssistant && hubConfig.homeAssistant.url) || '').replace(/\/+$/, '');
+  const haTok = String((hubConfig.homeAssistant && hubConfig.homeAssistant.token) || '').trim();
+  if (!haUrl || !haTok) return { ok: false, configured: false, entities: [], sensors: [], controls: [], nightlights: [], speakers: [] };
+  try {
+    const r = await fetch(haUrl + '/api/states', {
+      headers: { Authorization: 'Bearer ' + haTok },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!r.ok) return { ok: false, configured: true, error: 'HTTP ' + r.status, entities: [], sensors: [], controls: [], nightlights: [], speakers: [] };
+    const states = await r.json();
+    const climateSensors = [];
+    const nightlights = [];
+    const controls = [];
+    const speakers = [];
+    const seenNightlights = new Map();
+
+    for (const s of (Array.isArray(states) ? states : [])) {
+      const eid = String(s.entity_id || '');
+      const st = String(s.state || '');
+      const attrs = s.attributes || {};
+      const name = String(attrs.friendly_name || eid);
+      const unit = String(attrs.unit_of_measurement || '');
+      const domain = eid.split('.')[0];
+
+      if (domain === 'sensor' && (attrs.device_class === 'temperature' || attrs.device_class === 'humidity' || /temperature|humidity/i.test(eid))) {
+        const isTemp = attrs.device_class === 'temperature' || /°?C/i.test(unit) || /temperature/i.test(eid);
+        const deviceKey = eid.replace(/_(?:temperature|relative_humidity|humidity)[^.]*$/i, '');
+        climateSensors.push({
+          entityId: eid,
+          deviceKey,
+          name: name.replace(/\s+温湿度传感器\s*/g, ' ').replace(/\s*(?:相对湿度|湿度|温度)\s*$/g, '').trim() || name,
+          state: st,
+          unit,
+          kind: isTemp ? 'temperature' : 'humidity',
+          updatedAt: s.last_updated || '',
+        });
+      }
+      if (/yeelink.*nl1|夜灯/i.test(eid + name)) {
+        const key = name.split(/\s+/)[0] + ' ' + (name.split(/\s+/)[1] || '');
+        const cleanKey = key.trim() || eid;
+        if (!seenNightlights.has(cleanKey)) {
+          seenNightlights.set(cleanKey, { name: cleanKey, battery: null, lux: null, lastMotion: null });
+        }
+        const nl = seenNightlights.get(cleanKey);
+        if (/battery/i.test(eid)) nl.battery = st;
+        else if (/illumination/i.test(eid)) nl.lux = st;
+        else if (/motion_detected/i.test(eid)) nl.lastMotion = st;
+      }
+      if (['light', 'switch', 'fan', 'climate', 'vacuum'].includes(domain)) {
+        if (!/update|debug|mute|alarm|闹钟|静音/i.test(eid + name) || domain === 'light' || domain === 'fan' || domain === 'climate' || domain === 'vacuum') {
+          controls.push({
+            entityId: eid,
+            domain,
+            name,
+            state: st,
+            temp: attrs.current_temperature ?? null,
+            targetTemp: attrs.temperature ?? null,
+          });
+        }
+      }
+      if (/l05c.*play_text/i.test(eid)) {
+        speakers.push({ entityId: eid, name: '小爱音箱 Play 增强版' });
+      }
+    }
+    return {
+      ok: true,
+      configured: true,
+      totalEntities: Array.isArray(states) ? states.length : 0,
+      climateSensors,
+      nightlights: Array.from(seenNightlights.values()),
+      controls: controls.slice(0, 40),
+      speakers,
+      xbox: (Array.isArray(states) ? states : []).filter((s) => /xbox/i.test(String(s.entity_id || '') + String((s.attributes && s.attributes.friendly_name) || ''))).map((s) => ({
+        entityId: s.entity_id,
+        name: (s.attributes && s.attributes.friendly_name) || s.entity_id,
+        state: s.state,
+        mediaTitle: (s.attributes && (s.attributes.media_title || s.attributes.app_name)) || '',
+      })),
+      _rawStates: Array.isArray(states) ? states : [],
+    };
+  } catch (e) {
+    return { ok: false, configured: true, error: (e && e.message) || 'ha-unreachable', entities: [], climateSensors: [], controls: [], nightlights: [], speakers: [], xbox: [], _rawStates: [] };
+  }
+}
+
+async function buildJarvisOverview() {
+  const now = Date.now();
+  const [ha, lecHealth, calEvents, rainText, trainText, quakeText, printerStatus] = await Promise.all([
+    fetchLiveHaStatesForJarvis(),
+    fetch('http://127.0.0.1:18795/api/health', { signal: AbortSignal.timeout(2500) }).then((r) => r.json()).catch(() => ({ ok: false })),
+    (async () => {
+      try {
+        if (calendar && calendar.appleCaldav && calendar.appleCaldav.isConfigured()) {
+          const evs = await calendar.appleCaldav.readRange(new Date(now - 6 * 3600000), new Date(now + 7 * 24 * 3600000));
+          return (Array.isArray(evs) ? evs : []).slice(0, 15).map((e) => ({
+            subject: e.subject || '',
+            start: e.start instanceof Date ? e.start.toISOString() : String(e.start || ''),
+            end: e.end instanceof Date ? e.end.toISOString() : String(e.end || ''),
+            location: e.location || '',
+          }));
+        }
+      } catch {}
+      return [];
+    })(),
+    jpLifeGuard.formatRainRadarText ? jpLifeGuard.formatRainRadarText().catch(() => '') : Promise.resolve(''),
+    jpLifeGuard.formatTrainStatusText ? jpLifeGuard.formatTrainStatusText().catch(() => '') : Promise.resolve(''),
+    jpLifeGuard.formatQuakeStatusText ? jpLifeGuard.formatQuakeStatusText().catch(() => '') : Promise.resolve(''),
+    jarvisModules.getPrinterStatus().catch(() => ({ ok: false, printers: [] })),
+  ]);
+
+  let parcels = [];
+  try {
+    const mpSnap = mailParcel.getSnapshot();
+    parcels = (mpSnap.parcels || []).filter((p) => !p.done && !p.archived).slice(0, 15).map((p) => ({
+      id: p.id,
+      trackingNo: p.trackingNo || '',
+      carrier: p.carrier || 'other',
+      status: p.status || 'pending',
+      statusText: p.statusText || '',
+      item: p.cargoSummary || p.itemName || '包裹',
+      etaDate: p.etaDate || '',
+    }));
+  } catch {}
+
+  let ledger = { recent: [], summaryText: '', monthTotals: { mufg: 0, smbc: 0 } };
+  try {
+    if (typeof expenseLedger.reloadIfDiskChanged === 'function') expenseLedger.reloadIfDiskChanged();
+    const entries = Array.isArray(expenseLedger.data && expenseLedger.data.entries) ? expenseLedger.data.entries : [];
+    const ym = new Date().toISOString().slice(0, 7);
+    let mufgOut = 0;
+    let smbcOut = 0;
+    for (const e of entries) {
+      if (String(e.at || '').startsWith(ym) && Number(e.dir) < 0) {
+        if (e.bank === 'smbc') smbcOut += Number(e.amount || 0);
+        else mufgOut += Number(e.amount || 0);
+      }
+    }
+    ledger = {
+      month: ym,
+      monthTotals: { mufg: mufgOut, smbc: smbcOut, total: mufgOut + smbcOut },
+      recent: entries.slice(-8).reverse().map((e) => ({
+        at: e.at, bank: e.bank, dir: e.dir, amount: e.amount, merchant: e.merchant, category: e.category,
+      })),
+    };
+  } catch {}
+
+  let reminders = [];
+  try {
+    reminders = (reminderCenter.listUpcoming ? reminderCenter.listUpcoming() : []).slice(0, 10).map((r) => ({
+      id: r.id, at: r.at, label: r.label, repeat: r.repeat || 'none',
+    }));
+  } catch {}
+
+  let finance = { positions: [], guards: [], watches: [], totalsByCurrency: {}, summary: null, jpyCnyRate: 0 };
+  try {
+    const qInfo = portfolioTracker && portfolioTracker.getQuotesMap ? portfolioTracker.getQuotesMap() : { map: new Map(), jpyCnyRate: 0 };
+    const rep = portfolioTracker && portfolioTracker.computeReport
+      ? portfolioTracker.computeReport({ quotesMap: qInfo.map, jpyCnyRate: qInfo.jpyCnyRate })
+      : null;
+    const guards = profitGuard && profitGuard.listRules ? profitGuard.listRules() : [];
+    const mw = marketWatch && marketWatch.getSnapshot ? marketWatch.getSnapshot() : {};
+    const jpyTot = (rep && rep.totalsByCurrency && rep.totalsByCurrency.JPY) || null;
+    const usdTot = (rep && rep.totalsByCurrency && rep.totalsByCurrency.USD) || null;
+    const primaryTot = jpyTot || usdTot || null;
+    const totalPct = primaryTot && primaryTot.costBasis > 0
+      ? Number(((primaryTot.unrealizedPnl / primaryTot.costBasis) * 100).toFixed(2))
+      : null;
+    finance = {
+      positions: (rep && Array.isArray(rep.positions) ? rep.positions : []).slice(0, 12).map((p) => ({
+        symbol: p.symbol,
+        name: p.name,
+        currency: p.currency,
+        unit: p.unit,
+        qty: p.qty,
+        avgCost: p.avgCost,
+        livePrice: p.livePrice,
+        marketValue: p.marketValue,
+        unrealizedPnl: p.unrealizedPnl,
+        unrealizedPct: p.unrealizedPct,
+        dayPnl: p.dayPnl,
+        changePct: p.changePct,
+        marketPhaseLabel: p.marketPhaseLabel || '',
+        cnyPnl: p.cnyPnl,
+      })),
+      totalsByCurrency: (rep && rep.totalsByCurrency) || {},
+      jpyCnyRate: (rep && rep.jpyCnyRate) || 0,
+      summary: primaryTot ? {
+        currency: primaryTot.currency,
+        dayPnl: Number(primaryTot.dayPnl || 0),
+        unrealizedPnl: Number(primaryTot.unrealizedPnl || 0),
+        realizedPnl: Number(primaryTot.realizedPnl || 0),
+        marketValue: Number(primaryTot.marketValue || 0),
+        costBasis: Number(primaryTot.costBasis || 0),
+        unrealizedPct: totalPct,
+        hasLive: Boolean(primaryTot.hasLive),
+      } : null,
+      guards: guards.slice(0, 12).map((g) => ({
+        id: g.id,
+        symbol: g.symbol,
+        name: g.name,
+        mode: g.mode,
+        state: g.state,
+        armValue: g.armValue,
+        trailDrop: g.trailDrop,
+        floorValue: profitGuard.computeEffectiveFloor ? profitGuard.computeEffectiveFloor(g) : g.floorValue,
+        lastMetric: g.lastMetric,
+        lastPrice: g.lastPrice,
+        metricType: g.metricType,
+      })),
+      watches: (mw.items || mw.symbols || []).slice(0, 12),
+    };
+  } catch {}
+
+  let health = {};
+  try {
+    health = {
+      summary: healthGuard.formatCompactBriefLine(),
+      snapshot: healthGuard.getSnapshot(),
+    };
+  } catch {}
+
+  let agyQuota = null;
+  try {
+    const ab = readJsonSafe(path.join(DATA_DIR, 'agy-bridge.json'), {});
+    agyQuota = (ab.usageWatch && ab.usageWatch.pendingResets) || null;
+  } catch {}
+
+  const rawStates = ha._rawStates || [];
+  const publicHa = { ...ha };
+  delete publicHa._rawStates;
+
+  const power = jarvisModules.extractPowerAndWasher(rawStates, rainText);
+  const energy = jarvisModules.buildKeiyoDualSeries();
+  const floorplan = jarvisModules.buildFloorplan401(publicHa);
+  const study = jarvisModules.getStudySnapshot();
+  const sentinel = await jarvisModules.getSentinelSnapshot(agyQuota).catch(() => ({ subscriptions: [], monthlyFixedYen: 0 }));
+
+  return {
+    ok: true,
+    ts: now,
+    system: {
+      hostname: os.hostname(),
+      uptimeSec: Math.round(process.uptime()),
+      loadAvg: os.loadavg().map((n) => Number(n.toFixed(2))),
+      freeMemGb: Number((os.freemem() / 1073741824).toFixed(1)),
+      totalMemGb: Number((os.totalmem() / 1073741824).toFixed(1)),
+      windowsAlive: Boolean(telegramFailoverState.windowsAlive),
+      telegramPollingActive: Boolean(telegramFailoverState.pollingActive),
+      wolTargets: hubConfig.wolTargets || [],
+      lectureCopilot: lecHealth,
+      agyQuota,
+    },
+    home: publicHa,
+    power,
+    energy,
+    floorplan,
+    printers: printerStatus,
+    downloads: jarvisModules.getDownloads(),
+    study,
+    sentinel,
+    parcels,
+    ledger,
+    calendar: calEvents,
+    reminders,
+    finance,
+    health,
+    jpLife: {
+      rain: String(rainText || '').slice(0, 420),
+      train: String(trainText || '').slice(0, 420),
+      quake: String(quakeText || '').slice(0, 420),
+    },
+  };
+}
+
 function startHubHttpServer() {
+  const jarvisUiDir = path.join(__dirname, 'jarvis-ui');
   const srv = http.createServer(async (req, res) => {
+    const origin = req.headers.origin || '*';
+    const corsHeaders = {
+      'Access-Control-Allow-Origin': origin,
+      'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-FishPet-Token',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+      'Access-Control-Allow-Private-Network': 'true',
+    };
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, corsHeaders);
+      res.end();
+      return;
+    }
     const send = (code, obj) => {
-      res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.writeHead(code, { ...corsHeaders, 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(obj));
     };
     const u = new URL(req.url || '/', 'http://127.0.0.1');
+
+    // 0) Unified Reverse Proxy: /lecture/* -> local Lecture Copilot (:18795)
+    if (u.pathname === '/lecture') {
+      res.writeHead(302, { Location: '/lecture/' + (u.search || '') });
+      res.end();
+      return;
+    }
+    if (u.pathname.startsWith('/lecture/')) {
+      const stripped = u.pathname.slice('/lecture'.length) + (u.search || '');
+      proxyHttpToLocal(req, res, 18795, stripped || '/');
+      return;
+    }
+
+    // 0.5) Serve J.A.R.V.I.S. Mobile PWA HUD static shell (no secrets in HTML; API still requires apiToken!)
+    if (req.method === 'GET' && (u.pathname === '/' || u.pathname === '/jarvis' || u.pathname === '/jarvis/' || u.pathname === '/index.html' || u.pathname === '/manifest.json')) {
+      const fileName = u.pathname === '/manifest.json' ? 'manifest.json' : 'index.html';
+      const fp = path.join(jarvisUiDir, fileName);
+      if (fs.existsSync(fp)) {
+        const ct = fileName.endsWith('.json') ? 'application/manifest+json; charset=utf-8' : 'text/html; charset=utf-8';
+        res.writeHead(200, { ...corsHeaders, 'Content-Type': ct, 'Cache-Control': 'no-cache' });
+        res.end(fs.readFileSync(fp));
+        return;
+      }
+    }
+
     if (u.pathname === '/api/health') {
-      return send(200, { ok: true, mode: 'mac-hub', uptimeSec: Math.round(process.uptime()), hostname: os.hostname() });
+      return send(200, {
+        ok: true,
+        mode: 'mac-hub',
+        uptimeSec: Math.round(process.uptime()),
+        hostname: os.hostname(),
+        telegramFailover: { ...telegramFailoverState },
+      });
     }
     // 局域网专属临时大肥鱼原声音频流端点（供小爱音箱 Play 增强版通过 Wi-Fi play_media 拉取播放，3 分钟自动过期）
     const clipMatch = u.pathname.match(/^\/api\/tts-clip\/([a-f0-9]{24})\.(?:mp3|wav)$/i);
@@ -2917,7 +3654,9 @@ function startHubHttpServer() {
       res.end(entry.buffer);
       return;
     }
-    const auth = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim() || String(u.searchParams.get('token') || '');
+    const auth = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim()
+      || String(req.headers['x-fishpet-token'] || '').trim()
+      || String(u.searchParams.get('token') || '');
     if (!hubConfig.apiToken || auth !== hubConfig.apiToken) {
       return send(401, { ok: false, error: 'unauthorized' });
     }
@@ -2971,11 +3710,70 @@ function startHubHttpServer() {
             jpLifeGuard.formatTrainStatusText().catch(() => ''),
             jpLifeGuard.formatRainRadarText().catch(() => ''),
           ]);
-          const msg = `🚪 已执行离家模式！顺手给你报一下今日通勤与抵达天气：\n\n${rainTxt}\n\n${trainTxt.slice(0, 900)}`;
+          const msg = `🚪 已确认外出并切入离家安防模式！顺手给你报一下今日通勤与抵达天气：\n\n${rainTxt}\n\n${trainTxt.slice(0, 900)}`;
           if (mobileNotifier && mobileNotifier.telegramReady()) {
             mobileNotifier.sendTelegramMessage(msg).catch(() => {});
           }
-          speakOnMacSpeaker('一路顺风！已经把屋里空调和小太阳关好，通勤电车和神保町抵达天气发到你手机啦。').catch(() => {});
+          speakOnMacSpeaker('一路顺风！已切入离家安防模式，空调和小太阳已检查关闭。').catch(() => {});
+          return send(200, { ok: true, scene });
+        }
+        if (scene === 'welcome_home') {
+          stopIntruderSirenLoop();
+          let activeParcels = 0;
+          try {
+            const snap = mailParcel.getSnapshot();
+            activeParcels = (snap.parcels || []).filter((p) => !p.done && !p.archived).length;
+          } catch {}
+          const parcelTip = activeParcels > 0 ? `目前还有 ${activeParcels} 件在途快递。` : '';
+          speakOnMacSpeaker(`欢迎回家！身份核验通过，安防已解除。${parcelTip}屋里灯光已经帮你亮起啦，辛苦啦！`).catch(() => {});
+          if (mobileNotifier && mobileNotifier.telegramReady()) {
+            mobileNotifier.sendTelegramMessage(`🏠 欢迎回家！iPhone 位置 + 家庭 Wi-Fi 核验通过（PASS），已切回在家模式并解除布防。${parcelTip}`).catch(() => {});
+          }
+          return send(200, { ok: true, scene });
+        }
+        if (scene === 'intruder_alert') {
+          const tsStr = new Date().toLocaleString('zh-CN', { hour12: false });
+          const reason = extra || '离家状态下大门门磁触发，且未核验到主人 iPhone 位置与家庭 Wi-Fi';
+          const alertText = `🚨【401 室入侵者最高级警报】\n• 触发时间：${tsStr}\n• 判定依据：${reason}\n• 现场处置：已拉满室内强光 + WOL 唤醒台式机亮屏接力 MR3 + 启动 Mac mini 日/英/中三语循环威慑广播（门磁合上且室内连续 5 分钟无移动将自动停警并恢复布防）\n\n如果只是手机没电/忘连 Wi-Fi 导致误报，请点下方按钮 1 秒解除：`;
+          wakePcForEmergencyAlert('intruder-alert').catch(() => {});
+          startIntruderSirenLoop();
+          pushNotify({
+            event: 'hardwareAlert',
+            title: '🚨 401室入侵者警报！大门异常开启',
+            body: alertText,
+            priority: 'urgent',
+            barkCall: true,
+            replyMarkup: {
+              inline_keyboard: [[
+                { text: '✅ 是我自己（立即解除警报）', callback_data: 'ha:sec:dismiss' },
+                { text: '🏠 查看家居实况', callback_data: 'ha:refresh' },
+              ]],
+            },
+          });
+          return send(200, { ok: true, scene, alerted: true });
+        }
+        if (scene === 'intruder_cleared') {
+          stopIntruderSirenLoop();
+          if (mobileNotifier && mobileNotifier.telegramReady()) {
+            mobileNotifier.sendTelegramMessage(
+              '🟢 401 室警报已自动停止：大门门磁已合上且室内人体感应连续 5 分钟无反应，已关闭威慑强光与三语循环广播，并自动恢复「离家布防」状态。'
+            ).catch(() => {});
+          }
+          return send(200, { ok: true, scene, cleared: true });
+        }
+        if (scene === 'intruder_dismiss') {
+          stopIntruderSirenLoop();
+          const haUrl = String((hubConfig.homeAssistant && hubConfig.homeAssistant.url) || '').replace(/\/+$/, '');
+          const haTok = String((hubConfig.homeAssistant && hubConfig.homeAssistant.token) || '').trim();
+          if (haUrl && haTok) {
+            fetch(`${haUrl}/api/services/input_select/select_option`, {
+              method: 'POST',
+              headers: { Authorization: 'Bearer ' + haTok, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ entity_id: 'input_select.home_presence_mode', option: 'home' }),
+              signal: AbortSignal.timeout(5000),
+            }).catch(() => {});
+          }
+          speakOnMacSpeaker('已收到主人确认，入侵警报已解除，欢迎回家。').catch(() => {});
           return send(200, { ok: true, scene });
         }
         if (scene === 'bath_fan_started') {
@@ -3124,6 +3922,47 @@ function startHubHttpServer() {
           activeQ = handoff.forwardedText || rawQ;
         }
 
+        const isAsync = body.async === true || u.searchParams.get('async') === '1';
+        if (isAsync) {
+          const targetNow = watchVoiceTarget;
+          const ackLine = handoffPrefix
+            ? `${handoffPrefix}收到啦，我正在后台处理，弄完立刻推你手表通知！`
+            : (targetNow === 'chat'
+              ? `收到啦，${hubConfig.petName}正在后台帮你查，弄完马上推通知给你！`
+              : '收到！哈基米正在后台处理，弄完立刻把结论推回你手表！');
+          // 后台异步执行并在完成后通过 Telegram + Bark（及可选本机音箱）回推，彻底避开 Apple Watch Shortcuts 30s 超时
+          (async () => {
+            try {
+              let bgReply = '';
+              if (targetNow === 'chat') {
+                const promptFish = `[来自 Apple Watch 后台对讲任务：请简洁清晰回复]\n${activeQ}`;
+                bgReply = await runCompanionChat(promptFish, 'AppleWatch');
+              } else {
+                const promptAgy = `[主人通过 Apple Watch 语音对讲发起后台任务，完成后将直接推送到手表通知，请给出清晰结论与关键步骤]\n${activeQ}`;
+                const resAgy = await agyBridge.ask(promptAgy, {
+                  forceNew: body.forceNew === true,
+                  includeContext: body.includeContext !== false,
+                });
+                bgReply = resAgy.ok ? resAgy.text : `⚠️ 哈基米后台处理未完成：${resAgy.error || '未知错误'}`;
+              }
+              if (bgReply) {
+                const head = targetNow === 'chat' ? `⌚ ${hubConfig.petName}回信` : '⌚ 🧠 哈基米回信';
+                const fullMsg = `${head}（问：${activeQ.slice(0, 36)}${activeQ.length > 36 ? '…' : ''}）\n\n${bgReply}`;
+                if (mobileNotifier && mobileNotifier.telegramReady()) {
+                  await mobileNotifier.sendTelegramMessage(fullMsg.slice(0, 3900)).catch(() => {});
+                }
+                if (mobileNotifier && typeof mobileNotifier.sendBark === 'function') {
+                  await mobileNotifier.sendBark(head, bgReply.slice(0, 240)).catch(() => {});
+                }
+                if (body.speakLocal === true) speakOnMacSpeaker(bgReply.slice(0, 260)).catch(() => {});
+              }
+            } catch (bgErr) {
+              log('watch/coach async err: ' + ((bgErr && bgErr.message) || bgErr));
+            }
+          })();
+          return await sendWatchAudioOrJson(ackLine, { handoffFlag: Boolean(handoffPrefix) });
+        }
+
         let finalReply = '';
         if (watchVoiceTarget === 'chat') {
           // 大肥鱼接棒：0 消耗哈基米额度，原生直通吹发护闸 / 空调扫地机实控 / 陪聊
@@ -3164,6 +4003,44 @@ function startHubHttpServer() {
         const q = String(body.text || '').trim();
         if (!q) return send(400, { ok: false, error: 'empty-text' });
         const wantAudio = body.returnAudio === true || u.searchParams.get('audio') === '1';
+        const isAsync = body.async === true || u.searchParams.get('async') === '1';
+        if (isAsync) {
+          const ackText = '收到！哈基米已在后台接单处理，弄完立刻推你手表通知！';
+          (async () => {
+            try {
+              const resAgy = await agyBridge.ask(q, {
+                forceNew: body.forceNew === true,
+                includeContext: body.includeContext !== false,
+              });
+              const replyText = resAgy.ok ? resAgy.text : `⚠️ 哈基米后台任务未完成：${resAgy.error || '未知错误'}`;
+              const fullMsg = `⌚ 🧠 哈基米回信（问：${q.slice(0, 36)}${q.length > 36 ? '…' : ''}）\n\n${replyText}`;
+              if (mobileNotifier && mobileNotifier.telegramReady()) {
+                await mobileNotifier.sendTelegramMessage(fullMsg.slice(0, 3900)).catch(() => {});
+              }
+              if (mobileNotifier && typeof mobileNotifier.sendBark === 'function') {
+                await mobileNotifier.sendBark('⌚ 🧠 哈基米回信', replyText.slice(0, 240)).catch(() => {});
+              }
+              if (resAgy.ok && body.speakLocal === true) speakOnMacSpeaker(replyText.slice(0, 260)).catch(() => {});
+            } catch (bgErr) {
+              log('api/agy async err: ' + ((bgErr && bgErr.message) || bgErr));
+            }
+          })();
+          if (wantAudio) {
+            const voiceRes = await synthesizeExternalVoice(ackText);
+            if (voiceRes && voiceRes.audio) {
+              res.writeHead(202, {
+                'Content-Type': voiceRes.mime || 'audio/mpeg',
+                'Content-Length': voiceRes.audio.length,
+                'X-FishPet-Text': encodeURIComponent(ackText),
+                'X-FishPet-Async': '1',
+                'Cache-Control': 'no-store',
+              });
+              res.end(voiceRes.audio);
+              return;
+            }
+          }
+          return send(202, { ok: true, accepted: true, async: true, text: ackText });
+        }
         const resAgy = await agyBridge.ask(q, {
           forceNew: body.forceNew === true,
           includeContext: body.includeContext === true,
@@ -3191,6 +4068,254 @@ function startHubHttpServer() {
       if (u.pathname === '/api/home' && req.method === 'GET') {
         return send(200, { ok: true, ...(await smartHome.buildDashboard()) });
       }
+      if (u.pathname === '/api/jarvis/overview' && req.method === 'GET') {
+        const overview = await buildJarvisOverview();
+        return send(200, overview);
+      }
+      if (u.pathname === '/api/jarvis/ha-call' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const domain = String(body.domain || '').replace(/[^a-z0-9_]/gi, '');
+        const service = String(body.service || '').replace(/[^a-z0-9_]/gi, '');
+        const serviceData = (body.data && typeof body.data === 'object') ? body.data : {};
+        if (!domain || !service) return send(400, { ok: false, error: 'missing-domain-or-service' });
+        const haUrl = String((hubConfig.homeAssistant && hubConfig.homeAssistant.url) || '').replace(/\/+$/, '');
+        const haTok = String((hubConfig.homeAssistant && hubConfig.homeAssistant.token) || '').trim();
+        if (!haUrl || !haTok) return send(503, { ok: false, error: 'ha-not-configured' });
+        const r = await fetch(`${haUrl}/api/services/${domain}/${service}`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + haTok, 'Content-Type': 'application/json' },
+          body: JSON.stringify(serviceData),
+          signal: AbortSignal.timeout(8000),
+        });
+        const txt = await r.text().catch(() => '');
+        return send(r.ok ? 200 : 502, { ok: r.ok, status: r.status, response: txt.slice(0, 300) });
+      }
+      if (u.pathname === '/api/jarvis/quick' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const action = String(body.action || '').trim();
+        if (action === 'refresh_parcels') {
+          const r = await mailParcel.refreshAllParcels({ force: true }).catch((e) => ({ ok: false, error: e.message }));
+          return send(200, { ok: true, action, result: r });
+        }
+        if (action === 'refresh_market') {
+          const r = await marketWatch.refreshAll({ emitAlerts: false, forceFresh: true }).catch((e) => ({ ok: false, error: e.message }));
+          return send(200, { ok: true, action, result: r });
+        }
+        if (action === 'restart_sunshine') {
+          execFile('bash', ['-lc', 'pkill -9 -i sunshine 2>/dev/null || true; sleep 1; open -a /Applications/Sunshine.app'], () => {});
+          return send(200, { ok: true, action, message: 'Sunshine 正在重启' });
+        }
+        if (action === 'xiaoai_say') {
+          const text = String(body.text || '').trim();
+          if (!text) return send(400, { ok: false, error: 'empty-text' });
+          const haUrl = String((hubConfig.homeAssistant && hubConfig.homeAssistant.url) || '').replace(/\/+$/, '');
+          const haTok = String((hubConfig.homeAssistant && hubConfig.homeAssistant.token) || '').trim();
+          if (!haUrl || !haTok) return send(503, { ok: false, error: 'ha-not-configured' });
+          const r = await fetch(`${haUrl}/api/services/notify/send_message`, {
+            method: 'POST',
+            headers: { Authorization: 'Bearer ' + haTok, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ entity_id: 'notify.xiaomi_cn_986618023_l05c_play_text_a_5_3', message: text }),
+            signal: AbortSignal.timeout(8000),
+          });
+          return send(r.ok ? 200 : 502, { ok: r.ok, action, status: r.status });
+        }
+        if (action === 'add_ledger') {
+          const r = expenseLedger.addEntry({
+            bank: body.bank || 'mufg',
+            kind: 'debit',
+            dir: Number(body.dir) > 0 ? 1 : -1,
+            amount: Number(body.amount || 0),
+            merchant: String(body.merchant || '手动记账').trim(),
+            category: String(body.category || '📌 其他').trim(),
+            source: 'jarvis-ui',
+          });
+          return send(r && r.ok ? 200 : 400, r || { ok: false });
+        }
+        return send(400, { ok: false, error: 'unknown-quick-action' });
+      }
+      // --- J.A.R.V.I.S. 2.0 Extended Module APIs ---
+      if (u.pathname === '/api/jarvis/energy/series' && req.method === 'GET') {
+        const month = String(u.searchParams.get('month') || '');
+        return send(200, { ok: true, energy: jarvisModules.buildKeiyoDualSeries(month) });
+      }
+      if (u.pathname === '/api/jarvis/energy/reading' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = jarvisModules.addEnergyReading(body);
+        return send(r.ok ? 200 : 400, { ...r, energy: jarvisModules.buildKeiyoDualSeries(body.month || '') });
+      }
+      if (u.pathname === '/api/jarvis/energy/import-csv' && req.method === 'POST') {
+        const body = await readJsonBody(req, 4 * 1024 * 1024);
+        const r = jarvisModules.importEnergyCsv(body);
+        return send(r.ok ? 200 : 400, { ...r, energy: jarvisModules.buildKeiyoDualSeries(body.month || '') });
+      }
+      if (u.pathname === '/api/jarvis/energy/config' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        return send(200, jarvisModules.updateEnergyConfig(body));
+      }
+      if (u.pathname === '/api/jarvis/washer' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        return send(200, jarvisModules.setWasherManualStage(body.stage || 'idle'));
+      }
+      if (u.pathname === '/api/jarvis/print/file' && req.method === 'POST') {
+        const body = await readJsonBody(req, 25 * 1024 * 1024);
+        const mode = String(body.mode || 'text');
+        if (mode === 'clean') {
+          const r = await printerCtrl.printNozzleMaintenancePage();
+          return send(r.ok ? 200 : 400, r);
+        }
+        if (mode === 'file' && body.base64) {
+          const cleanB64 = String(body.base64).replace(/^data:[^;]+;base64,/, '');
+          const buf = Buffer.from(cleanB64, 'base64');
+          const ext = path.extname(String(body.filename || '.pdf')) || '.pdf';
+          const r = await printerCtrl.printBuffer(buf, ext, { copies: Number(body.copies) || 1, title: body.filename || 'JARVIS-Print' });
+          return send(r.ok ? 200 : 400, r);
+        }
+        const text = String(body.text || '').trim();
+        if (!text) return send(400, { ok: false, error: '打印内容为空' });
+        const r = await printerCtrl.printTextNote(text, body.title || 'JARVIS-Note');
+        return send(r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/jarvis/print/daily-receipt' && req.method === 'POST') {
+        const ov = await buildJarvisOverview();
+        const r = await jarvisModules.printDailyActionReceipt({
+          calendarEvents: ov.calendar || [],
+          parcels: ov.parcels || [],
+          rainText: (ov.jpLife && ov.jpLife.rain) || '',
+          energyPredYen: (ov.energy && ov.energy.combinedMonthPredYen) || 0,
+        });
+        return send(200, r);
+      }
+      if (u.pathname === '/api/jarvis/downloads' && req.method === 'GET') {
+        return send(200, { ok: true, downloads: jarvisModules.getDownloads() });
+      }
+      if (u.pathname === '/api/jarvis/downloads/add' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = jarvisModules.enqueueDownload(body);
+        return send(r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/jarvis/downloads/cancel' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = jarvisModules.cancelDownload(body.id);
+        return send(r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/jarvis/parcel/done' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const q = String(body.id || body.trackingNo || body.query || '').trim();
+        if (!q) return send(400, { ok: false, error: 'missing-parcel-id' });
+        const r = mailParcel.markParcelDone(q, true);
+        return send(r && r.ok ? 200 : 400, r || { ok: false });
+      }
+      if (u.pathname === '/api/jarvis/doc/scan' && req.method === 'POST') {
+        const body = await readJsonBody(req, 16 * 1024 * 1024);
+        const b64 = String(body.imageBase64 || '').replace(/^data:[^;]+;base64,/, '');
+        if (!b64) return send(400, { ok: false, error: '图片数据为空' });
+        const buf = Buffer.from(b64, 'base64');
+        const scanRes = await docScanner.scanLifeDocumentImage({
+          aiService,
+          buffer: buf,
+          mime: String(body.mime || 'image/jpeg'),
+          caption: String(body.caption || ''),
+        });
+        return send(scanRes && scanRes.ok ? 200 : 400, scanRes || { ok: false, error: 'scan-failed' });
+      }
+      if (u.pathname === '/api/jarvis/doc/commit' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = { ok: true, calendar: null, ledger: null };
+        if (body.addToCalendar && calendar && calendar.appleCaldav && calendar.appleCaldav.isConfigured()) {
+          const startDate = new Date(body.startIso || `${body.date}T${body.time || '09:00'}:00+09:00`);
+          const endDate = new Date(startDate.getTime() + (Number(body.durationMin) || 60) * 60000);
+          if (!Number.isNaN(startDate.getTime())) {
+            out.calendar = await calendar.appleCaldav.createEvent({
+              subject: String(body.title || '单据事项').trim(),
+              start: startDate,
+              end: endDate,
+              location: String(body.location || ''),
+              notes: String(body.notes || '通过 J.A.R.V.I.S. 单据拍照录入'),
+            }).catch((e) => ({ ok: false, error: e.message }));
+          }
+        }
+        if (body.addToLedger && Number(body.amount) > 0) {
+          out.ledger = expenseLedger.addEntry({
+            bank: body.bank || 'mufg',
+            kind: 'debit',
+            dir: -1,
+            amount: Number(body.amount),
+            merchant: String(body.title || '单据账单').trim(),
+            category: String(body.category || '📄 单据缴费').trim(),
+            source: 'jarvis-doc-scan',
+          });
+        }
+        return send(200, out);
+      }
+      if (u.pathname === '/api/jarvis/study/search' && req.method === 'GET') {
+        const q = String(u.searchParams.get('q') || '');
+        return send(200, jarvisModules.searchLectureKnowledge(q));
+      }
+      if (u.pathname === '/api/jarvis/study/action' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = jarvisModules.handleStudyAction(body);
+        return send(r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/jarvis/floorplan/bind' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = jarvisModules.bindFloorplanDevice(body.deviceKey, body.roomId);
+        return send(r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/jarvis/goodnight' && req.method === 'POST') {
+        const r = await jarvisModules.executeGoodnight({
+          haUrl: String((hubConfig.homeAssistant && hubConfig.homeAssistant.url) || '').replace(/\/+$/, ''),
+          haToken: String((hubConfig.homeAssistant && hubConfig.homeAssistant.token) || '').trim(),
+          controlWindowsPc,
+          wolTargets: hubConfig.wolTargets || [],
+          speakOnMacSpeaker,
+        });
+        return send(200, r);
+      }
+      if (u.pathname === '/api/jarvis/xbox' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const act = String(body.action || 'status').toLowerCase();
+        const r = await smartHome.controlXbox(act).catch((e) => ({ ok: false, error: e.message }));
+        return send(r && r.ok ? 200 : 400, r || { ok: false });
+      }
+      if (u.pathname === '/api/jarvis/subscriptions' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = jarvisModules.handleSubscriptionAction(body);
+        return send(r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/jarvis/balance/refresh' && req.method === 'POST') {
+        const r = await jarvisModules.refreshDeepSeekBalance();
+        return send(r && r.ok ? 200 : 400, r || { ok: false });
+      }
+      // Authoritative state sync bundle for Windows desktop FishPet (strictly excludes credentials/tokens)
+      if (u.pathname === '/api/sync/bundle' && req.method === 'GET') {
+        const safeRead = (rel) => readJsonSafe(path.join(DATA_DIR, rel), null);
+        const rawMailParcel = safeRead('user-accounts/mail-parcel.json');
+        let sanitizedMailParcel = null;
+        if (rawMailParcel && typeof rawMailParcel === 'object') {
+          sanitizedMailParcel = { ...rawMailParcel };
+          if (sanitizedMailParcel.config && typeof sanitizedMailParcel.config === 'object') {
+            const cfgCopy = { ...sanitizedMailParcel.config };
+            delete cfgCopy.gmailAccounts;
+            sanitizedMailParcel.config = cfgCopy;
+          }
+        }
+        return send(200, {
+          ok: true,
+          ts: Date.now(),
+          hostname: os.hostname(),
+          files: {
+            'pet-reminders.json': safeRead('pet-reminders.json'),
+            'user-accounts/expense-ledger.json': safeRead('user-accounts/expense-ledger.json'),
+            'user-accounts/mail-parcel.json': sanitizedMailParcel,
+            'user-accounts/profit-guards.json': safeRead('user-accounts/profit-guards.json'),
+            'user-accounts/portfolio.json': safeRead('user-accounts/portfolio.json'),
+            'user-accounts/market-watch.json': safeRead('user-accounts/market-watch.json'),
+            'user-accounts/price-watch.json': safeRead('user-accounts/price-watch.json'),
+            'user-accounts/market-ritual.json': safeRead('user-accounts/market-ritual.json'),
+            'user-accounts/game-calendar-config.json': safeRead('user-accounts/game-calendar-config.json'),
+          },
+        });
+      }
       send(404, { ok: false, error: 'not-found' });
     } catch (err) {
       send(500, { ok: false, error: (err && err.message) || 'internal-error' });
@@ -3205,7 +4330,21 @@ function startHubHttpServer() {
 function boot() {
   mobileNotifier = createMobileNotifier({
     configFile: path.join(DATA_DIR, 'pet-notify.json'),
-    log,
+    log: (msg) => {
+      log(msg);
+      if (
+        hubConfig.telegramPollingMode === 'auto-failover'
+        && /Conflict:\s*terminated by other getUpdates/i.test(String(msg || ''))
+      ) {
+        telegramFailoverState.conflictYieldUntil = Date.now() + 90_000;
+        if (telegramFailoverState.pollingActive) {
+          try { mobileNotifier.stopPolling(); } catch {}
+          telegramFailoverState.pollingActive = false;
+          telegramFailoverState.windowsAlive = true;
+          log('telegram failover: detected 409 Conflict from active Windows instance -> immediately yielded to hot-standby for 90s');
+        }
+      }
+    },
     onTelegramCommand: handleTelegramCommand,
     onTelegramCallback: handleTelegramCallback,
   });
@@ -3219,6 +4358,10 @@ function boot() {
     { command: 'agy_new', description: '清空上下文，新开一段参谋话题' },
     { command: 'agy_stop', description: '中断当前正在执行的反重力任务' },
     { command: 'agy_help', description: '查看 /agy 全部下级指令与隐藏指令桥说明' },
+    { command: 'qa', description: '四段式质量门禁面板（先本地→哈基米审→DSH修→过审直通）' },
+    { command: 'qa_pass', description: '手动标记某任务过审直通（/qa_pass 任务key）' },
+    { command: 'qa_reset', description: '重置某任务为待重审（/qa_reset 任务key）' },
+    { command: 'watch', description: 'Apple Watch 原生快捷指令对讲网关状态与接口' },
     { command: 'chat', description: '切回 Mac mini 大肥鱼陪聊模式' },
     { command: 'brief', description: '今日综合简报（天气/日程/行情/持仓/哨兵/二游/家居）' },
     { command: 'wol', description: '局域网一键远程开机家里 ASUS 台式机' },
@@ -3255,9 +4398,10 @@ function boot() {
     { command: 'pos_buy', description: '记录买入持仓（/pos_buy MX225 59480 10）' },
     { command: 'pos_sell', description: '记录卖出持仓（/pos_sell MX225 65000 5）' },
     { command: 'pos_history', description: '查看交易流水与一键撤销' },
-    { command: 'guard', description: '锁盈抛售哨兵面板（支持 /guard_add /guard_trail /guard_test）' },
+    { command: 'guard', description: '锁盈抛售哨兵面板（支持 /guard_add /guard_trail /guard_edit /guard_test）' },
     { command: 'guard_add', description: '固定门槛锁盈（/guard_add MX225 10% 9.5%）' },
     { command: 'guard_trail', description: '移动追踪止盈（/guard_trail MX225 8% 1.5%）' },
+    { command: 'guard_edit', description: '修改已有锁盈哨兵参数（/guard_edit MX225 10% 1.5%）' },
     { command: 'guard_test', description: '演练三联抛售警报（Telegram+Bark+音箱语音）' },
     { command: 'kabu', description: 'UFJ kabuステーション 网关状态与风控笼子' },
     { command: 'kabu_sync', description: '同步 UFJ 真实持仓、买力与委托' },
@@ -3311,12 +4455,12 @@ function boot() {
   ];
   mobileNotifier.helpTextBuilder = () => (
     '🍎 大肥鱼 Mac mini 永续家庭助手在线！\n'
-    + '🧠 首席参谋：/agy [问题|new|mode|cwd|status|stop] 直连反重力；/consult 带实时情报会诊；/chat 切回陪聊\n'
+    + '🧠 首席参谋与门禁：/agy [问题|new|mode|cwd|status|stop] 直连反重力；/consult 带实时情报会诊；/qa [/qa_pass /qa_reset] 四段式质量门禁；/chat 切回陪聊\n'
     + '⚡ 台式机 & 剪贴板：/wol 唤醒台式机；/pc [/pc_sleep /pc_shutdown] 远程休眠与关机；/clip [文字] 读写跨端剪贴板\n'
     + '🏠 智能家居与主机：/home 面板；/ac 调空调；/hair [/hair_done /hair_status] 吹头发40A护闸；/clean 扫地机；/xbox [/xbox_on /xbox_off]；/ns2 底座功耗；/print [/print_ink /print_clean] 远程打印与墨盒；/power 4路Tapo电费\n'
     + '🇯🇵 日本生活守护：/quake [/quake_test] 地震速报全屋避险；/train [/train_watch] 白井↔神保町通勤守门；/rain [分钟或HH:MM] 白井+神保町/水道桥双点雷达与抵达天气推算；/health [/health_test] 身体体征异常警告\n'
     + '📋 简报与信息：/brief 综合简报；/weather [城市]；/search 关键词\n'
-    + '📊 行情与持仓：/market [代码|add|del|unmute]；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_test] 锁盈抛售哨兵；/price [add 链接|refresh|del]\n'
+    + '📊 行情与持仓：/market [代码|add|del|unmute]；/pos [/pos_buy /pos_sell /pos_history] 持仓收益；/guard [/guard_add /guard_trail /guard_edit /guard_test] 锁盈抛售哨兵；/price [add 链接|refresh|del]\n'
     + '💳 双银行记账对账：/ledger [/ledger_mufg /ledger_smbc /ledger_set /ledger_find /ledger_bills] MUFG/SMBC 分账、邮件自动记账、发银行明细 PDF 自动平账\n'
     + '📅 日程与护理：/today /cal [add 日期时间 标题]；/route 起点 到 终点 [时间/几点前到]；/care [/care_am /care_pm /care_bottles] 护肤护发手册；/game 二游日历\n'
     + '🎓 日语课堂：/lecture [/lecture_books /lecture_finish] M4实时课堂副驾驶（发PDF附言「课本」自动建索引）\n'
@@ -3392,20 +4536,82 @@ function boot() {
       }
     },
   });
+  let failoverTimer = null;
+  let failoverInitialized = false;
+  async function syncTelegramFailover() {
+    if (!mobileNotifier.telegramConfigured()) return;
+    const mode = hubConfig.telegramPollingMode || 'auto-failover';
+    telegramFailoverState.mode = mode;
+    if (mode === 'standby') {
+      if (telegramFailoverState.pollingActive) {
+        mobileNotifier.stopPolling();
+        telegramFailoverState.pollingActive = false;
+        log('telegram failover: forced standby (polling stopped)');
+      }
+      return;
+    }
+    if (mode === 'active') {
+      if (!telegramFailoverState.pollingActive) {
+        mobileNotifier.setCommands().catch(() => {});
+        mobileNotifier.startPolling();
+        telegramFailoverState.pollingActive = true;
+        log('telegram failover: forced active (polling started)');
+      }
+      return;
+    }
+    // auto-failover: probe Windows FishPet LAN bridge (:18791)
+    if (Date.now() < telegramFailoverState.conflictYieldUntil) {
+      if (telegramFailoverState.pollingActive) {
+        mobileNotifier.stopPolling();
+        telegramFailoverState.pollingActive = false;
+      }
+      return;
+    }
+    const winIp = String((hubConfig.wolTargets && hubConfig.wolTargets[0] && hubConfig.wolTargets[0].ip) || '').trim();
+    const winPort = Number(hubConfig.windowsLanBridgePort) || 18791;
+    telegramFailoverState.winTarget = winIp ? `${winIp}:${winPort}` : '';
+    const alive = winIp ? await probeWindowsAlive(winIp, winPort, 2000) : false;
+    telegramFailoverState.windowsAlive = alive;
+    telegramFailoverState.lastProbeAt = Date.now();
+    if (alive) {
+      telegramFailoverState.consecutiveDown = 0;
+      if (telegramFailoverState.pollingActive) {
+        mobileNotifier.stopPolling();
+        telegramFailoverState.pollingActive = false;
+        log(`telegram failover: Windows FishPet (${winIp}:${winPort}) back online -> Mac hub yielded to standby`);
+      } else if (!failoverInitialized) {
+        log(`telegram failover: Windows FishPet (${winIp}:${winPort}) online -> Mac hub starting in hot-standby (zero 409 conflict)`);
+      }
+    } else {
+      telegramFailoverState.consecutiveDown += 1;
+      const threshold = failoverInitialized ? 2 : 1;
+      if (!telegramFailoverState.pollingActive && telegramFailoverState.consecutiveDown >= threshold) {
+        mobileNotifier.setCommands().catch(() => {});
+        mobileNotifier.startPolling();
+        telegramFailoverState.pollingActive = true;
+        log(`telegram failover: Windows FishPet (${winIp}:${winPort}) offline -> Mac hub ACTIVATED Telegram polling!`);
+        if (failoverInitialized && mobileNotifier.telegramReady()) {
+          mobileNotifier.sendTelegramMessage('🖥️ 主力 ASUS 台式机已离线，Mac mini 永续中枢已自动无缝接管 Telegram 与 24h 守护～需要远程开机时随时发 /wol 即可！').catch(() => {});
+        }
+        setTimeout(() => {
+          try { agyBridge.resumeDeferredInterjections({ notifier: mobileNotifier }); } catch {}
+        }, 2800);
+      }
+    }
+    failoverInitialized = true;
+  }
+
   if (mobileNotifier.telegramConfigured()) {
-    mobileNotifier.setCommands().catch(() => {});
-    mobileNotifier.startPolling();
-    setTimeout(() => {
-      try { agyBridge.resumeDeferredInterjections({ notifier: mobileNotifier }); } catch {}
-    }, 2800);
+    syncTelegramFailover().catch(() => {});
+    failoverTimer = setInterval(() => { syncTelegramFailover().catch(() => {}); }, 12000);
   } else {
     log('WARN: Telegram botToken not configured yet in ' + path.join(DATA_DIR, 'pet-notify.json'));
   }
 
-  // 可选每日定时晨报推送（例如 hubConfig.dailyBriefCronHm = "08:00"）
+  // 可选每日定时晨报推送（例如 hubConfig.dailyBriefCronHm = "08:00"，仅在当前由 Mac mini 接管时触发避免重复）
   let lastBriefDay = '';
   const briefTimer = setInterval(() => {
-    if (!hubConfig.dailyBriefCronHm || !mobileNotifier.telegramReady()) return;
+    if (!hubConfig.dailyBriefCronHm || !mobileNotifier.telegramReady() || !telegramFailoverState.pollingActive) return;
     const now = new Date();
     const hm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
     const day = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
@@ -3419,6 +4625,7 @@ function boot() {
 
   const shutdown = () => {
     log('fishpet-hub shutting down...');
+    if (failoverTimer) clearInterval(failoverTimer);
     clearInterval(briefTimer);
     try { httpServer.close(); } catch {}
     try { mobileNotifier.dispose(); } catch {}

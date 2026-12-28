@@ -8,16 +8,19 @@ const path = require('path');
 
 const BASE_DEFAULTS = Object.freeze({
   alertsEnabled: true,
-  cpuTempAlertC: 99,
-  gpuTempAlertC: 85,
+  cpuTempAlertC: 88,
+  gpuTempAlertC: 82,
   cpuLoadAlertPct: 95,
   memAlertPct: 92,
   autoFanBoostEnabled: true,
-  autoFanCpuTriggerC: 90,
-  autoFanCpuRestoreC: 86,
-  autoFanGpuTriggerC: 85,
-  autoFanGpuRestoreC: 68,
+  autoFanCpuTriggerC: 82,
+  autoFanCpuRestoreC: 72,
+  autoFanGpuTriggerC: 80,
+  autoFanGpuRestoreC: 65,
   autoFanTargetPct: 100,
+  pumpAlertEnabled: true,
+  pumpChannel: 'auto',
+  pumpMinRpm: 1200,
 });
 
 function clampInt(val, min, max, fallback) {
@@ -50,6 +53,9 @@ function normalizeConfig(raw, defaults) {
     autoFanGpuTriggerC: gpuTrigger,
     autoFanGpuRestoreC: gpuRestore,
     autoFanTargetPct: clampInt(src.autoFanTargetPct, 50, 100, d.autoFanTargetPct),
+    pumpAlertEnabled: src.pumpAlertEnabled !== undefined ? Boolean(src.pumpAlertEnabled) : Boolean(d.pumpAlertEnabled),
+    pumpChannel: String(src.pumpChannel || d.pumpChannel || 'auto').trim() || 'auto',
+    pumpMinRpm: clampInt(src.pumpMinRpm, 300, 3000, d.pumpMinRpm),
   };
 }
 

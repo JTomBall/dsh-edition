@@ -174,6 +174,7 @@ async function readExternalHttpLhm() {
 
   const cpuTemps = [];
   const fans = [];
+  const fanControls = new Map();
   let cpuLoad = null;
   let cpuPower = null;
   let gpuPower = null;
@@ -194,7 +195,13 @@ async function readExternalHttpLhm() {
         cpuTemps.push({ name, value: numeric });
       }
     } else if (value.toUpperCase().includes('RPM')) {
-      if (/^fan\s*#\d+$/i.test(name)) fans.push({ name, value: numeric });
+      if ((/^fan\s*#\d+$/i.test(name) || /\b(?:aio|water|liquid|w_?pump|pump)\b/i.test(name)) && !/^gpu\s+fan/i.test(name)) {
+        fans.push({ name, value: numeric });
+      }
+    } else if (type === 'Control' && value.includes('%')) {
+      if ((/^fan\s*#\d+$/i.test(name) || /\b(?:aio|water|liquid|w_?pump|pump)\b/i.test(name)) && !/^gpu\s+fan/i.test(name)) {
+        fanControls.set(name.toLowerCase(), numeric);
+      }
     } else if (value.includes('%') && /cpu total/i.test(name)) {
       cpuLoad = numeric;
     } else if (type === 'Power' && /package/i.test(name) && !/gpu/i.test(name)) {
@@ -208,6 +215,10 @@ async function readExternalHttpLhm() {
     } else if (/^gpu memory total$/i.test(name) && value.includes('MB')) {
       gpuMemTotalMB = numeric;
     }
+  }
+  for (const f of fans) {
+    const pct = fanControls.get(String(f.name || '').toLowerCase());
+    if (pct != null) f.controlPct = pct;
   }
 
   const maxTemp = cpuTemps.length ? Math.max(...cpuTemps.map((t) => t.value)) : null;

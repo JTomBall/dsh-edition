@@ -1,0 +1,10 @@
+{
+  "name": "J.A.R.V.I.S. Home Hub",
+  "short_name": "J.A.R.V.I.S.",
+  "description": "Mobile-first J.A.R.V.I.S. Control Panel for Mac mini Home Hub, Smart Home, Lecture Copilot, Parcels, Ledger & Dual-Core AI",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#050B16",
+  "theme_color": "#050B16",
+  "orientation": "portrait"
+}

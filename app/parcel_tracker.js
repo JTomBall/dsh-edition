@@ -50,10 +50,33 @@ function normalizeTrackingNo(raw) {
 function detectCarrier(trackingNo, contextHint = '') {
   const no = normalizeTrackingNo(trackingNo);
   const ctx = String(contextHint || '');
-  if (/ヤマト|クロネコ|kuronekoyamato|宅急便|ネコポス|EAZY|らくらくメルカリ便/i.test(ctx)) return 'yamato';
-  if (/佐川|sagawa|飛脚/i.test(ctx)) return 'sagawa';
-  if (/日本郵便|ゆうパック|ゆうパケット|クリックポスト|レターパック|ゆうゆうメルカリ便|EMS|japanpost/i.test(ctx)) return 'japanpost';
-  if (/amazon\.co\.jp|Amazon\s*配送|DA\d{8,}/i.test(ctx) || /^DA\d{8,}$/i.test(no)) return 'amazon';
+
+  // 1) Explicit carrier declaration phrases (avoids false hits from multi-carrier footer templates)
+  const explicitMatch = ctx.match(/(?:お荷物は|配送方法|配送業者|運送会社|発送方法|配送会社|お届けは)[^\n]{0,24}?(佐川急便|佐川|飛脚|ヤマト運輸|ヤマト|クロネコ|宅急便|ネコポス|日本郵便|ゆうパック|ゆうパケット|クリックポスト|レターパック|ラストワンマイル)/i);
+  if (explicitMatch) {
+    const hit = explicitMatch[1];
+    if (/佐川|飛脚/i.test(hit)) return 'sagawa';
+    if (/ヤマト|クロネコ|宅急便|ネコポス/i.test(hit)) return 'yamato';
+    if (/日本郵便|ゆうパック|ゆうパケット|クリックポスト|レターパック/i.test(hit)) return 'japanpost';
+    if (/ラストワンマイル/i.test(hit)) return 'other';
+  }
+
+  // 2) Earliest mention in context (when template lists multiple tracking URLs, primary carrier comes first)
+  const candidates = [
+    { id: 'yamato', re: /ヤマト|クロネコ|kuronekoyamato|宅急便|ネコポス|EAZY|らくらくメルカリ便/i },
+    { id: 'sagawa', re: /佐川|sagawa|飛脚/i },
+    { id: 'japanpost', re: /日本郵便|ゆうパック|ゆうパケット|クリックポスト|レターパック|ゆうゆうメルカリ便|EMS|japanpost/i },
+    { id: 'amazon', re: /amazon\.co\.jp|Amazon\s*配送|DA\d{8,}/i },
+  ];
+  let best = null;
+  for (const c of candidates) {
+    const m = c.re.exec(ctx);
+    if (m && (best === null || m.index < best.index)) {
+      best = { id: c.id, index: m.index };
+    }
+  }
+  if (best) return best.id;
+  if (/^DA\d{8,}$/i.test(no)) return 'amazon';
 
   // Pattern heuristics
   if (/^[A-Z]{2}\d{9}[A-Z]{2}$/.test(no)) return 'japanpost'; // International EMS / Registered
@@ -433,20 +456,34 @@ async function queryCarrierLive(carrier, trackingNo) {
       if (/お問い合わせ番号が見つかりません/.test(html)) {
         return { ok: true, status: 'pending', statusText: '日本郵便暂未查到记录（待揽收）' };
       }
-      const rows = [...html.matchAll(/<td[^>]*class="[^"]*w_150[^"]*"[^>]*>([\s\S]*?)<\/td>\s*<td[^>]*class="[^"]*w_180[^"]*"[^>]*>([\s\S]*?)<\/td>/gi)];
+      const rows = [
+        ...html.matchAll(
+          /<td[^>]*class="[^"]*w_120[^"]*"[^>]*>([\s\S]*?)<\/td>\s*<td[^>]*class="[^"]*w_150[^"]*"[^>]*>([\s\S]*?)<\/td>\s*<td[^>]*class="[^"]*w_180[^"]*"[^>]*>([\s\S]*?)<\/td>\s*<td[^>]*class="[^"]*w_105[^"]*"[^>]*>([\s\S]*?)<\/td>/gi
+        ),
+      ];
       const plain = html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
       let rawSt = '';
+      let detail = '';
+      let office = '';
+      let eventDate = '';
       if (rows.length) {
         const last = rows[rows.length - 1];
-        const st = last[2].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
-        rawSt = st;
+        const stripCell = (s) => String(s || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+        eventDate = stripCell(last[1]);
+        rawSt = stripCell(last[2]);
+        detail = stripCell(last[3]);
+        office = stripCell(last[4]);
       }
       if (!rawSt) {
-        const fb = plain.match(/(お届け先にお届け済み|配達完了|持ち出し中|通過|到着|引受|ご不在のため持ち戻り)/);
-        if (fb) rawSt = fb[1];
+        const allHits = [...plain.matchAll(/(お届け先にお届け済み|配達完了|持ち出し中|持出中|ご不在のため持ち戻り|保管中|通過|到着|中継|引受)/g)];
+        if (allHits.length) rawSt = allHits[allHits.length - 1][1];
       }
       if (!rawSt) return { ok: false, reason: 'jp_parse_empty' };
-      return { ok: true, status: mapJapaneseStatus(rawSt), statusText: rawSt };
+      const etaM = plain.match(/お届け指定日[^\d]{0,12}(\d{4})[\/年-](\d{1,2})[\/月-](\d{1,2})/);
+      const etaDate = etaM ? `${etaM[1]}-${String(etaM[2]).padStart(2, '0')}-${String(etaM[3]).padStart(2, '0')}` : '';
+      const extraParts = [detail, office, eventDate].filter(Boolean);
+      const statusText = extraParts.length ? `${rawSt}（${extraParts.join(' · ')}）` : rawSt;
+      return { ok: true, status: mapJapaneseStatus(rawSt + ' ' + detail), statusText, etaDate };
     }
 
     if (carrier === 'sagawa') {

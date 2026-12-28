@@ -907,6 +907,160 @@ function createAgyBridge(options = {}) {
     });
   }
 
+  /**
+   * 规则 #15：四段式质量门禁 · 哈基米无状态审核器（初审 / DSH 纠偏后复查）
+   * - 不污染主会话（不带 --conversation），只读审核不随意改文件
+   * - 严格返回结构化 VERDICT: PASS | FAIL + SUMMARY + ISSUES + FIX_INSTRUCTION
+   */
+  async function auditLocalWork({
+    taskKey = 'general',
+    title = '',
+    localSummary = '',
+    evidence = '',
+    isRecheck = false,
+    previousIssues = '',
+    dshFixSummary = '',
+    timeoutSec = 75,
+  } = {}) {
+    if (activeRun) {
+      return { ok: false, skipped: 'busy', error: '哈基米当前正在执行主会话任务，稍后再审' };
+    }
+    const bin = getBinary();
+    const cwd = getWorkingDir();
+    const nowTag = `${new Date().toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit', weekday: 'short' })} ${formatHm()}`;
+    const prompt = [
+      `[${petName}质量门禁 · 哈基米${isRecheck ? '复查（DSH 纠偏后）' : '首次审核'}（独立无状态，只读勿改文件）]`,
+      `当前时间：${nowTag}（主机：${hostLabel}）。`,
+      `规则：先本地 → 哈基米审核 → 发现明显错误则交 DSH 处理一次 → 再交哈基米复查 → 通过后以后只走本地或 DSH。`,
+      ``,
+      `【待审任务】`,
+      `Key：${taskKey}`,
+      `名称：${title || taskKey}`,
+      localSummary ? `本地执行摘要：\n${String(localSummary).slice(0, 1200)}` : '',
+      evidence ? `落盘/实测证据：\n${String(evidence).slice(0, 2000)}` : '',
+      isRecheck && previousIssues ? `【初审指出的明显错误】\n${String(previousIssues).slice(0, 800)}` : '',
+      isRecheck && dshFixSummary ? `【DSH 本次纠偏处理结果】\n${String(dshFixSummary).slice(0, 1200)}` : '',
+      ``,
+      `【审核标准】`,
+      `• 只关注「明显错误」（例如：嘴上说改了但实际配置未变、数据/日期/区服明显错乱、接口报错空数据、功能缺失或明显逻辑 bug）。`,
+      `• 吹毛求疵的小优化不算 FAIL；只要核心功能真实落盘且结果正确，请果断判 PASS 放行毕业！`,
+      `• 严禁输出 [[FISH_*]] 指令标签。`,
+      ``,
+      `【必须严格按以下 4 行格式输出】`,
+      `VERDICT: PASS 或 FAIL`,
+      `SUMMARY: 一句话审核结论（≤ 80 字）`,
+      `ISSUES: 若 PASS 填 无；若 FAIL 简述明显错误（≤ 120 字）`,
+      `FIX_INSTRUCTION: 若 PASS 填 无；若 FAIL 给出给 DSH 的明确一次性修复指引（≤ 180 字）`,
+    ].filter(Boolean).join('\n');
+
+    const safeTimeout = Math.max(25, Math.min(120, Number(timeoutSec) || 75));
+    const args = [
+      '-p', prompt,
+      '--output-format', 'stream-json',
+      '--print-timeout', `${safeTimeout}s`,
+    ];
+    if (state.model) args.push('--model', state.model);
+
+    log(`agy_bridge audit spawn key=${taskKey} recheck=${Boolean(isRecheck)}`);
+    const startedAt = Date.now();
+
+    return new Promise((resolve) => {
+      let stdoutBuf = '';
+      let deltaAccum = '';
+      let finalEnvelope = null;
+      let settled = false;
+      const finish = (res) => {
+        if (settled) return;
+        settled = true;
+        resolve(res);
+      };
+
+      let child;
+      try {
+        child = spawn(bin, args, {
+          cwd,
+          env: buildChildEnv(bin),
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch (e) {
+        finish({ ok: false, error: String((e && e.message) || e) });
+        return;
+      }
+
+      const hardTimer = setTimeout(() => {
+        try { child.kill('SIGTERM'); } catch {}
+        finish({ ok: false, skipped: 'timeout', error: '审核超时' });
+      }, (safeTimeout + 8) * 1000);
+      if (hardTimer && typeof hardTimer.unref === 'function') hardTimer.unref();
+
+      const parseLine = (rawLine) => {
+        const line = String(rawLine || '').trim();
+        if (!line || line[0] !== '{') return;
+        let obj;
+        try { obj = JSON.parse(line); } catch { return; }
+        if (!obj || typeof obj !== 'object') return;
+        if (obj.event === 'step_update' && obj.step_update) {
+          const su = obj.step_update;
+          if (su.step_type === 'agent_response' && typeof su.text_delta === 'string') {
+            deltaAccum += su.text_delta;
+          }
+        } else if (obj.event === 'result' && obj.result) {
+          finalEnvelope = obj.result;
+        }
+      };
+
+      child.stdout.on('data', (chunk) => {
+        stdoutBuf += chunk.toString('utf8');
+        let idx;
+        while ((idx = stdoutBuf.indexOf('\n')) >= 0) {
+          const line = stdoutBuf.slice(0, idx);
+          stdoutBuf = stdoutBuf.slice(idx + 1);
+          parseLine(line);
+        }
+      });
+
+      child.on('error', (err) => {
+        clearTimeout(hardTimer);
+        finish({ ok: false, error: String((err && err.message) || err) });
+      });
+
+      child.on('close', (code) => {
+        clearTimeout(hardTimer);
+        if (stdoutBuf.trim()) parseLine(stdoutBuf);
+        const rawResp = String((finalEnvelope && finalEnvelope.response) || deltaAccum || '').trim();
+        const { cleanText } = extractDirectives(rawResp);
+        const txt = cleanText.trim();
+        if (!txt) {
+          finish({ ok: false, error: `empty_audit_response (code=${code})` });
+          return;
+        }
+        const vMatch = txt.match(/VERDICT\s*[:：]\s*(PASS|FAIL)/i);
+        const sMatch = txt.match(/SUMMARY\s*[:：]\s*([^\n]+)/i);
+        const iMatch = txt.match(/ISSUES\s*[:：]\s*([^\n]+)/i);
+        const fMatch = txt.match(/FIX_INSTRUCTION\s*[:：]\s*([\s\S]+)/i);
+        let verdict = vMatch ? vMatch[1].toUpperCase() : '';
+        if (!verdict) {
+          verdict = /(?:FAIL|不通过|未通过|明显错误|有误)/i.test(txt) ? 'FAIL' : 'PASS';
+        }
+        const summary = (sMatch ? sMatch[1] : txt.split('\n')[0]).trim();
+        const issues = iMatch ? iMatch[1].trim() : (verdict === 'FAIL' ? summary : '无');
+        const fixInstruction = fMatch ? fMatch[1].trim().slice(0, 320) : (verdict === 'FAIL' ? issues : '无');
+        const durationSec = (Date.now() - startedAt) / 1000;
+        log(`agy_bridge audit done key=${taskKey} recheck=${Boolean(isRecheck)} verdict=${verdict} dur=${durationSec.toFixed(1)}s`);
+        finish({
+          ok: true,
+          verdict,
+          summary,
+          issues,
+          fixInstruction,
+          rawText: txt,
+          durationSec,
+        });
+      });
+    });
+  }
+
   async function ask(userPrompt, opts = {}) {
     const cleanPrompt = String(userPrompt || '').trim();
     if (!cleanPrompt) return { ok: false, error: '消息内容不能为空哦～' };
@@ -2073,6 +2227,7 @@ function createAgyBridge(options = {}) {
     setEscalationEnabled,
     setEscalationCooldown,
     escalateEvent,
+    auditLocalWork,
     syncUsageWatchState,
     startUsageWatcher,
     stopUsageWatcher,

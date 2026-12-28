@@ -7275,8 +7275,8 @@ function humanizeAssistantVoice(value, options = {}) {
   let text = typeof value === 'string' ? value : '';
   if (!text) return '';
   text = text
-    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b[^\]]*\]\]/gi, '')
-    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b[^\]]*$/gi, '')
+    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC|RULE_ADD|RULE_DEL)\b[^\]]*\]\]/gi, '')
+    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC|RULE_ADD|RULE_DEL)\b[^\]]*$/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+(?:function_)?calls>/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[\s\S]*$/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+invoke\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+invoke>/gi, '')
@@ -8556,20 +8556,38 @@ async function refreshStatusPanel() {
       if (el && ok) el.textContent = (gpuMemUsed / 1024).toFixed(1) + ' / ' + (gpuMemTotal / 1024).toFixed(0) + ' GB';
     }
 
-    // 风扇：只显示转速大于 0 的通道，标签沿用 LHM 的 "Fan #N"
-    const liveFans = (Array.isArray(v.fans) ? v.fans : [])
-      .filter((item) => Number(item.value) > 0)
-      .slice(0, 6);
+    // 水冷泵 + 风扇：水泵优先置顶标注 💧 水泵（即便 0 RPM 停转也保留显示并标红预警），其余只显示转速 > 0 的通道
+    const pumpInfo = v.pump && v.pump.name ? v.pump : null;
+    const pumpKey = pumpInfo ? String(pumpInfo.name).toLowerCase() : '';
+    const liveFans = [];
+    if (pumpInfo && Number.isFinite(Number(pumpInfo.rpm))) {
+      liveFans.push({
+        name: '💧 水泵 (' + pumpInfo.name + ')',
+        value: Number(pumpInfo.rpm),
+        isPump: true,
+      });
+    }
+    for (const item of (Array.isArray(v.fans) ? v.fans : [])) {
+      if (!item || Number(item.value) <= 0) continue;
+      if (pumpKey && String(item.name || '').toLowerCase() === pumpKey) continue;
+      liveFans.push(item);
+    }
+    const shownFans = liveFans.slice(0, 6);
     for (let index = 0; index < 6; index += 1) {
       const card = document.getElementById('stFan' + (index + 1) + 'Card');
       const valueEl = document.getElementById('stFan' + (index + 1));
       if (!card) continue;
-      const fanItem = liveFans[index];
+      const fanItem = shownFans[index];
       card.hidden = !fanItem;
+      card.classList.remove('is-hot', 'is-warn');
       if (fanItem) {
         const labelEl = card.querySelector('span');
         if (labelEl) labelEl.textContent = fanItem.name || ('Fan #' + (index + 1));
         if (valueEl) valueEl.textContent = Math.round(Number(fanItem.value)) + ' RPM';
+        if (fanItem.isPump) {
+          const rpm = Number(fanItem.value);
+          if (rpm <= 0 || rpm < 1200) card.classList.add('is-hot');
+        }
       }
     }
     if (updEl) updEl.textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
@@ -9646,8 +9664,8 @@ function syncEmotionDashboardState(openOverride) {
     : emotionDashboardOpen;
   if (emotionButtonEl) {
     emotionButtonEl.setAttribute('aria-expanded', emotionDashboardOpen ? 'true' : 'false');
-    emotionButtonEl.title = emotionDashboardOpen ? '关闭情绪系统' : '打开情绪系统';
-    emotionButtonEl.setAttribute('aria-label', emotionDashboardOpen ? '关闭情绪系统' : '打开情绪系统');
+    emotionButtonEl.title = emotionDashboardOpen ? '关闭人格卡调节窗口' : '打开人格卡与 DSH 自动修正窗口';
+    emotionButtonEl.setAttribute('aria-label', emotionDashboardOpen ? '关闭人格卡调节窗口' : '打开人格卡与 DSH 自动修正窗口');
   }
   if (emotionDashboardOpen) {
     setIgnore(false);
@@ -10163,6 +10181,7 @@ function stopVoicePlayback() {
   VOICE.analyser = null;
   VOICE.samples = null;
   VOICE.playing = false;
+  VOICE.lipSync = true;
   VOICE.duration = 0;
   VOICE.level = 0;
   VOICE.mouth = 0;
@@ -10171,14 +10190,101 @@ function stopVoicePlayback() {
   } catch (e) {}
 }
 
+async function playSingleAudioBuffer(audioBytes, requestSerial, lipSync = true) {
+  if (requestSerial !== voiceRequestSerial || !voiceEnabled || !audioBytes) return 0;
+  const AudioCtor = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtor) return 0;
+  if (!VOICE.context) VOICE.context = new AudioCtor();
+  if (VOICE.context.state === 'suspended') await VOICE.context.resume();
+  const bytes = voiceBytesToArrayBuffer(audioBytes);
+  if (!bytes.byteLength) return 0;
+  const buffer = await VOICE.context.decodeAudioData(bytes);
+  if (requestSerial !== voiceRequestSerial || !voiceEnabled) return 0;
+
+  stopVoicePlayback();
+  const source = VOICE.context.createBufferSource();
+  const analyser = VOICE.context.createAnalyser();
+  const gain = VOICE.context.createGain();
+  analyser.fftSize = 512;
+  analyser.smoothingTimeConstant = 0.58;
+  gain.gain.value = 0.92;
+  source.buffer = buffer;
+  source.connect(analyser);
+  analyser.connect(gain);
+  gain.connect(VOICE.context.destination);
+  VOICE.source = source;
+  VOICE.analyser = analyser;
+  VOICE.samples = new Uint8Array(analyser.fftSize);
+  VOICE.duration = Number(buffer.duration) || 0;
+  VOICE.playing = true;
+  VOICE.lipSync = lipSync !== false;
+  speakingUntil = performance.now() + VOICE.duration * 1000;
+  return new Promise((resolve) => {
+    source.onended = () => {
+      if (VOICE.source === source) {
+        VOICE.source = null;
+        VOICE.analyser = null;
+        VOICE.samples = null;
+        VOICE.playing = false;
+        VOICE.lipSync = true;
+        VOICE.level = 0;
+        VOICE.mouth = 0;
+      }
+      resolve(Number(buffer.duration) || 0);
+    };
+    source.start();
+  });
+}
+
 async function playVoicePayload(payload, requestSerial) {
   if (
     requestSerial !== voiceRequestSerial
     || !voiceEnabled
     || !payload
     || payload.ok !== true
-    || !payload.audio
   ) return 0;
+
+  // Dual-voice interactive theater skit (multi-beat sequential playback with emotion & lipSync control)
+  if (payload.theater && Array.isArray(payload.beats) && payload.beats.length) {
+    console.log('[pet] voice theater start: ' + (payload.eventTitle || payload.eventId || 'skit') + ' (' + payload.beats.length + ' beats)');
+    let totalDur = 0;
+    for (let i = 0; i < payload.beats.length; i++) {
+      if (requestSerial !== voiceRequestSerial || !voiceEnabled) break;
+      const beat = payload.beats[i];
+      if (!beat || !beat.audio) continue;
+      try {
+        if (beat.emotion && typeof applyChatEmotion === 'function') {
+          applyChatEmotion({ face: beat.emotion, at: Date.now() });
+        }
+        const bubbleText = String(beat.bubblePrefix || '') + String(beat.text || '');
+        if (bubbleText && speechBubbleEl) {
+          const body = getSpeechBubbleBody();
+          if (body) body.textContent = bubbleText;
+          speechBubbleEl.classList.add('on');
+          speechBubbleEl.setAttribute('aria-hidden', 'false');
+        }
+        if (speechBubbleRun) {
+          const estTailMs = Math.max(2500, (Number(beat.durationEstimate) || 2.5) * 1000 + 2500);
+          speechBubbleRun.voiceEndsAt = Math.max(speechBubbleRun.voiceEndsAt || 0, performance.now() + estTailMs);
+        }
+      } catch (e) {}
+      const dur = await playSingleAudioBuffer(beat.audio, requestSerial, beat.lipSync !== false);
+      totalDur += dur;
+      if (requestSerial !== voiceRequestSerial || !voiceEnabled) break;
+      const pauseMs = Math.max(0, Number(beat.pauseAfterMs) || 0);
+      if (pauseMs > 0 && i < payload.beats.length - 1) {
+        await new Promise((r) => setTimeout(r, pauseMs));
+        totalDur += pauseMs / 1000;
+      }
+    }
+    if (speechBubbleRun) {
+      speechBubbleRun.voiceEndsAt = performance.now() + 600;
+      scheduleSpeechBubbleClose(speechBubbleRun);
+    }
+    return totalDur;
+  }
+
+  if (!payload.audio) return 0;
   const AudioCtor = window.AudioContext || window.webkitAudioContext;
   if (!AudioCtor) return 0;
   if (!VOICE.context) VOICE.context = new AudioCtor();
@@ -10204,6 +10310,7 @@ async function playVoicePayload(payload, requestSerial) {
   VOICE.samples = new Uint8Array(analyser.fftSize);
   VOICE.duration = Number(buffer.duration) || 0;
   VOICE.playing = true;
+  VOICE.lipSync = true;
   speakingUntil = performance.now() + VOICE.duration * 1000;
   source.onended = () => {
     if (VOICE.source !== source) return;
@@ -10211,6 +10318,7 @@ async function playVoicePayload(payload, requestSerial) {
     VOICE.analyser = null;
     VOICE.samples = null;
     VOICE.playing = false;
+    VOICE.lipSync = true;
     VOICE.level = 0;
     VOICE.mouth = 0;
   };
@@ -10243,7 +10351,7 @@ async function synthesizeAndPlayVoice(value, requestSerial) {
 
 function tickVoiceAudio(dt) {
   let target = 0;
-  if (VOICE.playing && VOICE.analyser && VOICE.samples) {
+  if (VOICE.playing && VOICE.lipSync !== false && VOICE.analyser && VOICE.samples) {
     VOICE.analyser.getByteTimeDomainData(VOICE.samples);
     let energy = 0;
     for (let i = 0; i < VOICE.samples.length; i++) {
@@ -10492,7 +10600,7 @@ function holdSpeechBubbleForVoice(token, voicePromise) {
 
 function speakChatReply(text) {
   const cleaned = String(text || '')
-    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC)\b[^\]]*\]\]/gi, '')
+    .replace(/\[\[(?:CAL_(?:UPDATE|DELETE|CREATE)|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC|RULE_ADD|RULE_DEL)\b[^\]]*\]\]/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+(?:function_)?calls>/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+(?:function_)?calls\b[\s\S]*$/gi, '')
     .replace(/<[｜|\s]+DSML[｜|\s]+invoke\b[^>]*>[\s\S]*?<\/[｜|\s]+DSML[｜|\s]+invoke>/gi, '')

@@ -431,6 +431,66 @@ class ProfitGuardService {
     return { ok: true, rule: { ...target } };
   }
 
+  updateRule(idOrQuery, patch = {}) {
+    const target = this._findRule(idOrQuery);
+    if (!target) return { ok: false, error: '未找到对应的锁盈哨兵' };
+
+    const nextMode = (patch.mode === 'trailing' || patch.mode === 'fixed') ? patch.mode : target.mode;
+    const nextMetricType = (patch.metricType === 'pct' || patch.metricType === 'pnl' || patch.metricType === 'price')
+      ? patch.metricType
+      : target.metricType;
+    const nextArm = patch.armValue !== undefined && patch.armValue !== null && Number.isFinite(Number(patch.armValue))
+      ? Number(Number(patch.armValue).toFixed(4))
+      : target.armValue;
+    let nextFloor = target.floorValue;
+    if (patch.floorValue !== undefined) {
+      nextFloor = (patch.floorValue === null || patch.floorValue === '')
+        ? null
+        : Number(Number(patch.floorValue).toFixed(4));
+    }
+    let nextTrail = target.trailDrop;
+    if (patch.trailDrop !== undefined && patch.trailDrop !== null && Number.isFinite(Number(patch.trailDrop))) {
+      nextTrail = Math.max(nextMetricType === 'pct' ? 0.1 : 1, Math.abs(Number(Number(patch.trailDrop).toFixed(4))));
+    }
+
+    const buf = defaultBufferFor(nextMetricType, nextArm);
+    if (nextMode === 'fixed') {
+      if (nextFloor == null || !Number.isFinite(nextFloor) || nextFloor >= nextArm) {
+        nextFloor = Number((nextArm - buf).toFixed(4));
+      }
+      nextTrail = null;
+    } else {
+      if (nextTrail == null || !Number.isFinite(nextTrail) || nextTrail <= 0) {
+        nextTrail = nextMetricType === 'pct' ? 1.5 : Number((buf * 3).toFixed(4));
+      }
+      if (nextFloor != null && Number.isFinite(nextFloor) && nextFloor > nextArm) {
+        nextFloor = Number((nextArm - nextTrail).toFixed(4));
+      }
+    }
+
+    target.mode = nextMode;
+    target.metricType = nextMetricType;
+    target.armValue = nextArm;
+    target.floorValue = nextFloor;
+    target.trailDrop = nextTrail;
+    target.breachCount = 0;
+    if (target.state === 'triggered') {
+      target.state = 'watching';
+      target.triggeredAt = 0;
+      target.peakMetric = null;
+      target.peakPrice = null;
+    } else if (target.state === 'armed' && Number.isFinite(target.lastMetric) && target.lastMetric < target.armValue) {
+      target.state = 'watching';
+      target.armedAt = 0;
+      target.peakMetric = null;
+      target.peakPrice = null;
+    }
+    target.updatedAt = Date.now();
+    this._save();
+    this._syncFastPollTimer();
+    return { ok: true, rule: { ...target } };
+  }
+
   muteRuleToday(idOrQuery, nowMs = Date.now()) {
     const target = this._findRule(idOrQuery);
     if (!target) return { ok: false, error: '未找到对应的锁盈哨兵' };

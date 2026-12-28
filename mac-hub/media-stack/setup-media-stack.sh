@@ -31,9 +31,11 @@ HOUR=$(date +%H)
 if (( 10#$HOUR >= 2 && 10#$HOUR < 8 )); then
   exit 0
 fi
-if [[ -d "/Volumes/Media2TB" ]]; then
-  touch "/Volumes/Media2TB/.fishpet-keepalive" 2>/dev/null || true
-fi
+for vol in "/Volumes/HDD" "/Volumes/Media2TB"; do
+  if [[ -d "$vol" ]]; then
+    touch "$vol/.fishpet-keepalive" 2>/dev/null || true
+  fi
+done
 EOF
 chmod +x "$KEEPALIVE_SCRIPT"
 

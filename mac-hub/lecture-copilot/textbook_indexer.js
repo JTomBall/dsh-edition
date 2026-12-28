@@ -348,23 +348,57 @@ function createTextbookStore({ booksDir, aiService, pythonBin = 'python3', log =
     return { ok: true, book: initialBook };
   }
 
+  function extractPrintedPageNumber(text) {
+    const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const probe = [...lines.slice(0, 3), ...lines.slice(-2)];
+    for (const line of probe) {
+      // Matches Ohara / Japanese printed page markers like "－90－", "- 12 -", "— 45 —"
+      const m = line.match(/^[－ー—\-–−\s]{1,4}(\d{1,3})[－ー—\-–−\s]{1,4}$/);
+      if (m) {
+        const n = Number(m[1]);
+        if (n >= 1 && n <= 400) return n;
+      }
+      const m2 = line.match(/^(?:[Pp]\.?|頁)\s*(\d{1,3})$/);
+      if (m2) {
+        const n = Number(m2[1]);
+        if (n >= 1 && n <= 400) return n;
+      }
+    }
+    return null;
+  }
+
   /**
    * Match spoken Japanese transcript against a textbook's pages.
    * Returns top-K relevant pages plus whether an explicit page cue was spoken.
+   * Automatically resolves real printed page numbers inside merged multi-PDF bundles
+   * and suppresses bogus huge virtual page numbers (>400).
    */
   function matchRelevantPages(book, transcript, { prevPage = 0, topK = 3 } = {}) {
     if (!book || !Array.isArray(book.pages) || !book.pages.length) {
       return { pages: [], explicitPages: [], bestPage: prevPage || 0 };
     }
 
-    const explicitPages = detectExplicitPageMentions(transcript, prevPage, book.pages.length);
+    const isMultiPdfBundle = book.pages.length > 450;
+    const maxSanePage = isMultiPdfBundle ? 400 : Math.min(book.pages.length, 600);
+    const explicitPages = detectExplicitPageMentions(transcript, prevPage, maxSanePage);
     const spokenTerms = extractJapaneseTerms(transcript);
     const spokenBigrams = extractBigrams(transcript);
+
+    const resolveDisplayPage = (p) => {
+      const printed = extractPrintedPageNumber(p.text || '');
+      if (printed) return printed;
+      if (!isMultiPdfBundle && p.page <= maxSanePage) return p.page;
+      if (isMultiPdfBundle && p.page <= 400) return p.page;
+      return null;
+    };
 
     const scored = book.pages.map((p) => {
       let score = 0;
       const pText = p.text || '';
-      if (explicitPages.includes(p.page)) {
+      const dispPage = resolveDisplayPage(p);
+      if (dispPage && explicitPages.includes(dispPage)) {
+        score += 100;
+      } else if (!isMultiPdfBundle && explicitPages.includes(p.page)) {
         score += 100;
       }
       if (pText) {
@@ -381,37 +415,40 @@ function createTextbookStore({ booksDir, aiService, pythonBin = 'python3', log =
         }
       }
       // Continuity boost: professors usually move forward 0..3 pages at a time
-      if (prevPage > 0) {
-        const diff = p.page - prevPage;
+      if (prevPage > 0 && dispPage) {
+        const diff = dispPage - prevPage;
         if (diff === 0) score += 4.5;
         else if (diff === 1) score += 4.0;
         else if (diff === 2 || diff === 3) score += 2.0;
         else if (diff === -1) score += 1.5;
       }
-      return { page: p, score };
+      return { page: p, dispPage, score };
     });
 
     scored.sort((a, b) => b.score - a.score);
     const selected = [];
     const seen = new Set();
 
-    // Always include explicit pages first
+    // Always include explicit pages first (preferring printed page match in multi-PDF bundles)
     for (const ep of explicitPages) {
-      const found = book.pages.find((p) => p.page === ep);
-      if (found && !seen.has(found.page)) {
-        selected.push({ ...found, score: 100 });
-        seen.add(found.page);
+      const foundItem = scored.find((it) => it.dispPage === ep) || scored.find((it) => it.page.page === ep);
+      if (foundItem && !seen.has(foundItem.page.page)) {
+        const pNum = foundItem.dispPage || (foundItem.page.page <= maxSanePage ? foundItem.page.page : ep);
+        selected.push({ ...foundItem.page, rawPage: foundItem.page.page, page: pNum, score: 100 });
+        seen.add(foundItem.page.page);
       }
     }
+    const minScore = explicitPages.length ? 0.5 : (isMultiPdfBundle ? 12 : 4);
     for (const item of scored) {
       if (selected.length >= topK) break;
       if (seen.has(item.page.page)) continue;
-      if (item.score <= 0.5 && selected.length > 0) break;
-      selected.push({ ...item.page, score: Number(item.score.toFixed(2)) });
+      if (item.score < minScore) break;
+      if (!item.dispPage) continue; // Never surface bogus merged virtual page numbers like P.2540
+      selected.push({ ...item.page, rawPage: item.page.page, page: item.dispPage, score: Number(item.score.toFixed(2)) });
       seen.add(item.page.page);
     }
 
-    const bestPage = selected.length ? selected[0].page : (prevPage || 1);
+    const bestPage = selected.length ? selected[0].page : 0;
     return { pages: selected, explicitPages, bestPage };
   }
 

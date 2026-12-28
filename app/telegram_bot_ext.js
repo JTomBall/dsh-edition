@@ -418,11 +418,54 @@ function createTelegramBotExt(deps = {}) {
     }
     for (const r of rules.slice(0, 5)) {
       rows.push([
+        { text: `✏️ 修改 ${r.name}`, callback_data: 'grd:edit:' + r.id },
         { text: `🔄 重防 ${r.name}`, callback_data: 'grd:rearm:' + r.id },
         { text: `🗑 删除 ${r.name}`, callback_data: 'grd:del:' + r.id },
       ]);
     }
     return { inline_keyboard: rows };
+  }
+
+  function buildGuardEditPanel(rule) {
+    const isTrail = rule.mode === 'trailing';
+    const isPct = rule.metricType === 'pct';
+    const floor = profitGuard.computeEffectiveFloor(rule);
+    const fmtV = (v) => (isPct ? `${v >= 0 ? '+' : ''}${Number(v).toFixed(2)}%` : `${v}`);
+    const stepArm = isPct ? 1 : (rule.metricType === 'pnl' ? 5000 : 500);
+    const stepSub = isPct ? 0.5 : (rule.metricType === 'pnl' ? 2500 : 200);
+    const unitLbl = isPct ? '%' : '';
+    const text = `✏️ 修改锁盈哨兵：${rule.name}（${rule.symbol}）\n`
+      + `• 规则 ID：${rule.id}\n`
+      + `• 当前策略：${isTrail ? `追踪止盈（高点回撤 ${rule.trailDrop}${unitLbl}）` : '固定门槛锁盈'}\n`
+      + `• 激活线：${fmtV(rule.armValue)}\n`
+      + `• 预计/当前保护线：${fmtV(floor)}\n\n`
+      + `点下方按钮即时微调，或直接发命令精确修改：\n`
+      + (isTrail
+        ? `/guard_edit ${rule.name} 10% 1.5%`
+        : `/guard_edit ${rule.name} 10% 9.5%`);
+    const rows = [
+      [
+        { text: `激活 -${stepArm}${unitLbl}`, callback_data: `grd:adj:${rule.id}:arm:-${stepArm}` },
+        { text: `激活 +${stepArm}${unitLbl}`, callback_data: `grd:adj:${rule.id}:arm:${stepArm}` },
+        { text: `激活 +${stepArm * 2}${unitLbl}`, callback_data: `grd:adj:${rule.id}:arm:${stepArm * 2}` },
+      ],
+      isTrail
+        ? [
+            { text: `回撤 -${stepSub}${unitLbl}`, callback_data: `grd:adj:${rule.id}:trail:-${stepSub}` },
+            { text: `回撤 +${stepSub}${unitLbl}`, callback_data: `grd:adj:${rule.id}:trail:${stepSub}` },
+            { text: '🔁 切固定锁盈', callback_data: `grd:adj:${rule.id}:mode:fixed` },
+          ]
+        : [
+            { text: `保护线 -${stepSub}${unitLbl}`, callback_data: `grd:adj:${rule.id}:floor:-${stepSub}` },
+            { text: `保护线 +${stepSub}${unitLbl}`, callback_data: `grd:adj:${rule.id}:floor:${stepSub}` },
+            { text: '🔁 切追踪止盈', callback_data: `grd:adj:${rule.id}:mode:trailing` },
+          ],
+      [
+        { text: '🔄 返回哨兵列表', callback_data: 'grd:refresh' },
+        { text: `🗑 删除 ${rule.name}`, callback_data: 'grd:del:' + rule.id },
+      ],
+    ];
+    return { text, replyMarkup: { inline_keyboard: rows } };
   }
 
   async function buildMergedScheduleText(days = 7) {
@@ -1005,6 +1048,48 @@ function createTelegramBotExt(deps = {}) {
           await notifier.sendTelegramMessage(r.ok ? `🔄 已重新布防 ${r.rule.name} 的锁盈哨兵` : `⚠️ ${r.error}`, { chatId });
           return true;
         }
+        if (/^(?:edit|modify|修改|编辑)$/i.test(gArg)) {
+          const rules = profitGuard.listRules();
+          if (rules.length === 1) {
+            const panel = buildGuardEditPanel(rules[0]);
+            await notifier.sendTelegramMessage(panel.text, { chatId, replyMarkup: panel.replyMarkup });
+          } else {
+            const sample = rules[0] ? rules[0].name : 'MX225';
+            await notifier.sendTelegramMessage(
+              `✏️ 修改锁盈哨兵用法：\n• /guard_edit ${sample} 10% 1.5%（修改激活线与回撤/保护线）\n• 或直接点下方各标的的「✏️ 修改」按钮一键微调`,
+              { chatId, replyMarkup: buildGuardReplyMarkup(rules) }
+            );
+          }
+          return true;
+        }
+        const editM = gArg.match(/^(?:edit|modify|update|set|修改|编辑)\s+(\S+)(?:\s+(fixed|trail|trailing))?\s+(\S+)(?:\s+(\S+))?(?:\s+(\S+))?$/i);
+        if (editM) {
+          const targetQ = editM[1];
+          const modeWord = editM[2] ? editM[2].toLowerCase() : '';
+          const t1 = parseTok(editM[3]);
+          const t2 = editM[4] ? parseTok(editM[4]) : null;
+          const t3 = editM[5] ? parseTok(editM[5]) : null;
+          if (!t1) {
+            await notifier.sendTelegramMessage('⚠️ 修改参数格式不对，示例：/guard_edit MX225 10% 1.5%', { chatId });
+            return true;
+          }
+          const curRule = profitGuard.listRules().find((x) => x.id === targetQ || x.name.toLowerCase() === targetQ.toLowerCase() || x.symbol.toLowerCase() === targetQ.toLowerCase());
+          const modeNext = modeWord ? ((modeWord === 'trail' || modeWord === 'trailing') ? 'trailing' : 'fixed') : (curRule ? curRule.mode : 'trailing');
+          const r = profitGuard.updateRule(targetQ, {
+            mode: modeNext,
+            metricType: t1.type,
+            armValue: t1.value,
+            trailDrop: modeNext === 'trailing' && t2 ? Math.abs(t2.value) : undefined,
+            floorValue: modeNext === 'fixed' ? (t2 ? t2.value : null) : (t3 ? t3.value : undefined),
+          });
+          if (!r.ok) {
+            await notifier.sendTelegramMessage('⚠️ 修改失败：' + (r.error || '未找到规则'), { chatId });
+            return true;
+          }
+          const panel = buildGuardEditPanel(r.rule);
+          await notifier.sendTelegramMessage('✅ 已修改完成！\n\n' + panel.text, { chatId, replyMarkup: panel.replyMarkup });
+          return true;
+        }
         const addM = gArg.match(/^(add|fixed|trail|trailing)\s+(\S+)\s+(\S+)(?:\s+(\S+))?(?:\s+(\S+))?$/i);
         if (addM) {
           const modeWord = addM[1].toLowerCase();
@@ -1580,10 +1665,26 @@ function createTelegramBotExt(deps = {}) {
       return true;
     }
 
-    // 3. /game 二游更新日历
+    // 3. /game 二游更新日历（支持 /game on|off <游戏名> [区服] 直改订阅）
     if (/^\/game(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
       const m = trimmed.match(/^\/game(@\w+)?(?:\s+([\s\S]+))?$/i);
       const arg = String((m && m[2]) || '').trim();
+      const toggleM = arg.match(/^(on|off|enable|disable|开启|打开|订阅|停用|停推|关闭)\s+(.+)$/i);
+      if (toggleM) {
+        const gc = typeof getGameCalendar === 'function' ? getGameCalendar() : null;
+        if (gc && typeof gc.setGameSubscription === 'function') {
+          const isOn = /^(on|enable|开启|打开|订阅)$/i.test(toggleM[1]);
+          const parts = toggleM[2].trim().split(/\s+/);
+          const r = await gc.setGameSubscription({ game: parts[0], enabled: isOn, region: parts[1] || undefined });
+          await notifier.sendTelegramMessage(
+            r && r.ok
+              ? `🎮 已更新二游日历：${r.gameName}（${(r.regions || []).join('/')}）→ ${r.enabled ? '✅ 已开启推送' : '🔕 已停用推送'}`
+              : `⚠️ ${(r && r.error) || '未识别到该游戏名称'}`,
+            { chatId }
+          );
+          return true;
+        }
+      }
       const res = await buildGameSummaryForTelegram(chatId, arg);
       await notifier.sendTelegramMessage(res.text, { chatId, replyMarkup: res.replyMarkup });
       return true;
@@ -2094,6 +2195,49 @@ function createTelegramBotExt(deps = {}) {
           await dispatchProfitGuardTest(ev);
         } else {
           await notifier.sendTelegramMessage(`${ev.title}\n\n${ev.body}`, { chatId });
+        }
+        return true;
+      }
+      if (gAct === 'edit' && gId) {
+        const rule = profitGuard.listRules().find((x) => x.id === gId);
+        if (!rule) {
+          await notifier.answerCallbackQuery(callbackQueryId, '哨兵已不存在');
+          return true;
+        }
+        await notifier.answerCallbackQuery(callbackQueryId, '打开参数微调面板 ✏️');
+        const panel = buildGuardEditPanel(rule);
+        if (messageId) {
+          await notifier.editTelegramMessageText(chatId, messageId, panel.text, { replyMarkup: panel.replyMarkup });
+        } else {
+          await notifier.sendTelegramMessage(panel.text, { chatId, replyMarkup: panel.replyMarkup });
+        }
+        return true;
+      }
+      if (gAct === 'adj' && parts.length >= 5) {
+        const ruleId = parts[2];
+        const field = parts[3];
+        const valRaw = parts[4];
+        const rule = profitGuard.listRules().find((x) => x.id === ruleId);
+        if (!rule) {
+          await notifier.answerCallbackQuery(callbackQueryId, '哨兵已不存在');
+          return true;
+        }
+        const patch = {};
+        if (field === 'arm') patch.armValue = Number(rule.armValue || 0) + Number(valRaw || 0);
+        else if (field === 'trail') patch.trailDrop = Math.max(rule.metricType === 'pct' ? 0.5 : 100, Number(rule.trailDrop || 1.5) + Number(valRaw || 0));
+        else if (field === 'floor') patch.floorValue = Number(rule.floorValue != null ? rule.floorValue : rule.armValue) + Number(valRaw || 0);
+        else if (field === 'mode') patch.mode = valRaw === 'fixed' ? 'fixed' : 'trailing';
+        const r = profitGuard.updateRule(ruleId, patch);
+        if (!r.ok) {
+          await notifier.answerCallbackQuery(callbackQueryId, '修改失败：' + (r.error || ''));
+          return true;
+        }
+        await notifier.answerCallbackQuery(callbackQueryId, '✅ 参数已更新');
+        const panel = buildGuardEditPanel(r.rule);
+        if (messageId) {
+          await notifier.editTelegramMessageText(chatId, messageId, panel.text, { replyMarkup: panel.replyMarkup });
+        } else {
+          await notifier.sendTelegramMessage(panel.text, { chatId, replyMarkup: panel.replyMarkup });
         }
         return true;
       }
