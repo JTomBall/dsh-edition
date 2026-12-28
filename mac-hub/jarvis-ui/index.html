@@ -252,10 +252,30 @@
     white-space: pre-wrap; margin-top: 10px; max-height: 280px; overflow-y: auto; display: none;
   }
 
-  .chat-box { max-height: 54vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 6px 2px 12px; }
-  .msg { max-width: 88%; padding: 10px 13px; border-radius: 13px; font-size: 13.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
-  .msg.user { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
-  .msg.bot  { align-self: flex-start; background: var(--panel-2); border: 1px solid var(--line); color: var(--text); border-bottom-left-radius: 4px; }
+  .chat-box { max-height: 62vh; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding: 8px 4px 14px; }
+  .msg { max-width: 94%; padding: 11px 14px; border-radius: 14px; font-size: 13.5px; line-height: 1.62; word-break: break-word; }
+  .msg.user { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 4px; white-space: pre-wrap; }
+  .msg.bot  { align-self: flex-start; background: var(--panel-2); border: 1px solid var(--line); color: var(--text); border-bottom-left-radius: 4px; width: 100%; }
+  .msg.bot.hakimi-card { border-left: 3.5px solid var(--purple); }
+  .msg-hd { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 11.5px; color: var(--sub); flex-wrap: wrap; }
+  .msg-body h3, .msg-body h4 { margin: 10px 0 4px; font-size: 14px; color: var(--text); }
+  .msg-body p { margin: 4px 0 6px; }
+  .msg-body ul, .msg-body ol { margin: 4px 0 8px 18px; padding: 0; }
+  .msg-body li { margin: 3px 0; }
+  .msg-body code { background: rgba(148,163,184,0.18); padding: 1px 5px; border-radius: 5px; font-size: 12.2px; }
+  .msg-body pre { background: #0f172a; color: #e2e8f0; padding: 10px 12px; border-radius: 9px; overflow-x: auto; font-size: 12px; margin: 6px 0; }
+  .msg-body table { width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 12.5px; }
+  .msg-body th, .msg-body td { border: 1px solid var(--line); padding: 6px 8px; text-align: left; }
+  .msg-body th { background: rgba(124,58,237,0.10); font-weight: 700; }
+  .msg-body a { color: var(--accent); text-decoration: underline; }
+  .hk-acc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 10px; margin-top: 8px; }
+  .hk-acc-box { background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
+  .hk-acc-title { font-size: 13px; font-weight: 800; color: var(--text); margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }
+  .hk-acc-list { margin: 0 0 0 16px; padding: 0; font-size: 12.4px; color: var(--sub); line-height: 1.55; }
+  .hk-acc-list li { margin: 3px 0; }
+  .att-strip { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+  .att-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .att-chip button { border: none; background: transparent; color: inherit; cursor: pointer; font-weight: 800; padding: 0 2px; }
 
   .iframe-wrap { width: 100%; height: 72vh; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); background: var(--panel-2); }
   .iframe-wrap iframe { width: 100%; height: 100%; border: none; display: block; }
@@ -323,7 +343,7 @@
   <button class="tn-btn" data-tab="study" onclick="openTab('study')">📚 题库刷题 & 副驾</button>
   <button class="tn-btn" data-tab="tools" onclick="openTab('tools')">🛠️ 打印与下载</button>
   <button class="tn-btn" data-tab="life" onclick="openTab('life')">📦 生活与账单</button>
-  <button class="tn-btn" data-tab="ai" onclick="openTab('ai')">🤖 双核对话</button>
+  <button class="tn-btn" data-tab="ai" onclick="openTab('ai')">🐱 哈基米 / 对话</button>
 </nav>
 
 <div class="toast" id="toast"></div>
@@ -770,21 +790,56 @@
     </div>
   </section>
 
-  <!-- ==================== 6. 🤖 双核 AI 对话 ==================== -->
+  <!-- ==================== 6. 🐱 哈基米参谋（对话 + 回复汇总 + 已完成总览） ==================== -->
   <section class="tab-pane" id="tab-ai">
     <div class="card">
-      <div class="card-hd">
-        <div class="card-title">🤖 双核 AI 终端</div>
-        <div class="seg">
-          <button id="aiFishBtn" class="active" onclick="setAiMode('fish')">🐟 大肥鱼</button>
-          <button id="aiHakiBtn" onclick="setAiMode('hakimi')">🐱 哈基米</button>
+      <details id="hkAccompDetails" open>
+        <summary style="cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <span class="card-title">🏆 哈基米已完成工作总览（点击折叠/展开）</span>
+          <span class="tag tag-green" id="hkAccompBadge">加载中…</span>
+        </summary>
+        <div id="hkAccompGrid" class="hk-acc-grid"></div>
+      </details>
+    </div>
+
+    <div class="card">
+      <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <div class="card-title">🐱 哈基米参谋 · 对话与回复汇总</div>
+          <div class="card-meta" id="hkStatusMeta">正在同步历史记录…</div>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+          <div class="seg">
+            <button id="aiHakiBtn" class="active" onclick="setAiMode('hakimi')">🐱 哈基米</button>
+            <button id="aiFishBtn" onclick="setAiMode('fish')">🐟 大肥鱼</button>
+          </div>
+          <button class="btn-ghost" onclick="refreshHakimiChat(true)">🔄 刷新</button>
+          <button class="btn-danger" id="hkAbortBtn" style="display:none;" onclick="abortHakimiRun()">⏹ 中断</button>
         </div>
       </div>
-      <div class="chat-box" id="chatBox">
-        <div class="msg bot">J.A.R.V.I.S. 2.0 双核通信链路就绪。可随时切换「🐟 大肥鱼（日常快答）」或「🐱 哈基米（Mac mini 首席参谋）」。</div>
+
+      <div id="hkToolbar" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px;">
+        <div class="seg">
+          <button id="hkViewAllBtn" class="active" onclick="setHakimiView('all')">💬 完整对话</button>
+          <button id="hkViewRepliesBtn" onclick="setHakimiView('replies')">📋 仅看回复汇总</button>
+        </div>
+        <input id="hkSearchInput" placeholder="🔍 搜索历史回复关键词（如：银联 / 小太阳 / 门磁 / kabu）…" style="flex:1;min-width:180px;" oninput="renderHakimiChat()" />
       </div>
-      <div class="input-row">
-        <input id="chatInput" placeholder="输入指令或问题…" onkeydown="if(event.key==='Enter')sendChat()" />
+
+      <div id="hkLiveBanner" style="display:none;padding:9px 12px;border-radius:10px;background:rgba(124,58,237,0.12);border:1px solid rgba(124,58,237,0.35);color:var(--text);font-size:12.8px;margin-bottom:8px;justify-content:space-between;align-items:center;gap:8px;">
+        <span id="hkLiveText">⏳ 哈基米思考执行中…</span>
+        <button class="btn-danger" style="padding:4px 10px;font-size:11.5px;" onclick="abortHakimiRun()">⏹ 中断</button>
+      </div>
+
+      <div class="chat-box" id="chatBox">
+        <div class="msg bot">正在加载哈基米历史回复汇总…</div>
+      </div>
+
+      <div id="hkAttStrip" class="att-strip"></div>
+      <div class="input-row" style="align-items:flex-end;">
+        <input id="hkFileInput" type="file" multiple accept="image/*,.pdf,.csv,.txt,.json,.md" style="display:none;" onchange="onHakimiFilesPicked(this.files)" />
+        <button class="btn-ghost" title="上传图片 / PDF / CSV（也支持在输入框直接 Ctrl+V / Cmd+V 粘贴截图）" onclick="document.getElementById('hkFileInput').click()">📎</button>
+        <textarea id="chatInput" rows="2" placeholder="直接给哈基米发消息（支持 Ctrl+V 粘贴截图 · Enter 发送 / Shift+Enter 换行）…" style="resize:vertical;min-height:42px;max-height:140px;" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat();}" onpaste="onHakimiPaste(event)"></textarea>
         <button class="btn-primary" id="chatSendBtn" onclick="sendChat()">发送</button>
       </div>
     </div>
@@ -797,7 +852,7 @@
   <button class="nav-btn" data-tab="study" onclick="openTab('study')"><span class="ico">📚</span><span>刷题副驾</span></button>
   <button class="nav-btn" data-tab="tools" onclick="openTab('tools')"><span class="ico">🛠️</span><span>打印下载</span></button>
   <button class="nav-btn" data-tab="life" onclick="openTab('life')"><span class="ico">📦</span><span>生活账单</span></button>
-  <button class="nav-btn" data-tab="ai" onclick="openTab('ai')"><span class="ico">🤖</span><span>对话</span></button>
+  <button class="nav-btn" data-tab="ai" onclick="openTab('ai')"><span class="ico">🐱</span><span>哈基米</span></button>
 </nav>
 
 <!-- Settings Modal -->
@@ -827,7 +882,12 @@
 const STORE_KEY = 'jarvis_hub_cfg_v1';
 let activeBase = '';
 let activeMode = '';
-let aiMode = 'fish';
+let aiMode = 'hakimi';
+let hkViewMode = 'all';
+let hkChatCache = null;
+let hkPollTimer = null;
+let hkPendingAttachments = [];
+let fishTempMsgs = [];
 let lastOverview = null;
 let selectedRoomId = 'bedroom';
 let energyView = { kind: 'electric', range: 'daily', metric: 'usage' };
@@ -1904,6 +1964,7 @@ function openTab(name) {
   if (target) target.classList.add('active');
   if (name === 'study') loadLectureFrame();
   if (name === 'tools') refreshDownloads();
+  if (name === 'ai') refreshHakimiChat(false);
 }
 function loadLectureFrame() {
   const f = document.getElementById('lectureFrame');
@@ -1978,31 +2039,263 @@ function setAiMode(m) {
   aiMode = m;
   document.getElementById('aiFishBtn').classList.toggle('active', m === 'fish');
   document.getElementById('aiHakiBtn').classList.toggle('active', m === 'hakimi');
+  const tb = document.getElementById('hkToolbar');
+  if (tb) tb.style.display = m === 'hakimi' ? 'flex' : 'none';
+  if (m === 'hakimi') renderHakimiChat();
+  else renderFishChat();
 }
-function appendMsg(role, text) {
+
+function setHakimiView(mode) {
+  hkViewMode = mode;
+  document.getElementById('hkViewAllBtn').classList.toggle('active', mode === 'all');
+  document.getElementById('hkViewRepliesBtn').classList.toggle('active', mode === 'replies');
+  renderHakimiChat();
+}
+
+function renderRichMd(raw) {
+  const lines = String(raw || '').split(/\r?\n/);
+  const out = [];
+  let inCode = false, codeBuf = [], inUl = false, inTable = false, tRows = [];
+  const flushUl = () => { if (inUl) { out.push('</ul>'); inUl = false; } };
+  const flushTable = () => {
+    if (!inTable) return;
+    if (tRows.length >= 2) {
+      out.push('<table><thead><tr>' + tRows[0].map((c) => '<th>' + fmtInline(c) + '</th>').join('') + '</tr></thead><tbody>');
+      for (const r of tRows.slice(2)) out.push('<tr>' + r.map((c) => '<td>' + fmtInline(c) + '</td>').join('') + '</tr>');
+      out.push('</tbody></table>');
+    }
+    inTable = false; tRows = [];
+  };
+  const fmtInline = (s) => esc(s)
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/\[([^\]]+)\]\(file:\/\/\/[^)]+\)/g, '<code>$1</code>');
+
+  for (const line of lines) {
+    if (/^```/.test(line.trim())) {
+      flushUl(); flushTable();
+      if (!inCode) { inCode = true; codeBuf = []; }
+      else { out.push('<pre><code>' + esc(codeBuf.join('\n')) + '</code></pre>'); inCode = false; }
+      continue;
+    }
+    if (inCode) { codeBuf.push(line); continue; }
+    const tr = line.trim();
+    if (!tr) { flushUl(); flushTable(); continue; }
+    if (/^\|.*\|$/.test(tr)) {
+      flushUl(); inTable = true;
+      tRows.push(tr.replace(/^\|/, '').replace(/\|$/, '').split('|').map((x) => x.trim()));
+      continue;
+    }
+    flushTable();
+    const h = tr.match(/^#{1,4}\s+(.+)/);
+    if (h) { flushUl(); out.push('<h4>' + fmtInline(h[1]) + '</h4>'); continue; }
+    const li = tr.match(/^(?:[-*•]|\d+\.)\s+(.+)/);
+    if (li) { if (!inUl) { out.push('<ul>'); inUl = true; } out.push('<li>' + fmtInline(li[1]) + '</li>'); continue; }
+    flushUl();
+    out.push('<p>' + fmtInline(tr) + '</p>');
+  }
+  if (inCode) out.push('<pre><code>' + esc(codeBuf.join('\n')) + '</code></pre>');
+  flushUl(); flushTable();
+  return out.join('');
+}
+
+function renderAccomplishments(acc) {
+  const grid = document.getElementById('hkAccompGrid');
+  const badge = document.getElementById('hkAccompBadge');
+  if (!grid || !acc || !Array.isArray(acc.groups)) return;
+  const totalItems = acc.groups.reduce((s, g) => s + ((g.items && g.items.length) || 0), 0);
+  if (badge) badge.textContent = `${acc.groups.length} 大板块 · ${totalItems} 项已实装 · 更新 ${String(acc.updatedAt || '').slice(5, 16).replace('T', ' ')}`;
+  grid.innerHTML = acc.groups.map((g) => `
+    <div class="hk-acc-box">
+      <div class="hk-acc-title"><span>${esc(g.icon || '✅')} ${esc(g.title)}</span><span class="tag tag-cyan">${(g.items || []).length}项</span></div>
+      <ul class="hk-acc-list">${(g.items || []).map((it) => `<li>${renderRichMd(it).replace(/^<p>|<\/p>$/g, '')}</li>`).join('')}</ul>
+    </div>
+  `).join('');
+}
+
+function copyHakimiReply(idx) {
+  const items = (hkChatCache && hkChatCache.items) || [];
+  const it = items[idx];
+  if (!it) return;
+  navigator.clipboard.writeText(it.reply || '').then(() => showToast('📋 已复制哈基米回复')).catch(() => showToast('复制失败'));
+}
+
+function renderHakimiChat() {
   const box = document.getElementById('chatBox');
-  const div = document.createElement('div');
-  div.className = 'msg ' + role;
-  div.textContent = text;
-  box.appendChild(div);
-  box.scrollTop = box.scrollHeight;
-  return div;
+  if (!box) return;
+  if (!hkChatCache) {
+    box.innerHTML = '<div class="msg bot">正在加载哈基米历史回复汇总…</div>';
+    return;
+  }
+  const q = ((document.getElementById('hkSearchInput') && document.getElementById('hkSearchInput').value) || '').trim().toLowerCase();
+  const items = (hkChatCache.items || []).map((it, idx) => ({ ...it, _idx: idx })).filter((it) => {
+    if (!q) return true;
+    return String(it.prompt || '').toLowerCase().includes(q) || String(it.reply || '').toLowerCase().includes(q);
+  });
+  if (!items.length) {
+    box.innerHTML = `<div class="msg bot">${q ? '没有匹配该关键词的历史回复。' : '还没有对话记录，直接发一句试试～'}</div>`;
+    return;
+  }
+  const html = [];
+  for (const it of items) {
+    const timeStr = it.at ? new Date(it.at).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : '';
+    const srcTag = it.source === 'telegram' ? 'Telegram' : (it.source === 'summary' ? '工作总览' : 'J.A.R.V.I.S.');
+    if (hkViewMode === 'all' && it.prompt) {
+      const attBadge = (it.attachments && it.attachments.length) ? `\n📎 ${it.attachments.join(', ')}` : '';
+      html.push(`<div class="msg user">${esc(it.prompt + attBadge)}</div>`);
+    }
+    html.push(`<div class="msg bot hakimi-card">
+      <div class="msg-hd">
+        <span><b style="color:var(--purple);">🐱 哈基米</b> · ${esc(timeStr)} · <span class="tag tag-purp">${esc(srcTag)}</span>${hkViewMode === 'replies' && it.prompt ? ` · <span style="opacity:.8;">问：${esc(it.prompt.slice(0, 34))}${it.prompt.length > 34 ? '…' : ''}</span>` : ''}</span>
+        <button class="btn-ghost" style="padding:2px 8px;font-size:11px;" onclick="copyHakimiReply(${it._idx})">📋 复制</button>
+      </div>
+      <div class="msg-body">${renderRichMd(it.reply || '')}</div>
+    </div>`);
+  }
+  const atBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 80;
+  box.innerHTML = html.join('');
+  if (atBottom || !q) box.scrollTop = box.scrollHeight;
 }
+
+function renderFishChat() {
+  const box = document.getElementById('chatBox');
+  if (!box) return;
+  if (!fishTempMsgs.length) {
+    box.innerHTML = '<div class="msg bot">🐟 大肥鱼（日常快答 / 0 Token 本地家居与账单）已就绪。点上方切回「🐱 哈基米」可查看完整历史回复汇总。</div>';
+    return;
+  }
+  box.innerHTML = fishTempMsgs.map((m) => `<div class="msg ${m.role}">${esc(m.text)}</div>`).join('');
+  box.scrollTop = box.scrollHeight;
+}
+
+async function refreshHakimiChat(showNotice = false) {
+  try {
+    const r = await apiFetch('/api/hakimi/chat', { timeoutMs: 8000 });
+    if (!r || !r.ok) return;
+    hkChatCache = r;
+    const meta = document.getElementById('hkStatusMeta');
+    if (meta) {
+      const linkText = r.pcOnline ? '🟢 Windows 主机实时直连' : '🟣 Mac mini 24h 永续接力（离线可读全部汇总）';
+      meta.textContent = `${linkText} · 已归档 ${r.total || 0} 条回复`;
+    }
+    const abortBtn = document.getElementById('hkAbortBtn');
+    const liveBanner = document.getElementById('hkLiveBanner');
+    const liveText = document.getElementById('hkLiveText');
+    if (r.busy) {
+      if (abortBtn) abortBtn.style.display = '';
+      if (liveBanner) liveBanner.style.display = 'flex';
+      if (liveText) {
+        const lr = r.liveRun || {};
+        liveText.textContent = `⏳ 哈基米正在处理「${String(lr.prompt || '当前任务').slice(0, 28)}」（已运行 ${lr.elapsedSec || 0}s）…`;
+      }
+      if (!hkPollTimer) hkPollTimer = setInterval(() => refreshHakimiChat(false), 2500);
+    } else {
+      if (abortBtn) abortBtn.style.display = 'none';
+      if (liveBanner) liveBanner.style.display = 'none';
+      if (hkPollTimer) { clearInterval(hkPollTimer); hkPollTimer = null; }
+    }
+    if (r.accomplishments) renderAccomplishments(r.accomplishments);
+    if (aiMode === 'hakimi') renderHakimiChat();
+    if (showNotice) showToast('🔄 已同步最新回复汇总');
+  } catch (e) {
+    if (showNotice) showToast('同步失败：' + (e.message || e));
+  }
+}
+
+function renderPendingAttachments() {
+  const strip = document.getElementById('hkAttStrip');
+  if (!strip) return;
+  strip.innerHTML = hkPendingAttachments.map((a, i) => `<span class="att-chip">📎 ${esc(a.name)} <button onclick="removeHakimiAtt(${i})">×</button></span>`).join('');
+}
+function removeHakimiAtt(idx) {
+  hkPendingAttachments.splice(idx, 1);
+  renderPendingAttachments();
+}
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+async function onHakimiFilesPicked(fileList) {
+  for (const f of Array.from(fileList || []).slice(0, 4)) {
+    if (f.size > 12 * 1024 * 1024) { showToast(`文件 ${f.name} 超过 12MB 上限`); continue; }
+    const b64 = await readFileAsBase64(f);
+    hkPendingAttachments.push({ name: f.name, mime: f.type || 'application/octet-stream', base64: b64 });
+  }
+  const inp = document.getElementById('hkFileInput');
+  if (inp) inp.value = '';
+  renderPendingAttachments();
+}
+async function onHakimiPaste(ev) {
+  const items = (ev.clipboardData && ev.clipboardData.items) || [];
+  for (const it of items) {
+    if (it.kind === 'file') {
+      const f = it.getAsFile();
+      if (f) {
+        const b64 = await readFileAsBase64(f);
+        hkPendingAttachments.push({ name: f.name || ('paste_' + Date.now() + '.png'), mime: f.type || 'image/png', base64: b64 });
+        renderPendingAttachments();
+        showToast('📎 已粘贴截图附件');
+      }
+    }
+  }
+}
+
+async function abortHakimiRun() {
+  const r = await apiFetch('/api/hakimi/abort', { method: 'POST', body: '{}' });
+  showToast(r && r.stopped ? '⏹ 已中断当前执行' : '当前无运行中任务');
+  refreshHakimiChat(false);
+}
+
 async function sendChat() {
   const inp = document.getElementById('chatInput');
   const btn = document.getElementById('chatSendBtn');
   const text = inp.value.trim();
-  if (!text) return;
+  if (aiMode === 'fish') {
+    if (!text) return;
+    inp.value = '';
+    fishTempMsgs.push({ role: 'user', text }, { role: 'bot', text: '🐟 大肥鱼思考中…' });
+    renderFishChat();
+    btn.disabled = true;
+    try {
+      const r = await apiFetch('/api/ask', { method: 'POST', body: JSON.stringify({ text, includeContext: true }), timeoutMs: 60000 });
+      fishTempMsgs[fishTempMsgs.length - 1].text = r.ok ? (r.reply || r.text || '（空回复）') : ('错误：' + (r.error || '请求失败'));
+      renderFishChat();
+    } catch (e) {
+      fishTempMsgs[fishTempMsgs.length - 1].text = '请求失败：' + (e.message || e);
+      renderFishChat();
+    } finally { btn.disabled = false; }
+    return;
+  }
+
+  if (!text && !hkPendingAttachments.length) return;
+  const atts = hkPendingAttachments.slice();
   inp.value = '';
-  appendMsg('user', text);
-  const holder = appendMsg('bot', aiMode === 'hakimi' ? '🐱 哈基米思考中…' : '🐟 大肥鱼思考中…');
+  hkPendingAttachments = [];
+  renderPendingAttachments();
   btn.disabled = true;
   try {
-    const endpoint = aiMode === 'hakimi' ? '/api/agy' : '/api/ask';
-    const r = await apiFetch(endpoint, { method: 'POST', body: JSON.stringify({ text, includeContext: true }), timeoutMs: 120000 });
-    holder.textContent = r.ok ? (r.reply || r.text || '（空回复）') : ('错误：' + (r.error || '请求失败'));
-  } catch (e) { holder.textContent = '请求失败：' + (e.message || e); }
-  finally { btn.disabled = false; }
+    const r = await apiFetch('/api/hakimi/send', {
+      method: 'POST',
+      body: JSON.stringify({ text, attachments: atts, includeContext: false }),
+      timeoutMs: 15000,
+    });
+    if (r && r.ok) {
+      showToast(`🐱 已发给哈基米（${r.backend === 'windows-pc' ? 'Windows 主机' : 'Mac mini'}）`);
+      await refreshHakimiChat(false);
+      if (!hkPollTimer) hkPollTimer = setInterval(() => refreshHakimiChat(false), 2500);
+    } else {
+      showToast('发送失败：' + ((r && (r.message || r.error)) || '请稍后重试'));
+    }
+  } catch (e) {
+    showToast('发送失败：' + (e.message || e));
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 document.getElementById('btnTheme').onclick = toggleTheme;

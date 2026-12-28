@@ -367,6 +367,55 @@ function createAgyBridge(options = {}) {
     return prev;
   }
 
+  const chatLogFile = stateFile ? path.join(path.dirname(stateFile), 'hakimi-chat-log.json') : '';
+  let liveRunMeta = null;
+
+  function loadChatLog() {
+    if (!chatLogFile || !fs.existsSync(chatLogFile)) return [];
+    try {
+      const raw = JSON.parse(fs.readFileSync(chatLogFile, 'utf8'));
+      return Array.isArray(raw && raw.items) ? raw.items : (Array.isArray(raw) ? raw : []);
+    } catch { return []; }
+  }
+
+  function appendChatLog(entry) {
+    if (!chatLogFile || !entry) return;
+    try {
+      const items = loadChatLog();
+      items.push({
+        id: entry.id || ('hk_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6)),
+        at: entry.at || new Date().toISOString(),
+        source: String(entry.source || 'telegram'),
+        prompt: String(entry.prompt || '').slice(0, 4000),
+        reply: String(entry.reply || '').slice(0, 24000),
+        durationSec: Number(entry.durationSec) || 0,
+        conversationId: String(entry.conversationId || state.conversationId || ''),
+        attachments: Array.isArray(entry.attachments) ? entry.attachments : [],
+        ok: entry.ok !== false,
+      });
+      const trimmed = items.slice(-120);
+      fs.mkdirSync(path.dirname(chatLogFile), { recursive: true });
+      fs.writeFileSync(chatLogFile, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), items: trimmed }, null, 2) + '\n', 'utf8');
+    } catch (e) {
+      log('hakimi chat log write err: ' + ((e && e.message) || e));
+    }
+  }
+
+  function getChatLog(limit = 60) {
+    const items = loadChatLog();
+    return {
+      conversationId: state.conversationId || '',
+      mode: state.mode || 'advisor',
+      busy: Boolean(activeRun || activeEscalation),
+      liveRun: liveRunMeta ? {
+        ...liveRunMeta,
+        elapsedSec: Math.round((Date.now() - (liveRunMeta.startedAt || Date.now())) / 1000),
+      } : null,
+      total: items.length,
+      items: items.slice(-Math.max(1, Math.min(120, Number(limit) || 60))),
+    };
+  }
+
   function recordHistory(convId, preview) {
     if (!convId) return;
     const cleanPrev = String(preview || '').replace(/\s+/g, ' ').trim().slice(0, 40);
@@ -1374,10 +1423,21 @@ function createAgyBridge(options = {}) {
         }
 
         log(`agy_bridge done status=${status} conv=${(detectedConvId || '').slice(0, 8)} dur=${durationSec.toFixed(1)}s chars=${text.length}`);
+        const finalText = (text || '（反重力已完成本轮思考，未返回文本内容）') + permNote;
+        liveRunMeta = null;
+        appendChatLog({
+          source: opts.source || 'telegram',
+          prompt: opts.displayPrompt || cleanPrompt,
+          reply: finalText,
+          durationSec,
+          conversationId: detectedConvId,
+          attachments: opts.attachments || [],
+          ok: true,
+        });
         finish({
           ok: true,
           status,
-          text: (text || '（反重力已完成本轮思考，未返回文本内容）') + permNote,
+          text: finalText,
           conversationId: detectedConvId,
           durationSec,
           usage,
@@ -2233,6 +2293,9 @@ function createAgyBridge(options = {}) {
     stopUsageWatcher,
     ask,
     stop,
+    getChatLog,
+    appendChatLog,
+    setLiveRunMeta: (m) => { liveRunMeta = m; },
     isBusy: () => Boolean(activeRun || activeEscalation),
     getState: () => ({ ...state, modeMeta: MODE_META[state.mode], busy: Boolean(activeRun), escalating: Boolean(activeEscalation) }),
     runAndDeliver,

@@ -3890,6 +3890,34 @@ function startHubHttpServer() {
     const auth = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim()
       || String(req.headers['x-fishpet-token'] || '').trim()
       || String(u.searchParams.get('token') || '');
+    if (u.pathname === '/api/hakimi/mirror' && req.method === 'POST') {
+      const lanTok = derivePcLanPowerToken();
+      const okAuth = (hubConfig.apiToken && auth === hubConfig.apiToken)
+        || (lanTok && auth === lanTok && isPrivateLanRemote(req.socket && req.socket.remoteAddress));
+      if (!okAuth) return send(401, { ok: false, error: 'unauthorized' });
+      try {
+        const body = await readJsonBody(req, 6 * 1024 * 1024);
+        const mirrorFile = path.join(USER_ACCOUNTS_DIR, 'hakimi-chat-log.json');
+        const prev = readJsonSafe(mirrorFile, { items: [] });
+        const byId = new Map();
+        for (const it of (Array.isArray(prev.items) ? prev.items : [])) {
+          if (it && it.id) byId.set(it.id, it);
+        }
+        for (const it of (Array.isArray(body.items) ? body.items : [])) {
+          if (it && it.id) byId.set(it.id, it);
+        }
+        const merged = [...byId.values()].sort((a, b) => String(a.at || '').localeCompare(String(b.at || ''))).slice(-120);
+        fs.writeFileSync(mirrorFile, JSON.stringify({
+          version: 1,
+          updatedAt: new Date().toISOString(),
+          conversationId: body.conversationId || prev.conversationId || '',
+          items: merged,
+        }, null, 2) + '\n', 'utf8');
+        return send(200, { ok: true, count: merged.length });
+      } catch (e) {
+        return send(400, { ok: false, error: (e && e.message) || 'bad-mirror' });
+      }
+    }
     if (u.pathname === '/api/health/theater-context' && req.method === 'GET') {
       const lanTok = derivePcLanPowerToken();
       const okAuth = (hubConfig.apiToken && auth === hubConfig.apiToken)
@@ -4579,6 +4607,162 @@ function startHubHttpServer() {
         const r = jarvisModules.handleSubscriptionAction(body);
         return send(r.ok ? 200 : 400, r);
       }
+async function proxyPcEndpoint(pathname, method = 'GET', bodyObj = null, timeoutMs = 4500) {
+  const target = hubConfig.wolTargets && hubConfig.wolTargets[0];
+  if (!target || !target.ip) return { ok: false, error: 'no-pc-target' };
+  const port = Number(target.powerPort || hubConfig.windowsLanBridgePort || 18791);
+  const token = String(target.powerToken || derivePcLanPowerToken() || '');
+  if (!token) return { ok: false, error: 'no-token' };
+  const callOnce = async (ip) => {
+    const r = await fetch(`http://${ip}:${port}${pathname}`, {
+      method,
+      headers: {
+        Authorization: 'Bearer ' + token,
+        ...(bodyObj ? { 'Content-Type': 'application/json' } : {}),
+      },
+      ...(bodyObj ? { body: JSON.stringify(bodyObj) } : {}),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const parsed = await r.json().catch(() => ({ ok: false, error: `http-${r.status}` }));
+    return { ...parsed, _httpStatus: r.status };
+  };
+  try {
+    const res = await callOnce(target.ip);
+    if (res && res.ok) return res;
+    if (res && (res._httpStatus === 409 || res._httpStatus === 400)) return res;
+  } catch {}
+  const arpIp = await resolveWindowsPcIpByMac(target);
+  if (arpIp && arpIp !== target.ip) {
+    try {
+      return await callOnce(arpIp);
+    } catch {}
+  }
+  return { ok: false, error: 'pc-offline' };
+}
+
+function loadMergedHakimiLog(extraItems = []) {
+  const mirrorFile = path.join(USER_ACCOUNTS_DIR, 'hakimi-chat-log.json');
+  const mirror = readJsonSafe(mirrorFile, { items: [] });
+  const localLog = agyBridge && typeof agyBridge.getChatLog === 'function' ? agyBridge.getChatLog(80) : { items: [] };
+  const byId = new Map();
+  for (const list of [mirror.items, localLog.items, extraItems]) {
+    if (!Array.isArray(list)) continue;
+    for (const it of list) {
+      if (it && it.id) byId.set(it.id, it);
+    }
+  }
+  const items = [...byId.values()].sort((a, b) => String(a.at || '').localeCompare(String(b.at || ''))).slice(-120);
+  if (extraItems && extraItems.length) {
+    try {
+      fs.writeFileSync(mirrorFile, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), items }, null, 2) + '\n', 'utf8');
+    } catch {}
+  }
+  return items;
+}
+
+      if (u.pathname === '/api/hakimi/chat' && req.method === 'GET') {
+        const pcRes = await proxyPcEndpoint('/api/pc/agy/history', 'GET', null, 2600);
+        const pcOnline = Boolean(pcRes && pcRes.ok);
+        const items = loadMergedHakimiLog(pcOnline ? (pcRes.items || []) : []);
+        const macState = agyBridge && typeof agyBridge.getChatLog === 'function' ? agyBridge.getChatLog(10) : { busy: false };
+        const accFile = path.join(USER_ACCOUNTS_DIR, 'hakimi-accomplishments.json');
+        const accomplishments = readJsonSafe(accFile, null);
+        return send(200, {
+          ok: true,
+          pcOnline,
+          backend: pcOnline ? 'windows-pc' : 'mac-mini',
+          busy: Boolean((pcOnline && pcRes.busy) || macState.busy),
+          liveRun: (pcOnline && pcRes.liveRun) || macState.liveRun || null,
+          conversationId: (pcOnline && pcRes.conversationId) || macState.conversationId || '',
+          mode: (pcOnline && pcRes.mode) || macState.mode || 'advisor',
+          total: items.length,
+          items,
+          accomplishments,
+        });
+      }
+      if (u.pathname === '/api/hakimi/abort' && req.method === 'POST') {
+        const pcRes = await proxyPcEndpoint('/api/pc/agy/abort', 'POST', {}, 2500);
+        const macStopped = agyBridge && typeof agyBridge.stop === 'function' ? agyBridge.stop() : false;
+        if (agyBridge && typeof agyBridge.setLiveRunMeta === 'function') agyBridge.setLiveRunMeta(null);
+        return send(200, { ok: true, stopped: Boolean((pcRes && pcRes.stopped) || macStopped) });
+      }
+      if (u.pathname === '/api/hakimi/send' && req.method === 'POST') {
+        const body = await readJsonBody(req, 18 * 1024 * 1024);
+        const rawText = String(body.text || '').trim();
+        const atts = Array.isArray(body.attachments) ? body.attachments : [];
+        if (!rawText && !atts.length) return send(400, { ok: false, error: 'empty-text' });
+
+        // Prefer Windows PC active Hakimi session when PC bridge is online & upgraded
+        const pcRes = await proxyPcEndpoint('/api/pc/agy/send', 'POST', {
+          text: rawText,
+          attachments: atts,
+          includeContext: Boolean(body.includeContext),
+        }, 10000);
+        if (pcRes && pcRes.ok) {
+          return send(200, { ...pcRes, backend: 'windows-pc' });
+        }
+        if (pcRes && pcRes._httpStatus === 409) {
+          return send(409, pcRes);
+        }
+
+        // Seamless fallback to Mac mini local agyBridge (works 24/7 even when PC is off or before tray restart!)
+        if (!agyBridge) return send(503, { ok: false, error: 'agy-unavailable' });
+        if (agyBridge.isBusy()) return send(409, { ok: false, error: 'busy', message: 'Mac mini 哈基米正在执行中，请稍候或先点中断' });
+        const savedPaths = [];
+        const attNames = [];
+        if (atts.length) {
+          const inboxDir = path.join(os.tmpdir(), 'fishpet-agy-inbox');
+          fs.mkdirSync(inboxDir, { recursive: true });
+          for (const a of atts.slice(0, 4)) {
+            if (!a || !a.base64) continue;
+            const safeName = String(a.name || 'upload.bin').replace(/[^\w.\-\u4e00-\u9fff]/g, '_').slice(0, 80);
+            const fullPath = path.join(inboxDir, `${Date.now()}-${safeName}`);
+            const b64 = String(a.base64).replace(/^data:[^;]+;base64,/, '');
+            fs.writeFileSync(fullPath, Buffer.from(b64, 'base64'));
+            savedPaths.push(fullPath);
+            attNames.push(safeName);
+          }
+        }
+        let promptForAgy = rawText;
+        if (savedPaths.length === 1) {
+          promptForAgy = `[主人通过 J.A.R.V.I.S. 网页端发来一份图片/附件，已保存在 Mac mini 路径：${savedPaths[0]}，请先用 read_file 查看再回复]${rawText ? '\n主人附言：' + rawText : ''}`;
+        } else if (savedPaths.length > 1) {
+          promptForAgy = `[主人通过 J.A.R.V.I.S. 网页端发来 ${savedPaths.length} 份图片/附件，已保存在 Mac mini 路径：\n${savedPaths.map((p, i) => `${i + 1}. ${p}`).join('\n')}${rawText ? '\n主人附言：' + rawText : ''}`;
+        }
+        const runId = 'macjarvis_' + Date.now().toString(36);
+        if (typeof agyBridge.setLiveRunMeta === 'function') {
+          agyBridge.setLiveRunMeta({
+            runId,
+            source: 'jarvis-mac',
+            prompt: rawText || `[附件: ${attNames.join(', ')}]`,
+            attachments: attNames,
+            startedAt: Date.now(),
+          });
+        }
+        send(200, { ok: true, accepted: true, runId, backend: 'mac-mini' });
+        agyBridge.ask(promptForAgy, {
+          source: 'jarvis-mac',
+          displayPrompt: rawText || `[附件: ${attNames.join(', ')}]`,
+          attachments: attNames,
+          includeContext: Boolean(body.includeContext),
+        }).then((res) => {
+          if (typeof agyBridge.setLiveRunMeta === 'function') agyBridge.setLiveRunMeta(null);
+          if (res && !res.ok && typeof agyBridge.appendChatLog === 'function') {
+            agyBridge.appendChatLog({
+              source: 'jarvis-mac',
+              prompt: rawText || `[附件: ${attNames.join(', ')}]`,
+              reply: res.error || '⚠️ 执行失败',
+              attachments: attNames,
+              ok: false,
+            });
+          }
+          loadMergedHakimiLog(agyBridge.getChatLog(80).items);
+        }).catch(() => {
+          if (typeof agyBridge.setLiveRunMeta === 'function') agyBridge.setLiveRunMeta(null);
+        });
+        return;
+      }
+
 async function proxyPcTheater(method = 'GET', bodyObj = null) {
   const target = hubConfig.wolTargets && hubConfig.wolTargets[0];
   if (!target || !target.ip) return { ok: false, error: 'no-pc-target' };
