@@ -1418,6 +1418,38 @@ function pushNotify(payload) {
   mobileNotifier.notify(payload).catch((e) => log('notify err: ' + ((e && e.message) || e)));
 }
 
+async function proxyPcEndpoint(pathname, method = 'GET', bodyObj = null, timeoutMs = 4500) {
+  const target = hubConfig.wolTargets && hubConfig.wolTargets[0];
+  if (!target || !target.ip) return { ok: false, error: 'no-pc-target' };
+  const port = Number(target.powerPort || hubConfig.windowsLanBridgePort || 18791);
+  const token = String(target.powerToken || derivePcLanPowerToken() || '');
+  if (!token) return { ok: false, error: 'no-token' };
+  const callOnce = async (ip) => {
+    const r = await fetch(`http://${ip}:${port}${pathname}`, {
+      method,
+      headers: {
+        Authorization: 'Bearer ' + token,
+        ...(bodyObj ? { 'Content-Type': 'application/json' } : {}),
+      },
+      ...(bodyObj ? { body: JSON.stringify(bodyObj) } : {}),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const parsed = await r.json().catch(() => ({ ok: false, error: `http-${r.status}` }));
+    return { ...parsed, _httpStatus: r.status };
+  };
+  try {
+    const res = await callOnce(target.ip);
+    if (res && (res.ok || res._httpStatus === 200 || res._httpStatus === 409 || res._httpStatus === 400)) return res;
+  } catch {}
+  const arpIp = await resolveWindowsPcIpByMac(target);
+  if (arpIp && arpIp !== target.ip) {
+    try {
+      return await callOnce(arpIp);
+    } catch {}
+  }
+  return { ok: false, error: 'pc-offline' };
+}
+
 const syncDiffGuard = createSyncDiffGuard({
   appDir: APP_DIR,
   dataDir: DATA_DIR,
@@ -4689,37 +4721,6 @@ function startHubHttpServer() {
         const r = jarvisModules.handleSubscriptionAction(body);
         return send(r.ok ? 200 : 400, r);
       }
-async function proxyPcEndpoint(pathname, method = 'GET', bodyObj = null, timeoutMs = 4500) {
-  const target = hubConfig.wolTargets && hubConfig.wolTargets[0];
-  if (!target || !target.ip) return { ok: false, error: 'no-pc-target' };
-  const port = Number(target.powerPort || hubConfig.windowsLanBridgePort || 18791);
-  const token = String(target.powerToken || derivePcLanPowerToken() || '');
-  if (!token) return { ok: false, error: 'no-token' };
-  const callOnce = async (ip) => {
-    const r = await fetch(`http://${ip}:${port}${pathname}`, {
-      method,
-      headers: {
-        Authorization: 'Bearer ' + token,
-        ...(bodyObj ? { 'Content-Type': 'application/json' } : {}),
-      },
-      ...(bodyObj ? { body: JSON.stringify(bodyObj) } : {}),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const parsed = await r.json().catch(() => ({ ok: false, error: `http-${r.status}` }));
-    return { ...parsed, _httpStatus: r.status };
-  };
-  try {
-    const res = await callOnce(target.ip);
-    if (res && (res.ok || res._httpStatus === 200 || res._httpStatus === 409 || res._httpStatus === 400)) return res;
-  } catch {}
-  const arpIp = await resolveWindowsPcIpByMac(target);
-  if (arpIp && arpIp !== target.ip) {
-    try {
-      return await callOnce(arpIp);
-    } catch {}
-  }
-  return { ok: false, error: 'pc-offline' };
-}
 
 function loadMergedHakimiLog(extraItems = []) {
   const mirrorFile = path.join(USER_ACCOUNTS_DIR, 'hakimi-chat-log.json');

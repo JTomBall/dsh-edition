@@ -311,6 +311,33 @@ function createAgyBridge(options = {}) {
   let activeRun = null; // { child, startedAt, promptPreview, aborted, forceAbort }
   let pendingInterjections = []; // [{ chatId, prompt, forceNew, includeContext, isLocked, notifier, queuedAt }]
   let interruptRequestedForQueue = false;
+  const busyFlagFile = stateFile ? path.join(path.dirname(stateFile), 'agy-busy.flag') : '';
+
+  function setBusyFlag(busy) {
+    if (!busyFlagFile) return;
+    try {
+      if (busy) {
+        fs.mkdirSync(path.dirname(busyFlagFile), { recursive: true });
+        fs.writeFileSync(busyFlagFile, JSON.stringify({ pid: process.pid, at: Date.now() }), 'utf8');
+      } else if (fs.existsSync(busyFlagFile)) {
+        fs.unlinkSync(busyFlagFile);
+      }
+    } catch {}
+  }
+
+  function syncPendingInterjectionsToDisk() {
+    try {
+      state.deferredInterjections = pendingInterjections.slice(-10).map((it) => ({
+        chatId: it.chatId,
+        prompt: it.prompt,
+        forceNew: Boolean(it.forceNew),
+        includeContext: Boolean(it.includeContext),
+        isLocked: it.isLocked !== false,
+        queuedAt: Number(it.queuedAt) || Date.now(),
+      }));
+      saveState();
+    } catch {}
+  }
   let activeEscalation = null; // { startedAt, key }
   let lastEscalationBrief = null; // { at, category, title, summary, analysis }
   let usagePollTimer = null;
@@ -1796,6 +1823,7 @@ function createAgyBridge(options = {}) {
   function drainPendingInterjections(wasInterrupted = false) {
     if (!pendingInterjections.length || activeRun) return false;
     const batch = pendingInterjections.splice(0);
+    syncPendingInterjectionsToDisk();
     const last = batch[batch.length - 1];
     const mergedPrompt = batch.length === 1
       ? (wasInterrupted
@@ -1846,6 +1874,7 @@ function createAgyBridge(options = {}) {
       if (/^(?:停|停下|停一下|先停|先停一下|别做了|不要做了|停止|中断|中止|取消任务|stop|cancel|abort)[!！。.~～]*$/i.test(cleanPrompt)) {
         interruptRequestedForQueue = false;
         pendingInterjections = [];
+        syncPendingInterjectionsToDisk();
         stop();
         await notifier.sendTelegramMessage('⏹ 收到，正在立即中断当前反重力任务…', { chatId });
         return { ok: true, stopRequested: true };
@@ -1861,6 +1890,7 @@ function createAgyBridge(options = {}) {
         notifier,
         queuedAt: Date.now(),
       });
+      syncPendingInterjectionsToDisk();
       const count = pendingInterjections.length;
       const sec = Math.max(1, Math.round((Date.now() - activeRun.startedAt) / 1000));
       const preview = summarizeInterjectionPreview(cleanPrompt);
@@ -1878,6 +1908,7 @@ function createAgyBridge(options = {}) {
     }
 
     let typingTimer = null;
+    setBusyFlag(true);
     const pulseTyping = () => {
       if (notifier && typeof notifier.sendChatAction === 'function') {
         notifier.sendChatAction('typing', chatId).catch(() => {});
@@ -1922,6 +1953,7 @@ function createAgyBridge(options = {}) {
     }
 
     if (!res.ok) {
+      setBusyFlag(false);
       // 若是用户点击「⚡ 立即打断并切到这条」触发的中断，直接无缝切入排队插话，不发多余报错
       if (res.aborted && interruptRequestedForQueue && pendingInterjections.length > 0) {
         interruptRequestedForQueue = false;
@@ -2003,6 +2035,7 @@ function createAgyBridge(options = {}) {
       chatId,
       replyMarkup: buildReplyMarkup(isLocked),
     });
+    setBusyFlag(false);
     res.directiveResults = directiveResults;
     if (onTurnComplete) {
       try {
@@ -2400,6 +2433,7 @@ function createAgyBridge(options = {}) {
     if (act === 'drop_queue') {
       const dropped = pendingInterjections.length;
       pendingInterjections = [];
+      syncPendingInterjectionsToDisk();
       interruptRequestedForQueue = false;
       await notifier.answerCallbackQuery(callbackQueryId, dropped > 0 ? `🗑 已撤回 ${dropped} 条插话` : '当前没有排队的插话');
       if (messageId && typeof notifier.editTelegramMessageText === 'function') {
