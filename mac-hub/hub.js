@@ -5034,8 +5034,44 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         return send(ppRes && ppRes.ok ? 200 : 400, { ...ppRes, report: expenseLedger.formatPayPayImportReport(ppRes) });
       }
       if (u.pathname === '/api/games/daily' && req.method === 'GET') {
+        const snap = gameCalendar && typeof gameCalendar.getSnapshot === 'function' ? gameCalendar.getSnapshot() : {};
+        const todayStr = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+        const endStr = new Date(Date.now() + 9 * 3600 * 1000 + 21 * 86400000).toISOString().slice(0, 10);
+        const enabledGames = (snap && snap.config && snap.config.enabledGames) || {};
+        const upcomingEvents = (Array.isArray(snap && snap.events) ? snap.events : [])
+          .filter((e) => e && enabledGames[e.gameId] && e.date && e.date >= todayStr && e.date <= endStr)
+          .sort((a, b) => String(a.date).localeCompare(String(b.date)))
+          .slice(0, 24);
+        const catalog = (Array.isArray(snap && snap.catalog) ? snap.catalog : []).map((g) => ({
+          id: g.id,
+          name: g.name,
+          shortName: g.shortName || g.name,
+          color: g.color || '#3b82f6',
+          status: g.status || 'live',
+          enabled: Boolean(enabledGames[g.id]),
+          region: (snap.config && snap.config.regions && snap.config.regions[g.id] && snap.config.regions[g.id][0]) || g.defaultRegion || 'sync',
+        }));
         return send(200, {
           ok: true,
+          daily: gameDailyTracker.getDailyStatus(),
+          pass: gameDailyTracker.getPassSummary(),
+          upcomingEvents,
+          catalog,
+        });
+      }
+      if (u.pathname === '/api/games/calendar/toggle' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const gid = String((body && body.gameId) || '').trim();
+        if (!gid || !gameCalendar || typeof gameCalendar.updateConfig !== 'function') {
+          return send(400, { ok: false, error: 'bad-game-id' });
+        }
+        const snap = gameCalendar.getSnapshot();
+        const nextEnabled = { ...((snap && snap.config && snap.config.enabledGames) || {}), [gid]: Boolean(body.enabled) };
+        gameCalendar.updateConfig({ enabledGames: nextEnabled });
+        return send(200, {
+          ok: true,
+          gameId: gid,
+          enabled: Boolean(body.enabled),
           daily: gameDailyTracker.getDailyStatus(),
           pass: gameDailyTracker.getPassSummary(),
         });

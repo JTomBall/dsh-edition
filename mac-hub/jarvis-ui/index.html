@@ -317,7 +317,7 @@
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 50;
     padding: 7px 4px calc(7px + var(--safe-b));
     background: var(--panel); border-top: 1px solid var(--line);
-    display: grid; grid-template-columns: repeat(6, 1fr); gap: 2px;
+    display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px;
     box-shadow: 0 -2px 10px rgba(15, 23, 42, 0.05);
   }
   .nav-btn {
@@ -376,6 +376,7 @@
   <button class="tn-btn" data-tab="study" onclick="openTab('study')">📚 题库刷题 & 副驾</button>
   <button class="tn-btn" data-tab="tools" onclick="openTab('tools')">🛠️ 打印与下载</button>
   <button class="tn-btn" data-tab="life" onclick="openTab('life')">📦 生活与账单</button>
+  <button class="tn-btn" data-tab="games" onclick="openTab('games')">🎮 二游日课</button>
   <button class="tn-btn" data-tab="ai" onclick="openTab('ai')">🐱 哈基米 / 对话</button>
 </nav>
 
@@ -451,35 +452,6 @@
         <button class="cmd-btn" onclick="printDailyReceipt()"><span class="em">🧾</span><span>今日行动小票</span><span class="sub">58mm 热敏打印</span></button>
         <button class="cmd-btn" onclick="runXbox('on')"><span class="em">🎮</span><span>唤醒 Xbox</span><span class="sub">影院/游戏直启</span></button>
         <button class="cmd-btn" onclick="runPcPower('sleep')"><span class="em">💤</span><span>台式机休眠</span><span class="sub">远程一键省电</span></button>
-      </div>
-    </div>
-
-    <!-- Game Daily & Monthly/Battle Pass Card (Synced 1:1 with Game Calendar Card & Windows Today Card) -->
-    <div class="card" id="jarvisGameDailyCard">
-      <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
-        <div>
-          <div class="card-title">🎮 二游今日日课 & 月卡/战令 <span class="tag tag-cyan" id="jgdProgBadge">加载中…</span></div>
-          <div class="card-meta" id="jgdMeta">自动跟随二游日历卡片勾选 · 05:00 JST 刷新 · 双端实时同步</div>
-        </div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button class="btn-ghost" onclick="jgdAllDone()">✅ 一键全清</button>
-          <button class="btn-ghost" onclick="refreshGameDaily()">🔄 刷新</button>
-        </div>
-      </div>
-      <div id="jgdGrid" class="jgd-grid">
-        <div class="row-sub">正在读取二游日课清单…</div>
-      </div>
-      <div class="jgd-pass-box">
-        <div id="jgdPassList" style="display:flex;flex-direction:column;gap:5px;"></div>
-        <div class="jgd-form">
-          <select id="jgdGameSel"></select>
-          <select id="jgdKindSel">
-            <option value="mp">🌙 小月卡（30天滚动）</option>
-            <option value="bp">🎫 大月卡 / 战令</option>
-          </select>
-          <input id="jgdDaysIn" type="number" min="1" max="365" value="30" style="width:74px;" placeholder="天数" />
-          <button class="btn-primary" style="padding:6px 12px;font-size:12px;" onclick="jgdSavePass()">＋ 登记月卡/战令</button>
-        </div>
       </div>
     </div>
 
@@ -852,7 +824,62 @@
     </div>
   </section>
 
-  <!-- ==================== 6. 🐱 哈基米参谋（对话 + 回复汇总 + 已完成总览） ==================== -->
+  <!-- ==================== 6. 🎮 二游日课 & 月卡战令 & 更新日历 ==================== -->
+  <section class="tab-pane" id="tab-games">
+    <div class="card" id="jarvisGameDailyCard">
+      <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <div class="card-title">🎮 二游今日日课 <span class="tag tag-cyan" id="jgdProgBadge">加载中…</span></div>
+          <div class="card-meta" id="jgdMeta">自动跟随二游日历卡片勾选 · 05:00 JST 刷新 · 与桌面「今日」双向同步</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn-ghost" onclick="jgdAllDone()">✅ 一键全清</button>
+          <button class="btn-ghost" onclick="refreshGameDaily()">🔄 刷新</button>
+        </div>
+      </div>
+      <div class="pbar" style="margin-bottom:10px;"><i id="jgdProgBar" style="width:0%;"></i></div>
+      <div id="jgdGrid" class="jgd-grid">
+        <div class="row-sub">正在读取二游日课清单…</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div>
+          <div class="card-title">💳 小月卡 & 大月卡 / 战令管家</div>
+          <div class="card-meta">小月卡剩 ≤3 天预警 · 战令结束前 ≤5 天清级预警 · 白银之城已绑国际服 JPY/USD 结算</div>
+        </div>
+      </div>
+      <div id="jgdPassList" style="display:flex;flex-direction:column;gap:6px;"></div>
+      <div class="jgd-form" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--line);">
+        <select id="jgdGameSel"></select>
+        <select id="jgdKindSel">
+          <option value="mp">🌙 小月卡（30天滚动）</option>
+          <option value="bp">🎫 大月卡 / 战令</option>
+        </select>
+        <input id="jgdDaysIn" type="number" min="1" max="365" value="30" style="width:78px;" placeholder="天数" />
+        <button class="btn-primary" style="padding:6px 12px;font-size:12px;" onclick="jgdSavePass()">＋ 登记月卡/战令</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <div>
+          <div class="card-title">📅 近 21 天二游更新日历 & 卡片游戏开关</div>
+          <div class="card-meta">勾选或取消下方游戏会同步更新日历与今日日课</div>
+        </div>
+      </div>
+      <div id="jgdEventsList" class="row-list" style="margin-bottom:12px;">
+        <div class="row-sub">正在同步近 21 天版本/卡池日程…</div>
+      </div>
+      <details>
+        <summary style="cursor:pointer;font-size:12.6px;font-weight:700;color:var(--sub);">⚙️ 管理二游卡片勾选（16 款）</summary>
+        <div id="jgdCatalogGrid" class="jgd-grid" style="margin-top:8px;"></div>
+      </details>
+    </div>
+  </section>
+
+  <!-- ==================== 7. 🐱 哈基米参谋（对话 + 回复汇总 + 已完成总览） ==================== -->
   <section class="tab-pane" id="tab-ai">
     <div class="card">
       <details id="hkAccompDetails" open>
@@ -930,6 +957,7 @@
   <button class="nav-btn" data-tab="study" onclick="openTab('study')"><span class="ico">📚</span><span>刷题副驾</span></button>
   <button class="nav-btn" data-tab="tools" onclick="openTab('tools')"><span class="ico">🛠️</span><span>打印下载</span></button>
   <button class="nav-btn" data-tab="life" onclick="openTab('life')"><span class="ico">📦</span><span>生活账单</span></button>
+  <button class="nav-btn" data-tab="games" onclick="openTab('games')"><span class="ico">🎮</span><span>二游</span></button>
   <button class="nav-btn" data-tab="ai" onclick="openTab('ai')"><span class="ico">🐱</span><span>哈基米</span></button>
 </nav>
 
@@ -2022,6 +2050,12 @@ function renderJarvisGameDaily(data) {
     badge.textContent = `${d.doneCount}/${d.totalCount}${d.allDone ? ' 🎉 全清' : ''}`;
     badge.className = 'tag ' + (d.allDone ? 'tag-green' : 'tag-cyan');
   }
+  const bar = document.getElementById('jgdProgBar');
+  if (bar) {
+    const pct = d.totalCount ? Math.round((d.doneCount / d.totalCount) * 100) : 0;
+    bar.style.width = pct + '%';
+    bar.style.background = d.allDone ? '#10b981' : 'var(--accent)';
+  }
   if (meta) {
     meta.textContent = `游戏日 ${d.dayKey}（05:00 JST 刷新）· 同步二游日历卡片勾选 · 点击游戏名即双向打卡`;
   }
@@ -2068,6 +2102,28 @@ function renderJarvisGameDaily(data) {
     passList.innerHTML = rows.length
       ? rows.join('')
       : '<div class="row-sub">💳 尚未登记小月卡/大月卡战令（白银之城已自动绑定国际服 JPY/USD 结算，下方可直接登记）</div>';
+  }
+  const evList = document.getElementById('jgdEventsList');
+  if (evList && Array.isArray(data.upcomingEvents)) {
+    const evs = data.upcomingEvents;
+    evList.innerHTML = evs.length
+      ? evs.map((e) => `<div class="row"><div class="row-main"><div class="row-title">${esc(e.date)} · ${esc(e.title)}</div><div class="row-sub">${esc(e.gameId)} · ${esc(e.category || 'event')}${e.estimated ? ' · 推算' : ''}</div></div></div>`).join('')
+      : '<div class="row-sub">近 21 天暂无已抓取的二游重大更新/维护事件</div>';
+  }
+  const catGrid = document.getElementById('jgdCatalogGrid');
+  if (catGrid && Array.isArray(data.catalog)) {
+    catGrid.innerHTML = data.catalog.map((g) => `<button class="jgd-pill ${g.enabled ? 'done' : ''}" style="text-decoration:none;" onclick="jgdToggleCatalog('${esc(g.id)}', ${g.enabled ? 'false' : 'true'})">
+      <span>${g.enabled ? '✅' : '⬜'} ${esc(g.shortName || g.name)}</span>
+      <span class="jgd-sub">${esc(g.region)}</span>
+    </button>`).join('');
+  }
+}
+
+async function jgdToggleCatalog(gameId, enabled) {
+  const r = await apiFetch('/api/games/calendar/toggle', { method: 'POST', body: JSON.stringify({ gameId, enabled }) });
+  if (r && r.ok) {
+    showToast(`${enabled ? '✅ 已开启' : '⬜ 已关闭'} ${gameId}`);
+    refreshGameDaily();
   }
 }
 
@@ -2125,7 +2181,7 @@ function toggleTheme() {
 }
 
 function openTab(name) {
-  const valid = ['hud', 'home', 'study', 'tools', 'life', 'ai'];
+  const valid = ['hud', 'home', 'study', 'tools', 'life', 'games', 'ai'];
   const safe = valid.includes(name) ? name : 'hud';
   document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
   document.querySelectorAll('.nav-btn, .tn-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === safe));
@@ -2139,6 +2195,7 @@ function openTab(name) {
   } catch {}
   if (safe === 'study') loadLectureFrame();
   if (safe === 'tools') refreshDownloads();
+  if (safe === 'games') refreshGameDaily();
   if (safe === 'ai') refreshHakimiChat(false);
 }
 function loadLectureFrame() {
@@ -2660,7 +2717,7 @@ applyTheme(localStorage.getItem('jarvis_theme_v1') || 'light');
 applyUrlBootstrap();
 initConnection();
 (function restoreSavedTab() {
-  const m = String(location.hash || '').match(/tab=(hud|home|study|tools|life|ai)/);
+  const m = String(location.hash || '').match(/tab=(hud|home|study|tools|life|games|ai)/);
   const saved = (m && m[1]) || localStorage.getItem('jarvis_active_tab') || '';
   if (saved && saved !== 'hud') openTab(saved);
 })();
