@@ -5290,21 +5290,48 @@ function formatCurrentTimeTag(now = new Date()) {
   return `[背景参考 · 当前时间 ${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')} ${wd} ${String(hh).padStart(2, '0')}:${mm}（${period}），自然参考即可，无需提及此提示]`;
 }
 
-// Startup greeting: report the current time + greeting once per launch.
-function startupGreeting() {
+// Startup greeting: report the current time + health-aware greeting once per launch.
+async function startupGreeting() {
   try {
     const now = new Date();
     const hour = now.getHours();
     const time = String(hour).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+    let hc = null;
+    try {
+      hc = await fetchMacHubHealthContext({ forceFresh: false, ttlMs: 180_000 });
+    } catch {}
     let greeting;
-    if (hour < 5) greeting = '这么晚了还没睡呀……';
-    else if (hour < 11) greeting = '早上好～';
-    else if (hour < 14) greeting = '中午好～';
-    else if (hour < 18) greeting = '下午好～';
-    else if (hour < 22) greeting = '晚上好～';
-    else greeting = '夜深了，注意休息～';
+    if (hour < 5) {
+      if (hc && hc.justWokeUp) {
+        const hrs = hc.sleepHours != null ? `刚睡满 ${hc.sleepHours} 小时` : '刚睡饱';
+        greeting = `${hrs}充完电醒来精力满满嘛～`;
+      } else if (hc && hc.isSleepDeprived) {
+        greeting = '看体征有点缺觉啦，忙完这阵早点歇着哦～';
+      } else {
+        greeting = '这么晚了还没睡呀……';
+      }
+    } else if (hour < 11) {
+      if (hc && hc.isFreshRecovery) greeting = '早上好～昨晚恢复得不错呀，';
+      else if (hc && hc.isSleepDeprived) greeting = '早上好～昨晚睡得偏少，今天别太拼啦，';
+      else greeting = '早上好～';
+    } else if (hour < 14) {
+      greeting = (hc && hc.justWokeUp) ? '中午好～刚睡醒状态不错呀，' : '中午好～';
+    } else if (hour < 18) {
+      greeting = (hc && hc.justWokeUp) ? '下午好～刚睡饱醒来啦，' : '下午好～';
+    } else if (hour < 22) {
+      greeting = '晚上好～';
+    } else {
+      if (hc && hc.justWokeUp) {
+        const hrs = hc.sleepHours != null ? `刚睡了 ${hc.sleepHours} 小时` : '刚睡饱';
+        greeting = `${hrs}醒来精力充沛呀～`;
+      } else if (hc && hc.isSleepDeprived) {
+        greeting = '夜深了也有点缺觉啦，早点休息哦～';
+      } else {
+        greeting = '夜深了，注意休息～';
+      }
+    }
     emitChatTurn('现在是 ' + time + '，' + greeting + getPetName() + '上线啦。');
-    log('startup greeting at ' + time);
+    log('startup greeting at ' + time + (hc ? ` (justWokeUp=${Boolean(hc.justWokeUp)} sleep=${hc.sleepHours}h)` : ''));
   } catch (error) {
     log('startup greeting failed: ' + ((error && error.message) || 'unknown'));
   }
