@@ -10437,7 +10437,7 @@ function getSpeechBubbleJarvisBtn() {
     btn.__jarvisBound = true;
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      const url = 'https://ajaymac-mini.tail0429d3.ts.net/';
+      const url = 'http://192.168.1.11:18790/';
       if (window.pet && typeof window.pet.openPriceWatchUrl === 'function') {
         window.pet.openPriceWatchUrl(url).catch(() => {});
       } else {
