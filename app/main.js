@@ -4732,6 +4732,30 @@ function pollPcNetAdapterStatsOnce() {
 }
 
 const jarvisAgyQueue = [];
+function getJarvisQueueFile() {
+  try { return path.join(app.getPath('userData'), 'jarvis-agy-queue.json'); } catch { return ''; }
+}
+function saveJarvisQueueToDisk() {
+  const f = getJarvisQueueFile();
+  if (!f) return;
+  try { fs.writeFileSync(f, JSON.stringify({ updatedAt: Date.now(), items: jarvisAgyQueue }, null, 2) + '\n', 'utf8'); } catch {}
+}
+function loadJarvisQueueFromDisk() {
+  const f = getJarvisQueueFile();
+  if (!f || !fs.existsSync(f)) return;
+  try {
+    const raw = JSON.parse(fs.readFileSync(f, 'utf8'));
+    const now = Date.now();
+    const fresh = (Array.isArray(raw && raw.items) ? raw.items : []).filter((q) => q && q.promptForAgy && (now - (q.queuedAt || 0)) < 30 * 60 * 1000);
+    if (fresh.length) {
+      jarvisAgyQueue.push(...fresh);
+      log(`jarvis-agy-queue restored ${fresh.length} queued item(s) after restart`);
+      setTimeout(() => drainJarvisAgyQueue(), 3500);
+    } else {
+      try { fs.unlinkSync(f); } catch {}
+    }
+  } catch {}
+}
 
 function isExplicitJarvisBackupIntent(rawText) {
   const t = String(rawText || '').trim();
@@ -4798,10 +4822,14 @@ function executeJarvisAgyJob(bridge, job) {
 }
 
 function drainJarvisAgyQueue() {
-  if (!jarvisAgyQueue.length) return;
+  if (!jarvisAgyQueue.length) {
+    saveJarvisQueueToDisk();
+    return;
+  }
   const bridge = getAgyBridge();
   if (!bridge || bridge.isBusy()) return;
   const nextJob = jarvisAgyQueue.shift();
+  saveJarvisQueueToDisk();
   if (nextJob) executeJarvisAgyJob(bridge, nextJob);
 }
 
@@ -4930,6 +4958,7 @@ function startLanPowerBridge() {
         }
         const cleared = jarvisAgyQueue.length;
         jarvisAgyQueue.length = 0;
+        saveJarvisQueueToDisk();
         return send(200, { ok: true, cleared, queueCount: 0 });
       }
       if (req.url === '/api/pc/agy/abort' && req.method === 'POST') {
@@ -5048,6 +5077,7 @@ function startLanPowerBridge() {
             if (bridge.isBusy() || jarvisAgyQueue.length > 0) {
               if (jarvisAgyQueue.length >= 12) jarvisAgyQueue.shift();
               jarvisAgyQueue.push(job);
+              saveJarvisQueueToDisk();
               const qPos = jarvisAgyQueue.length;
               return send(200, {
                 ok: true,
@@ -5133,6 +5163,7 @@ function startLanPowerBridge() {
     });
     lanPowerServer.listen(port, '0.0.0.0', () => {
       log('lan power bridge listening on 0.0.0.0:' + port);
+      loadJarvisQueueFromDisk();
     });
   } catch (err) {
     log('lan power bridge init err: ' + ((err && err.message) || err));

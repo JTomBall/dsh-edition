@@ -270,6 +270,10 @@
   .att-hint { font-size: 11.3px; color: var(--sub); margin-top: 5px; opacity: 0.85; }
   .msg { max-width: 94%; padding: 11px 14px; border-radius: 14px; font-size: 13.5px; line-height: 1.62; word-break: break-word; }
   .msg.user { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 4px; white-space: pre-wrap; }
+  .msg.user.is-pending { opacity: 0.92; border: 1px dashed rgba(255,255,255,0.45); }
+  .msg.bot.hakimi-live-card { border-left: 3.5px solid var(--purple); background: rgba(124,58,237,0.09); border-color: rgba(124,58,237,0.35); }
+  .msg-state-pill { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700; background: rgba(255,255,255,0.22); color: #fff; vertical-align: middle; }
+  .msg-state-pill.queued { background: rgba(245,158,11,0.92); color: #111827; }
   .msg.bot  { align-self: flex-start; background: var(--panel-2); border: 1px solid var(--line); color: var(--text); border-bottom-left-radius: 4px; width: 100%; }
   .msg.bot.hakimi-card { border-left: 3.5px solid var(--purple); }
   .msg-hd { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 11.5px; color: var(--sub); flex-wrap: wrap; }
@@ -2156,6 +2160,7 @@ let hkLastRenderSig = '';
 let hkLastItemCount = 0;
 let hkHasUnreadBelow = false;
 let hkPollIntervalMs = 0;
+let hkLocalPending = []; // immediate optimistic bubbles until reflected in liveRun / queueItems / items
 
 function updateJumpBottomBtn() {
   const btn = document.getElementById('hkJumpBottomBtn');
@@ -2217,7 +2222,26 @@ function renderHakimiChat(opts = {}) {
     return String(it.prompt || '').toLowerCase().includes(q) || String(it.reply || '').toLowerCase().includes(q);
   });
   const lastIt = items.length ? items[items.length - 1] : null;
-  const sig = `${hkViewMode}|${q}|${items.length}|${lastIt ? (lastIt.id || '') + ':' + String(lastIt.reply || '').length : ''}`;
+  const liveRun = (hkChatCache.busy && hkChatCache.liveRun) ? hkChatCache.liveRun : null;
+  const qItems = Array.isArray(hkChatCache.queueItems) ? hkChatCache.queueItems : [];
+  // Prune optimistic bubbles once the server reflects them in liveRun, queueItems, or completed items
+  if (hkLocalPending.length) {
+    const serverPromptSet = new Set([
+      ...(liveRun && liveRun.prompt ? [String(liveRun.prompt).trim().slice(0, 32)] : []),
+      ...qItems.map((x) => String(x.prompt || '').trim().slice(0, 32)),
+      ...items.slice(-4).map((x) => String(x.prompt || '').trim().slice(0, 32)),
+    ]);
+    const nowTs = Date.now();
+    hkLocalPending = hkLocalPending.filter((p) => {
+      if (nowTs - p.at > 45000) return false;
+      const head = String(p.prompt || '').trim().slice(0, 32);
+      return !serverPromptSet.has(head);
+    });
+  }
+  const liveSig = liveRun ? `${liveRun.runId || ''}:${liveRun.elapsedSec || 0}:${liveRun.stepCount || 0}:${liveRun.stage || ''}` : '';
+  const qSig = qItems.map((x) => x.id || x.prompt).join(',');
+  const optSig = hkLocalPending.map((x) => x.id).join(',');
+  const sig = `${hkViewMode}|${q}|${items.length}|${lastIt ? (lastIt.id || '') + ':' + String(lastIt.reply || '').length : ''}|L:${liveSig}|Q:${qSig}|O:${optSig}`;
   if (!opts.forceRender && sig === hkLastRenderSig) {
     return;
   }
@@ -2226,7 +2250,7 @@ function renderHakimiChat(opts = {}) {
   hkLastRenderSig = sig;
   hkLastItemCount = items.length;
 
-  if (!items.length) {
+  if (!items.length && !liveRun && !qItems.length && !hkLocalPending.length) {
     box.innerHTML = `<div class="msg bot">${q ? '没有匹配该关键词的历史回复。' : '还没有对话记录，直接发一句试试～'}</div>`;
     return;
   }
@@ -2245,6 +2269,26 @@ function renderHakimiChat(opts = {}) {
       </div>
       <div class="msg-body">${renderRichMd(it.reply || '')}</div>
     </div>`);
+  }
+  if (!q) {
+    if (liveRun) {
+      const attBadge = (liveRun.attachments && liveRun.attachments.length) ? `\n📎 ${liveRun.attachments.join(', ')}` : '';
+      html.push(`<div class="msg user is-pending">${esc((liveRun.prompt || '当前任务') + attBadge)}<span class="msg-state-pill">⚡ 处理中</span></div>`);
+      const stepStr = liveRun.stepCount ? ` · ${liveRun.stepCount}步` : '';
+      const stageStr = liveRun.stage ? ` · ${liveRun.stage}` : '';
+      html.push(`<div class="msg bot hakimi-live-card">
+        <div class="msg-hd"><span><b style="color:var(--purple);">🐱 哈基米</b> · 正在思考执行中（${liveRun.elapsedSec || 0}s${stepStr}${stageStr}）</span></div>
+        <div class="msg-body" style="color:var(--sub);font-size:12.6px;">收到你的消息啦，正在后台执行，完成后结果会自动出现在这里（可随时继续发消息排队）…</div>
+      </div>`);
+    }
+    qItems.forEach((qi, idx) => {
+      const attBadge = (qi.attachments && qi.attachments.length) ? `\n📎 ${qi.attachments.join(', ')}` : '';
+      html.push(`<div class="msg user is-pending">${esc((qi.prompt || '(附件)') + attBadge)}<span class="msg-state-pill queued">📥 排队 #${idx + 1}</span></div>`);
+    });
+    for (const op of hkLocalPending) {
+      const attBadge = (op.attachments && op.attachments.length) ? `\n📎 ${op.attachments.join(', ')}` : '';
+      html.push(`<div class="msg user is-pending">${esc((op.prompt || '(附件)') + attBadge)}<span class="msg-state-pill">📨 已发出</span></div>`);
+    }
   }
   box.innerHTML = html.join('');
   if (!hkInitialScrolled || opts.forceScrollBottom || (!hkUserScrolledUp && !q)) {
@@ -2426,9 +2470,13 @@ async function sendChat() {
 
   if (!text && !hkPendingAttachments.length) return;
   const atts = hkPendingAttachments.slice();
+  const attNames = atts.map((a) => a.name).filter(Boolean);
+  const optId = 'opt_' + Date.now().toString(36);
+  hkLocalPending.push({ id: optId, prompt: text || `[附件: ${attNames.join(', ')}]`, attachments: attNames, at: Date.now() });
   inp.value = '';
   hkPendingAttachments = [];
   renderPendingAttachments();
+  renderHakimiChat({ forceRender: true, forceScrollBottom: true });
   btn.disabled = true;
   try {
     const r = await apiFetch('/api/hakimi/send', {
@@ -2438,6 +2486,7 @@ async function sendChat() {
     });
     if (r && r.ok) {
       if (r.routedTo === 'fishpet-backup') {
+        hkLocalPending = hkLocalPending.filter((x) => x.id !== optId);
         showToast(`🐟 已转交大肥鱼备份保险箱（${r.savedCount || atts.length} 份）`);
       } else if (r.queued) {
         showToast(`📥 已加入排队（第 ${r.queuePosition || r.queueCount || 1} 条），当前任务完成后自动执行`);
@@ -2445,12 +2494,16 @@ async function sendChat() {
         showToast(`🐱 已发给哈基米（${r.backend === 'windows-pc' ? 'Windows 主机' : 'Mac mini'}）`);
       }
       await refreshHakimiChat(false);
-      if (r.routedTo === 'fishpet-backup') renderHakimiChat({ forceRender: true, forceScrollBottom: true });
+      renderHakimiChat({ forceRender: true, forceScrollBottom: true });
       scheduleHakimiPoll(true);
     } else {
+      hkLocalPending = hkLocalPending.filter((x) => x.id !== optId);
+      renderHakimiChat({ forceRender: true });
       showToast('发送失败：' + ((r && (r.message || r.error)) || '请稍后重试'));
     }
   } catch (e) {
+    hkLocalPending = hkLocalPending.filter((x) => x.id !== optId);
+    renderHakimiChat({ forceRender: true });
     showToast('发送失败：' + (e.message || e));
   } finally {
     btn.disabled = false;
