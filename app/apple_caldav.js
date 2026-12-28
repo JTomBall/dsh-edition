@@ -138,7 +138,7 @@ function parseCalendarListXml(xml, baseUrl) {
   return calendars;
 }
 
-function buildVEventIcs({ uid, subject, start, end, notes = '', url = '', location = '', alarmMinutes = 0, sequence = 0 }) {
+function buildVEventIcs({ uid, subject, start, end, notes = '', url = '', location = '', alarmMinutes = 0, sequence = 0, rrule = '' }) {
   const startDate = start instanceof Date ? start : new Date(start);
   const endDate = end instanceof Date
     ? end
@@ -152,6 +152,7 @@ function buildVEventIcs({ uid, subject, start, end, notes = '', url = '', locati
     finalNotes = finalNotes ? (finalNotes + '\n' + validUrl) : validUrl;
   }
   const cleanLoc = String(location || '').trim();
+  const cleanRrule = String(rrule || '').replace(/[\r\n]+/g, '').replace(/^RRULE:/i, '').trim();
   const lines = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
@@ -166,6 +167,7 @@ function buildVEventIcs({ uid, subject, start, end, notes = '', url = '', locati
     'DTEND:' + formatUtcIcs(endDate),
     'SUMMARY:' + icsEscape(subject || '大肥鱼的提醒'),
   ];
+  if (cleanRrule) lines.push('RRULE:' + cleanRrule);
   if (cleanLoc) lines.push('LOCATION:' + icsEscape(cleanLoc));
   if (validUrl) lines.push('URL;VALUE=URI:' + validUrl);
   if (finalNotes) lines.push('DESCRIPTION:' + icsEscape(finalNotes));
@@ -456,12 +458,12 @@ class AppleCalDavClient {
     return collected;
   }
 
-  async createEvent({ subject, start, end, notes = '由大肥鱼同步写入', url = '', location = '', alarmMinutes = 0 }) {
+  async createEvent({ subject, start, end, notes = '由大肥鱼同步写入', url = '', location = '', alarmMinutes = 0, rrule = '' }) {
     if (!this.canWrite()) {
       return { ok: false, error: 'iCloud CalDAV 未启用或未选择写入日历' };
     }
     const auth = basicAuthHeader(this.config.appleId, this.config.appPassword);
-    const { uid, icsText } = buildVEventIcs({ subject, start, end, notes, url, location, alarmMinutes });
+    const { uid, icsText } = buildVEventIcs({ subject, start, end, notes, url, location, alarmMinutes, rrule });
     const base = this.config.writeCalendarUrl.endsWith('/')
       ? this.config.writeCalendarUrl
       : (this.config.writeCalendarUrl + '/');
@@ -486,13 +488,13 @@ class AppleCalDavClient {
     };
   }
 
-  async updateEvent(eventUrl, { uid, subject, start, end, notes = '', url = '', location = '', alarmMinutes = 0, etag = '', sequence = 0 }) {
+  async updateEvent(eventUrl, { uid, subject, start, end, notes = '', url = '', location = '', alarmMinutes = 0, etag = '', sequence = 0, rrule = '' }) {
     if (!this.isConfigured() || !eventUrl) {
       return { ok: false, error: 'iCloud CalDAV 未启用或缺少日程地址' };
     }
     const auth = basicAuthHeader(this.config.appleId, this.config.appPassword);
     const nextSeq = Math.max(1, Math.round(Number(sequence) || 0) + 1);
-    const { uid: finalUid, icsText } = buildVEventIcs({ uid, subject, start, end, notes, url, location, alarmMinutes, sequence: nextSeq });
+    const { uid: finalUid, icsText } = buildVEventIcs({ uid, subject, start, end, notes, url, location, alarmMinutes, sequence: nextSeq, rrule });
     const headers = {};
     if (etag) headers['If-Match'] = etag;
     let res = await davRequest(eventUrl, {
