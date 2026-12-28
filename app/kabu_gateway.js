@@ -117,26 +117,44 @@ class KabuGatewayService {
 
   _getApiPassword() {
     if (process.env.KABU_API_PASSWORD) return String(process.env.KABU_API_PASSWORD).trim();
-    const candidates = [
-      path.join(this.secretDir, 'kabu-secret.dpapi'),
-      path.join(process.env.APPDATA || '', 'FishPet', 'kabu-secret.dpapi'),
-    ];
+    if (this._cachedApiPass) return this._cachedApiPass;
+    const storageDir = this.storageFile ? path.dirname(this.storageFile) : '';
+    const appData = process.env.APPDATA || '';
+    const candidates = Array.from(new Set([
+      this.secretDir ? path.join(this.secretDir, 'kabu-secret.dpapi') : '',
+      storageDir ? path.join(storageDir, 'kabu-secret.dpapi') : '',
+      appData ? path.join(appData, 'fishpet', 'user-accounts', 'kabu-secret.dpapi') : '',
+      appData ? path.join(appData, 'fishpet', 'kabu-secret.dpapi') : '',
+      appData ? path.join(appData, 'FishPet', 'kabu-secret.dpapi') : '',
+    ].filter(Boolean)));
     for (const p of candidates) {
       const val = loadWindowsDpapiFile(p);
-      if (val) return val;
+      if (val) {
+        this._cachedApiPass = val;
+        return val;
+      }
     }
     return '';
   }
 
   _getTradePassword() {
     if (process.env.KABU_TRADE_PASSWORD) return String(process.env.KABU_TRADE_PASSWORD).trim();
-    const candidates = [
-      path.join(this.secretDir, 'kabu-trade-pass.dpapi'),
-      path.join(process.env.APPDATA || '', 'FishPet', 'kabu-trade-pass.dpapi'),
-    ];
+    if (this._cachedTradePass) return this._cachedTradePass;
+    const storageDir = this.storageFile ? path.dirname(this.storageFile) : '';
+    const appData = process.env.APPDATA || '';
+    const candidates = Array.from(new Set([
+      this.secretDir ? path.join(this.secretDir, 'kabu-trade-pass.dpapi') : '',
+      storageDir ? path.join(storageDir, 'kabu-trade-pass.dpapi') : '',
+      appData ? path.join(appData, 'fishpet', 'user-accounts', 'kabu-trade-pass.dpapi') : '',
+      appData ? path.join(appData, 'fishpet', 'kabu-trade-pass.dpapi') : '',
+      appData ? path.join(appData, 'FishPet', 'kabu-trade-pass.dpapi') : '',
+    ].filter(Boolean)));
     for (const p of candidates) {
       const val = loadWindowsDpapiFile(p);
-      if (val) return val;
+      if (val) {
+        this._cachedTradePass = val;
+        return val;
+      }
     }
     return '';
   }

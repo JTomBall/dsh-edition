@@ -4710,8 +4710,7 @@ async function proxyPcEndpoint(pathname, method = 'GET', bodyObj = null, timeout
   };
   try {
     const res = await callOnce(target.ip);
-    if (res && res.ok) return res;
-    if (res && (res._httpStatus === 409 || res._httpStatus === 400)) return res;
+    if (res && (res.ok || res._httpStatus === 200 || res._httpStatus === 409 || res._httpStatus === 400)) return res;
   } catch {}
   const arpIp = await resolveWindowsPcIpByMac(target);
   if (arpIp && arpIp !== target.ip) {
