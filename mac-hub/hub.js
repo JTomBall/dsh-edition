@@ -397,6 +397,58 @@ const healthGuard = createHealthGuard({
   log,
 });
 
+let lastHealthIcloudObservedAt = '';
+function syncHealthFromIcloud({ silentAlerts = false } = {}) {
+  return new Promise((resolve) => {
+    const readerScript = path.join(__dirname, 'hae_icloud_reader.py');
+    if (!fs.existsSync(readerScript)) return resolve({ ok: false, reason: 'no-reader' });
+    execFile('/usr/bin/python3', [readerScript], { timeout: 25000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err || !stdout) {
+        log(`health icloud sync err: ${(err && err.message) || 'empty'} ${String(stderr || '').trim().slice(0, 160)}`);
+        return resolve({ ok: false, error: (err && err.message) || 'empty' });
+      }
+      let parsed = null;
+      try { parsed = JSON.parse(String(stdout).trim()); } catch {
+        log('health icloud sync bad-json');
+        return resolve({ ok: false, error: 'bad-json' });
+      }
+      if (!parsed || !parsed.ok || !parsed.metrics || !Object.keys(parsed.metrics).length) {
+        log(`health icloud sync skip: ${(parsed && parsed.error) || 'no-metrics'}`);
+        return resolve({ ok: false, error: (parsed && parsed.error) || 'no-metrics' });
+      }
+      try {
+        if (Array.isArray(parsed.days)) {
+          fs.writeFileSync(
+            path.join(USER_ACCOUNTS_DIR, 'health-icloud-days.json'),
+            JSON.stringify({ updatedAt: new Date().toISOString(), observedAt: parsed.observedAt, days: parsed.days }, null, 2) + '\n',
+            'utf8'
+          );
+        }
+      } catch {}
+      const obs = String(parsed.observedAt || '');
+      const changed = obs && obs !== lastHealthIcloudObservedAt;
+      const res = healthGuard.ingest({
+        source: parsed.source || 'HealthAutoExport(iCloud)',
+        observedAt: obs,
+        metrics: parsed.metrics,
+      });
+      if (res && res.ok) {
+        if (changed) {
+          lastHealthIcloudObservedAt = obs;
+          log(`health icloud sync ok keys=${res.ingestedKeys.join(',')} alerts=${res.alerts.length} obs=${obs}`);
+        }
+        if (!silentAlerts && res.alerts && res.alerts.length) {
+          dispatchHealthAlerts(res.alerts, { source: res.source }).catch(() => {});
+        }
+      }
+      resolve(res || { ok: false });
+    });
+  });
+}
+
+setTimeout(() => { syncHealthFromIcloud({ silentAlerts: true }).catch(() => {}); }, 6000);
+setInterval(() => { syncHealthFromIcloud({ silentAlerts: false }).catch(() => {}); }, 10 * 60 * 1000).unref();
+
 async function dispatchHealthAlerts(alerts, { source = '', isTest = false } = {}) {
   if (!Array.isArray(alerts) || !alerts.length) return;
   let co2Ppm = null;
@@ -2210,6 +2262,7 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
       await notifier.sendTelegramMessage('✅ 已完成一次「身体异常警告」安全演练（Telegram + 音箱外放）！', { chatId });
       return;
     }
+    await syncHealthFromIcloud({ silentAlerts: true }).catch(() => {});
     await notifier.sendTelegramMessage(healthGuard.formatStatusText(), {
       chatId,
       replyMarkup: {
@@ -3125,6 +3178,7 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
         return;
       }
       await notifier.answerCallbackQuery(callbackQueryId, '🩺 正在刷新体征看板…');
+      await syncHealthFromIcloud({ silentAlerts: true }).catch(() => {});
       await notifier.sendTelegramMessage(healthGuard.formatStatusText(), { chatId });
       return;
     }
