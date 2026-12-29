@@ -37,6 +37,7 @@ const { createPublicUtilsModules } = require('./modules/mod_public_utils');
 const { createGroupPriceWatchModule } = require('./modules/mod_group_price_watch');
 const { createGameDailyModule } = require('./modules/mod_game_daily');
 const { createPersonalLifeModules } = require('./modules/mod_personal_life');
+const { createVisionBridge } = require('./modules/mod_vision_bridge');
 const { sanitizeNow } = require('./memory_sanitizer');
 
 const STACK_DIR = process.env.QQ_STACK_DIR || path.join(process.env.HOME || '', 'qq-bot-stack');
@@ -288,6 +289,7 @@ const slgTrackerMod = createSlgTrackerModule({
   log,
 });
 const ctxStore = createContextCheckpointStore({ memoryDir: MEMORY_DIR, log });
+const visionBridge = createVisionBridge({ stackDir: STACK_DIR, callOneBot, llm, log });
 const publicUtilsMods = createPublicUtilsModules({
   stackDir: STACK_DIR,
   llm,
@@ -939,6 +941,8 @@ function parseMessagePayload(evt) {
   let textParts = [];
   let ctxExtra = [];
   let imageUrls = [];
+  let videoSegments = [];
+  let fileSegments = [];
   let replyMsgId = '';
   let jsonCards = [];
   let atBot = false;
@@ -971,9 +975,21 @@ function parseMessagePayload(evt) {
         ctxExtra.push(seg.data.summary ? `[表情:${seg.data.summary}]` : '[表情]');
       } else if (seg.type === 'forward') {
         ctxExtra.push('[合并转发消息]');
-      } else if (seg.type === 'video') {
+      } else if (seg.type === 'video' && seg.data) {
+        videoSegments.push({
+          file: String(seg.data.file || ''),
+          file_id: String(seg.data.file_id || ''),
+          url: String(seg.data.url || ''),
+        });
         ctxExtra.push('[视频]');
       } else if (seg.type === 'file' && seg.data) {
+        fileSegments.push({
+          name: String(seg.data.name || seg.data.file || ''),
+          file: String(seg.data.file || ''),
+          file_id: String(seg.data.file_id || seg.data.id || ''),
+          busid: Number(seg.data.busid || 102),
+          url: String(seg.data.url || ''),
+        });
         ctxExtra.push(`[文件:${seg.data.name || seg.data.file || ''}]`);
       }
     }
@@ -1006,21 +1022,25 @@ function parseMessagePayload(evt) {
     atBot: atBot || aliasCalled,
     isOfficialBotCard,
     imageUrls,
+    videoSegments,
+    fileSegments,
     replyMsgId,
     jsonCardText: jsonCards.join(' '),
   };
 }
 
 async function fetchQuotedMessageMedia(replyMsgId) {
-  if (!replyMsgId) return { text: '', imageUrls: [], jsonCardText: '', senderName: '', senderId: '' };
+  if (!replyMsgId) return { text: '', imageUrls: [], videoSegments: [], fileSegments: [], jsonCardText: '', senderName: '', senderId: '' };
   const r = await callOneBot('get_msg', { message_id: Number(replyMsgId) });
-  if (!r || !r.data) return { text: '', imageUrls: [], jsonCardText: '', senderName: '', senderId: '' };
+  if (!r || !r.data) return { text: '', imageUrls: [], videoSegments: [], fileSegments: [], jsonCardText: '', senderName: '', senderId: '' };
   const parsed = parseMessagePayload({ message: r.data.message, raw_message: r.data.raw_message || '' });
   const senderName = (r.data.sender && (r.data.sender.card || r.data.sender.nickname)) || '';
   const senderId = String(r.data.user_id || (r.data.sender && r.data.sender.user_id) || '');
   return {
     text: parsed.ctxText || parsed.text,
     imageUrls: parsed.imageUrls,
+    videoSegments: parsed.videoSegments || [],
+    fileSegments: parsed.fileSegments || [],
     jsonCardText: parsed.jsonCardText || '',
     senderName,
     senderId,
@@ -1115,6 +1135,7 @@ function buildSystemPrompt(scope, bucketKey = '') {
       '5. 对任何指令必须句句有交代：系统已先替你回复过「收到」，你接下来只需诚实判断自己能不能做到——能做就直接给出结果或行动，超出能力/沙盒权限做不到的就坦率说清做不到及原因或替代方案，绝不敷衍糊弄。',
       '6. 称呼与网名铁律：在群里称呼大家直接自然接话（系统会自动 @ 对方）或喊对方的 QQ 名即可，绝不要喊「老板」；把每个人的 QQ 名、群昵称或群名片单纯当作无含义的普通 ID 符号，【严禁主动吐槽、调侃、解读、联想或思考任何人名字的含义】，【除非对方主动问起自己的名字】！',
       '7. 你拥有持久化上下文记忆与近期任务记录（见下方），热重启不会失忆；若对方问起刚才聊了什么或刚才做了什么任务，直接结合历史上下文自然回答。',
+      '8. 你具备 Gemini 多模态视觉看图与视频抽帧解析能力：当输入中附带「[Gemini 视觉画面解析]」时，请直接结合其中的画面与文字内容自然作答（不要说自己看不到图片或视频）；只有确实解析失败时再诚实告知。',
       recentTasksSnap ? `\n【本群近期任务与工程进度】\n${recentTasksSnap}` : '',
       memLines ? `\n【脱敏日常默契记忆】\n${memLines}` : '',
     ].filter(Boolean).join('\n');
@@ -1736,14 +1757,18 @@ async function onOneBotEvent(evt) {
   const branchKey = `${bucketKey}:${senderQq}`;
   if (pendingBranchPrompts.has(branchKey)) pendingBranchPrompts.delete(branchKey);
 
-  // Pre-fetch quoted reply message whenever replyMsgId exists (supports quoting cards, images, links, and text — even without @bot!)
+  // Pre-fetch quoted reply message whenever replyMsgId exists (supports quoting cards, images, links, videos, files, and text — even without @bot!)
   let imageUrls = [...parsed.imageUrls];
+  let videoSegments = [...(parsed.videoSegments || [])];
+  let fileSegments = [...(parsed.fileSegments || [])];
   let quotedText = '';
   let quotedJsonCardText = '';
   let repliedToBot = false;
   if (parsed.replyMsgId) {
     const qm = await fetchQuotedMessageMedia(parsed.replyMsgId);
     if (qm.imageUrls.length) imageUrls.push(...qm.imageUrls);
+    if (qm.videoSegments && qm.videoSegments.length) videoSegments.push(...qm.videoSegments);
+    if (qm.fileSegments && qm.fileSegments.length) fileSegments.push(...qm.fileSegments);
     if (qm.text) quotedText = qm.senderName ? `${qm.senderName}：${qm.text}` : qm.text;
     if (qm.jsonCardText) quotedJsonCardText = qm.jsonCardText;
     if (botSelfId && qm.senderId && String(qm.senderId) === String(botSelfId)) {
@@ -2186,29 +2211,13 @@ async function onOneBotEvent(evt) {
       }
     } else {
       // 9. Fall through to 3-tier LLM router (Gemini -> DeepSeek -> Free GLM)
+      //    With automatic Gemini Multimodal Vision pre-pass for images, videos, and group media files!
       const sysPrompt = buildSystemPrompt(scope, bucketKey);
       const quoteParts = [];
       if (quotedText) quoteParts.push(`[回复引用消息：${quotedText.slice(0, 260)}]`);
       if (resolvedLinkSummary) quoteParts.push(`[已自动解析的链接内容：\n${resolvedLinkSummary.slice(0, 320)}]`);
       const effectiveChatInput = disambigFallthroughToChatText || parsed.cleanText;
-      const userLine = quoteParts.length ? `${quoteParts.join('\n')}\n${effectiveChatInput}` : effectiveChatInput;
-      let history = [];
-      if (scope === 'group') {
-        const gctx = getGroupCtx(groupId).slice(-14);
-        if (quoteParts.length && gctx.length) {
-          // Replace the latest group line with the enriched quoted+link context so Gemini sees the exact quoted message!
-          history = [...gctx.slice(0, -1), { role: 'user', content: `${speakerLabel}：${userLine}` }];
-        } else {
-          history = gctx;
-        }
-      } else if (scope === 'owner_dm') {
-        pushCtx(ownerDmContext, 'user', userLine, 20);
-        history = ownerDmContext.slice(-12);
-      } else {
-        fuAssistant.appendFuTurn('user', userLine);
-        const fuMem = fuAssistant.loadFuMemory();
-        history = (fuMem.recentTurns || []).slice(-12).map((x) => ({ role: x.role, content: x.text }));
-      }
+
       const llmWatchdog = createTaskWatchdog({
         taskName: isGroup ? '群聊 AI 任务回复' : '私聊 AI 任务回复',
         isGroup,
@@ -2217,17 +2226,74 @@ async function onOneBotEvent(evt) {
         senderName,
         initialStage: '大脑思考整理中',
       });
-      let res;
+
+      const hasMediaForVision = Boolean(
+        imageUrls.length
+        || videoSegments.length
+        || fileSegments.length
+        || visionBridge.detectMentionedMediaName(effectiveChatInput, quotedText)
+      );
+
+      let visionNsfwBlocked = false;
       try {
-        res = await llm.complete(sysPrompt, history.length ? history : [{ role: 'user', content: userLine }], { maxTokens: 420 });
+        if (hasMediaForVision) {
+          llmWatchdog.tick('Gemini 视觉看图/视频抽帧解析中');
+          const vis = await visionBridge.inspectMedia({
+            isGroup,
+            groupId,
+            imageUrls,
+            videoSegments,
+            fileSegments,
+            text: effectiveChatInput,
+            quotedText,
+            userQuestion: effectiveChatInput,
+            signal: ac.signal,
+          });
+          if (vis && vis.ok && vis.description) {
+            if (isGroup && vis.isNsfw) {
+              visionNsfwBlocked = true;
+              needsReview = true;
+              reviewReason = `Gemini 视觉检测到敏感/暴露画面（${vis.mediaLabel}）`;
+              fullReviewText = `【Gemini 视觉画面解析 · ${vis.mediaLabel}】\n${vis.description}`;
+              replyText = `关于「${vis.mediaLabel}」的画面解析结果涉及擦边/敏感内容，已提交管理员审核～`;
+            } else {
+              quoteParts.push(`[Gemini 视觉画面解析（${vis.mediaLabel}）：\n${vis.description}]`);
+            }
+          } else if (vis && vis.attempted && vis.error) {
+            quoteParts.push(`[视觉解析尝试失败：${vis.mediaLabel || '媒体文件'}（${vis.error}）]`);
+          }
+        }
+
+        if (!visionNsfwBlocked) {
+          llmWatchdog.tick('大脑思考整理回复中');
+          const userLine = quoteParts.length ? `${quoteParts.join('\n')}\n${effectiveChatInput}` : effectiveChatInput;
+          let history = [];
+          if (scope === 'group') {
+            const gctx = getGroupCtx(groupId).slice(-14);
+            if (quoteParts.length && gctx.length) {
+              // Replace the latest group line with the enriched quoted+link+vision context so Gemini sees everything!
+              history = [...gctx.slice(0, -1), { role: 'user', content: `${speakerLabel}：${userLine}` }];
+            } else {
+              history = gctx;
+            }
+          } else if (scope === 'owner_dm') {
+            pushCtx(ownerDmContext, 'user', userLine, 20);
+            history = ownerDmContext.slice(-12);
+          } else {
+            fuAssistant.appendFuTurn('user', userLine);
+            const fuMem = fuAssistant.loadFuMemory();
+            history = (fuMem.recentTurns || []).slice(-12).map((x) => ({ role: x.role, content: x.text }));
+          }
+          const res = await llm.complete(sysPrompt, history.length ? history : [{ role: 'user', content: userLine }], { maxTokens: 420 });
+          if (!res.ok) {
+            replyText = '刚才脑子卡壳了一下，稍等再喊我试试～';
+          } else {
+            replyText = res.text;
+            log(`llm reply ok provider=${res.provider} scope=${scope}`);
+          }
+        }
       } finally {
         llmWatchdog.stop();
-      }
-      if (!res.ok) {
-        replyText = '刚才脑子卡壳了一下，稍等再喊我试试～';
-      } else {
-        replyText = res.text;
-        log(`llm reply ok provider=${res.provider} scope=${scope}`);
       }
     }
 

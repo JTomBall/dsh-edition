@@ -247,7 +247,109 @@ function createLlmRouter(cfg = {}) {
     return { ok: false, provider: 'none', text: '', error: 'all-providers-unavailable' };
   }
 
-  async function describeImage(imageUrl, userQuestion = '请简短描述这张图的内容，如果有日文或英文文字请顺便翻译成中文。') {
+  function cleanAgyVisionOutput(raw) {
+    return String(raw || '')
+      .split(/\r?\n/)
+      .filter((l) => !/^warning:/i.test(l.trim()))
+      .join('\n')
+      .replace(/\[([^\]]+)\]\(file:\/\/[^)]+\)/gi, '$1')
+      .trim();
+  }
+
+  function runAgyVisionOnce(filePaths, promptText, { timeoutMs = 42000, modelName = '', signal = null } = {}) {
+    return new Promise((resolve) => {
+      if (!useAgyCli) return resolve({ ok: false, error: 'no-agy-cli' });
+      if (signal && signal.aborted) return resolve({ ok: false, error: 'aborted' });
+      const list = (Array.isArray(filePaths) ? filePaths : [filePaths]).filter(Boolean);
+      if (!list.length) return resolve({ ok: false, error: 'no-files' });
+      const workDir = path.dirname(list[0]);
+      const pickedModel = modelName || geminiModel;
+      const absList = list.map((p) => path.resolve(p)).join('、');
+      const fullPrompt = `你是一个沙盒视觉描述助手。请立刻调用 read_file 读取以下图片文件：${absList}\n禁止访问工作目录以外的任何文件，禁止运行终端命令。\n\n${promptText}`;
+      let settled = false;
+      let onAbort = null;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        if (signal && onAbort) {
+          try { signal.removeEventListener('abort', onAbort); } catch {}
+        }
+        resolve(val);
+      };
+      const child = execFile(
+        agyBin,
+        [
+          '--sandbox',
+          '--disable-slash-commands',
+          '--model', pickedModel,
+          '--print-timeout', `${Math.max(20, Math.round(timeoutMs / 1000))}s`,
+          `-p=${fullPrompt}`,
+        ],
+        {
+          cwd: workDir,
+          timeout: timeoutMs + 5000,
+          maxBuffer: 1024 * 1024,
+          env: {
+            ...process.env,
+            PATH: '/Users/jtomball/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+          },
+        },
+        (err, stdout, stderr) => {
+          if (signal && signal.aborted) return finish({ ok: false, error: 'aborted' });
+          if (err) return finish({ ok: false, error: `agy-vision-err(${pickedModel}): ${(err.message || stderr || '').slice(0, 120)}` });
+          const text = cleanAgyVisionOutput(stdout);
+          if (!text) return finish({ ok: false, error: `agy-vision-empty(${pickedModel})` });
+          finish({ ok: true, provider: `gemini-vision(${pickedModel})`, text });
+        },
+      );
+      if (signal) {
+        onAbort = () => {
+          try { child.kill('SIGTERM'); } catch {}
+          setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 800);
+          finish({ ok: false, error: 'aborted' });
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+  }
+
+  async function describeLocalMediaWithGemini(filePaths, promptText, opts = {}) {
+    if (!useAgyCli) return { ok: false, text: '', error: 'no-agy-cli' };
+    const r1 = await runAgyVisionOnce(filePaths, promptText, { ...opts, modelName: opts.modelName || geminiModel });
+    if (r1.ok) return r1;
+    if (opts.signal && opts.signal.aborted) return r1;
+    if (geminiBackupModel && geminiBackupModel !== geminiModel) {
+      const r2 = await runAgyVisionOnce(filePaths, promptText, { ...opts, modelName: geminiBackupModel });
+      if (r2.ok) return r2;
+    }
+    return r1;
+  }
+
+  async function describeImage(imageUrl, userQuestion = '请简短描述这张图的内容，如果有日文或英文文字请顺便翻译成中文。', opts = {}) {
+    // 1. Prefer Gemini Ultra multimodal vision via isolated temp folder unless skipped
+    if (useAgyCli && !opts.skipGemini && /^https?:\/\//i.test(String(imageUrl || ''))) {
+      const tmpDir = path.join(path.dirname(emptyCwd), 'vision-tmp', `img-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+      try {
+        fs.mkdirSync(tmpDir, { recursive: true });
+        const imgPath = path.join(tmpDir, 'image.jpg');
+        const dl = await fetch(imageUrl, { redirect: 'follow', signal: AbortSignal.timeout(18000) });
+        if (dl.ok) {
+          const buf = Buffer.from(await dl.arrayBuffer());
+          if (buf.length > 32 && buf.length < 15 * 1024 * 1024) {
+            fs.writeFileSync(imgPath, buf);
+            const gv = await describeLocalMediaWithGemini(
+              [imgPath],
+              `${userQuestion}\n（注意：如果图片包含明显暴露/成人R-18内容，请在回答第一行写 [NSFW_FLAG]，不要详细描写露骨细节。）`,
+              { timeoutMs: 36000 },
+            );
+            if (gv.ok && gv.text) return { ok: true, text: gv.text, provider: gv.provider };
+          }
+        }
+      } catch {} finally {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+      }
+    }
+    // 2. Fallback to free GLM-4V-Flash
     if (!glmKey) return { ok: false, text: '', error: 'no-vision-key' };
     try {
       const res = await fetch(GLM_ENDPOINT, {
@@ -274,7 +376,7 @@ function createLlmRouter(cfg = {}) {
       const text = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content
         ? String(j.choices[0].message.content).trim()
         : '';
-      return { ok: Boolean(text), text };
+      return { ok: Boolean(text), text, provider: 'glm-4v-flash' };
     } catch (e) {
       return { ok: false, text: '', error: String(e.message || e) };
     }
@@ -284,13 +386,14 @@ function createLlmRouter(cfg = {}) {
     return {
       priority: allowGlmText ? ['gemini', 'deepseek', 'glm'] : ['gemini', 'deepseek'],
       geminiMode: geminiApiKey ? 'rest-api' : (useAgyCli ? `ultra(${geminiModel} -> ${geminiBackupModel})` : 'unavailable'),
+      visionMode: useAgyCli ? `gemini-ultra-vision(${geminiModel}) -> glm-4v-flash` : (glmKey ? 'glm-4v-flash' : 'unavailable'),
       deepseekReady: Boolean(deepseekKey),
       glmReady: Boolean(allowGlmText && glmKey),
       glmTextDisabled: !allowGlmText,
     };
   }
 
-  return { complete, describeImage, status };
+  return { complete, describeImage, describeLocalMediaWithGemini, status };
 }
 
 module.exports = { createLlmRouter };
