@@ -298,14 +298,81 @@ function buildVoiceCommandCard() {
   return { text: lines.join('\n'), replyMarkup: { inline_keyboard: kb } };
 }
 
-async function synthesizeExternalVoice(text) {
+async function synthesizeExternalVoice(text, { role = 'pet', voiceIdOverride = '', speedOverride = 0 } = {}) {
   try {
-    const res = await voiceTts.synthesize(String(text || '').trim());
+    const st = getVoicePresetsState();
+    const vid = voiceIdOverride || (role === 'advisor' ? st.advisorVoiceId : '');
+    const spd = speedOverride || (role === 'advisor' ? (Number(st.advisorSpeed) || 1.05) : 0);
+    const opts = { enabled: true };
+    if (vid) opts.voiceIdOverride = vid;
+    if (spd > 0) opts.speedOverride = spd;
+    const res = await voiceTts.synthesize(String(text || '').trim(), opts);
     if (res && res.ok && res.audio) return { audio: res.audio, mime: res.mime || 'audio/mpeg' };
   } catch (e) {
     log('tts synth err: ' + ((e && e.message) || e));
   }
   return null;
+}
+
+const MAC_AUDIO_PLAY_BIN = path.join(__dirname, 'bin', 'mac_audio_play');
+const SPEAKER_DEVICES = Object.freeze({
+  bedside: 'S5-SPEAKER',
+  mr3: 'EDIFIER MR3',
+  wired: '外置耳机',
+});
+
+function listMacAudioDevices() {
+  return new Promise((resolve) => {
+    if (process.platform !== 'darwin' || !fs.existsSync(MAC_AUDIO_PLAY_BIN)) {
+      return resolve([]);
+    }
+    execFile(MAC_AUDIO_PLAY_BIN, ['--list'], { timeout: 5000 }, (err, stdout) => {
+      if (err) return resolve([]);
+      try {
+        const arr = JSON.parse(String(stdout || '[]').trim());
+        resolve(Array.isArray(arr) ? arr : []);
+      } catch {
+        resolve([]);
+      }
+    });
+  });
+}
+
+function playMp3OnMacDevices(mp3Path, { devices = [], volume = 1.0, fallback = true, waitForEnd = false } = {}) {
+  const cleanup = () => { try { fs.unlinkSync(mp3Path); } catch {} };
+  const useNative = process.platform === 'darwin' && fs.existsSync(MAC_AUDIO_PLAY_BIN);
+
+  const runExec = () => new Promise((resolve) => {
+    if (!useNative) {
+      execFile('/usr/bin/afplay', [mp3Path], { timeout: 60000 }, () => {
+        cleanup();
+        resolve({ ok: true, played: ['default-afplay'] });
+      });
+      return;
+    }
+    const args = ['--file', mp3Path, '--volume', String(Math.max(0.1, Math.min(1.0, Number(volume) || 1.0)))];
+    const cleanDevs = (Array.isArray(devices) ? devices : []).map((d) => String(d || '').trim()).filter(Boolean);
+    if (cleanDevs.length) args.push('--devices', cleanDevs.join(','));
+    if (fallback) args.push('--fallback');
+    execFile(MAC_AUDIO_PLAY_BIN, args, { timeout: 90000 }, (err, stdout) => {
+      cleanup();
+      try {
+        const parsed = JSON.parse(String(stdout || '').trim().split(/\r?\n/).pop() || '{}');
+        if (parsed && typeof parsed.ok === 'boolean') {
+          return resolve(parsed);
+        }
+      } catch {}
+      resolve({ ok: !err, played: cleanDevs, error: err ? String(err.message || err) : '' });
+    });
+  });
+
+  if (waitForEnd) return runExec();
+  runExec().then((r) => {
+    if (r && Array.isArray(r.played) && r.played.length) {
+      log(`mac_audio_play done devices=[${r.played.join(', ')}]`);
+    }
+  }).catch(() => {});
+  return Promise.resolve({ ok: true, dispatched: true, requestedDevices: devices });
 }
 
 function isNightQuietHours(now = new Date()) {
@@ -398,17 +465,30 @@ async function queryHaEntityStateQuick(entityId) {
   }
 }
 
-async function speakOnMacSpeaker(text, { urgent = false, broadcastAll = false, waitForEnd = false, preferLocalOnly = false, includeXiaoaiNotify = false } = {}) {
-  // 夜间 23:00–07:30 全局静音锁：除紧急警报（如地震速报 EEW / 防入侵警报）外不通过音箱突然外放扰眠
-  if (!urgent && isNightQuietHours()) {
+async function speakOnMacSpeaker(text, {
+  urgent = false,
+  broadcastAll = false,
+  waitForEnd = false,
+  preferLocalOnly = false,
+  includeXiaoaiNotify = false,
+  target = 'auto', // 'auto' | 'bedside' | 'mr3' | 'wired' | 'array'
+  role = 'pet',    // 'pet' | 'advisor'
+  bypassSleepQuiet = false,
+  volume = 1.0,
+} = {}) {
+  const isBedside = target === 'bedside';
+  const isArray = Boolean(broadcastAll || target === 'array');
+  const isExplicitMacDevice = target === 'bedside' || target === 'mr3' || target === 'wired' || target === 'array';
+  const allowDuringQuiet = Boolean(urgent || isArray || bypassSleepQuiet);
+
+  // 夜间 23:00–07:30 全局静音锁：除紧急警报 / 床头闹钟外不外放扰眠
+  if (!allowDuringQuiet && isNightQuietHours()) {
     log('speakOnMacSpeaker suppressed during night quiet hours (23:00-07:30)');
     return { ok: true, skippedNightQuiet: true };
   }
 
   // 在家/书房存在感静默规则（仅针对常规非紧急播报）：
-  // 1) 主人已离开家 (away) -> 不做室内语音外放，只推送手机/手表；
-  // 2) 若台式机未开且书房人感为 off (主人不在书房) -> 跳过书房 Mac mini 喇叭外放，只推送手机/手表
-  if (!urgent && !broadcastAll) {
+  if (!allowDuringQuiet) {
     if (typeof phonePcGuard !== 'undefined' && phonePcGuard && phonePcGuard.isQuietSleeping()) {
       log('speakOnMacSpeaker suppressed: owner is in timed sleep_guard mode');
       return { ok: true, skippedSleeping: true };
@@ -420,19 +500,22 @@ async function speakOnMacSpeaker(text, { urgent = false, broadcastAll = false, w
     }
   }
 
-  // 1. 局域网语音接力给在线的 Windows 台式机大肥鱼（让其调用 BreezeBlue 外部音源 API 从有线 Edifier MR3 0 延迟播放）
+  // 1. 局域网语音接力给在线的 Windows 台式机大肥鱼（有线 Edifier MR3 0 延迟播放 + Live2D 口型）
+  //    仅在 target='auto' 或 broadcastAll 且非指定哈基米单点床头播报时走 PC 接力
   let relayedToPc = false;
-  if (!preferLocalOnly) {
+  if (!preferLocalOnly && !isExplicitMacDevice && role !== 'advisor') {
     const pcRelay = await relaySpeakToWindowsPc(text, { urgent }).catch(() => ({ ok: false }));
     relayedToPc = Boolean(pcRelay && pcRelay.ok);
-    // 普通播报：台式机在线且已成功走有线 MR3 接力播放，不再重复从 Mac mini 3.5mm 叠加播报（防双声道回声）
-    if (relayedToPc && !broadcastAll) {
-      return { ok: true, played: true, relayedToPc: true, playedOnMac: false };
+    if (relayedToPc && !isArray) {
+      return { ok: true, played: true, relayedToPc: true, playedOnMac: false, route: 'pc-wired-mr3' };
     }
+  } else if (isArray && !preferLocalOnly && role !== 'advisor') {
+    const pcRelay = await relaySpeakToWindowsPc(text, { urgent: true }).catch(() => ({ ok: false }));
+    relayedToPc = Boolean(pcRelay && pcRelay.ok);
   }
 
-  // 若普通播报未接力到台式机，准备走 Mac mini 书房 3.5mm 时：检查书房人体感应（有人才播，不在书房则静默改只推手机手表）
-  if (!urgent && !broadcastAll && !relayedToPc) {
+  // 普通自动播报未接力到台式机时：检查书房人体感应
+  if (!allowDuringQuiet && !isExplicitMacDevice && !relayedToPc) {
     const studyOcc = await queryHaEntityStateQuick('binary_sensor.study_presence');
     if (studyOcc === 'off') {
       log('speakOnMacSpeaker suppressed: owner not in study (phone/watch notify only)');
@@ -440,9 +523,9 @@ async function speakOnMacSpeaker(text, { urgent = false, broadcastAll = false, w
     }
   }
 
-  // 紧急阵列表演（如防入侵三语警报）：同步触发小爱音箱 Play 增强版加入全屋广播阵列
+  // 紧急阵列表演（三语防入侵警报 / 地震速报）：同步触发小爱音箱 Play 增强版加入全屋广播阵列
   let playedOnXiaoai = false;
-  if (includeXiaoaiNotify || broadcastAll) {
+  if (includeXiaoaiNotify || isArray) {
     const haUrl = String((hubConfig.homeAssistant && hubConfig.homeAssistant.url) || '').replace(/\/+$/, '');
     const haTok = String((hubConfig.homeAssistant && hubConfig.homeAssistant.token) || '').trim();
     if (haUrl && haTok) {
@@ -455,7 +538,7 @@ async function speakOnMacSpeaker(text, { urgent = false, broadcastAll = false, w
     }
   }
 
-  const voiceRes = await synthesizeExternalVoice(text);
+  const voiceRes = await synthesizeExternalVoice(text, { role });
   if (!voiceRes || !voiceRes.audio) {
     return relayedToPc
       ? { ok: true, played: true, relayedToPc: true, playedOnMac: false }
@@ -464,7 +547,7 @@ async function speakOnMacSpeaker(text, { urgent = false, broadcastAll = false, w
 
   // 2. 可选通过 Home Assistant media_player.play_media 推小爱音箱 Play 增强版
   const xCfg = hubConfig.xiaoaiSpeaker || {};
-  if (!playedOnXiaoai && xCfg.enabled && xCfg.entityId && typeof smartHome !== 'undefined' && smartHome && smartHome.isConfigured()) {
+  if (!playedOnXiaoai && !isBedside && xCfg.enabled && xCfg.entityId && typeof smartHome !== 'undefined' && smartHome && smartHome.isConfigured()) {
     try {
       const clip = registerTtsClip(voiceRes.audio, voiceRes.mime);
       await smartHome.callService('media_player', 'play_media', {
@@ -479,25 +562,56 @@ async function speakOnMacSpeaker(text, { urgent = false, broadcastAll = false, w
     }
   }
 
-  const shouldPlayMac = broadcastAll || (xCfg.alsoPlayOnMac !== false) || !playedOnXiaoai;
+  const shouldPlayMac = isArray || isExplicitMacDevice || (xCfg.alsoPlayOnMac !== false) || !playedOnXiaoai;
   if (process.platform !== 'darwin' || !shouldPlayMac) {
     return { ok: true, played: playedOnXiaoai || relayedToPc, relayedToPc, playedOnXiaoai, skippedLocalPlay: !shouldPlayMac, audio: voiceRes.audio, mime: voiceRes.mime };
   }
+
+  // 3. 解析 Mac mini 目标实体喇叭（使用原生 CoreAudio mac_audio_play，不改系统默认输出、不碰麦克风）
+  const liveDevices = await listMacAudioDevices();
+  const hasDev = (name) => liveDevices.some((d) => String(d.name || '').toLowerCase() === String(name).toLowerCase());
+  let targetDevices = [];
+  if (isArray) {
+    // 全屋紧急警报阵列：
+    // - 台式机关机(!relayedToPc)：第 0 秒直接三路齐鸣 [外置耳机, EDIFIER MR3, S5-SPEAKER]（免等 WOL）
+    // - 台式机在线(relayedToPc)：有线 MR3 已 0 延迟开嗓，Mac 端补 [外置耳机, S5-SPEAKER] 防 MR3 有线+蓝牙回声
+    const candidates = relayedToPc
+      ? [SPEAKER_DEVICES.wired, SPEAKER_DEVICES.bedside]
+      : [SPEAKER_DEVICES.wired, SPEAKER_DEVICES.mr3, SPEAKER_DEVICES.bedside];
+    targetDevices = candidates.filter(hasDev);
+  } else if (target === 'bedside') {
+    if (hasDev(SPEAKER_DEVICES.bedside)) targetDevices = [SPEAKER_DEVICES.bedside];
+    else if (hasDev(SPEAKER_DEVICES.mr3)) targetDevices = [SPEAKER_DEVICES.mr3];
+    else if (hasDev(SPEAKER_DEVICES.wired)) targetDevices = [SPEAKER_DEVICES.wired];
+  } else if (target === 'mr3') {
+    if (hasDev(SPEAKER_DEVICES.mr3)) targetDevices = [SPEAKER_DEVICES.mr3];
+    else if (hasDev(SPEAKER_DEVICES.wired)) targetDevices = [SPEAKER_DEVICES.wired];
+  } else if (target === 'wired') {
+    if (hasDev(SPEAKER_DEVICES.wired)) targetDevices = [SPEAKER_DEVICES.wired];
+  } else {
+    // target === 'auto' 且台式机离线：优先走 Mac 蓝牙 EDIFIER MR3 高音质，未连则无缝降级 3.5mm 老音箱
+    if (hasDev(SPEAKER_DEVICES.mr3)) targetDevices = [SPEAKER_DEVICES.mr3];
+    else if (hasDev(SPEAKER_DEVICES.wired)) targetDevices = [SPEAKER_DEVICES.wired];
+  }
+
   const tmpMp3 = path.join(os.tmpdir(), 'fishpet-hub-say-' + Date.now() + '-' + crypto.randomBytes(2).toString('hex') + '.mp3');
   fs.writeFileSync(tmpMp3, voiceRes.audio);
-  if (waitForEnd) {
-    await new Promise((resolve) => {
-      execFile('/usr/bin/afplay', [tmpMp3], { timeout: 60000 }, () => {
-        try { fs.unlinkSync(tmpMp3); } catch {}
-        resolve();
-      });
-    });
-  } else {
-    execFile('/usr/bin/afplay', [tmpMp3], { timeout: 60000 }, () => {
-      try { fs.unlinkSync(tmpMp3); } catch {}
-    });
-  }
-  return { ok: true, played: true, relayedToPc, playedOnMac: true, playedOnXiaoai, audio: voiceRes.audio, mime: voiceRes.mime };
+  const playRes = await playMp3OnMacDevices(tmpMp3, {
+    devices: targetDevices,
+    volume,
+    fallback: true,
+    waitForEnd,
+  });
+  return {
+    ok: true,
+    played: true,
+    relayedToPc,
+    playedOnMac: true,
+    playedOnXiaoai,
+    macDevices: (playRes && playRes.played) || targetDevices,
+    audio: voiceRes.audio,
+    mime: voiceRes.mime,
+  };
 }
 
 // 2. 日历配置加载（Apple iCloud CalDAV + ICS，强制关闭 Windows Outlook COM）
@@ -1440,9 +1554,13 @@ const phonePcGuard = createPhonePcGuard({
   checkPcActivity: () => checkWindowsPcActivity(),
   controlPc: (act) => controlWindowsPc(act),
   notify: (payload) => pushNotify(payload),
-  speakDeskNudge: async (text) => {
+  speakDeskNudge: async (text, opts = {}) => {
     // Desk bedtime nudge: only speaks to awake owner sitting in front of PC MR3!
-    await speakOnMacSpeaker(text, { urgent: true }).catch(() => {});
+    await speakOnMacSpeaker(text, { urgent: true, role: opts && opts.speaker === 'hakimi' ? 'advisor' : 'pet' }).catch(() => {});
+  },
+  speakBedGoodnight: async (text) => {
+    // Soft goodnight whispered straight to bedside S5-SPEAKER once bed presence sensor captures owner in bed
+    await speakOnMacSpeaker(text, { target: 'bedside', role: 'pet', bypassSleepQuiet: true, urgent: true, volume: 0.75 }).catch(() => {});
   },
   onGymAutoCheckin: async ({ gymId, zoneLabel, dwellMin }) => {
     try {
@@ -1921,13 +2039,18 @@ const reminderCenter = createReminderCenter({
     const msg = item.missed
       ? `刚才错过了 ${hm} 的提醒：「${item.label}」，记得处理一下哦～`
       : `「${item.label}」时间到啦，现在 ${hm} 了。`;
-    const spoken = await speakOnMacSpeaker(msg);
+    const isWakeAlarm = /(?:起床|闹钟|叫醒|叫我起|醒来|床头|早安|起床提醒)/i.test(String(item.label || ''));
+    const isSleeping = Boolean(typeof phonePcGuard !== 'undefined' && phonePcGuard && phonePcGuard.isQuietSleeping());
+    const speakOpts = (isWakeAlarm || (isSleeping && item.urgent))
+      ? { target: 'bedside', urgent: true, bypassSleepQuiet: true }
+      : { urgent: item.urgent === true };
+    const spoken = await speakOnMacSpeaker(msg, speakOpts);
     pushNotify({
       event: 'reminder',
-      title: item.urgent ? '大肥鱼 · 重要提醒' : '大肥鱼 · 定时提醒',
+      title: isWakeAlarm ? '大肥鱼 · 床头叫醒闹钟' : (item.urgent ? '大肥鱼 · 重要提醒' : '大肥鱼 · 定时提醒'),
       body: msg,
       priority: 'reminder',
-      barkCall: item.urgent === true,
+      barkCall: item.urgent === true || isWakeAlarm,
       audioBytes: spoken && spoken.audio ? spoken.audio : null,
       audioMime: spoken && spoken.mime ? spoken.mime : 'audio/mpeg',
       replyMarkup: {
@@ -1940,6 +2063,10 @@ const reminderCenter = createReminderCenter({
     });
   },
   onFollowup: async (item) => {
+    const isWakeAlarm = /(?:起床|闹钟|叫醒|叫我起|醒来|床头|早安|起床提醒)/i.test(String(item.label || ''));
+    if (isWakeAlarm) {
+      speakOnMacSpeaker(`再喊你一次啦！${item.label}，快睁眼起床啦，别再赖床咯！`, { target: 'bedside', role: 'advisor', urgent: true, bypassSleepQuiet: true }).catch(() => {});
+    }
     pushNotify({
       event: 'reminder',
       title: '大肥鱼 · 二次追催',
@@ -3330,12 +3457,37 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     return;
   }
 
-  // /say 外部声源 API + Mac mini 音箱播报
+  // /say 外部声源 API + 多音箱分场景路由（支持 /say 床头|mr3|阵列|哈基米 <文案>）
   if (/^\/say(@\w+)?\s+([\s\S]+)/i.test(trimmed)) {
-    const sentence = trimmed.replace(/^\/say(@\w+)?\s+/i, '').trim();
-    const res = await speakOnMacSpeaker(sentence);
+    let sentence = trimmed.replace(/^\/say(@\w+)?\s+/i, '').trim();
+    let target = 'auto';
+    let role = 'pet';
+    let broadcastAll = false;
+    let bypassSleepQuiet = false;
+    if (/^(?:床头|s5|bedside)\s+/i.test(sentence)) {
+      target = 'bedside';
+      bypassSleepQuiet = true;
+      sentence = sentence.replace(/^(?:床头|s5|bedside)\s+/i, '').trim();
+    } else if (/^(?:阵列|全屋|array)\s+/i.test(sentence)) {
+      target = 'array';
+      broadcastAll = true;
+      bypassSleepQuiet = true;
+      sentence = sentence.replace(/^(?:阵列|全屋|array)\s+/i, '').trim();
+    } else if (/^(?:mr3|漫步者)\s+/i.test(sentence)) {
+      target = 'mr3';
+      sentence = sentence.replace(/^(?:mr3|漫步者)\s+/i, '').trim();
+    } else if (/^(?:老音箱|3\.5|wired)\s+/i.test(sentence)) {
+      target = 'wired';
+      sentence = sentence.replace(/^(?:老音箱|3\.5|wired)\s+/i, '').trim();
+    }
+    if (/^(?:哈基米|参谋|hakimi)\s+/i.test(sentence)) {
+      role = 'advisor';
+      sentence = sentence.replace(/^(?:哈基米|参谋|hakimi)\s+/i, '').trim();
+    }
+    const res = await speakOnMacSpeaker(sentence, { target, role, broadcastAll, bypassSleepQuiet, urgent: bypassSleepQuiet });
+    const devLabel = Array.isArray(res.macDevices) && res.macDevices.length ? `（${res.macDevices.join(' + ')}）` : (res.relayedToPc ? '（台式机有线 MR3）' : '');
     await notifier.sendTelegramMessage(
-      res.ok ? `🔊 已通过外部声源在 Mac mini 播报：「${sentence}」` : `⚠️ 播报失败：${res.error}`,
+      res.ok ? `🔊 已通过外部声源播报${devLabel}：「${sentence}」` : `⚠️ 播报失败：${res.error}`,
       { chatId }
     );
     return;
@@ -5858,6 +6010,33 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         } catch (e) {
           return send(500, { ok: false, error: (e && e.message) || 'wakeup-audio-err' });
         }
+      }
+      if (u.pathname === '/api/audio/devices' && req.method === 'GET') {
+        const devices = await listMacAudioDevices();
+        return send(200, { ok: true, devices, presets: SPEAKER_DEVICES });
+      }
+      if (u.pathname === '/api/audio/speak' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const txt = String((body && body.text) || '').trim();
+        if (!txt) return send(400, { ok: false, error: 'missing-text' });
+        const r = await speakOnMacSpeaker(txt, {
+          target: String((body && body.target) || 'auto'),
+          role: body && body.role === 'advisor' ? 'advisor' : 'pet',
+          urgent: Boolean(body && body.urgent),
+          broadcastAll: Boolean(body && body.broadcastAll),
+          bypassSleepQuiet: Boolean(body && body.bypassSleepQuiet),
+          waitForEnd: Boolean(body && body.waitForEnd),
+          volume: body && body.volume != null ? Number(body.volume) : 1.0,
+        });
+        return send(200, {
+          ok: Boolean(r && r.ok),
+          played: Boolean(r && r.played),
+          relayedToPc: Boolean(r && r.relayedToPc),
+          playedOnMac: Boolean(r && r.playedOnMac),
+          playedOnXiaoai: Boolean(r && r.playedOnXiaoai),
+          macDevices: (r && r.macDevices) || [],
+          error: (r && r.error) || '',
+        });
       }
       if (u.pathname === '/api/jarvis/bedtime-sensors' && req.method === 'POST') {
         const body = await readJsonBody(req);

@@ -38,6 +38,7 @@ function createPhonePcGuard({
   controlPc,
   notify,
   speakDeskNudge,
+  speakBedGoodnight,
   onGymAutoCheckin,
   onZoneDepart,
   log = () => {},
@@ -472,6 +473,9 @@ function createPhonePcGuard({
       }
       saveState();
       log(`bedtime-escort: bed sensor captured owner (${bedEnt.entity_id}) -> goodnight & full quiet`);
+      if (typeof speakBedGoodnight === 'function') {
+        speakBedGoodnight('捕捉到你乖乖上床啦，书房三块屏幕已经替你关掉了，晚安好梦哦。').catch(() => {});
+      }
       if (typeof notify === 'function') {
         await notify({
           event: 'reminder',
