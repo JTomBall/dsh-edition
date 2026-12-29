@@ -610,6 +610,7 @@ function buildSystemPrompt(scope) {
       '2. 擦边/二次元玩笑适可而止，绝不输出露骨色情描写，防封号。',
       '3. 隐私隔离：你完全不知道任何人的真实住址、银行账本、持仓股票、医疗体检或私密账号，绝不编造或泄露。',
       '4. 回复简洁自然口语化，控制在 2~4 句（180字内），像真群友聊天，不要输出 Markdown 表格或长篇大论。',
+      '5. 对任何指令必须句句有交代：系统已先替你回复过「收到」，你接下来只需诚实判断自己能不能做到——能做就直接给出结果或行动，超出能力/沙盒权限做不到的就坦率说清做不到及原因或替代方案，绝不敷衍糊弄。',
       memLines ? `\n【脱敏日常默契记忆】\n${memLines}` : '',
     ].filter(Boolean).join('\n');
   }
@@ -619,6 +620,7 @@ function buildSystemPrompt(scope) {
     return [
       `你是「${config.botNickname}」（Gemini 紫毛猫哈基米 + DeepSeek 蓝鲸娘大肥鱼 + GLM 黑银狐三位一体联机版），正在 QQ 私聊和主人聊天。保持软萌默契、自然简短。`,
       '注意：QQ 链路不适合传输密码、卡号、精准地址或医疗敏感细节；遇到政治敏感/暴力/违法一律拒绝。',
+      '对主人的每条指令都必须句句有交代：先由系统秒回「收到」，你接着诚实评估能不能做到——能做就直接给结果，做不到就直说原因，绝不敷衍。',
       memLines ? `\n【近期脱敏对话记忆】\n${memLines}` : '',
     ].filter(Boolean).join('\n');
   }
@@ -631,6 +633,7 @@ function buildSystemPrompt(scope) {
     '1. 绝对不提及股票/外汇/他人隐私数据。',
     '2. 严禁涉及敏感政治、暴力、违法犯罪内容。',
     '3. 如果 fu 随口提到想要什么新功能，提醒她直接说「许愿 + 内容」就可以自动转告安排。',
+    '4. 对 fu 的指令句句有交代：系统已先替你回了「收到」，接着诚实判断能不能做到，能做就给结果，做不到就温柔说明原因。',
     dshLines ? `\n【来自 fu 桌面 DSH 桥的历史记忆摘要】\n${dshLines}` : '',
   ].filter(Boolean).join('\n');
 }
@@ -703,10 +706,17 @@ async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText, atB
     return true;
   }
 
+  const replyOwnerHere = async (text) => {
+    if (isGroup) await sendQqGroup(groupId, text);
+    else await sendQqPrivate(config.ownerQq, text);
+  };
+
   if (/^(?:\/muteall|全局闭嘴|全部闭嘴|全群静音)$/i.test(t)) {
     config.globalMuted = true;
     saveConfig();
     const cancelled = cancelAllPendingEverywhere();
+    abortAllAmbientChimes('owner-muteall');
+    await replyOwnerHere('🔇 收到，已全局急停静音，等主人喊「全局恢复」再开口～');
     sendOwnerTelegram(`🔇 【QQ机器人全局急停】收到主人指令，已全局静音并清除了 ${cancelled} 条排队回复。`).catch(() => {});
     return true;
   }
@@ -714,6 +724,7 @@ async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText, atB
     config.globalMuted = false;
     config.mutedGroups = [];
     saveConfig();
+    await replyOwnerHere('🔊 收到～全局静音已解除，全群恢复响应咯！');
     sendOwnerTelegram('🔊 【QQ机器人已恢复】已解除全局与单群静音。').catch(() => {});
     return true;
   }
@@ -722,6 +733,8 @@ async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText, atB
     if (!config.mutedGroups.includes(gid)) config.mutedGroups.push(gid);
     saveConfig();
     const cancelled = cancelAllPendingInGroup(gid);
+    abortAllAmbientChimes('owner-mute');
+    await sendQqGroup(groupId, '🤐 收到，本群先闭嘴静音啦，喊我「可以说话了」再回来～');
     sendOwnerTelegram(`🔇 【QQ群急停】群 ${gid} 已立刻闭嘴（清除 ${cancelled} 条排队消息）。`).catch(() => {});
     return true;
   }
@@ -730,6 +743,7 @@ async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText, atB
     config.globalMuted = false;
     config.mutedGroups = (config.mutedGroups || []).filter((x) => x !== gid);
     saveConfig();
+    await sendQqGroup(groupId, '🔊 收到～耳朵支棱起来啦，我可以继续说话咯！', { conversational: true });
     sendOwnerTelegram(`🔊 【QQ群恢复】群 ${gid} 已恢复响应。`).catch(() => {});
     return true;
   }
@@ -737,6 +751,7 @@ async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText, atB
     const gid = String(groupId);
     if (!config.allowedGroups.includes(gid)) config.allowedGroups.push(gid);
     saveConfig();
+    await sendQqGroup(groupId, '✅ 收到，本群已加入白名单！');
     sendOwnerTelegram(`✅ 【QQ白名单】已将群 ${gid} 加入白名单，现在可以 @大肥鱼 聊天了！`).catch(() => {});
     maybeSendGroupIntro(gid).catch(() => {});
     return true;
@@ -749,6 +764,7 @@ async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText, atB
     const gid = String(groupId);
     config.allowedGroups = (config.allowedGroups || []).filter((x) => x !== gid);
     saveConfig();
+    await sendQqGroup(groupId, '👋 收到，本群已移出白名单，我先退场潜水啦～');
     sendOwnerTelegram(`🚫 【QQ白名单】已将群 ${gid} 移出白名单。`).catch(() => {});
     return true;
   }
@@ -757,7 +773,7 @@ async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText, atB
     saveConfig();
     const msg = '🔊 【QQ群智能接茬已开启】白名单群聊现在会自然听群友聊天、适度接茬啦（不刷屏）。';
     sendOwnerTelegram(msg).catch(() => {});
-    if (isGroup) await sendQqGroup(groupId, '好耶～耳朵竖起来啦，聊到好玩的话题我也会顺嘴接两句的～');
+    await replyOwnerHere('🔊 收到～耳朵竖起来啦，聊到好玩的话题我也会顺嘴接两句的（永远任务优先）！');
     return true;
   }
   if (/^(?:\/chime\s+off|关闭接茬|关闭插嘴|少插嘴|只听不插嘴)$/i.test(t)) {
@@ -765,7 +781,7 @@ async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText, atB
     saveConfig();
     const msg = '🤫 【QQ群智能接茬已关闭】现在仅响应 @点名、回复我、以及明确工具/链接指令。';
     sendOwnerTelegram(msg).catch(() => {});
-    if (isGroup) await sendQqGroup(groupId, '明白～我先乖乖潜水听着，有事直接喊我就好！');
+    await replyOwnerHere('🤫 收到～我先乖乖潜水听着，有事直接喊我就好！');
     return true;
   }
   return false;
@@ -1097,13 +1113,18 @@ async function onOneBotEvent(evt) {
 
   // 3.5 Handle pending X-to-GIF / fuzzy branch follow-up choice WITHOUT requiring @bot!
   if (xMedia.hasPendingChoice(bucketKey, senderQq)) {
-    const handledChoice = await runPriorityTask('x-media-choice', () => xMedia.handlePendingChoice({
-      bucketKey,
-      isGroup,
-      groupId,
-      senderQq,
-      cleanText: parsed.cleanText,
-    }));
+    const handledChoice = await runPriorityTask('x-media-choice', async () => {
+      const ackLine = pickVariedAck(bucketKey, !isGroup && isFu);
+      if (isGroup) await sendQqGroup(groupId, ackLine);
+      else await sendQqPrivate(senderQq, ackLine);
+      return xMedia.handlePendingChoice({
+        bucketKey,
+        isGroup,
+        groupId,
+        senderQq,
+        cleanText: parsed.cleanText,
+      });
+    });
     if (handledChoice) return;
   }
 
@@ -1242,7 +1263,14 @@ async function onOneBotEvent(evt) {
         xMedia.rememberTweet(bucketKey, tw);
         const combinedRaw = [tw.rawText, tw.quote && tw.quote.rawText].filter(Boolean).join('\n');
         const hardTw = checkHardBlock(combinedRaw);
-        if (hardTw.blocked) return;
+        if (hardTw.blocked) {
+          if (parsed.atBot || !isGroup) {
+            const refuse = '这条推文触发了安全红线，我这边不能发出来哦～';
+            if (isGroup) await sendQqGroup(groupId, refuse);
+            else await sendQqPrivate(senderQq, refuse);
+          }
+          return;
+        }
 
         // Translate foreign main text & quoted text: prefer X's native Grok translation from fxtwitter `/zh`, fallback to Gemini Ultra
         let mainZh = '';
@@ -1407,8 +1435,13 @@ async function onOneBotEvent(evt) {
     return;
   }
 
-  // Rate limit for non-owner group chat
-  if (isGroup && !isOwner && !checkRateLimit(groupId)) return;
+  // Rate limit for non-owner group chat (always acknowledge direct calls so no instruction is ghosted!)
+  if (isGroup && !isOwner && !checkRateLimit(groupId)) {
+    if (directCall) {
+      await sendQqGroup(groupId, '收到啦～不过群里刚才刷太快触发了防风控保护，等我喘口气两分钟后再喊我哈！', { atUserId: senderQq });
+    }
+    return;
+  }
   const scope = isGroup ? 'group' : (isFu ? 'fu_dm' : 'owner_dm');
 
   // 6. All active tasks below ALWAYS preempt ambient listening!
@@ -1583,15 +1616,20 @@ async function onOneBotEvent(evt) {
     }
 
     if (isGroup) {
-      await sendQqGroup(groupId, replyText, { conversational: !(modRes && modRes.handled) });
-      pushCtx(getGroupCtx(groupId), 'assistant', replyText);
+      await sendQqGroup(groupId, replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～', { conversational: !(modRes && modRes.handled) });
+      pushCtx(getGroupCtx(groupId), 'assistant', replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～');
     } else if (scope === 'owner_dm') {
-      await sendQqPrivate(senderQq, replyText);
-      pushCtx(ownerDmContext, 'assistant', replyText, 20);
+      await sendQqPrivate(senderQq, replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～');
+      pushCtx(ownerDmContext, 'assistant', replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～', 20);
     } else {
-      await sendQqPrivate(senderQq, replyText);
-      fuAssistant.appendFuTurn('assistant', replyText);
+      await sendQqPrivate(senderQq, replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～');
+      fuAssistant.appendFuTurn('assistant', replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～');
     }
+  } catch (err) {
+    log('priority task err: ' + ((err && err.message) || err));
+    const fallback = '刚才处理这条指令时卡了一下，暂时没做成，稍后再喊我试试哈～';
+    if (isGroup) await sendQqGroup(groupId, fallback).catch(() => {});
+    else await sendQqPrivate(senderQq, fallback).catch(() => {});
   } finally {
     if (isGroup && pendingGroupCancels.has(groupId)) {
       pendingGroupCancels.get(groupId).delete(ac);
