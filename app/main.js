@@ -10734,7 +10734,8 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
         const gate = await isDshScreenAllowed();
         if (!gate.ok) { await notifier.sendTelegramMessage(gate.message || '屏幕查看权限当前已关闭。', opts); return; }
         const frame = await captureDisplayForAgent({ maxWidth: 1600, maxHeight: 1000, quality: 82 });
-        await notifier.sendTelegramPhoto(frame.data, '💻 台式机当前桌面（' + formatCurrentTimeTag() + '）', opts);
+        const clockStr = new Date().toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        await notifier.sendTelegramPhoto(frame.data, '💻 台式机当前桌面（' + clockStr + '）', opts);
         return;
       }
       const label = t === 'mac' ? '🖥️ Mac mini 当前桌面' : '🪟 Win11 虚拟机当前桌面';
@@ -10744,7 +10745,8 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       const ct = String(resp.headers.get('content-type') || '');
       if (resp.ok && ct.includes('image/')) {
         const buf = Buffer.from(await resp.arrayBuffer());
-        await notifier.sendTelegramPhoto(buf, `${label}（${formatCurrentTimeTag()}）`, opts);
+        const clockStr = new Date().toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        await notifier.sendTelegramPhoto(buf, `${label}（${clockStr}）`, opts);
       } else {
         const errJson = await resp.json().catch(() => ({}));
         await notifier.sendTelegramMessage(`⚠️ ${label}截取失败：${(errJson && errJson.error) || ('HTTP ' + resp.status)}`, opts);
@@ -11422,9 +11424,10 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       await notifier.answerCallbackQuery(callbackQueryId, '正在截屏查看桌面…');
       try {
         const frame = await captureDisplayForAgent({ maxWidth: 1280, maxHeight: 800, quality: 78 });
+        const clockStr = new Date().toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
         await notifier.sendTelegramPhoto(
           frame.data,
-          '当前电脑桌面（' + formatCurrentTimeTag() + '；注：Windows 安全桌面下的 UAC 弹窗本身可能不出现在截图中）',
+          '当前电脑桌面（' + clockStr + '；注：Windows 安全桌面下的 UAC 弹窗本身可能不出现在截图中）',
           { chatId }
         );
       } catch (err) {

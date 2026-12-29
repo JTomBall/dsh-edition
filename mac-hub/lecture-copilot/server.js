@@ -326,21 +326,108 @@ function createLectureServer(overrides = {}) {
     return null;
   }
 
-  async function processChunkInternal(sessionId, { audioBuffer, chunkIndex, elapsedSec, ext = 'm4a' }) {
-    const session = loadSession(sessionId);
-    if (!session) return { ok: false, statusCode: 404, error: 'session-not-found' };
+  let latestLectureSignal = null;
 
-    // Deduplicate retries from offline queue
-    const existing = (session.chunks || []).find((c) => Number(c.chunkIndex) === Number(chunkIndex));
-    if (existing) {
-      return { ok: true, duplicate: true, chunk: existing };
+  function detectSessionSubject(s) {
+    const txt = `${(s && s.title) || ''} ${(s && s.bookTitle) || ''}`;
+    if (/財務諸表|財表|财表/.test(txt)) return '財務諸表論';
+    if (/簿記|簿记/.test(txt)) return '簿記論';
+    return 'その他';
+  }
+
+  function emitSseToFinishedViewers(event, payload, excludeSid = '') {
+    for (const [sid, set] of sseClients.entries()) {
+      if (!set || !set.size || sid === excludeSid) continue;
+      const s = loadSession(sid);
+      if (s && s.status === 'finished') {
+        emitSse(sid, event, payload);
+      }
+    }
+  }
+
+  async function processChunkInternal(sessionId, { audioBuffer, chunkIndex, elapsedSec, ext = 'm4a' }) {
+    let targetSid = sessionId;
+    let session = loadSession(targetSid);
+    if (!session) return { ok: false, statusCode: 404, error: 'session-not-found' };
+    let redirectedSessionId = '';
+
+    // Never drop or corrupt audio posted by a stale tab still pointed at an already-finished session
+    if (session.status === 'finished') {
+      const allNow = listSessions();
+      const activeRec = (latestLectureSignal && latestLectureSignal.sessionId
+        && allNow.find((s) => s.id === latestLectureSignal.sessionId && s.status === 'recording'))
+        || allNow.find((s) => s.status === 'recording');
+      if (activeRec) {
+        targetSid = activeRec.id;
+        session = loadSession(targetSid);
+        redirectedSessionId = targetSid;
+        log(`chunk auto-redirected from finished ${sessionId} -> active ${targetSid} (${session.title})`);
+        emitSse(sessionId, 'rollover', {
+          oldSessionId: sessionId,
+          newSessionId: targetSid,
+          title: session.title,
+          subject: detectSessionSubject(session),
+        });
+      } else {
+        const sigFresh = latestLectureSignal && (Date.now() - Number(latestLectureSignal.at || 0) < 4 * 3600 * 1000);
+        const newId = 'lec_' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '_' + crypto.randomBytes(3).toString('hex');
+        const newTitle = (sigFresh && latestLectureSignal.fullTitle)
+          ? latestLectureSignal.fullTitle
+          : `${session.title}（续录 ${new Date().toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' })}）`;
+        const newSess = {
+          id: newId,
+          title: newTitle,
+          bookId: (sigFresh && latestLectureSignal.bookId) || session.bookId || '',
+          bookTitle: (sigFresh && latestLectureSignal.bookTitle) || session.bookTitle || '',
+          status: 'recording',
+          startedAt: new Date().toISOString(),
+          finishedAt: '',
+          durationSec: 0,
+          currentPage: 0,
+          chunks: [],
+          entries: [],
+          confused: [],
+          boards: [],
+          finalNotes: null,
+        };
+        saveSession(newSess);
+        targetSid = newId;
+        session = newSess;
+        redirectedSessionId = newId;
+        log(`chunk auto-created fresh session ${newId} (${newTitle}) from finished ${sessionId}`);
+        emitSse(sessionId, 'rollover', {
+          oldSessionId: sessionId,
+          newSessionId: newId,
+          title: newSess.title,
+          subject: detectSessionSubject(newSess),
+        });
+      }
     }
 
-    const dir = sessionDir(sessionId);
+    const audioHash = crypto.createHash('sha1').update(audioBuffer).digest('hex').slice(0, 12);
+    let effectiveChunkIndex = Number(chunkIndex) || 0;
+    let effectiveElapsedSec = Number(elapsedSec) || 0;
+
+    // Smart deduplication: only skip exact-same audio retries; never drop brand-new audio when chunkIndex restarts at 0
+    const existing = (session.chunks || []).find((c) => Number(c.chunkIndex) === effectiveChunkIndex);
+    if (existing) {
+      const sameHash = existing.audioHash && existing.audioHash === audioHash;
+      const veryRecentNoHash = !existing.audioHash && existing.receivedAt
+        && (Date.now() - Date.parse(existing.receivedAt) < 90 * 1000);
+      if (sameHash || veryRecentNoHash) {
+        return { ok: true, duplicate: true, chunk: existing, ...(redirectedSessionId ? { redirectedSessionId } : {}) };
+      }
+      const maxIdx = (session.chunks || []).reduce((m, c) => Math.max(m, Number(c.chunkIndex) || 0), -1);
+      effectiveChunkIndex = maxIdx + 1;
+      effectiveElapsedSec = Math.max(effectiveElapsedSec, (Number(session.durationSec) || 0) + 30);
+      log(`chunk index collision on ${targetSid}: remapped ${chunkIndex} -> ${effectiveChunkIndex} (new audioHash=${audioHash})`);
+    }
+
+    const dir = sessionDir(targetSid);
     const chunksDir = path.join(dir, 'chunks');
     fs.mkdirSync(chunksDir, { recursive: true });
     const safeExt = String(ext || 'm4a').replace(/[^a-zA-Z0-9]/g, '') || 'm4a';
-    const audioPath = path.join(chunksDir, `chunk_${String(chunkIndex).padStart(4, '0')}.${safeExt}`);
+    const audioPath = path.join(chunksDir, `chunk_${String(effectiveChunkIndex).padStart(4, '0')}.${safeExt}`);
     fs.writeFileSync(audioPath, audioBuffer);
 
     const book = session.bookId ? textbooks.getBook(session.bookId) : null;
@@ -363,9 +450,10 @@ function createLectureServer(overrides = {}) {
       : { pages: [], explicitPages: [], bestPage: session.currentPage || 0, linkedExercises: [] };
 
     const chunkRecord = {
-      chunkIndex: Number(chunkIndex),
-      elapsedSec: Number(elapsedSec) || 0,
+      chunkIndex: effectiveChunkIndex,
+      elapsedSec: effectiveElapsedSec,
       audioFile: path.basename(audioPath),
+      audioHash,
       text: transcript,
       silent: Boolean(asrRes.silent || !transcript),
       page: match.bestPage || null,
@@ -376,7 +464,7 @@ function createLectureServer(overrides = {}) {
 
     session.chunks = session.chunks || [];
     session.chunks.push(chunkRecord);
-    session.durationSec = Math.max(Number(session.durationSec) || 0, Number(elapsedSec) || 0);
+    session.durationSec = Math.max(Number(session.durationSec) || 0, effectiveElapsedSec);
     // Page-jump guard: only advance session.currentPage on explicit spoken page numbers or nearby non-chitchat matches (<=400)
     const hasExplicitPage = Array.isArray(match.explicitPages) && match.explicitPages.length > 0;
     const isSanePageJump = (cand) => {
@@ -449,8 +537,16 @@ function createLectureServer(overrides = {}) {
     }
 
     saveSession(session);
-    emitSse(sessionId, 'chunk', { chunk: chunkRecord, entry, currentPage: session.currentPage || 0 });
-    return { ok: true, chunk: chunkRecord, entry, currentPage: session.currentPage || 0 };
+    emitSse(targetSid, 'chunk', { chunk: chunkRecord, entry, currentPage: session.currentPage || 0 });
+    return {
+      ok: true,
+      sessionId: targetSid,
+      ...(redirectedSessionId ? { redirectedSessionId } : {}),
+      effectiveChunkIndex,
+      chunk: chunkRecord,
+      entry,
+      currentPage: session.currentPage || 0,
+    };
   }
 
   async function finishSessionById(sid) {
@@ -605,10 +701,11 @@ function createLectureServer(overrides = {}) {
           booksCount: textbooks.listBooks().length,
           sessionsCount: listSessions().length,
           activeSession: listSessions().find((s) => s.status === 'recording') || null,
+          latestSignal: latestLectureSignal,
         });
       }
 
-      // Loopback-only automatic lecture title/rollover signal from SharePoint auto-next v3 script
+      // Loopback-only automatic lecture title/rollover signal from SharePoint auto-next script
       if (u.pathname === '/api/lecture-signal' && (req.method === 'GET' || req.method === 'POST')) {
         const remIp = String((req.socket && req.socket.remoteAddress) || '');
         const isLoopback = remIp === '127.0.0.1' || remIp === '::1' || remIp === '::ffff:127.0.0.1';
@@ -640,27 +737,41 @@ function createLectureServer(overrides = {}) {
         }) || null;
 
         const allSessions = listSessions();
-        const subjRecording = allSessions.find((s) => {
-          if (s.status !== 'recording') return false;
-          const sSubj = /財務諸表|財表|财表/.test(`${s.title} ${s.bookTitle}`)
-            ? '財務諸表論'
-            : (/簿記|簿记/.test(`${s.title} ${s.bookTitle}`) ? '簿記論' : 'その他');
-          return sSubj === normSubj;
-        });
 
+        // 1) Exact same title is already recording -> reuse it (and gently notify idle/finished viewers)
+        const sameTitleRec = allSessions.find((s) =>
+          s.status === 'recording' && (normKey(s.title) === normKey(fullTitle) || normKey(s.title) === normKey(rawTitle))
+        );
+        if (sameTitleRec) {
+          latestLectureSignal = {
+            title: rawTitle, fullTitle: sameTitleRec.title, subject: normSubj,
+            bookId: sameTitleRec.bookId || (matchedBook ? matchedBook.id : ''),
+            bookTitle: sameTitleRec.bookTitle || (matchedBook ? matchedBook.title : ''),
+            sessionId: sameTitleRec.id, at: Date.now(),
+          };
+          emitSseToFinishedViewers('rollover', {
+            oldSessionId: '', newSessionId: sameTitleRec.id, title: sameTitleRec.title, subject: normSubj,
+          }, sameTitleRec.id);
+          return sendJson(200, { ok: true, action: 'same-lecture', sessionId: sameTitleRec.id, title: sameTitleRec.title });
+        }
+
+        // 2) Same subject has an active recording session with a different title -> rename (if empty) or rollover
+        const subjRecording = allSessions.find((s) => s.status === 'recording' && detectSessionSubject(s) === normSubj);
         if (subjRecording) {
-          if (normKey(subjRecording.title) === normKey(fullTitle) || normKey(subjRecording.title) === normKey(rawTitle)) {
-            return sendJson(200, { ok: true, action: 'same-lecture', sessionId: subjRecording.id, title: subjRecording.title });
-          }
           const curSess = loadSession(subjRecording.id);
           const dryCount = ((curSess && curSess.entries) || []).filter((e) => e.status !== 'chitchat').length;
-          if (curSess && dryCount <= 2) {
+          if (curSess && dryCount <= 2 && (curSess.chunks || []).length <= 4) {
             curSess.title = fullTitle;
             if (!curSess.bookId && matchedBook) {
               curSess.bookId = matchedBook.id;
               curSess.bookTitle = matchedBook.title;
             }
             saveSession(curSess);
+            latestLectureSignal = {
+              title: rawTitle, fullTitle, subject: normSubj,
+              bookId: curSess.bookId, bookTitle: curSess.bookTitle,
+              sessionId: curSess.id, at: Date.now(),
+            };
             emitSse(curSess.id, 'snapshot', curSess);
             log(`lecture-signal renamed ${curSess.id} -> ${fullTitle}`);
             return sendJson(200, { ok: true, action: 'renamed', sessionId: curSess.id, title: fullTitle });
@@ -683,18 +794,70 @@ function createLectureServer(overrides = {}) {
             finalNotes: null,
           };
           saveSession(newSess);
+          latestLectureSignal = {
+            title: rawTitle, fullTitle, subject: normSubj,
+            bookId: newSess.bookId, bookTitle: newSess.bookTitle,
+            sessionId: newId, at: Date.now(),
+          };
           log(`lecture-signal rollover (${normSubj}): ${subjRecording.id} -> ${newId} (${fullTitle}) event=${evType}`);
-          emitSse(subjRecording.id, 'rollover', {
-            oldSessionId: subjRecording.id,
-            newSessionId: newId,
-            title: fullTitle,
-            subject: normSubj,
-          });
+          const rollPayload = { oldSessionId: subjRecording.id, newSessionId: newId, title: fullTitle, subject: normSubj };
+          emitSse(subjRecording.id, 'rollover', rollPayload);
+          emitSseToFinishedViewers('rollover', rollPayload, newId);
           finishSessionById(subjRecording.id).catch((e) => log('auto-finish err: ' + ((e && e.message) || e)));
           return sendJson(200, { ok: true, action: 'rollover', oldSessionId: subjRecording.id, newSessionId: newId, title: fullTitle });
         }
 
-        return sendJson(200, { ok: true, action: 'noted-idle', subject: normSubj, title: fullTitle });
+        // 3) No active recording for this subject yet: avoid re-cloning an already-finished identical lecture unless forced
+        const sameTitleFinished = allSessions.find((s) =>
+          s.status === 'finished' && (normKey(s.title) === normKey(fullTitle) || normKey(s.title) === normKey(rawTitle))
+        );
+        if (sameTitleFinished && evType !== 'force') {
+          latestLectureSignal = {
+            title: rawTitle, fullTitle: sameTitleFinished.title, subject: normSubj,
+            bookId: sameTitleFinished.bookId || (matchedBook ? matchedBook.id : ''),
+            bookTitle: sameTitleFinished.bookTitle || (matchedBook ? matchedBook.title : ''),
+            sessionId: sameTitleFinished.id, at: Date.now(),
+          };
+          return sendJson(200, { ok: true, action: 'already-finished', sessionId: sameTitleFinished.id, title: sameTitleFinished.title });
+        }
+
+        // 4) Brand-new lecture detected while idle/archived -> auto-create recording session & pull open tabs over!
+        const newId = 'lec_' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '_' + crypto.randomBytes(3).toString('hex');
+        const newSess = {
+          id: newId,
+          title: fullTitle,
+          bookId: matchedBook ? matchedBook.id : '',
+          bookTitle: matchedBook ? matchedBook.title : '',
+          status: 'recording',
+          startedAt: new Date().toISOString(),
+          finishedAt: '',
+          durationSec: 0,
+          currentPage: 0,
+          chunks: [],
+          entries: [],
+          confused: [],
+          boards: [],
+          finalNotes: null,
+        };
+        saveSession(newSess);
+        latestLectureSignal = {
+          title: rawTitle, fullTitle, subject: normSubj,
+          bookId: newSess.bookId, bookTitle: newSess.bookTitle,
+          sessionId: newId, at: Date.now(),
+        };
+        log(`lecture-signal auto-created (${normSubj}): ${newId} (${fullTitle}) book=${newSess.bookTitle || 'none'} event=${evType}`);
+        emitSseToFinishedViewers('rollover', {
+          oldSessionId: '', newSessionId: newId, title: fullTitle, subject: normSubj,
+        }, newId);
+        return sendJson(200, {
+          ok: true,
+          action: 'created',
+          sessionId: newId,
+          title: fullTitle,
+          subject: normSubj,
+          bookId: newSess.bookId,
+          bookTitle: newSess.bookTitle,
+        });
       }
 
       if (!isAuthorized(req, u)) {

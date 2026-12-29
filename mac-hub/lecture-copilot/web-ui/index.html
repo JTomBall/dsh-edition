@@ -998,7 +998,7 @@ async function uploadAudioSlice(blob, ext, idx, elapsedSec) {
   if (!blob || blob.size < 1000 || !activeSessionId) return;
   try {
     const buf = await blob.arrayBuffer();
-    await fetch(apiUrl(`/api/sessions/${encodeURIComponent(activeSessionId)}/chunk`), {
+    const res = await fetch(apiUrl(`/api/sessions/${encodeURIComponent(activeSessionId)}/chunk`), {
       method: 'POST',
       headers: authHeaders({
         'Content-Type': blob.type || 'audio/webm',
@@ -1007,7 +1007,15 @@ async function uploadAudioSlice(blob, ext, idx, elapsedSec) {
         'X-File-Ext': ext,
       }),
       body: buf,
-    });
+    }).then((x) => x.json()).catch(() => null);
+    if (res && res.redirectedSessionId && res.redirectedSessionId !== activeSessionId) {
+      showLecNotice('⏭ 已自动切换到正在进行的最新课堂，音轨不会写入旧归档页');
+      if (typeof res.effectiveChunkIndex === 'number') capChunkIdx = Math.max(capChunkIdx, res.effectiveChunkIndex + 1);
+      await refreshSessions();
+      openSession(res.redirectedSessionId, { forceRollover: true });
+    } else if (res && res.ok === false) {
+      showLecNotice('⚠️ 音频分段处理失败：' + (res.error || '请检查语音服务'), true);
+    }
   } catch (e) {
     console.error('chunk upload err', e);
   }
@@ -1044,8 +1052,20 @@ function recordNextSlice() {
 }
 
 async function startCapture(mode) {
-  if (!activeSessionId) {
-    await startNewSession();
+  // Never record new audio into an already-finished (archived) session!
+  if (!activeSessionId || (currentSessionObj && currentSessionObj.status === 'finished')) {
+    await refreshSessions();
+    const activeRec = allSessionsCache.find((s) => s.status === 'recording' && detectSubject(s) === activeSubject)
+      || allSessionsCache.find((s) => s.status === 'recording');
+    if (activeRec) {
+      openSession(activeRec.id, { forceRollover: true });
+      const detail = await fetch(apiUrl(`/api/sessions/${encodeURIComponent(activeRec.id)}`), { headers: authHeaders() })
+        .then((x) => x.json()).catch(() => null);
+      if (detail && detail.ok && detail.session) renderSession(detail.session);
+      showLecNotice(`🔴 已自动切到进行中的课堂：${activeRec.title}`);
+    } else {
+      await startNewSession();
+    }
     if (!activeSessionId) return alert('请先新建或选择一个课堂');
   }
   if (!navigator.mediaDevices) {
@@ -1075,8 +1095,14 @@ async function startCapture(mode) {
       capModeLabel = '麦克风';
     }
     capRunning = true;
-    capChunkIdx = 0;
-    capStartedAt = Date.now();
+    const prevChunks = (currentSessionObj && currentSessionObj.status === 'recording' && Array.isArray(currentSessionObj.chunks))
+      ? currentSessionObj.chunks.length
+      : 0;
+    const prevDur = (currentSessionObj && currentSessionObj.status === 'recording')
+      ? (Number(currentSessionObj.durationSec) || 0)
+      : 0;
+    capChunkIdx = prevChunks;
+    capStartedAt = Date.now() - prevDur * 1000;
     updateCapUi();
     capTickTimer = setInterval(updateCapUi, 1000);
     recordNextSlice();
