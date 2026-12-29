@@ -5726,16 +5726,18 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
           theater: (theaterRes && theaterRes.ok) ? theaterRes.theater : null,
         });
       }
-      if (u.pathname === '/api/jarvis/sleep' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        const delaySec = body.delaySec != null ? Number(body.delaySec) : 30;
-        const durationMin = body.durationMin != null ? Number(body.durationMin) : 120;
-        const r = await phonePcGuard.startSleepMode({ delaySec, durationMin, source: body.source || 'jarvis', silent: body.silent === true });
+      if (u.pathname === '/api/jarvis/sleep' && (req.method === 'POST' || req.method === 'GET')) {
+        const body = req.method === 'POST' ? await readJsonBody(req) : {};
+        const delaySec = body.delaySec != null ? Number(body.delaySec) : (u.searchParams.get('delay') != null ? Number(u.searchParams.get('delay')) : 30);
+        const durationMin = body.durationMin != null ? Number(body.durationMin) : (u.searchParams.get('duration') != null ? Number(u.searchParams.get('duration')) : 480);
+        const source = body.source || u.searchParams.get('source') || 'jarvis';
+        const silent = body.silent === true || u.searchParams.get('silent') !== '0';
+        const r = await phonePcGuard.startSleepMode({ delaySec, durationMin, source, silent });
         return send(200, r);
       }
-      if (u.pathname === '/api/jarvis/wake' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        const sleepInfo = phonePcGuard.endSleepMode('jarvis-wake');
+      if (u.pathname === '/api/jarvis/wake' && (req.method === 'POST' || req.method === 'GET')) {
+        const body = req.method === 'POST' ? await readJsonBody(req) : {};
+        const sleepInfo = phonePcGuard.endSleepMode(body.source || u.searchParams.get('source') || 'jarvis-wake');
         const [haStates, lectureSnap] = await Promise.all([
           fetchAllHaStatesQuick().catch(() => []),
           homeScenarios.fetchLectureWatchdogSnapshot({
@@ -5752,7 +5754,8 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
           airflow,
           phoneStatus: phonePcGuard.getStatus(),
         });
-        if (body.pushTelegram === true && mobileNotifier && mobileNotifier.telegramReady()) {
+        const shouldPush = body.pushTelegram === true || u.searchParams.get('push') === '1' || u.searchParams.get('push') === 'true';
+        if (shouldPush && mobileNotifier && mobileNotifier.telegramReady()) {
           mobileNotifier.sendTelegramMessage(briefText).catch(() => {});
         }
         return send(200, { ok: true, sleepInfo, airflow, lectureSnap, briefText });
