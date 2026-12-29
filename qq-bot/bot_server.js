@@ -89,7 +89,7 @@ const DEFAULT_CONFIG = {
   ambientChimeEnabled: true,
   ambientChimeCooldownMs: 120_000,
   activeConvWindowMs: 90_000,
-  icebreakerSilenceMs: 30 * 60 * 1000,
+  icebreakerSilenceMs: 5 * 60 * 1000,
   delayMinMs: 1000,
   delayMaxMs: 2000,
   saucenaoApiKey: '',
@@ -1584,10 +1584,10 @@ async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText
     return false;
   }
 
-  // Detect Quiet-Room Icebreaker: bot spoke last, silence >= icebreakerSilenceMs (default 30 min),
+  // Detect Quiet-Room Icebreaker: bot spoke last, silence >= icebreakerSilenceMs (default 5 min),
   // and this is the VERY FIRST human message since the bot spoke (survives hot restarts via persisted gctx!).
   const gid = String(groupId);
-  const icebreakerMs = Math.max(5 * 60 * 1000, Number(config.icebreakerSilenceMs || 30 * 60 * 1000));
+  const icebreakerMs = Math.max(60 * 1000, Number(config.icebreakerSilenceMs || 5 * 60 * 1000));
   const gctxAll = getGroupCtx(groupId);
   const prevTurn = gctxAll.length >= 2 ? gctxAll[gctxAll.length - 2] : null;
   const memSilenceMs = (groupHadHumanSinceBot.get(gid) === false && lastGroupAnyBotSendAt.has(gid))
