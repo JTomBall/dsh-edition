@@ -55,6 +55,7 @@ const { createMarketWatchService } = require(path.join(APP_DIR, 'market_watch'))
 const { createPortfolioTracker, parsePortfolioChatIntent } = require(path.join(APP_DIR, 'portfolio_tracker'));
 const { createProfitGuardService, parseGuardChatIntent, formatMetric: formatGuardMetric } = require(path.join(APP_DIR, 'profit_guard'));
 const { createKabuGateway } = require(path.join(APP_DIR, 'kabu_gateway'));
+const { createKabuAdvisor } = require(path.join(APP_DIR, 'kabu_advisor'));
 const { createMarketRitualService } = require(path.join(APP_DIR, 'market_ritual'));
 const docScanner = require(path.join(APP_DIR, 'doc_scanner'));
 const { createMailParcelManager, parseMailParcelChatIntent } = require(path.join(APP_DIR, 'mail_parcel_manager'));
@@ -1800,6 +1801,27 @@ const kabuGateway = createKabuGateway({
   secretDir: DATA_DIR,
   log,
 });
+const kabuAdvisor = createKabuAdvisor({
+  storageFile: path.join(USER_ACCOUNTS_DIR, 'kabu-advisor.json'),
+  kabuGateway,
+  log,
+  onAdvice: async (card) => {
+    try {
+      if (mobileNotifier && mobileNotifier.telegramReady()) {
+        await mobileNotifier.sendTelegramMessage(kabuAdvisor.formatAdviceTelegramText(card), {
+          replyMarkup: kabuAdvisor.buildAdviceTelegramMarkup(card),
+        });
+      }
+    } catch (e) {
+      log('kabu-advisor notify err: ' + ((e && e.message) || e));
+    }
+  },
+});
+kabuAdvisor.start();
+
+function isMacKabuPrimary() {
+  return Boolean(kabuGateway && kabuGateway.config && (kabuGateway.config.vmHost || kabuGateway.config.vmMac || kabuGateway.config.remoteBaseUrl));
+}
 
 const marketRitual = createMarketRitualService({
   storageFile: path.join(USER_ACCOUNTS_DIR, 'market-ritual.json'),
@@ -1944,6 +1966,7 @@ const telegramBotExt = createTelegramBotExt({
   portfolioTracker,
   profitGuard,
   kabuGateway,
+  kabuAdvisor,
   marketRitual,
   docScanner,
   mailParcel,
@@ -5410,8 +5433,25 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         }
         return send(200, { ok: true, backend: 'mac-mini', triggered: Boolean(localRes && localRes.shouldNotify), reason: (localRes && localRes.reason) || 'notified' });
       }
+      if (u.pathname === '/api/kabu/vm-proxy.ps1' && req.method === 'GET') {
+        const psCandidates = [
+          path.join(os.homedir(), 'Downloads', 'utm-setup', 'kabu-vm-proxy.ps1'),
+          path.join(ROOT_DIR, 'scripts', 'kabu-vm-proxy.ps1'),
+        ];
+        const found = psCandidates.find((p) => fs.existsSync(p));
+        if (!found) return send(404, { ok: false, error: 'proxy-script-not-found' });
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end(fs.readFileSync(found, 'utf8'));
+        return;
+      }
       if (u.pathname === '/api/kabu/dashboard' && req.method === 'GET') {
         const env = u.searchParams.get('env') === 'sim' ? 'sim' : 'live';
+        if (isMacKabuPrimary()) {
+          const vmRes = await kabuGateway.fetchDashboard(env);
+          if (vmRes && typeof vmRes === 'object') {
+            return send(200, { ...vmRes, backend: 'mac-utm-vm', vmBaseUrl: kabuGateway.getBaseUrl(env) });
+          }
+        }
         const pcRes = await proxyPcEndpoint(`/api/pc/kabu/dashboard?env=${encodeURIComponent(env)}`, 'GET', null, 11000);
         if (pcRes && typeof pcRes === 'object' && ('ports' in pcRes || 'summary' in pcRes || pcRes.offline)) {
           return send(200, { ...pcRes, backend: 'windows-pc' });
@@ -5421,13 +5461,13 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
           pcOffline: true,
           env,
           fetchedAt: Date.now(),
-          error: (pcRes && pcRes.error) || '台式机离线或桌面大肥鱼未在线，暂无法直连本机 kabuステーション API',
+          error: (pcRes && pcRes.error) || 'Mac mini UTM 虚拟机内的 kabu-vm-proxy 尚未启动（请先在 Win11 虚机启动 kabuステーション 与代理）',
           ports: { live: false, sim: false },
           guard: {
             allowRealOrder: Boolean(kabuGateway && kabuGateway.config && kabuGateway.config.allowRealOrder),
             frozen: Boolean(kabuGateway && kabuGateway.config && kabuGateway.config.frozen),
-            maxOrderJpy: Number(kabuGateway && kabuGateway.config && kabuGateway.config.maxOrderJpy) || 100000,
-            maxDailyJpy: Number(kabuGateway && kabuGateway.config && kabuGateway.config.maxDailyJpy) || 300000,
+            maxOrderJpy: Number(kabuGateway && kabuGateway.config && kabuGateway.config.maxOrderJpy) || 1000000,
+            maxDailyJpy: Number(kabuGateway && kabuGateway.config && kabuGateway.config.maxDailyJpy) || 2000000,
             dailyUsed: (kabuGateway && kabuGateway.config && kabuGateway.config.dailyUsed) || { amountJpy: 0, orderCount: 0 },
             whitelist: (kabuGateway && kabuGateway.config && kabuGateway.config.whitelist) || [],
           },
@@ -5438,50 +5478,80 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
       if (u.pathname === '/api/kabu/board' && req.method === 'GET') {
         const sym = u.searchParams.get('symbol') || '1346';
         const env = u.searchParams.get('env') === 'sim' ? 'sim' : 'live';
+        if (isMacKabuPrimary()) {
+          const vmRes = await kabuGateway.fetchBoard(sym, env);
+          return send(vmRes && vmRes.ok ? 200 : 502, { ...(vmRes || { ok: false }), backend: 'mac-utm-vm' });
+        }
         const pcRes = await proxyPcEndpoint(`/api/pc/kabu/board?symbol=${encodeURIComponent(sym)}&env=${encodeURIComponent(env)}`, 'GET', null, 8500);
         return send(pcRes && pcRes.ok ? 200 : 502, pcRes || { ok: false, error: '台式机离线' });
       }
       if (u.pathname === '/api/kabu/proposal' && req.method === 'POST') {
         const body = await readJsonBody(req);
+        if (isMacKabuPrimary()) {
+          const r = kabuGateway.createOrderProposal(body || {});
+          return send(r && r.ok ? 200 : 400, { ...r, proposals: kabuGateway.getPendingProposals(), backend: 'mac-utm-vm' });
+        }
         const pcRes = await proxyPcEndpoint('/api/pc/kabu/proposal', 'POST', body || {}, 6000);
         return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
       }
       if (u.pathname === '/api/kabu/confirm' && req.method === 'POST') {
         const body = await readJsonBody(req);
+        if (isMacKabuPrimary()) {
+          const r = await kabuGateway.confirmAndSendOrder(body && body.token);
+          return send(r && r.ok ? 200 : 400, { ...r, proposals: kabuGateway.getPendingProposals(), backend: 'mac-utm-vm' });
+        }
         const pcRes = await proxyPcEndpoint('/api/pc/kabu/confirm', 'POST', body || {}, 10000);
         return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
       }
       if (u.pathname === '/api/kabu/cancel' && req.method === 'POST') {
         const body = await readJsonBody(req);
+        if (isMacKabuPrimary()) {
+          const r = kabuGateway.cancelProposal(body && body.token);
+          return send(r && r.ok ? 200 : 400, { ...r, proposals: kabuGateway.getPendingProposals(), backend: 'mac-utm-vm' });
+        }
         const pcRes = await proxyPcEndpoint('/api/pc/kabu/cancel', 'POST', body || {}, 5000);
         return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
       }
       if (u.pathname === '/api/kabu/control' && req.method === 'POST') {
         const body = await readJsonBody(req);
+        if (isMacKabuPrimary()) {
+          const act = String((body && body.action) || '').toLowerCase();
+          if (act === 'freeze') return send(200, await kabuGateway.emergencyStop());
+          if (act === 'unfreeze') return send(200, kabuGateway.unfreeze());
+          return send(200, { ok: true, backend: 'mac-utm-vm', note: 'kabu 运行在 Mac mini UTM 虚拟机后台，无需桌面窗口操作' });
+        }
         const pcRes = await proxyPcEndpoint('/api/pc/kabu/control', 'POST', body || {}, 7000);
         return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
       }
       if (u.pathname === '/api/kabu/advisor' && req.method === 'GET') {
+        if (isMacKabuPrimary()) return send(200, { ...kabuAdvisor.getState(), backend: 'mac-utm-vm' });
         const pcRes = await proxyPcEndpoint('/api/pc/kabu/advisor', 'GET', null, 5000);
         return send(200, pcRes && pcRes.ok ? pcRes : { ok: false, pcOffline: true, advisoryOnly: true, adviceCards: [], error: (pcRes && pcRes.error) || '台式机离线' });
       }
       if (u.pathname === '/api/kabu/advisor/scan' && req.method === 'POST') {
         const body = await readJsonBody(req);
+        if (isMacKabuPrimary()) {
+          const r = await kabuAdvisor.runScan({ env: body && body.env === 'sim' ? 'sim' : 'live', manual: true, includeDrill: body && body.includeDrill !== false });
+          return send(200, { ...r, backend: 'mac-utm-vm' });
+        }
         const pcRes = await proxyPcEndpoint('/api/pc/kabu/advisor/scan', 'POST', body || {}, 12000);
         return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
       }
       if (u.pathname === '/api/kabu/advisor/config' && req.method === 'POST') {
         const body = await readJsonBody(req);
+        if (isMacKabuPrimary()) return send(200, kabuAdvisor.updateConfig(body || {}));
         const pcRes = await proxyPcEndpoint('/api/pc/kabu/advisor/config', 'POST', body || {}, 5000);
         return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
       }
       if (u.pathname === '/api/kabu/advisor/dismiss' && req.method === 'POST') {
         const body = await readJsonBody(req);
+        if (isMacKabuPrimary()) return send(200, kabuAdvisor.dismissAdvice(body || {}));
         const pcRes = await proxyPcEndpoint('/api/pc/kabu/advisor/dismiss', 'POST', body || {}, 5000);
         return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
       }
       if (u.pathname === '/api/kabu/advisor/draft' && req.method === 'POST') {
         const body = await readJsonBody(req);
+        if (isMacKabuPrimary()) return send(200, kabuAdvisor.createDraftFromAdvice(body || {}));
         const pcRes = await proxyPcEndpoint('/api/pc/kabu/advisor/draft', 'POST', body || {}, 6000);
         return send(pcRes && pcRes.ok ? 200 : 400, pcRes || { ok: false, error: '台式机离线' });
       }

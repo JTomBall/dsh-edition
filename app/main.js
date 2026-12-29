@@ -12606,7 +12606,11 @@ const kabuAdvisor = createKabuAdvisor({
     }
   },
 });
-kabuAdvisor.start();
+if (kabuGateway && kabuGateway.config && kabuGateway.config.enabled !== false) {
+  kabuAdvisor.start();
+} else {
+  log('kabu-advisor standby (Windows kabuGateway.enabled=false; Mac mini UTM VM is primary)');
+}
 
 const marketRitual = createMarketRitualService({
   storageFile: path.join(USER_ACCOUNTS_DIR, 'market-ritual.json'),

@@ -53,6 +53,56 @@ function loadWindowsDpapiFile(filePath) {
   }
 }
 
+function getMacHardwareKey() {
+  if (process.platform !== 'darwin') return null;
+  try {
+    const out = execFileSync('/usr/sbin/ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice'], {
+      encoding: 'utf8',
+      timeout: 3000,
+    });
+    const m = out.match(/"IOPlatformUUID"\s*=\s*"([^"]+)"/);
+    const uuid = m ? m[1] : '';
+    if (!uuid) return null;
+    return crypto.createHash('sha256').update('fishpet-kabu-mac-v1:' + uuid).digest();
+  } catch {
+    return null;
+  }
+}
+
+function loadMacEncryptedSecret(filePath, fieldName) {
+  if (process.platform !== 'darwin' || !filePath || !fs.existsSync(filePath)) return '';
+  try {
+    const key = getMacHardwareKey();
+    if (!key) return '';
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!raw || !raw.iv || !raw.tag || !raw.ct) return '';
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(raw.iv, 'base64'));
+    decipher.setAuthTag(Buffer.from(raw.tag, 'base64'));
+    const plain = Buffer.concat([decipher.update(Buffer.from(raw.ct, 'base64')), decipher.final()]).toString('utf8');
+    const obj = JSON.parse(plain);
+    return String((obj && obj[fieldName]) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function resolveMacUtmVmIp(vmMac, fallbackHost = '') {
+  if (process.platform === 'darwin' && vmMac) {
+    try {
+      const leases = fs.readFileSync('/var/db/dhcpd_leases', 'utf8');
+      const normMac = String(vmMac).toLowerCase().trim();
+      const blocks = leases.split('}');
+      for (const blk of blocks) {
+        if (blk.toLowerCase().includes(normMac)) {
+          const m = blk.match(/ip_address\s*=\s*([0-9.]+)/);
+          if (m && m[1]) return m[1].trim();
+        }
+      }
+    } catch {}
+  }
+  return String(fallbackHost || '').trim();
+}
+
 class KabuGatewayService {
   constructor(options = {}) {
     this.storageFile = options.storageFile || '';
@@ -71,6 +121,10 @@ class KabuGatewayService {
       remoteToken: '',
       livePort: 18080,
       simPort: 18081,
+      vmHost: '',
+      vmMac: '',
+      vmLivePort: 18082,
+      vmSimPort: 18083,
       allowRealOrder: false, // 默认安全锁：只允许模拟/只读，需显式开启才放行真单
       frozen: false, // 一键紧急熔断状态
       maxOrderJpy: 100000, // 单笔上限（默认 10 万日元）
@@ -142,6 +196,21 @@ class KabuGatewayService {
         return val;
       }
     }
+    if (process.platform === 'darwin') {
+      const macEncPaths = [
+        storageDir ? path.join(storageDir, 'kabu-secrets.mac.enc') : '',
+        this.secretDir ? path.join(this.secretDir, 'user-accounts', 'kabu-secrets.mac.enc') : '',
+        this.secretDir ? path.join(this.secretDir, 'kabu-secrets.mac.enc') : '',
+      ].filter(Boolean);
+      const field = isSim ? 'simApiPassword' : 'liveApiPassword';
+      for (const p of Array.from(new Set(macEncPaths))) {
+        const val = loadMacEncryptedSecret(p, field) || (isSim ? loadMacEncryptedSecret(p, 'liveApiPassword') : '');
+        if (val) {
+          this[cacheKey] = val;
+          return val;
+        }
+      }
+    }
     return '';
   }
 
@@ -164,12 +233,33 @@ class KabuGatewayService {
         return val;
       }
     }
+    if (process.platform === 'darwin') {
+      const macEncPaths = [
+        storageDir ? path.join(storageDir, 'kabu-secrets.mac.enc') : '',
+        this.secretDir ? path.join(this.secretDir, 'user-accounts', 'kabu-secrets.mac.enc') : '',
+        this.secretDir ? path.join(this.secretDir, 'kabu-secrets.mac.enc') : '',
+      ].filter(Boolean);
+      for (const p of Array.from(new Set(macEncPaths))) {
+        const val = loadMacEncryptedSecret(p, 'tradePassword');
+        if (val) {
+          this._cachedTradePass = val;
+          return val;
+        }
+      }
+    }
     return '';
   }
 
   getBaseUrl(env = 'live') {
     if (this.config.remoteBaseUrl) {
       return String(this.config.remoteBaseUrl).replace(/\/+$/, '') + (env === 'sim' ? '/sim' : '');
+    }
+    if (this.config.vmHost || this.config.vmMac) {
+      const host = resolveMacUtmVmIp(this.config.vmMac, this.config.vmHost);
+      if (host) {
+        const port = env === 'sim' ? (Number(this.config.vmSimPort) || 18083) : (Number(this.config.vmLivePort) || 18082);
+        return `http://${host}:${port}/kabusapi`;
+      }
     }
     const port = env === 'sim' ? (this.config.simPort || 18081) : (this.config.livePort || 18080);
     return `http://localhost:${port}/kabusapi`;
