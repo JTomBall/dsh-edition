@@ -36,6 +36,8 @@ function createPhonePcGuard({
   checkPcActivity,
   controlPc,
   notify,
+  onGymAutoCheckin,
+  onZoneDepart,
   log = () => {},
 } = {}) {
   let state = {
@@ -54,6 +56,18 @@ function createPhonePcGuard({
     lastFocusActive: false,
     lastFocusName: '',
     lastCheckedAt: 0,
+    zoneTrack: {
+      currentZoneId: '',
+      currentZoneRaw: '',
+      enteredAt: 0,
+      confirmedZoneId: '',
+      confirmedLabel: '',
+      confirmedDwellMin: 0,
+      leftPendingZoneId: '',
+      leftPendingAt: 0,
+      checkedInDayByGym: {},
+      lastDepartPushAtByZone: {},
+    },
     sleepSession: {
       active: false,
       startedAt: 0,
@@ -77,6 +91,12 @@ function createPhonePcGuard({
           ...raw,
           homeWifiSsids: Array.isArray(raw.homeWifiSsids) && raw.homeWifiSsids.length ? raw.homeWifiSsids : [...DEFAULT_HOME_WIFI_SSIDS],
           homeWifiPrefixes: Array.isArray(raw.homeWifiPrefixes) && raw.homeWifiPrefixes.length ? raw.homeWifiPrefixes : [...DEFAULT_HOME_WIFI_PREFIXES],
+          zoneTrack: {
+            ...state.zoneTrack,
+            ...(raw.zoneTrack || {}),
+            checkedInDayByGym: { ...(raw.zoneTrack && raw.zoneTrack.checkedInDayByGym ? raw.zoneTrack.checkedInDayByGym : {}) },
+            lastDepartPushAtByZone: { ...(raw.zoneTrack && raw.zoneTrack.lastDepartPushAtByZone ? raw.zoneTrack.lastDepartPushAtByZone : {}) },
+          },
           sleepSession: { ...state.sleepSession, ...(raw.sleepSession || {}) },
         };
       }
@@ -200,6 +220,136 @@ function createPhonePcGuard({
     return { ok: true, wasSleeping: prev.active, sleptMin, startedAt: prev.startedAt };
   }
 
+  function getJstDayKey(ts = Date.now()) {
+    return new Date(ts + 9 * 3600 * 1000).toISOString().slice(0, 10);
+  }
+
+  function classifyZone(rawState) {
+    const s = String(rawState || '').trim();
+    const low = s.toLowerCase();
+    if (!s || low === 'unknown' || low === 'unavailable') return { id: 'unknown', label: '', etaHomeMin: 0, minDwellMin: 0, gymId: '' };
+    if (low === 'home' || s === '在家' || s === '我的家') return { id: 'home', label: '家', etaHomeMin: 0, minDwellMin: 0, gymId: '' };
+    if (low === 'not_home' || s === '离家') return { id: 'not_home', label: '', etaHomeMin: 0, minDwellMin: 0, gymId: '' };
+    if (/school|大原|水道橋|水道桥/i.test(s)) return { id: 'school', label: '大原簿記学校 水道橋', etaHomeMin: 60, minDwellMin: 15, gymId: '' };
+    if (/gym\s*1|anytime|新鎌ヶ谷|新镰谷/i.test(s)) return { id: 'gym_1', label: 'Anytime Fitness 新鎌ヶ谷', etaHomeMin: 22, minDwellMin: 12, gymId: 'gym_1' };
+    if (/gym\s*2|chocozap|白井堀込/i.test(s)) return { id: 'gym_2', label: 'chocoZAP 白井堀込', etaHomeMin: 6, minDwellMin: 8, gymId: 'gym_2' };
+    return { id: 'custom_' + low.replace(/[^a-z0-9]+/g, '_'), label: s, etaHomeMin: 30, minDwellMin: 12, gymId: '' };
+  }
+
+  async function processZoneTracking(personEnt, now) {
+    if (!personEnt) return;
+    const zt = state.zoneTrack;
+    const raw = String(personEnt.state || '').trim();
+    const z = classifyZone(raw);
+    if (z.id === 'unknown') return;
+
+    if (z.id !== zt.currentZoneId) {
+      // Transitioned into a different state
+      const prevId = zt.currentZoneId;
+      zt.currentZoneId = z.id;
+      zt.currentZoneRaw = raw;
+      zt.enteredAt = now;
+
+      if (z.id === 'home') {
+        // Arrived home -> clear any pending departure confirmation
+        zt.confirmedZoneId = '';
+        zt.confirmedLabel = '';
+        zt.confirmedDwellMin = 0;
+        zt.leftPendingZoneId = '';
+        zt.leftPendingAt = 0;
+        saveState();
+        return;
+      }
+
+      if (z.id === 'not_home') {
+        if (zt.confirmedZoneId && zt.confirmedZoneId === prevId) {
+          zt.leftPendingZoneId = zt.confirmedZoneId;
+          zt.leftPendingAt = now;
+        }
+        saveState();
+        return;
+      }
+
+      // Entered an away zone (school / gym_1 / gym_2 / custom)
+      zt.leftPendingZoneId = '';
+      zt.leftPendingAt = 0;
+      if (z.id !== zt.confirmedZoneId) {
+        zt.confirmedZoneId = '';
+        zt.confirmedLabel = '';
+        zt.confirmedDwellMin = 0;
+      }
+      saveState();
+      return;
+    }
+
+    // Staying in same zone
+    const dwellMin = Math.floor((now - (zt.enteredAt || now)) / 60000);
+    if (z.id !== 'home' && z.id !== 'not_home') {
+      if (dwellMin >= (z.minDwellMin || 10)) {
+        if (zt.confirmedZoneId !== z.id) {
+          zt.confirmedZoneId = z.id;
+          zt.confirmedLabel = z.label || raw;
+          log(`zone-guard: confirmed dwell at ${zt.confirmedLabel} (${dwellMin}m)`);
+        }
+        zt.confirmedDwellMin = dwellMin;
+
+        // Auto gym check-in once per JST calendar day
+        if (z.gymId) {
+          const today = getJstDayKey(now);
+          if (zt.checkedInDayByGym[z.gymId] !== today) {
+            zt.checkedInDayByGym[z.gymId] = today;
+            saveState();
+            if (typeof onGymAutoCheckin === 'function') {
+              await Promise.resolve(onGymAutoCheckin({
+                gymId: z.gymId,
+                zoneId: z.id,
+                zoneLabel: z.label,
+                dwellMin,
+              })).catch((e) => log('zone-guard auto-checkin err: ' + ((e && e.message) || e)));
+            }
+          }
+        }
+        saveState();
+      }
+      return;
+    }
+
+    // Staying in not_home after leaving a confirmed zone -> confirm departure after 2 min anti-jitter buffer
+    if (z.id === 'not_home' && zt.leftPendingZoneId && zt.leftPendingAt) {
+      const leftMs = now - zt.leftPendingAt;
+      if (leftMs >= 2 * 60 * 1000) {
+        const depZoneId = zt.leftPendingZoneId;
+        const depLabel = zt.confirmedLabel || depZoneId;
+        const depDwellMin = zt.confirmedDwellMin || 0;
+        const depMeta = classifyZone(depLabel);
+        const lastPushAt = Number(zt.lastDepartPushAtByZone[depZoneId] || 0);
+
+        zt.leftPendingZoneId = '';
+        zt.leftPendingAt = 0;
+        zt.confirmedZoneId = '';
+        zt.confirmedLabel = '';
+        zt.confirmedDwellMin = 0;
+
+        if (now - lastPushAt >= 3 * 3600 * 1000) {
+          zt.lastDepartPushAtByZone[depZoneId] = now;
+          saveState();
+          log(`zone-guard: confirmed departure from ${depLabel} (dwelled ${depDwellMin}m, etaHome=${depMeta.etaHomeMin}m)`);
+          if (typeof onZoneDepart === 'function') {
+            await Promise.resolve(onZoneDepart({
+              zoneId: depZoneId,
+              zoneLabel: depLabel,
+              etaHomeMin: depMeta.etaHomeMin || 30,
+              dwellMin: depDwellMin,
+              gymId: depMeta.gymId || '',
+            })).catch((e) => log('zone-guard onZoneDepart err: ' + ((e && e.message) || e)));
+          }
+        } else {
+          saveState();
+        }
+      }
+    }
+  }
+
   async function pollOnce(now = Date.now()) {
     // Auto-expire timed quiet sleep session (e.g., 2-hour nap timer while sensors are pending)
     if (state.sleepSession && state.sleepSession.active && state.sleepSession.endsAt > 0 && now >= state.sleepSession.endsAt) {
@@ -241,6 +391,9 @@ function createPhonePcGuard({
     }
     state.lastFocusActive = isSleepFocus;
     state.lastFocusName = focusName;
+
+    // Zone arrival/dwell/departure tracking (auto gym check-in + return-home ETA weather/train push)
+    await processZoneTracking(personEnt, now).catch((e) => log('zone-track err: ' + ((e && e.message) || e)));
 
     const isWifi = /^wi-?fi$/i.test(connType);
     const isCellular = /^(cellular|5g|4g|lte|mobile)$/i.test(connType);
@@ -359,6 +512,7 @@ function createPhonePcGuard({
       cellularSince: state.cellularSince,
       cellularElapsedMin,
       triggeredForTripAt: state.triggeredForTripAt,
+      zoneTrack: { ...state.zoneTrack },
       sleepSession: { ...state.sleepSession },
       lastCheckedAt: state.lastCheckedAt,
     };

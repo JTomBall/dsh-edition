@@ -1426,6 +1426,107 @@ const phonePcGuard = createPhonePcGuard({
   checkPcActivity: () => checkWindowsPcActivity(),
   controlPc: (act) => controlWindowsPc(act),
   notify: (payload) => pushNotify(payload),
+  onGymAutoCheckin: async ({ gymId, zoneLabel, dwellMin }) => {
+    try {
+      const r = healthFitness.recordGymCheckin({
+        gymId,
+        note: `HA 电子围栏自动打卡（${zoneLabel} 停留 ${dwellMin} 分钟）`,
+        source: 'ha-geofence',
+      });
+      log(`gym auto-checkin ok: gymId=${gymId} (${zoneLabel}) ok=${Boolean(r && r.ok)}`);
+    } catch (e) {
+      log('gym auto-checkin err: ' + ((e && e.message) || e));
+    }
+  },
+  onZoneDepart: async ({ zoneId, zoneLabel, etaHomeMin, dwellMin, gymId }) => {
+    try {
+      const etaMs = Date.now() + Math.max(5, Number(etaHomeMin) || 20) * 60 * 1000;
+      const etaClock = new Date(etaMs).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Tokyo', hour12: false, hour: '2-digit', minute: '2-digit' });
+      const lines = [`📍 已离开「${zoneLabel}」（停留约 ${dwellMin} 分钟），推算约 **${etaClock}**（${etaHomeMin} 分钟后）回到白井 401 室：`];
+
+      // 1) Home arrival window weather & 15-min precipitation radar
+      try {
+        const hoursNeed = Math.max(4, Math.ceil((etaHomeMin + 90) / 60));
+        const radar = await jpLifeGuard.fetchShortTermRainRadar(hoursNeed);
+        if (radar && Array.isArray(radar.entries) && radar.entries.length) {
+          const idxCenter = Math.min(radar.entries.length - 1, Math.max(0, Math.round(etaHomeMin / 15)));
+          const winSlots = radar.entries.slice(Math.max(0, idxCenter - 1), Math.min(radar.entries.length, idxCenter + 3));
+          const maxRain = Math.max(...winSlots.map((s) => Number(s.mm) || 0));
+          const refSlot = radar.entries[idxCenter] || winSlots[0];
+          const temp = refSlot && refSlot.temp != null ? `${Math.round(refSlot.temp)}°C` : '';
+          const appTemp = refSlot && refSlot.feelsLike != null ? `体感 ${Math.round(refSlot.feelsLike)}°C` : '';
+          const wind = refSlot && refSlot.wind != null ? `风速 ${(refSlot.wind / 3.6).toFixed(1)}m/s` : '';
+          const rainHint = maxRain >= 0.2
+            ? `☔ **抵达时段白井有雨（最高 ${maxRain.toFixed(1)} mm/h）**，记得备伞！`
+            : '☀️ 抵达时段白井无雨，可放心步行回家。';
+          lines.push(`• 天气：${rainHint}${temp ? `（${[temp, appTemp, wind].filter(Boolean).join(' · ')}）` : ''}`);
+        }
+      } catch {}
+
+      // 2) Train status for school / Anytime Fitness (Shin-Kamagaya)
+      if (zoneId === 'school' || zoneId === 'gym_1') {
+        try {
+          const delays = await jpLifeGuard.fetchKantoTrainDelays();
+          const hit = (delays && Array.isArray(delays.watchedHit)) ? delays.watchedHit : [];
+          const hokusoActive = delays && delays.hokuso && delays.hokuso.active;
+          const microBad = (delays && Array.isArray(delays.odptLines) ? delays.odptLines : []).filter((l) => l && l.ok && l.maxDelayMin >= 5);
+          if (hokusoActive || hit.length || microBad.length) {
+            const parts = [];
+            if (hokusoActive) parts.push(`北総鉄道：${String(delays.hokuso.message || '运行异常').slice(0, 60)}`);
+            for (const x of hit) parts.push(`${x.name}（${x.status || '延误'}）`);
+            for (const m of microBad) parts.push(`${m.name}微延误 +${m.maxDelayMin}分`);
+            lines.push(`• 🚃 **电车延误预警**：${parts.join(' / ')}`);
+          } else {
+            lines.push('• 🚃 返程电车（北総線 / 都営新宿線 / 浅草線）：目前运行正常。');
+          }
+        } catch {}
+      }
+
+      // 3) Auto gym check-in cost recap
+      if (gymId) {
+        try {
+          const gyms = healthFitness.listGymsWithStats();
+          const g = gyms.find((x) => x.id === gymId);
+          if (g && g.stats) {
+            const costStr = g.stats.costPerVisitJpy ? ` · 本月单次折合 ¥${Math.round(g.stats.costPerVisitJpy).toLocaleString()}` : '';
+            lines.push(`• 🏋️ 健身已自动打卡：本月第 **${g.stats.monthVisits || 1}** 次${costStr}，出汗回家注意保暖补水！`);
+          }
+        } catch {}
+      }
+
+      // 4) Pending / out-for-delivery parcels reminder
+      try {
+        const snap = mailParcel.getSnapshot();
+        const activePkgs = (snap && Array.isArray(snap.parcels) ? snap.parcels : []).filter((p) => !p.done && p.status !== 'delivered');
+        const outNow = activePkgs.filter((p) => p.status === 'out_for_delivery');
+        if (outNow.length) {
+          lines.push(`• 📦 今日派送中快递（${outNow.length}件）：${outNow.map((p) => String(p.itemName || p.trackingNo).slice(0, 24)).join(' / ')}，到楼下顺手看一眼信箱/门口。`);
+        }
+      } catch {}
+
+      const buttons = [
+        [
+          { text: '🌧️ 看详细雨云雷达', callback_data: 'ha:jp:rain' },
+          { text: '🚃 查电车实时', callback_data: 'ha:jp:train' },
+        ],
+        [
+          { text: '🏠 智能家居/开空调', callback_data: 'ha:refresh' },
+          { text: '🩺 看今日体征', callback_data: 'ha:health:status' },
+        ],
+      ];
+
+      await pushNotify({
+        event: 'reminder',
+        title: `🏠 回家护航 · 预计 ${etaClock} 抵达白井`,
+        body: lines.join('\n'),
+        priority: 'normal',
+        barkCall: false,
+        replyMarkup: { inline_keyboard: buttons },
+      });
+    } catch (e) {
+      log('zone depart notify err: ' + ((e && e.message) || e));
+    }
+  },
   log,
 });
 
