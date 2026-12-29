@@ -1772,6 +1772,34 @@ async function onOneBotEvent(evt) {
     return;
   }
 
+  // Record direct QQ Group File uploads (`group_upload`) into recentMediaByBucket & persisted groupCtx!
+  if (evt.post_type === 'notice' && evt.notice_type === 'group_upload') {
+    const gid = String(evt.group_id || '');
+    const uid = String(evt.user_id || '');
+    const f = evt.file || {};
+    const fName = String(f.name || '').trim();
+    if (gid && fName) {
+      const bKey = `g:${gid}`;
+      const fSeg = {
+        name: fName,
+        file: fName,
+        file_id: String(f.id || ''),
+        busid: Number(f.busid || 102),
+        url: '',
+      };
+      recentMediaByBucket.set(bKey, {
+        at: Date.now(),
+        senderQq: uid,
+        imageUrls: [],
+        videoSegments: [],
+        fileSegments: [fSeg],
+      });
+      pushCtx(getGroupCtx(gid), 'user', `[群文件上传:${fName}]`);
+      log(`recorded group_upload group=${gid} file=${fName} id=${fSeg.file_id}`);
+    }
+    return;
+  }
+
   if (evt.post_type !== 'message') return;
   const senderQq = String(evt.user_id || '');
   if (!senderQq || (botSelfId && senderQq === botSelfId)) return;
@@ -1923,15 +1951,45 @@ async function onOneBotEvent(evt) {
       repliedToBot = true;
     }
   }
-  // Auto-inherit media posted right above (within 3 minutes) when user asks a visual question without clicking Quote/Reply!
-  const VISUAL_FOLLOWUP_RE = /(?:看看|看下|看一看|这是什么|这是啥|这啥|啥意思|什么意思|讲了啥|讲什么|演的啥|画的啥|谁画的|什么番|哪一集|翻译|识图|听一下|说的啥|什么歌|BGM|bgm|上面那个|刚才那个|这个视频|这视频|这张图|这图|那个文件|这个文件)/i;
+  // Auto-inherit media posted right above (within 3 minutes) OR mentioned in persisted groupCtx
+  // OR latest uploaded group media file when user asks a visual question without clicking Quote/Reply!
+  const VISUAL_FOLLOWUP_RE = /(?:看看|看下|看一看|看一下|这是什么|这是啥|这啥|啥意思|什么意思|讲了啥|讲什么|演的啥|画的啥|谁画的|什么番|哪一集|翻译|识图|听一下|说的啥|什么歌|BGM|bgm|上面那个|刚才那个|这个视频|这视频|那个视频|这张图|这图|那个文件|这个文件|群文件)/i;
+  let inferredMediaName = '';
   if (!imageUrls.length && !videoSegments.length && !fileSegments.length && VISUAL_FOLLOWUP_RE.test(parsed.cleanText)) {
     const recMedia = recentMediaByBucket.get(bucketKey);
-    if (recMedia && (Date.now() - recMedia.at) <= 3 * 60 * 1000) {
+    if (recMedia && (Date.now() - recMedia.at) <= 10 * 60 * 1000) {
       if (recMedia.imageUrls.length) imageUrls.push(...recMedia.imageUrls);
       if (recMedia.videoSegments.length) videoSegments.push(...recMedia.videoSegments);
       if (recMedia.fileSegments.length) fileSegments.push(...recMedia.fileSegments);
       log(`auto-attached recent unquoted media from ${Math.round((Date.now() - recMedia.at) / 1000)}s ago (img=${imageUrls.length}, vid=${videoSegments.length}, file=${fileSegments.length})`);
+    } else if (isGroup) {
+      // Fallback 1: scan persisted groupCtx (survives hot restarts!) for a recent media filename
+      const recentTurns = getGroupCtx(groupId).slice(-12).reverse();
+      for (const turn of recentTurns) {
+        const hitName = visionBridge.detectMentionedMediaName(turn.content || '', '');
+        if (hitName) {
+          inferredMediaName = hitName;
+          log(`inferred media filename from persisted groupCtx: ${inferredMediaName}`);
+          break;
+        }
+      }
+      // Fallback 2: if user explicitly asks about "刚才那个视频/群文件" and nothing in ctx, peek latest group video/image file
+      if (!inferredMediaName && /(?:刚才那个视频|那个视频|这个视频|群文件)/.test(parsed.cleanText)) {
+        const root = await callOneBot('get_group_root_files', { group_id: Number(groupId), file_count: 20 }).catch(() => null);
+        const latestMedia = ((root && root.data && root.data.files) || [])
+          .filter((f) => /\.(?:mp4|mov|webm|mkv|gif|png|jpe?g|webp)$/i.test(String(f.file_name || '')))
+          .sort((a, b) => Number(b.upload_time || 0) - Number(a.upload_time || 0))[0];
+        if (latestMedia && latestMedia.file_name) {
+          fileSegments.push({
+            name: latestMedia.file_name,
+            file: latestMedia.file_name,
+            file_id: latestMedia.file_id,
+            busid: Number(latestMedia.busid || 102),
+            url: '',
+          });
+          log(`inferred latest group media file: ${latestMedia.file_name}`);
+        }
+      }
     }
   }
   const directCall = Boolean(parsed.atBot || repliedToBot || disambigFallthroughToChatText);
@@ -2486,6 +2544,7 @@ async function onOneBotEvent(evt) {
       imageUrls.length
       || videoSegments.length
       || fileSegments.length
+      || inferredMediaName
       || visionBridge.detectMentionedMediaName(effectiveChatInput, quotedText)
     );
     let visionContext = null;
@@ -2509,7 +2568,7 @@ async function onOneBotEvent(evt) {
           imageUrls,
           videoSegments,
           fileSegments,
-          text: effectiveChatInput,
+          text: inferredMediaName ? `${effectiveChatInput} ${inferredMediaName}` : effectiveChatInput,
           quotedText,
           userQuestion: effectiveChatInput,
           signal: ac.signal,

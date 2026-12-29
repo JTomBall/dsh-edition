@@ -101,9 +101,51 @@ async function extractVideoStoryboard(videoPath, outJpgPath) {
 }
 
 function createVisionBridge({ stackDir, callOneBot, llm, log = () => {} } = {}) {
-  const visionTmpRoot = path.join(stackDir || path.join(process.env.HOME || '', 'qq-bot-stack'), 'vision-tmp');
+  const baseStack = stackDir || path.join(process.env.HOME || '', 'qq-bot-stack');
+  const visionTmpRoot = path.join(baseStack, 'vision-tmp');
+  const visionCacheFile = path.join(baseStack, 'memory', 'media-vision-cache.json');
   const sharedContainerRoot = '/app/llbot/data';
-  const sharedHostRoot = path.join(stackDir || path.join(process.env.HOME || '', 'qq-bot-stack'), 'llbot_config');
+  const sharedHostRoot = path.join(baseStack, 'llbot_config');
+
+  function loadVisionCache() {
+    try {
+      if (fs.existsSync(visionCacheFile)) {
+        const j = JSON.parse(fs.readFileSync(visionCacheFile, 'utf8'));
+        if (j && typeof j === 'object') return j;
+      }
+    } catch {}
+    return { byName: {} };
+  }
+
+  function saveVisionCacheEntry(nameKey, entry) {
+    if (!nameKey || !entry || !entry.description) return;
+    try {
+      const cache = loadVisionCache();
+      cache.byName = cache.byName || {};
+      cache.byName[String(nameKey).trim().toLowerCase()] = {
+        ...entry,
+        cachedAt: Date.now(),
+      };
+      // Keep latest 60 analyzed group media entries
+      const keys = Object.keys(cache.byName);
+      if (keys.length > 60) {
+        keys
+          .sort((a, b) => Number(cache.byName[a].cachedAt || 0) - Number(cache.byName[b].cachedAt || 0))
+          .slice(0, keys.length - 60)
+          .forEach((k) => delete cache.byName[k]);
+      }
+      fs.mkdirSync(path.dirname(visionCacheFile), { recursive: true });
+      const tmp = `${visionCacheFile}.tmp.${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(cache, null, 2) + '\n', 'utf8');
+      fs.renameSync(tmp, visionCacheFile);
+    } catch {}
+  }
+
+  function lookupVisionCache(nameKey) {
+    if (!nameKey) return null;
+    const cache = loadVisionCache();
+    return (cache.byName && cache.byName[String(nameKey).trim().toLowerCase()]) || null;
+  }
 
   function mapContainerPathToHost(p) {
     const s = String(p || '').replace(/^file:\/\//i, '');
@@ -199,6 +241,27 @@ function createVisionBridge({ stackDir, callOneBot, llm, log = () => {} } = {}) 
 
     if (!cleanImages.length && !videos.length && !mediaFiles.length && !mentionedName) {
       return { attempted: false, ok: false };
+    }
+
+    // Check persistent visual memory cache first for named group files (instant hit across restarts, zero re-download!)
+    const cacheLookupName = (mediaFiles[0] && (mediaFiles[0].name || mediaFiles[0].file)) || mentionedName || '';
+    if (cacheLookupName && !cleanImages.length) {
+      const hit = lookupVisionCache(cacheLookupName);
+      if (hit && hit.description) {
+        log(`vision cache hit name=${cacheLookupName}`);
+        return {
+          attempted: true,
+          ok: true,
+          fromCache: true,
+          kind: hit.kind || 'video',
+          mediaLabel: hit.mediaLabel || cacheLookupName,
+          detectedGame: hit.detectedGame || '',
+          detectedKeywords: hit.detectedKeywords || '',
+          description: hit.description,
+          isNsfw: Boolean(hit.isNsfw),
+          provider: `${hit.provider || 'gemini-vision'}(memory-cache)`,
+        };
+      }
     }
 
     const jobId = `vis-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
@@ -332,11 +395,10 @@ function createVisionBridge({ stackDir, callOneBot, llm, log = () => {} } = {}) 
         cleaned = cleaned.replace(metaMatch[0], '').trim();
       }
       const description = cleaned || rawDesc;
-      log(`vision ok kind=${isStoryboard ? 'video' : 'image'} provider=${res.provider} game=${detectedGame || '-'} nsfw=${isNsfw} label=${mediaLabel}`);
-      return {
+      const resultObj = {
         attempted: true,
         ok: true,
-        kind: isStoryboard ? 'video' : 'image',
+        kind: (isDirectVideoFile || isStoryboard) ? 'video' : 'image',
         mediaLabel,
         detectedGame,
         detectedKeywords,
@@ -344,6 +406,11 @@ function createVisionBridge({ stackDir, callOneBot, llm, log = () => {} } = {}) 
         isNsfw,
         provider: res.provider || 'gemini-vision',
       };
+      if (cacheLookupName) {
+        saveVisionCacheEntry(cacheLookupName, resultObj);
+      }
+      log(`vision ok kind=${resultObj.kind} provider=${res.provider} game=${detectedGame || '-'} nsfw=${isNsfw} label=${mediaLabel}`);
+      return resultObj;
     } catch (e) {
       log(`vision bridge err: ${(e && e.message) || e}`);
       return { attempted: true, ok: false, error: String((e && e.message) || e) };
@@ -352,7 +419,7 @@ function createVisionBridge({ stackDir, callOneBot, llm, log = () => {} } = {}) 
     }
   }
 
-  return { inspectMedia, detectMentionedMediaName };
+  return { inspectMedia, detectMentionedMediaName, lookupVisionCache };
 }
 
 module.exports = { createVisionBridge };
