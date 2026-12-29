@@ -8,6 +8,9 @@
  * - End-of-class full Markdown + print-ready HTML study guide synthesizer
  */
 
+const path = require('node:path');
+const { fixAccountingHomophones, verifyLectureTermsBeforePdf } = require('./accounting_term_verifier');
+
 function formatRelTime(sec) {
   const s = Math.max(0, Math.floor(Number(sec) || 0));
   const m = Math.floor(s / 60);
@@ -42,12 +45,12 @@ function createNoteSynthesizer({ aiService }) {
     transcript = '',
     elapsedSec = 0,
   }) {
-    const cleanTx = String(transcript || '').trim();
+    const cleanTx = fixAccountingHomophones(String(transcript || '').trim());
     if (!cleanTx) {
       return { ok: true, skipped: true, reason: 'empty-transcript' };
     }
 
-    const recentText = recentTranscripts.slice(-2).map((t) => t.text).filter(Boolean).join('\n');
+    const recentText = recentTranscripts.slice(-2).map((t) => fixAccountingHomophones(t.text)).filter(Boolean).join('\n');
     const textbookCtx = formatTextbookSnippet(matchedPages);
     const fallbackPage = matchedPages.length ? matchedPages[0].page : 0;
 
@@ -59,7 +62,8 @@ function createNoteSynthesizer({ aiService }) {
       '2. 重点提炼「老师口头补充的例子、通俗理解、推导逻辑、易错提醒」以及「考试重点/作业/截止时间」（例如听到 テストに出る、大事、重要、線引いて、レポート、来週まで 等）。',
       '3. 严禁在 vocab 中列出任何日常日语、通用汉字词或 JLPT N1 及以下普通日语词汇（例如 振り返る、確認、目標、復習、試験、合格、時間配分 等一律禁止收录！）。vocab 仅限真正高门槛的专业会计/税法/学科专有名词或准则术语（如 正規の簿記の原則、繰延税金資産、減損会計、圧縮記帳 等）；若本段无真正专业术语，vocab 必须返回空数组 []。',
       '4. 如果这一段纯属课堂杂音、点名、寒暄闲聊或无实质知识，将 status 设为 "chitchat"。',
-      '5. 严格只输出合法 JSON，不要附带任何 Markdown 说明文字。',
+      '5. 注意日本税理士簿记/财表课堂常见的同音语音识别错字，必须自动纠正为标准会计术语：如「前T/B（決算整理前残高試算表，非全TB）」「後T/B（決算整理後残高試算表，非5TB）」「精算表（非生産表）」「勘定復元（非環状復元）」「期首/期中/期末（非機種/機中/機末）」「売上原価（非売上減価）」「簿記論（非募金論）」。',
+      '6. 严格只输出合法 JSON，不要附带任何 Markdown 说明文字。',
     ].join('\n');
 
     const userPrompt = [
@@ -111,18 +115,18 @@ function createNoteSynthesizer({ aiService }) {
       ok: true,
       status: j.status === 'chitchat' ? 'chitchat' : 'ok',
       page: Number(j.page) || fallbackPage || null,
-      section: String(j.section || '').trim(),
-      textbookRef: String(j.textbookRef || '').trim(),
-      teacherExtras: Array.isArray(j.teacherExtras) ? j.teacherExtras.map((x) => String(x || '').trim()).filter(Boolean) : [],
-      examAlerts: Array.isArray(j.examAlerts) ? j.examAlerts.map((x) => String(x || '').trim()).filter(Boolean) : [],
+      section: fixAccountingHomophones(String(j.section || '').trim()),
+      textbookRef: fixAccountingHomophones(String(j.textbookRef || '').trim()),
+      teacherExtras: Array.isArray(j.teacherExtras) ? j.teacherExtras.map((x) => fixAccountingHomophones(String(x || '').trim())).filter(Boolean) : [],
+      examAlerts: Array.isArray(j.examAlerts) ? j.examAlerts.map((x) => fixAccountingHomophones(String(x || '').trim())).filter(Boolean) : [],
       vocab: Array.isArray(j.vocab)
         ? j.vocab
             .filter((v) => v && v.jp)
             .slice(0, 6)
             .map((v) => ({
-              jp: String(v.jp || '').trim(),
+              jp: fixAccountingHomophones(String(v.jp || '').trim()),
               reading: String(v.reading || '').trim(),
-              zh: String(v.zh || '').trim(),
+              zh: fixAccountingHomophones(String(v.zh || '').trim()),
             }))
         : [],
     };
@@ -291,32 +295,44 @@ function createNoteSynthesizer({ aiService }) {
 
     const compactFeed = entries.map((e) => {
       const sp = sanePage(e.page);
-      const parts = [`[${formatRelTime(e.elapsedSec)}] ${sp ? 'P.' + sp + ' ' : ''}${e.section || ''}`];
-      if (e.textbookRef) parts.push(`  书本对应: ${e.textbookRef}`);
-      if (e.teacherExtras && e.teacherExtras.length) parts.push(`  老师补充: ${e.teacherExtras.join('；')}`);
-      if (e.examAlerts && e.examAlerts.length) parts.push(`  ★考点/作业: ${e.examAlerts.join('；')}`);
+      const parts = [`[${formatRelTime(e.elapsedSec)}] ${sp ? 'P.' + sp + ' ' : ''}${fixAccountingHomophones(e.section || '')}`];
+      if (e.textbookRef) parts.push(`  书本对应: ${fixAccountingHomophones(e.textbookRef)}`);
+      if (e.teacherExtras && e.teacherExtras.length) parts.push(`  老师补充: ${e.teacherExtras.map(fixAccountingHomophones).join('；')}`);
+      if (e.examAlerts && e.examAlerts.length) parts.push(`  ★考点/作业: ${e.examAlerts.map(fixAccountingHomophones).join('；')}`);
       return parts.join('\n');
     }).join('\n');
 
-    const confusedFeed = confusedList.map((c) => `[${formatRelTime(c.elapsedSec)}] ${c.question || '没听懂标记'} → ${c.explanation}`).join('\n');
-    const boardFeed = boards.map((b) => `[${formatRelTime(b.elapsedSec)}] ${b.summary}`).join('\n');
+    const confusedFeed = confusedList.map((c) => `[${formatRelTime(c.elapsedSec)}] ${fixAccountingHomophones(c.question || '没听懂标记')} → ${fixAccountingHomophones(c.explanation)}`).join('\n');
+    const boardFeed = boards.map((b) => `[${formatRelTime(b.elapsedSec)}] ${fixAccountingHomophones(b.summary)}`).join('\n');
 
     // Merge unique specialist vocabulary across chunks (exclude basic/general Japanese words for JLPT N1 user)
     const BASIC_JP_RE = /^(振り返る|確認|目標|目標設定|試験|税理士試験|合格|合格率|復習|予習|勉強|学習|授業|時間配分|問題|解答|回答|解説|理解|暗記|習慣|生活|体調|管理|環境|計画|準備|確認シート|面談|作文|メモ|チェック|スピード|正確性|テキスト|問題集|講義|予定|締切|宿題|注意|重要|大事)$/;
     const vocabMap = new Map();
     for (const e of entries) {
       for (const v of (e.vocab || [])) {
-        const jp = String((v && v.jp) || '').trim();
-        if (jp && !BASIC_JP_RE.test(jp) && !vocabMap.has(jp)) vocabMap.set(jp, v);
+        const jp = fixAccountingHomophones(String((v && v.jp) || '').trim());
+        if (jp && !BASIC_JP_RE.test(jp) && !vocabMap.has(jp)) {
+          vocabMap.set(jp, { ...v, jp, zh: fixAccountingHomophones(v.zh || '') });
+        }
       }
     }
     const vocabRows = [...vocabMap.values()];
+
+    // Pre-PDF Live Web-Search Accounting Term Verification Gate
+    const cacheFile = path.join(process.env.HOME || '', 'fishpet-hub-data', 'lecture-copilot', 'term-verify-cache.json');
+    const webVerify = await verifyLectureTermsBeforePdf({
+      entries,
+      vocabRows,
+      rawText: compactFeed,
+      cacheFile,
+    }).catch(() => ({ verified: [], glossaryBlock: '' }));
 
     const synthPrompt = [
       `请将以下一节全日语课程的实时记录，整理成一份高质量的【课后复习精讲文档】（Markdown 格式，中文为主，保留关键日语专业术语）。`,
       `说明：学生已通过 JLPT N1，完全不需要基础日语词汇讲解或假名注音，请聚焦学科专业逻辑、会计/税法实务与考试策略。`,
       `课程：${session.title || (book && book.title) || '日语课堂'} | 日期：${session.startedAt.slice(0, 10)}${hasRealPages ? ` | 覆盖页码：${pageRange}` : ' | 类型：导学/专题精讲（无特定课本页码，严禁编造或出现任何 P.XXX 页码）'}`,
       '',
+      webVerify.glossaryBlock ? `${webVerify.glossaryBlock}\n` : '',
       '【课中实时整理记录】',
       compactFeed.slice(0, 12000) || '（无有效片段）',
       '',
@@ -340,7 +356,7 @@ function createNoteSynthesizer({ aiService }) {
       timeoutMs: 65000,
     });
 
-    const bodyMd = llmRes.ok ? llmRes.text : `## 课中实时记录汇总\n\n${compactFeed || '暂无内容'}`;
+    const bodyMd = fixAccountingHomophones(llmRes.ok ? llmRes.text : `## 课中实时记录汇总\n\n${compactFeed || '暂无内容'}`);
 
     const vocabMd = vocabRows.length
       ? '\n\n## 6. 📘 本节核心专业术语表\n\n| 专业术语 | 读音 | 专业释义 |\n|---|---|---|\n'
@@ -374,7 +390,7 @@ function createNoteSynthesizer({ aiService }) {
           .filter((c) => c.text)
           .map((c) => {
             const sp = sanePage(c.page);
-            return `- **${formatRelTime(c.elapsedSec)}**${sp ? ` (P.${sp})` : ''}：${c.text}`;
+            return `- **${formatRelTime(c.elapsedSec)}**${sp ? ` (P.${sp})` : ''}：${fixAccountingHomophones(c.text)}`;
           })
           .join('\n')
       : '';
