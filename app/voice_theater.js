@@ -201,11 +201,32 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
     return weighted[weighted.length - 1].sc;
   }
 
+  function adaptPerspectiveForSpeaker(rawText, speakerKey) {
+    let t = String(rawText || '').trim();
+    if (!t) return '';
+    const isHakimi = speakerKey === 'hakimi' || speakerKey === 'hakimi_alt';
+    const isFish = speakerKey === 'fish';
+    if (isHakimi) {
+      // When Hakimi grabs the mic, rewrite third-person references to Hakimi/advisor into first-person "我"
+      t = t
+        .replace(/你托我查的那件事/g, '你让我查的那件事')
+        .replace(/(?:后台的?|幕后的?)?(?:首席参谋|哈基米参谋|哈基米|参谋)(?:那边)?(?=(?:刚才|刚刚|已经|把|帮|替|给|做好|搞定|完成|查完|记好|发好|改好|修好|处理|回复|回信|写好|整理|上线|跑通|同步|已经))/g, '我')
+        .replace(/^(?:主人[，,！!～~\s]*)?(?:哈基米|参谋)(?=[把已刚做搞完查记发改修])/g, (m) => m.replace(/(?:哈基米|参谋)$/, '我'))
+        .replace(/我我+/g, '我');
+    } else if (isFish) {
+      // When Big Fat Fish speaks, rewrite third-person references to Big Fat Fish into first-person "我"
+      t = t
+        .replace(/(?:桌面上的?|家里电脑上的?)?大肥鱼(?:这边)?(?=(?:刚才|刚刚|已经|把|帮|替|给|做好|搞定|完成|查完|记好|发好|改好|修好|处理|回复|写好|整理|上线|跑通|同步))/g, '我')
+        .replace(/^(?:主人[，,！!～~\s]*)?大肥鱼(?=[把已刚做搞完查记发改修])/g, (m) => m.replace(/大肥鱼$/, '我'))
+        .replace(/我我+/g, '我');
+    }
+    return t;
+  }
+
   function materializeScript(script, baseText, healthContext = null) {
     const cleanBase = String(baseText || '').trim();
     const h = healthContext && typeof healthContext === 'object' ? healthContext : {};
-    const vars = {
-      text: cleanBase,
+    const sharedVars = {
       sleepHours: h.sleepHours != null ? String(h.sleepHours) : '充足的',
       wakeAt: h.wakeAt || '刚刚',
       awakeHours: h.awakeHours != null ? String(h.awakeHours) : '没多久',
@@ -216,6 +237,10 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
     };
     const beats = (script.beats || []).map((b) => {
       const sp = resolveSpeaker(b.speaker, b.voiceId || '');
+      const vars = {
+        ...sharedVars,
+        text: adaptPerspectiveForSpeaker(cleanBase, sp.speaker),
+      };
       const text = String(b.template || b.text || '').replace(/\{\{(\w+)\}\}/g, (_m, k) => (vars[k] !== undefined ? vars[k] : '')).trim();
       return {
         speaker: sp.speaker,
