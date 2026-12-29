@@ -1433,46 +1433,66 @@ async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText, atB
 }
 
 const QQ_ACK_POOLS = {
-  general: [
-    '收到啦，让我仨凑个脑袋看一下～',
-    '等咱几秒，哈基米正在疯狂翻大脑！',
-    '好嘞，我这就摇醒后台那俩一块儿看～',
-    '收到收到！正在扒拉资料，马上回来～',
-    '诶等等哈，容咱仨搓两下小手马上回你！',
-    '盯上了！脑子转起来了，稍等几秒～',
-    '收到咯～狐狸娘支棱起耳朵了，这就来！',
-    '先别走开，本鱼正在全力运转大脑中…',
-    '懂啦，稍等片刻，咱仨接力处理一下～',
-    'OK 收到！正在光速过一遍，马上给你答复～',
-    '嗯哼，接单了！等哈基米算两秒就回来～',
-    '收到啦～这就翻小本本去，别眨眼！',
-    '好的好的，三核小脑袋全速转起来了，马上！',
-    '稳住，咱仨已经开干啦，几秒后见～',
-    '收到！正在给你看呢，先喝口水等我一下下～',
-    '来啦来啦！脑内会议紧急召开中，马上出结果～',
+  task: [
+    '收到，这就开干，稍等片刻～',
+    '好嘞，我这就去查一下，马上回来。',
+    '收到啦，小狐狸和哈基米已经开工了，稍等几秒～',
+    '明白，正在处理中，很快给你结果。',
+    '接单啦，这就帮你办，稍等一下下～',
+    '好的，已经着手查了，马上就回。',
+    '收到，咱仨这就动起来，等我几秒～',
+    '嗯嗯，这就去翻资料，很快回来。',
   ],
-  fu: [
-    '收到啦 fu～等鱼鱼想两秒马上回你！',
-    '来啦来啦，我这就去瞅一眼，稍等一下下～',
-    '好嘞 fu，咱仨凑过来帮你看看，马上回来！',
-    '收到咯～正在转小脑袋瓜，很快就好！',
-    '嗯嗯接单啦，等我几秒钟哈～',
-    '马上来！先别跑，鱼鱼正在光速处理～',
-    '收到收到～这就帮你翻一翻，稍等哦！',
-    '好呀，本鱼游过来干活啦，几秒就好～',
+  chat: [
+    '听到喊我的声音啦，等我理一下思路～',
+    '诶，在呢在呢，刚支棱起耳朵听着呢～',
+    '来啦，听到你叫我了，马上回你。',
+    '在的呀～容我想两秒接你的话。',
+    '嗯哼，耳朵竖起来了，这就来回你～',
+    '听见啦，凑过来听你说呢，等我一下～',
+    '在呢，刚才一激灵就过来了，稍等两秒～',
+    '来咯～听到喊我啦，这就接话。',
+  ],
+  fu_task: [
+    '收到啦 Fu，我这就帮你去查，马上回来～',
+    '好嘞 Fu，这就开工帮你办，稍等一下下～',
+    '明白啦，正在帮你看呢，很快就好～',
+    '接单咯 Fu，咱仨这就帮你弄，等我几秒～',
+    '收到收到，小狐狸已经帮你翻起来啦～',
+  ],
+  fu_chat: [
+    '在呢 Fu～听到你喊我啦，马上回你！',
+    '来啦来啦，正支棱起耳朵听你说呢～',
+    '听见啦 Fu，等鱼鱼想两秒就回你～',
+    '在的呀，凑过来听你聊天啦～',
+    '嗯嗯听到喊我的声音啦，这就接话～',
   ],
 };
 const recentAckHistory = new Map();
 
-function pickVariedAck(bucketKey, isFuDm) {
-  const pool = isFuDm ? QQ_ACK_POOLS.fu : QQ_ACK_POOLS.general;
-  const recent = recentAckHistory.get(bucketKey) || [];
+const TASK_ACK_INTENT_RE = /(?:https?:\/\/|b23\.tv|BV1|x\.com|twitter\.com|gif|mp4|下载|扒下来|转成|翻译|嵌字|搜图|搜一下|查一下|查下|查一查|查查|帮我查|帮我找|帮我算|帮我记|帮我配|配队|抽不抽|需要抽|值不值得抽|角色库|日历|月卡|大月卡|战令|日课|双倍|三谋|率土|绑定|解绑|区服|公告|天气|汇率|换算|路线|怎么去|提取日程|海报|算热量|记饮食|记账|查账单|盯梢|快递|物流|提醒我|小本本|记仇|表情包|用语音说|继续.*工程|查上下文)/i;
+
+function classifyAckMode({ text = '', imageUrls = [], videoSegments = [], fileSegments = [] } = {}) {
+  if ((Array.isArray(imageUrls) && imageUrls.length > 0)
+    || (Array.isArray(videoSegments) && videoSegments.length > 0)
+    || (Array.isArray(fileSegments) && fileSegments.length > 0)) {
+    return 'task';
+  }
+  return TASK_ACK_INTENT_RE.test(String(text || '')) ? 'task' : 'chat';
+}
+
+function pickVariedAck(bucketKey, isFuDm, mode = 'chat') {
+  const isTask = mode === 'task';
+  const poolKey = isFuDm ? (isTask ? 'fu_task' : 'fu_chat') : (isTask ? 'task' : 'chat');
+  const pool = QQ_ACK_POOLS[poolKey] || QQ_ACK_POOLS.chat;
+  const histKey = `${bucketKey}:${poolKey}`;
+  const recent = recentAckHistory.get(histKey) || [];
   const candidates = pool.filter((line) => !recent.includes(line));
   const list = candidates.length ? candidates : pool;
   const picked = list[Math.floor(Math.random() * list.length)];
-  const maxRemember = Math.min(6, Math.max(1, pool.length - 2));
+  const maxRemember = Math.min(4, Math.max(1, pool.length - 2));
   const nextRecent = [...recent, picked].slice(-maxRemember);
-  recentAckHistory.set(bucketKey, nextRecent);
+  recentAckHistory.set(histKey, nextRecent);
   return picked;
 }
 
@@ -1795,7 +1815,7 @@ async function onOneBotEvent(evt) {
       } else if (resChoice.kind === 'option' && resChoice.option) {
         const scopeForChoice = isGroup ? 'group' : (isFu ? 'fu_dm' : 'owner_dm');
         await runPriorityTask(`disambig:${resChoice.option.action}`, async () => {
-          const ackTxt = pickVariedAck(bucketKey, !isGroup && isFu);
+          const ackTxt = pickVariedAck(bucketKey, !isGroup && isFu, 'task');
           if (isGroup) await sendQqGroup(groupId, ackTxt);
           else await sendQqPrivate(senderQq, ackTxt);
           await executeDisambigAction({
@@ -1843,11 +1863,17 @@ async function onOneBotEvent(evt) {
   }
 
   let ackSent = false;
-  const sendImmediateAck = async () => {
+  const sendImmediateAck = async (forceMode = '') => {
     if (ackSent) return;
     ackSent = true;
     const bucket = isGroup ? `g:${groupId}` : `u:${senderQq}`;
-    const text = pickVariedAck(bucket, !isGroup && isFu);
+    const mode = forceMode || classifyAckMode({
+      text: parsed.cleanText || parsed.text,
+      imageUrls,
+      videoSegments,
+      fileSegments,
+    });
+    const text = pickVariedAck(bucket, !isGroup && isFu, mode);
     if (isGroup) await sendQqGroup(groupId, text);
     else await sendQqPrivate(senderQq, text);
   };
@@ -1864,7 +1890,7 @@ async function onOneBotEvent(evt) {
       activePriorityTasks++;
       abortAllAmbientChimes('bili-link');
       try {
-      if (parsed.atBot || !isGroup) await sendImmediateAck();
+      if (parsed.atBot || !isGroup) await sendImmediateAck('task');
       const resolved = await tools.resolveBilibiliLink(unescapedLinks, groupId || senderQq, { skipDedup: Boolean(parsed.atBot) });
       if (resolved && resolved.ok && !resolved.skippedDedup) {
         const hardBili = checkHardBlock(resolved.text);
@@ -1914,7 +1940,7 @@ async function onOneBotEvent(evt) {
       activePriorityTasks++;
       abortAllAmbientChimes('x-link');
       try {
-      if (parsed.atBot || !isGroup) await sendImmediateAck();
+      if (parsed.atBot || !isGroup) await sendImmediateAck('task');
       const tw = await tools.resolveXLink(unescapedLinks, groupId || senderQq, { skipDedup: Boolean(parsed.atBot) });
       if (tw && tw.ok && !tw.skippedDedup) {
         xMedia.rememberTweet(bucketKey, tw);
