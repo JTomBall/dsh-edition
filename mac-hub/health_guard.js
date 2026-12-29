@@ -357,18 +357,50 @@ function createHealthGuard(options = {}) {
       return { ok: false, error: 'no-recognized-health-metrics', parsed };
     }
 
+    const metricObsMap = (payload && payload.metricObservedAt && typeof payload.metricObservedAt === 'object')
+      ? payload.metricObservedAt
+      : {};
     const nowTs = Date.now();
-    // Evaluate BEFORE appending current sample so baseline uses prior 7-day readings
-    const alerts = evaluateAnomalies(parsed.metrics, opts);
-
+    let anyChanged = false;
+    const changedKeys = [];
     for (const k of keys) {
-      store.latest[k] = {
-        value: parsed.metrics[k],
+      const prev = store.latest[k];
+      const nextVal = parsed.metrics[k];
+      const nextObs = String(metricObsMap[k] || parsed.observedAt || '');
+      const prevObs = prev ? String(prev.observedAt || '') : '';
+      const isOlderSample = prevObs && nextObs && Number.isFinite(Date.parse(prevObs)) && Number.isFinite(Date.parse(nextObs))
+        && Date.parse(nextObs) < Date.parse(prevObs);
+      if (isOlderSample) continue;
+      if (!prev || prev.value !== nextVal || (nextObs && nextObs !== prevObs)) {
+        anyChanged = true;
+        changedKeys.push(k);
+        store.latest[k] = {
+          value: nextVal,
+          source: parsed.source,
+          observedAt: nextObs || prevObs || new Date(nowTs).toISOString(),
+          receivedAt: new Date(nowTs).toISOString(),
+        };
+      }
+    }
+
+    // Avoid polluting 7-day history or resetting timestamps when re-polling identical stale iCloud files
+    if (!anyChanged && !opts.forceNoCooldown) {
+      return {
+        ok: true,
+        unchanged: true,
         source: parsed.source,
         observedAt: parsed.observedAt,
-        receivedAt: new Date(nowTs).toISOString(),
+        ingestedKeys: [],
+        metrics: parsed.metrics,
+        alerts: [],
       };
     }
+
+    // Evaluate anomalies only on newly changed/fresh metrics
+    const freshMetrics = {};
+    for (const k of (changedKeys.length ? changedKeys : keys)) freshMetrics[k] = parsed.metrics[k];
+    const alerts = evaluateAnomalies(freshMetrics, opts);
+
     store.history.push({
       ts: nowTs,
       source: parsed.source,
@@ -386,7 +418,7 @@ function createHealthGuard(options = {}) {
       ok: true,
       source: parsed.source,
       observedAt: parsed.observedAt,
-      ingestedKeys: keys,
+      ingestedKeys: changedKeys.length ? changedKeys : keys,
       metrics: parsed.metrics,
       alerts,
     };
@@ -397,24 +429,28 @@ function createHealthGuard(options = {}) {
     const rows = [];
     const fmtAge = (iso) => {
       if (!iso) return '';
-      const mins = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60000));
-      if (mins < 60) return `${mins}分前`;
+      const ms = Date.parse(iso);
+      if (!Number.isFinite(ms)) return '';
+      const mins = Math.max(0, Math.round((Date.now() - ms) / 60000));
+      const hhmm = new Date(ms).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Tokyo', hour12: false, hour: '2-digit', minute: '2-digit' });
+      if (mins < 60) return `${mins}分前(${hhmm})`;
       const hrs = Math.round(mins / 60);
-      if (hrs < 48) return `${hrs}小时前`;
+      if (hrs < 48) return `${hrs}小时前(${hhmm})`;
       return `${Math.round(hrs / 24)}天前`;
     };
     const add = (key, icon, label, unit) => {
       if (!l[key]) return;
       const base = getBaseline(key, 7);
       const baseStr = base !== null && ['restingHeartRate', 'hrv', 'weightKg'].includes(key) ? `（7日均 ${base}${unit}）` : '';
-      rows.push(`• ${icon} ${label}：**${l[key].value} ${unit}**${baseStr} · ${fmtAge(l[key].receivedAt)} [${l[key].source}]`);
+      const sampleTime = l[key].observedAt || l[key].receivedAt;
+      rows.push(`• ${icon} ${label}：**${l[key].value} ${unit}**${baseStr} · 采样 ${fmtAge(sampleTime)} [${l[key].source}]`);
     };
 
-    add('heartRate', '💓', '实时心率', 'bpm');
+    add('heartRate', '💓', '心率', 'bpm');
     add('restingHeartRate', '❤️', '静息心率', 'bpm');
     add('spo2', '🫁', '血氧 SpO2', '%');
     add('hrv', '📉', 'HRV', 'ms');
-    add('bodyTemp', '🌡️', '体温', '°C');
+    add('bodyTemp', '🌡️', '腕温/体温', '°C');
     add('sleepHours', '😴', '最近睡眠', 'h');
     add('steps', '🚶', '今日步数', '步');
     add('weightKg', '⚖️', '体重', 'kg');
@@ -424,19 +460,30 @@ function createHealthGuard(options = {}) {
         '🩺 身体体征守护已就绪（暂未收到第一条健康推送）',
         '',
         '📲 接入方式（B + C 双路线已同时开启）：',
-        '• **iOS（路线 B · Health Auto Export）**：REST API URL 填 `http://<MacMini的TailscaleIP>:18790/api/health/ingest`，Header 加 `Authorization: Bearer <apiToken>`，自动每 15–60 分钟后台静默推送；',
+        '• **iOS（路线 B · Health Auto Export）**：REST API URL 填 `https://ajaymac-mini.tail0429d3.ts.net/api/health/ingest`，Header 加 `Authorization: Bearer <apiToken>`，自动实时静默推送；',
         '• **Android（路线 C · Google Health Connect / HA）**：直接 POST JSON 到同一地址（如 `{"heartRate":78,"spo2":98,"bodyTemp":36.5}`）；',
         '• 也可先发 `/health_test` 演练一次身体异常警报！',
       ].join('\n');
     }
 
+    let staleNotice = '';
+    const hrObsMs = l.heartRate && Date.parse(l.heartRate.observedAt || '');
+    if (Number.isFinite(hrObsMs)) {
+      const staleMin = Math.round((Date.now() - hrObsMs) / 60000);
+      if (staleMin >= 90) {
+        const hhmm = new Date(hrObsMs).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Tokyo', hour12: false, hour: '2-digit', minute: '2-digit' });
+        staleNotice = `\n⚠️ 同步延迟提示：手表心率/步数最新采样停留在 ${hhmm}（${Math.round(staleMin / 60)}小时前），iPhone 端 Health Auto Export iCloud 后台同步暂未更新最新文件。打开一次 iPhone 的 Health Auto Export 即可立即推新，或配置 REST API 自动实时推送！`;
+      }
+    }
+
     return [
-      '🩺 身体体征实时看板（B+C 双路同步）',
+      '🩺 身体体征看板（已按手表真实采样时间显示）',
       ...rows,
+      staleNotice,
       '',
       `🛡️ 预警红线：静息心率 ≥${store.thresholds.restingHrHighBpm} 或 +${store.thresholds.restingHrBaselineDelta}bpm ｜ 血氧 <${store.thresholds.spo2LowPct}% ｜ 体温 ≥${store.thresholds.bodyTempHighC}°C ｜ HRV ≤${store.thresholds.hrvLowMs}ms`,
       '💡 发 /health_test 可安全演练异常警报联动',
-    ].join('\n');
+    ].filter((x, i, arr) => !(x === '' && i > 0 && arr[i - 1] === '')).join('\n');
   }
 
   function formatCompactBriefLine() {

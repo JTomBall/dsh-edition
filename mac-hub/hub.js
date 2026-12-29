@@ -592,12 +592,13 @@ function syncHealthFromIcloud({ silentAlerts = false } = {}) {
       const res = healthGuard.ingest({
         source: parsed.source || 'HealthAutoExport(iCloud)',
         observedAt: obs,
+        metricObservedAt: parsed.metricObservedAt || {},
         metrics: parsed.metrics,
       });
       if (res && res.ok) {
-        if (changed) {
+        if (changed || (!res.unchanged && res.ingestedKeys && res.ingestedKeys.length)) {
           lastHealthIcloudObservedAt = obs;
-          log(`health icloud sync ok keys=${res.ingestedKeys.join(',')} alerts=${res.alerts.length} obs=${obs}`);
+          log(`health icloud sync ok keys=${(res.ingestedKeys || []).join(',')} alerts=${(res.alerts || []).length} obs=${obs}`);
         }
         if (!silentAlerts && res.alerts && res.alerts.length) {
           dispatchHealthAlerts(res.alerts, { source: res.source }).catch(() => {});
@@ -4485,14 +4486,24 @@ function startHubHttpServer() {
       const hr = Number.isFinite(valOf(latest.heartRate)) ? valOf(latest.heartRate) : pickDayMetric('heartRate');
       const spo2 = Number.isFinite(valOf(latest.spo2)) ? valOf(latest.spo2) : pickDayMetric('spo2');
       const respiratoryRate = Number.isFinite(valOf(latest.respiratoryRate)) ? valOf(latest.respiratoryRate) : pickDayMetric('respiratoryRate');
-      const wristTemp = Number.isFinite(valOf(latest.wristTemp)) ? valOf(latest.wristTemp) : pickDayMetric('wristTemp');
+      const wristTemp = Number.isFinite(valOf(latest.bodyTemp))
+        ? valOf(latest.bodyTemp)
+        : (Number.isFinite(valOf(latest.wristTemp)) ? valOf(latest.wristTemp) : pickDayMetric('bodyTemp'));
       const steps = Number.isFinite(valOf(latest.steps)) ? valOf(latest.steps) : pickDayMetric('steps');
       const justWokeUp = awakeHours !== null && awakeHours <= 6.0 && recentSleepHours >= 5.0;
       const isSleepDeprived = !justWokeUp && ((recentSleepHours > 0 && recentSleepHours < 5.0 && (awakeHours === null || awakeHours >= 10)) || (hrv !== null && hrv < 28));
       const isFreshRecovery = !isSleepDeprived && hrv !== null && hrv >= 55 && recentSleepHours >= 7.0;
+      const realObsAt = (latest.heartRate && latest.heartRate.observedAt)
+        || (daysFile && daysFile.observedAt)
+        || (snap && snap.updatedAt)
+        || '';
+      const staleMinutes = realObsAt && Number.isFinite(Date.parse(realObsAt))
+        ? Math.max(0, Math.round((now - Date.parse(realObsAt)) / 60000))
+        : null;
       return send(200, {
         ok: true,
-        observedAt: (snap && snap.updatedAt) || (daysFile && daysFile.observedAt) || '',
+        observedAt: realObsAt,
+        staleMinutes,
         heartRate: hr,
         restingHeartRate: rhr,
         hrv,

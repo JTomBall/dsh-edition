@@ -33,7 +33,7 @@ _libcomp.compression_decode_buffer.restype = ctypes.c_size_t
 
 def decode_lzfse(buf: bytes):
     dst_size = max(len(buf) * 16, 65536)
-    while dst_size <= 16 * 1024 * 1024:
+    while dst_size <= 128 * 1024 * 1024:
         dst = ctypes.create_string_buffer(dst_size)
         n = _libcomp.compression_decode_buffer(
             dst, dst_size, buf, len(buf), None, COMPRESSION_LZFSE
@@ -42,7 +42,7 @@ def decode_lzfse(buf: bytes):
             return None
         if n < dst_size:
             return dst.raw[:n]
-        dst_size *= 4
+        dst_size *= 2
     return None
 
 
@@ -85,8 +85,18 @@ def cf_to_jst(t) -> datetime:
     return datetime.fromtimestamp(float(t) + CF_OFFSET, tz=JST)
 
 
+def _latest_ts_iso(items):
+    best = None
+    for x in items:
+        t = x.get("end") if x.get("end") is not None else x.get("start")
+        if t is not None and (best is None or float(t) > best):
+            best = float(t)
+    return cf_to_jst(best).isoformat() if best is not None else ""
+
+
 def summarize_day(base: str, day: str):
     rec = {"day": day}
+    obs_map = {}
 
     # Heart Rate
     its = decode_hae_items(os.path.join(base, "heart_rate", day + ".hae"))
@@ -96,6 +106,7 @@ def summarize_day(base: str, day: str):
         last = its_s[-1]
         rec["heartRate"] = round(last.get("avg") or last.get("qty"))
         rec["heartRateAt"] = cf_to_jst(last["start"]).isoformat()
+        obs_map["heartRate"] = rec["heartRateAt"]
         rec["hrStats"] = {
             "count": len(vals),
             "min": round(min(vals)),
@@ -108,6 +119,7 @@ def summarize_day(base: str, day: str):
     if its:
         its_s = sorted(its, key=lambda x: x.get("start", 0))
         rec["restingHeartRate"] = round(float(its_s[-1].get("qty")), 1)
+        obs_map["restingHeartRate"] = _latest_ts_iso(its_s)
 
     # HRV
     its = decode_hae_items(os.path.join(base, "heart_rate_variability", day + ".hae"))
@@ -115,6 +127,7 @@ def summarize_day(base: str, day: str):
     if vals:
         its_s = sorted(its, key=lambda x: x.get("start", 0))
         rec["hrv"] = round(float(its_s[-1]["qty"]), 1)
+        obs_map["hrv"] = _latest_ts_iso(its_s)
         rec["hrvAvg"] = round(sum(vals) / len(vals), 1)
         rec["hrvMin"] = round(min(vals), 1)
         rec["hrvMax"] = round(max(vals), 1)
@@ -125,6 +138,7 @@ def summarize_day(base: str, day: str):
     if vals:
         its_s = sorted(its, key=lambda x: x.get("start", 0))
         rec["spo2"] = round(float(its_s[-1]["qty"]), 1)
+        obs_map["spo2"] = _latest_ts_iso(its_s)
         rec["spo2Avg"] = round(sum(vals) / len(vals), 1)
         rec["spo2Min"] = round(min(vals), 1)
 
@@ -133,6 +147,7 @@ def summarize_day(base: str, day: str):
     vals = [float(x.get("qty")) for x in its if x.get("qty") is not None]
     if vals:
         rec["respiratoryRate"] = round(sum(vals) / len(vals), 1)
+        obs_map["respiratoryRate"] = _latest_ts_iso(its)
 
     # Sleeping Wrist Temperature (degC)
     its = [
@@ -142,6 +157,7 @@ def summarize_day(base: str, day: str):
     ]
     if its:
         rec["bodyTemp"] = round(float(its[-1]["qty"]), 2)
+        obs_map["bodyTemp"] = _latest_ts_iso(its)
 
     # Weight & Body Fat & VO2Max (filter to primary unit to avoid kg/lb double entries)
     its = decode_hae_items(os.path.join(base, "weight_body_mass", day + ".hae"))
@@ -149,10 +165,12 @@ def summarize_day(base: str, day: str):
         kg_vals = [float(x.get("qty")) for x in its if x.get("qty") is not None and str(x.get("unit") or "").lower() == "kg"]
         if kg_vals:
             rec["weightKg"] = round(kg_vals[-1], 2)
+            obs_map["weightKg"] = _latest_ts_iso(its)
         else:
-            lb_vals = [float(x.get("qty")) / 2.20462 for x in its if x.get("qty") is not None]
+            lb_vals = [float(x.get("qty")) / 2.20462 for x in its if x.get("qty") is not None and str(x.get("unit") or "").lower() in ("lb", "lbs")]
             if lb_vals:
                 rec["weightKg"] = round(lb_vals[-1], 2)
+                obs_map["weightKg"] = _latest_ts_iso(its)
 
     its = decode_hae_items(os.path.join(base, "body_fat_percentage", day + ".hae"))
     vals = [float(x.get("qty")) for x in its if x.get("qty") is not None]
@@ -183,6 +201,7 @@ def summarize_day(base: str, day: str):
                 by_src[sname] = by_src.get(sname, 0.0) + v
             if by_src:
                 rec[key] = round(max(by_src.values()))
+                obs_map[key] = _latest_ts_iso(use_items)
 
     # Exercise Minutes
     its = decode_hae_items(os.path.join(base, "apple_exercise_time", day + ".hae"))
@@ -219,6 +238,7 @@ def summarize_day(base: str, day: str):
         awake = sum(float(x.get("awake") or 0) for x in its)
         if tot > 0:
             rec["sleepHours"] = round(tot, 2)
+            obs_map["sleepHours"] = cf_to_jst(its[-1]["end"]).isoformat()
             rec["sleepDetail"] = {
                 "rem": round(rem, 2),
                 "core": round(core, 2),
@@ -238,7 +258,10 @@ def summarize_day(base: str, day: str):
             by_src[sname] = by_src.get(sname, 0.0) + float(x.get("qty") or 0)
         if by_src:
             rec["steps"] = round(max(by_src.values()))
+            obs_map["steps"] = _latest_ts_iso(its)
 
+    if obs_map:
+        rec["_obsMap"] = obs_map
     return rec
 
 
@@ -290,13 +313,18 @@ def main():
                 hv = h_vals[-1]
                 height_cm = round(hv * 100.0 if hv < 3.0 else hv, 1)
 
-    # Build latest merged snapshot (preferring most recent non-null value)
+    # Build latest merged snapshot (preferring most recent non-null value + per-metric timestamps)
     latest = {}
+    metric_observed_at = {}
     observed_at = ""
     for rec in daily:
-        for k in ["heartRate", "restingHeartRate", "hrv", "spo2", "respiratoryRate", "bodyTemp", "weightKg", "bodyFatPct", "vo2Max", "steps", "activeEnergyKcal", "basalEnergyKcal", "exerciseMin", "distanceKm"]:
+        omap = rec.pop("_obsMap", {}) or {}
+        for k in ["heartRate", "restingHeartRate", "hrv", "spo2", "respiratoryRate", "bodyTemp", "weightKg", "bodyFatPct", "vo2Max", "steps", "activeEnergyKcal", "basalEnergyKcal", "exerciseMin", "distanceKm", "sleepHours"]:
             if rec.get(k) is not None:
-                latest[k] = rec[k]
+                if k != "sleepHours":
+                    latest[k] = rec[k]
+                if omap.get(k):
+                    metric_observed_at[k] = omap[k]
         if rec.get("heartRateAt"):
             observed_at = rec["heartRateAt"]
     if latest.get("weightKg") is None and weight_history:
@@ -317,12 +345,15 @@ def main():
         elif prev_sleep:
             latest["sleepHours"] = prev_sleep
 
+    newest_any = max((v for v in metric_observed_at.values() if v), default="")
     print(
         json.dumps(
             {
                 "ok": True,
                 "source": "HealthAutoExport(iCloud)",
-                "observedAt": observed_at or datetime.now(JST).isoformat(),
+                "observedAt": observed_at or newest_any or datetime.now(JST).isoformat(),
+                "latestSampleAt": newest_any or observed_at or datetime.now(JST).isoformat(),
+                "metricObservedAt": metric_observed_at,
                 "metrics": latest,
                 "days": daily,
                 "weightHistory": weight_history,
