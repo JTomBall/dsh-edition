@@ -2194,7 +2194,8 @@ const mailParcel = createMailParcelManager({
           event: 'mailParcel',
           title: alert.pushTitle,
           body: alert.pushBody,
-          priority: alert.kind === 'parcel_delivered' ? 'urgent' : 'normal',
+          priority: alert.kind === 'parcel_delivered' ? 'urgent' : (alert.silent ? 'quiet' : 'normal'),
+          skipPcBridge: Boolean(alert.skipPcBridge || alert.kind === 'scheduled_mail_digest'),
           barkCall: false,
           replyMarkup: { inline_keyboard: rows },
         });

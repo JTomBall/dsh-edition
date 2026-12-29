@@ -1535,9 +1535,16 @@ function createMailParcelManager(options = {}) {
   }
 
   // ---------------- Scheduled Mail Digest (e.g. 12:40 & 18:00) ----------------
+  function isCriticalDigestItem(it) {
+    if (!it) return false;
+    if (it.category === 'bill' || it.category === 'ticket') return true;
+    const blob = `${it.subject || ''} ${it.snippet || ''} ${it.from || ''}`;
+    return /重要|緊急|至急|未納|引き落とし不可|引き落とし失敗|不正アクセス|ロック|利用停止|利用制限|期限|催促|督促|異常|請求書|パスポート|ビザ|在留|税金|納税|確定申告|面接|合格|欠航|運休|返金不可|セキュリティ警告|security alert|action required|overdue|suspended/i.test(blob);
+  }
+
   function formatScheduledDigestReport(items, slotLabel = '') {
     const list = Array.isArray(items) ? items : [];
-    if (!list.length) return { title: '', body: '', allPromoOnly: true };
+    if (!list.length) return { title: '', body: '', allPromoOnly: true, criticalItems: [], criticalVoice: '', shortCounts: '' };
 
     const catOrder = ['bill', 'ticket', 'schedule', 'parcel', 'order', 'keep', 'promo'];
     const catNames = { bill: '💳账单/重要', ticket: '🚄车票行程', schedule: '📅日程', parcel: '📦快递', order: '🛒订单', keep: '🗂常规', promo: '📢推广' };
@@ -1546,42 +1553,56 @@ function createMailParcelManager(options = {}) {
       const c = catNames[it.category] ? it.category : 'keep';
       counts[c] = (counts[c] || 0) + 1;
     }
-    const statBar = catOrder.filter((c) => counts[c] > 0).map((c) => `${catNames[c]} ${counts[c]}`).join(' · ');
+    const statBar = catOrder.filter((c) => counts[c] > 0).map((c) => `${catNames[c]} ${counts[c]} 封`).join(' · ');
 
-    const important = list.filter((it) => it.category !== 'promo');
+    const criticalItems = list.filter((it) => it.category !== 'promo' && isCriticalDigestItem(it));
+    const regularNonPromo = list.filter((it) => it.category !== 'promo' && !isCriticalDigestItem(it));
     const promos = list.filter((it) => it.category === 'promo');
-    const lines = [`📊 分类统计：${statBar}`];
 
-    if (important.length) {
+    const countParts = [];
+    if (criticalItems.length) countParts.push(`特别重要 ${criticalItems.length} 封`);
+    if (regularNonPromo.length) countParts.push(`常规/业务 ${regularNonPromo.length} 封`);
+    if (promos.length) countParts.push(`推广/通知 ${promos.length} 封`);
+    const shortCounts = countParts.join('、') || `共 ${list.length} 封`;
+
+    const lines = [
+      `📊 简报：${shortCounts}（共 ${list.length} 封，已全部已读归档，0 删除）`,
+      `🗂 明细分类：${statBar}`,
+    ];
+
+    // Only expand details for truly critical/urgent emails; keep regular & promo strictly as counts!
+    if (criticalItems.length) {
       lines.push('');
-      const shown = important.slice(0, 15);
-      shown.forEach((m, idx) => {
-        lines.push(
-          `${idx + 1}. [${m.alias}] ${m.from} — ${m.subject}\n`
-          + `   摘要：${m.snippet}\n`
-          + `   去向：${m.destination}`
-        );
+      lines.push('🚨 特别重要邮件（建议留意）：');
+      criticalItems.slice(0, 6).forEach((m, idx) => {
+        lines.push(`${idx + 1}. [${m.alias}] ${m.from} — ${m.subject}${m.snippet ? `\n   摘要：${String(m.snippet).slice(0, 90)}` : ''}`);
       });
-      if (important.length > shown.length) {
-        lines.push(`…其余 ${important.length - shown.length} 封非推广邮件已同样标已读并归档。`);
+      if (criticalItems.length > 6) {
+        lines.push(`…其余 ${criticalItems.length - 6} 封重要邮件请打开邮箱查看。`);
       }
-    }
-
-    if (promos.length) {
-      const sampleSenders = Array.from(new Set(promos.map((p) => p.from).filter(Boolean))).slice(0, 4).join('、');
-      const promoLabel = (state.config.labels && state.config.labels.promo) || DEFAULT_LABELS.promo;
-      lines.push(
-        `\n📢 推广/通知共 ${promos.length} 封（已全部标已读并移入「${promoLabel}」`
-        + (sampleSenders ? `，含 ${sampleSenders} 等` : '') + '）'
-      );
+    } else {
+      lines.push('✨ 本次无特别重要邮件，就不念长列表打扰你啦～');
     }
 
     const slotTag = slotLabel ? `（${slotLabel}）` : '';
-    const title = `📬 定时邮件归档汇报${slotTag} · 共 ${list.length} 封（已全部已读归档，0 删除）`;
+    const title = `📬 邮件归档简报${slotTag} · ${shortCounts}`;
+
+    let criticalVoice = '';
+    if (criticalItems.length > 0) {
+      const first = criticalItems[0];
+      const subj = String(first.subject || '').replace(/【[^】]*】/g, '').trim().slice(0, 26);
+      criticalVoice = criticalItems.length === 1
+        ? `主人，刚归档了${shortCounts}，其中有一封特别重要的邮件，${first.from || '发件人'}发来的${subj}，记得看一下哦。`
+        : `主人，刚归档了${shortCounts}，其中有${criticalItems.length}封特别重要的邮件，第一封是${first.from || '发件人'}的${subj}，详情已经发你手机了。`;
+    }
+
     return {
       title,
       body: lines.join('\n'),
-      allPromoOnly: important.length === 0,
+      allPromoOnly: criticalItems.length === 0,
+      criticalItems,
+      criticalVoice,
+      shortCounts,
     };
   }
 
@@ -1599,10 +1620,14 @@ function createMailParcelManager(options = {}) {
     }
     if (emitAlert) {
       try {
+        const hasCritical = rep.criticalItems && rep.criticalItems.length > 0;
         onAlert({
           kind: 'scheduled_mail_digest',
-          speak: false,
-          silent: rep.allPromoOnly,
+          // Never read regular mail summaries aloud; only speak a 1-sentence alert if truly critical!
+          speak: hasCritical,
+          voiceRaw: hasCritical ? rep.criticalVoice : '',
+          skipPcBridge: true,
+          silent: !hasCritical,
           pushTitle: rep.title,
           pushBody: rep.body,
         });
