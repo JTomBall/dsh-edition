@@ -11791,8 +11791,20 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
   }
   const action = parts[1];
   const remId = parts[2] || '';
+  const forwardReminderActionToMacHub = (action, id, mins) => {
+    try {
+      const base = (typeof getMacHubBaseUrl === 'function' ? getMacHubBaseUrl() : 'http://192.168.1.11:18790').replace(/\/+$/, '');
+      fetch(`${base}/api/reminders/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, id, mins }),
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => {});
+    } catch {}
+  };
   if (action === 'ack') {
     reminderCenter.acknowledge(remId);
+    forwardReminderActionToMacHub('ack', remId);
     await notifier.answerCallbackQuery(callbackQueryId, '收到确认啦 ✅');
     if (messageId) {
       await notifier.editTelegramMessageText(chatId, messageId, (text || '提醒') + '\n\n✅ 已确认');
@@ -11803,6 +11815,7 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
   if (action === 'snooze') {
     const mins = Math.max(1, Number(parts[3]) || 10);
     const next = reminderCenter.snooze(remId, mins);
+    forwardReminderActionToMacHub('snooze', remId, mins);
     const nextHm = next ? formatHm(next.at) : (mins + '分钟后');
     await notifier.answerCallbackQuery(callbackQueryId, `已延后 ${mins} 分钟 ⏰`);
     if (messageId) {
@@ -11813,6 +11826,7 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
   if (action === 'del') {
     const oldRec = reminderCenter.get(remId);
     const ok = reminderCenter.remove(remId);
+    forwardReminderActionToMacHub('del', remId);
     if (oldRec && oldRec.icloudEventUrl && calendar.appleCaldav) {
       calendar.appleCaldav.deleteEvent(oldRec.icloudEventUrl).catch(() => {});
     }

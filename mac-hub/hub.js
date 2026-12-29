@@ -5871,6 +5871,30 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         const pg = await phonePcGuard.triggerPhoneRefresh();
         return send(200, { ok: true, phoneGuard: pg });
       }
+      if (u.pathname === '/api/reminders/action' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const action = String((body && body.action) || '').trim();
+        const remId = String((body && body.id) || '').trim();
+        if (!remId) return send(400, { ok: false, error: 'missing-id' });
+        if (action === 'ack') {
+          if (typeof reminderCenter.confirm === 'function') reminderCenter.confirm(remId);
+          reminderCenter.acknowledge(remId);
+          log(`reminder synced from PC -> ack id=${remId}`);
+          return send(200, { ok: true, action: 'ack', id: remId });
+        }
+        if (action === 'snooze') {
+          const mins = Math.max(1, Number(body && body.mins) || 10);
+          const next = reminderCenter.snooze(remId, mins);
+          log(`reminder synced from PC -> snooze id=${remId} mins=${mins}`);
+          return send(200, { ok: true, action: 'snooze', id: remId, next });
+        }
+        if (action === 'del') {
+          const ok = reminderCenter.remove(remId);
+          log(`reminder synced from PC -> del id=${remId} ok=${ok}`);
+          return send(200, { ok: true, action: 'del', id: remId, removed: ok });
+        }
+        return send(400, { ok: false, error: 'unknown-action' });
+      }
       if (u.pathname === '/api/jarvis/pc-display-off' && req.method === 'POST') {
         const r = await controlWindowsPc('display_off');
         return send(r && r.ok ? 200 : 400, r || { ok: false });
