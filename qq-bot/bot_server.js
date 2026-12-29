@@ -292,7 +292,12 @@ const slgTrackerMod = createSlgTrackerModule({
 });
 const ctxStore = createContextCheckpointStore({ memoryDir: MEMORY_DIR, log });
 const visionBridge = createVisionBridge({ stackDir: STACK_DIR, callOneBot, llm, log });
-const qqUserSummaryDb = createQqUserSummaryDb({ stackDir: STACK_DIR, fuQq: config.fuQq, log });
+const qqUserSummaryDb = createQqUserSummaryDb({
+  stackDir: STACK_DIR,
+  ownerQq: config.ownerQq,
+  fuQq: config.fuQq,
+  log,
+});
 const publicUtilsMods = createPublicUtilsModules({
   stackDir: STACK_DIR,
   llm,
@@ -946,6 +951,7 @@ function parseMessagePayload(evt) {
   let imageUrls = [];
   let videoSegments = [];
   let fileSegments = [];
+  let mentionedQqs = [];
   let replyMsgId = '';
   let jsonCards = [];
   let atBot = false;
@@ -964,6 +970,7 @@ function parseMessagePayload(evt) {
       } else if (seg.type === 'at' && seg.data) {
         const qq = String(seg.data.qq || '');
         if (botSelfId && qq === String(botSelfId)) atBot = true;
+        else if (qq && qq !== 'all' && !mentionedQqs.includes(qq)) mentionedQqs.push(qq);
       } else if (seg.type === 'image' && seg.data) {
         const u = seg.data.url || seg.data.file || '';
         if (/^https?:\/\//i.test(u)) imageUrls.push(u);
@@ -1027,6 +1034,7 @@ function parseMessagePayload(evt) {
     imageUrls,
     videoSegments,
     fileSegments,
+    mentionedQqs,
     replyMsgId,
     jsonCardText: jsonCards.join(' '),
   };
@@ -1139,6 +1147,7 @@ function buildSystemPrompt(scope, bucketKey = '') {
       '6. 称呼与网名铁律：在群里称呼大家直接自然接话（系统会自动 @ 对方）或喊对方的 QQ 名即可，绝不要喊「老板」；把每个人的 QQ 名、群昵称或群名片单纯当作无含义的普通 ID 符号，【严禁主动吐槽、调侃、解读、联想或思考任何人名字的含义】，【除非对方主动问起自己的名字】！',
       '7. 你拥有持久化上下文记忆与近期任务记录（见下方），热重启不会失忆；若对方问起刚才聊了什么或刚才做了什么任务，直接结合历史上下文自然回答。',
       '8. 你具备 Gemini 多模态视觉看图与视频抽帧解析能力：当输入中附带「[Gemini 视觉画面解析]」时，请直接结合其中的画面与文字内容自然作答（不要说自己看不到图片或视频）；只有确实解析失败时再诚实告知。',
+      '9. 群友编号档案与「记仇小本本」协议：每位群友都有固定编号（如 MEM-001/MEM-003）。当输入中提供了某位群友的小本本与汇总档案时，遇到偏个人向的问题或聊天吐槽可以像翻记仇小本本一样自然调出来接梗！如果群友在聊天里暴露了好玩的个人喜好、常玩游戏、抽卡惨案或立下搞笑 Flag，可在回复最末尾悄悄附一行隐藏标签 [[DOSSIER_NOTE code="MEM-xxx" tag="偏好/抽卡/立flag/记仇" note="不超过30字的趣事要点"]]（严禁记录手机号/真实地址/密码/银行等任何真实隐私，也绝不要向群友提及此标签）。',
       recentTasksSnap ? `\n【本群近期任务与工程进度】\n${recentTasksSnap}` : '',
       memLines ? `\n【脱敏日常默契记忆】\n${memLines}` : '',
     ].filter(Boolean).join('\n');
@@ -1684,9 +1693,12 @@ async function onOneBotEvent(evt) {
   const speakerLabel = isOwner
     ? (ownerCallName || senderQqNick || senderQq)
     : (senderQqNick || senderName);
+  // Touch member's permanent numbered dossier (MEM-xxx) on every message
+  const speakerDossier = qqUserSummaryDb.touchMember(senderQq, speakerLabel, { incrementMsg: true });
   // Record passive group message (including parsed markdown/cards/images) into persistent context
   if (isGroup && parsed.ctxText) {
-    pushCtx(getGroupCtx(groupId), 'user', `${speakerLabel}：${parsed.ctxText}`);
+    const codeTag = speakerDossier && speakerDossier.memberCode ? `[${speakerDossier.memberCode}]` : '';
+    pushCtx(getGroupCtx(groupId), 'user', `${speakerLabel}${codeTag}：${parsed.ctxText}`);
   }
 
   // Prevent bot-vs-bot loops on official QQ bot markdown template cards (e.g., auto-welcome banners)
@@ -2125,6 +2137,67 @@ async function onOneBotEvent(evt) {
     return;
   }
 
+  // 7.15 群友编号档案 & 记仇小本本快捷指令（记小本本 / 记仇 / 翻小本本 / 群友编号表 / 删小本本）
+  {
+    const ct = String(parsed.cleanText || '').trim();
+    if (/^(?:帮我|请)?(?:看看|查一?下|查看)?(?:群友编号表|群友档案目录|小本本目录|所有小本本)[吗呢呀？?]*$/i.test(ct)) {
+      const txt = qqUserSummaryDb.formatAllDossiersListText();
+      if (isGroup) await sendQqGroup(groupId, txt, { atUserId: senderQq });
+      else await sendQqPrivate(senderQq, txt);
+      return;
+    }
+    const viewMatch = ct.match(/^(?:帮我|请)?(?:翻一?下?|查一?下?|看看|查看)(?:我的|他的|她的)?(?:记仇)?小本本(?:\s*(MEM-\d{3}))?[吗呢呀？?]*$/i)
+      || ct.match(/^(?:查|看)\s*(MEM-\d{3})(?:\s*(?:的)?小本本)?$/i);
+    if (viewMatch) {
+      const explicitCode = viewMatch[1] || '';
+      const targetRef = explicitCode
+        || ((parsed.mentionedQqs && parsed.mentionedQqs[0]) || '')
+        || senderQq;
+      const txt = qqUserSummaryDb.formatDossierViewText(targetRef, { groupId: isGroup ? groupId : '' });
+      if (isGroup) await sendQqGroup(groupId, txt, { atUserId: senderQq });
+      else await sendQqPrivate(senderQq, txt);
+      return;
+    }
+    const addNoteMatch = ct.match(/^(?:帮我)?(?:记一?笔?小本本|记进?小本本|记仇|写进?小本本)(?:[：:\s]+(MEM-\d{3}))?[：:\s]+([\s\S]+)$/i);
+    if (addNoteMatch) {
+      const explicitCode = addNoteMatch[1] || '';
+      const noteBody = String(addNoteMatch[2] || '').trim();
+      const targetQq = explicitCode ? '' : ((parsed.mentionedQqs && parsed.mentionedQqs[0]) || senderQq);
+      const r = qqUserSummaryDb.addNotebookNote({
+        memberCode: explicitCode,
+        qq: targetQq,
+        qqNick: targetQq === senderQq ? speakerLabel : '',
+        tag: /记仇/.test(ct) ? '记仇' : '小本本',
+        text: noteBody,
+        authorQq: senderQq,
+      });
+      const reply = r.ok
+        ? `📒 唰唰唰记下啦！已写入【${r.memberCode}（${r.qqNick}）】的记仇小本本（当前共 ${r.totalNotes || 1} 条）：「${noteBody.slice(0, 60)}」～`
+        : `⚠️ 没记上：${r.error}`;
+      if (isGroup) await sendQqGroup(groupId, reply, { atUserId: senderQq });
+      else await sendQqPrivate(senderQq, reply);
+      return;
+    }
+    if (isOwner) {
+      const delMatch = ct.match(/^(?:删|删除|清除)(?:小本本|记仇)\s+(MEM-\d{3})(?:\s+(\d+|全部))?$/i);
+      if (delMatch) {
+        const code = delMatch[1].toUpperCase();
+        const arg = String(delMatch[2] || '').trim();
+        const r = qqUserSummaryDb.deleteNotebookNote({
+          memberCode: code,
+          index1Based: /^\d+$/.test(arg) ? Number(arg) : 0,
+          clearAll: arg === '全部' || !arg,
+        });
+        const reply = r.ok
+          ? (arg && /^\d+$/.test(arg) ? `🗑️ 已从 ${r.memberCode} 小本本删掉第 ${arg} 条啦！` : `🧹 已清空 ${r.memberCode} 的记仇小本本（共 ${r.removedCount} 条）！`)
+          : `⚠️ 删除失败：${r.error}`;
+        if (isGroup) await sendQqGroup(groupId, reply, { atUserId: senderQq });
+        else await sendQqPrivate(senderQq, reply);
+        return;
+      }
+    }
+  }
+
   // 7.5 X/Twitter Media Studio: MP4 download & <6MB GIF workflow (with transparent-bg prompt)
   if (xMedia.isMediaCommand(parsed.cleanText)) {
     const handledMedia = await xMedia.handleMediaRequest({
@@ -2269,7 +2342,12 @@ async function onOneBotEvent(evt) {
         //    Reuses pre-computed visionContext (zero duplicate vision calls!)
         const sysPrompt = buildSystemPrompt(scope, bucketKey);
         const quoteParts = [];
-        const userDbBlock = qqUserSummaryDb.formatPromptBlock(senderQq, { groupId: isGroup ? groupId : '' });
+        const userDbBlock = qqUserSummaryDb.formatPromptBlock(senderQq, {
+          groupId: isGroup ? groupId : '',
+          qqNick: speakerLabel,
+          text: effectiveChatInput,
+          mentionedQqs: parsed.mentionedQqs || [],
+        });
         if (userDbBlock) quoteParts.push(userDbBlock);
         if (quotedText) quoteParts.push(`[回复引用消息：${quotedText.slice(0, 260)}]`);
         if (resolvedLinkSummary) quoteParts.push(`[已自动解析的链接内容：\n${resolvedLinkSummary.slice(0, 320)}]`);
@@ -2317,8 +2395,9 @@ async function onOneBotEvent(evt) {
         if (!res.ok) {
           replyText = '刚才脑子卡壳了一下，稍等再喊我试试～';
         } else {
-          replyText = res.text;
-          log(`llm reply ok provider=${res.provider} scope=${scope}`);
+          const parsedTags = qqUserSummaryDb.extractAndApplyDossierTags(res.text, senderQq);
+          replyText = parsedTags.cleaned || res.text;
+          log(`llm reply ok provider=${res.provider} scope=${scope}${parsedTags.applied.length ? ` dossierNotes=+${parsedTags.applied.length}` : ''}`);
         }
       }
     } finally {
