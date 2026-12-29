@@ -5685,7 +5685,9 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
           keys.sort((a, b) => ((st.tickets[a] && st.tickets[a].createdAt) || 0) - ((st.tickets[b] && st.tickets[b].createdAt) || 0));
           for (const k of keys.slice(0, keys.length - 200)) delete st.tickets[k];
         }
-        writeJsonAtomic(HEALTH_TICKETS_FILE, st);
+        const tmp = HEALTH_TICKETS_FILE + '.tmp';
+        fs.writeFileSync(tmp, JSON.stringify(st, null, 2), 'utf8');
+        fs.renameSync(tmp, HEALTH_TICKETS_FILE);
       };
       const getJstDayStr = (ms = Date.now()) => {
         const d = new Date(ms + 9 * 3600 * 1000);
@@ -5840,11 +5842,12 @@ async function unlockTicket() {
           source: (body && body.source) || 'api',
           reuseUnused: Boolean(body && body.reuseUnused),
         });
+        const hubPort = Number(hubConfig.httpPort || hubConfig.port || 18790);
         return send(200, {
           ok: true,
           ticket,
-          lanUrl: `http://192.168.1.11:${PORT}/go/health?tid=${encodeURIComponent(ticket.id)}`,
-          tailscaleUrl: `http://100.120.43.7:${PORT}/go/health?tid=${encodeURIComponent(ticket.id)}`,
+          lanUrl: `http://192.168.1.11:${hubPort}/go/health?tid=${encodeURIComponent(ticket.id)}`,
+          tailscaleUrl: `http://100.120.43.7:${hubPort}/go/health?tid=${encodeURIComponent(ticket.id)}`,
         });
       }
       if (u.pathname === '/api/health/import-ticket/consume' && req.method === 'POST') {
