@@ -3157,6 +3157,26 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     }
   }
 
+  // /food 检索常吃食物与调料营养数据库
+  if (/^\/food(?:@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const fm = trimmed.match(/^\/food(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    const q = String((fm && fm[1]) || '').trim();
+    const res = healthFitness.searchFoodLibrary({ query: q });
+    if (!res.items.length) {
+      await notifier.sendTelegramMessage(q ? `📚 食物库里暂未搜到「${q}」，把营养表拍给我就能立刻建档哦～` : '📚 食物库还是空的，发包装营养表照片给我即可建档！', { chatId });
+      return;
+    }
+    const lines = [`📚 常吃食物与调料营养库（共命中 ${res.items.length} 条${q ? ` · 关键词「${q}」` : ''}）`];
+    for (const it of res.items.slice(0, 12)) {
+      const saltTxt = it.saltG != null ? ` · 盐 ${it.saltG}g` : '';
+      const sugarTxt = it.sugarG != null ? ` · 糖 ${it.sugarG}g` : '';
+      lines.push(`• [${it.category}] ${it.name}${it.brand ? `（${it.brand}）` : ''} — ${it.servingLabel}：${it.kcalPerServing} kcal（P ${it.proteinG}g / C ${it.carbsG}g / F ${it.fatG}g${sugarTxt}${saltTxt}）`);
+    }
+    lines.push('', '💡 在 J.A.R.V.I.S.「🩺 健康管理」分页可按分类筛选、检索并一键按份数记入今日饮食！');
+    await notifier.sendTelegramMessage(lines.join('\n'), { chatId });
+    return;
+  }
+
   // /voice 开关 & 声线切换控制中心
   if (/^\/voice(@\w+)?(?:\s+(.*))?$/i.test(trimmed)) {
     const vm = trimmed.match(/^\/voice(@\w+)?(?:\s+(.*))?$/i);
@@ -5609,6 +5629,31 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         const body = await readJsonBody(req);
         return send(200, { ok: true, profile: healthFitness.updateProfile(body || {}) });
       }
+      if (u.pathname === '/api/health/fitness/foods' && req.method === 'GET') {
+        const q = u.searchParams.get('q') || '';
+        const cat = u.searchParams.get('category') || '';
+        return send(200, healthFitness.searchFoodLibrary({ query: q, category: cat }));
+      }
+      if (u.pathname === '/api/health/fitness/foods' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = healthFitness.upsertFoodItem(body || {});
+        return send(r && r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/health/fitness/foods/delete' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = healthFitness.deleteFoodItem(body && body.id);
+        return send(r && r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/health/fitness/foods/log' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = healthFitness.logMealFromFoodLibrary({
+          foodId: body && body.foodId,
+          multiplier: Number(body && body.multiplier) || 1,
+          note: (body && body.note) || '',
+          day: (body && body.day) || '',
+        });
+        return send(r && r.ok ? 200 : 400, r);
+      }
       if (u.pathname === '/api/health/gyms' && req.method === 'GET') {
         return send(200, { ok: true, gyms: healthFitness.listGymsWithStats() });
       }
@@ -5800,6 +5845,7 @@ function boot() {
     { command: 'status', description: 'Mac mini 状态与台式机在线检测' },
     { command: 'sync_diff', description: '立即比对 Mac 与台式机代码/数据差异（每3h自动巡检）' },
     { command: 'say', description: '通过外部声源在 Mac mini 音箱播报' },
+    { command: 'food', description: '检索已拍照建档的常吃食物/调料营养数据库' },
     { command: 'voice', description: '双端声线切换（大肥鱼1/2/3号/旧版、哈基米）与朗读开关' },
     { command: 'notify', description: '远程开关推送与策略' },
     { command: 'logs', description: '查看最近脱敏运行日志' },

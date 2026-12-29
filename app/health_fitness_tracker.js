@@ -52,6 +52,7 @@ function defaultState() {
       dailyActiveKcalGoal: 500,
     },
     meals: [],         // [{ id, day, at, source, dishName, items, caloriesKcal, initialKcal, proteinG, carbsG, fatG, caption, tasteNotes, reasoning, revisions: [] }]
+    foodLibrary: [],   // [{ id, name, brand, category, servingLabel, servingGrams, kcalPerServing, kcalPer100, proteinG, carbsG, fatG, sugarG, saltG, tags, notes, source, createdAt, updatedAt }]
     weights: [],       // [{ id, day, at, kg, bodyFatPct, note, source }]
     workouts: [],      // [{ id, day, at, title, kind, minutes, caloriesKcal, gymId, note, source }]
     gyms: [
@@ -111,6 +112,7 @@ class HealthFitnessTracker {
             ...raw,
             profile: { ...def.profile, ...(raw.profile || {}) },
             meals: Array.isArray(raw.meals) ? raw.meals.slice(-400) : [],
+            foodLibrary: Array.isArray(raw.foodLibrary) ? raw.foodLibrary.slice(-500) : [],
             weights: Array.isArray(raw.weights) ? raw.weights.slice(-365) : [],
             workouts: Array.isArray(raw.workouts) ? raw.workouts.slice(-400) : [],
             gyms: Array.isArray(raw.gyms) && raw.gyms.length ? raw.gyms : def.gyms,
@@ -645,7 +647,118 @@ class HealthFitnessTracker {
       activitySeries,
       gyms: this.listGymsWithStats(nowMs),
       gymCheckinsRecent: (this.state.gymCheckins || []).slice(-10).reverse(),
+      foodLibrary: this.searchFoodLibrary({}).items,
+      foodCategories: ['主食/速冻', '调料/酱汁', '蛋白/肉蛋', '饮品/乳品', '零食/甜品', '蔬菜/水果', '外食/外卖', '其他'],
     };
+  }
+
+  upsertFoodItem(spec = {}) {
+    const name = String(spec.name || '').trim().slice(0, 80);
+    if (!name) return { ok: false, error: '食物名称不能为空' };
+    const brand = String(spec.brand || '').trim().slice(0, 50);
+    const category = String(spec.category || '其他').trim().slice(0, 30) || '其他';
+    if (!Array.isArray(this.state.foodLibrary)) this.state.foodLibrary = [];
+    const normKey = (name + '|' + brand).toLowerCase().replace(/\s+/g, '');
+    const existing = this.state.foodLibrary.find((f) =>
+      (spec.id && f.id === spec.id) || (((String(f.name || '') + '|' + String(f.brand || '')).toLowerCase().replace(/\s+/g, '')) === normKey)
+    );
+    const numOrNull = (v) => {
+      if (v === '' || v == null) return null;
+      const n = Number(v);
+      return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null;
+    };
+    const now = Date.now();
+    const tags = Array.isArray(spec.tags)
+      ? spec.tags.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 10)
+      : String(spec.tags || '').split(/[,，、\s]+/).map((t) => t.trim()).filter(Boolean).slice(0, 10);
+
+    const item = {
+      id: existing ? existing.id : ('food_' + crypto.randomBytes(4).toString('hex')),
+      name,
+      brand,
+      category,
+      servingLabel: String(spec.servingLabel || '每份').trim().slice(0, 50),
+      servingGrams: numOrNull(spec.servingGrams),
+      kcalPerServing: numOrNull(spec.kcalPerServing) ?? 0,
+      kcalPer100: numOrNull(spec.kcalPer100),
+      proteinG: numOrNull(spec.proteinG) ?? 0,
+      carbsG: numOrNull(spec.carbsG) ?? 0,
+      fatG: numOrNull(spec.fatG) ?? 0,
+      sugarG: numOrNull(spec.sugarG),
+      saltG: numOrNull(spec.saltG),
+      tags,
+      notes: String(spec.notes || '').trim().slice(0, 260),
+      source: String(spec.source || (existing && existing.source) || 'photo_label').slice(0, 30),
+      createdAt: existing ? existing.createdAt : now,
+      updatedAt: now,
+    };
+    if (existing) {
+      Object.assign(existing, item);
+    } else {
+      this.state.foodLibrary.push(item);
+      this.state.foodLibrary = this.state.foodLibrary.slice(-500);
+    }
+    this._save();
+    return { ok: true, item, total: this.state.foodLibrary.length };
+  }
+
+  searchFoodLibrary({ query = '', category = '' } = {}) {
+    const q = String(query || '').trim().toLowerCase();
+    const cat = String(category || '').trim();
+    const list = (Array.isArray(this.state.foodLibrary) ? this.state.foodLibrary : [])
+      .filter((f) => {
+        if (!f) return false;
+        if (cat && cat !== '全部' && f.category !== cat) return false;
+        if (!q) return true;
+        const hay = [f.name, f.brand, f.category, f.servingLabel, f.notes, ...(Array.isArray(f.tags) ? f.tags : [])]
+          .join(' ')
+          .toLowerCase();
+        return q.split(/\s+/).every((kw) => hay.includes(kw));
+      })
+      .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+    return { ok: true, total: list.length, items: list };
+  }
+
+  deleteFoodItem(id) {
+    if (!Array.isArray(this.state.foodLibrary)) return { ok: false, error: '食物库为空' };
+    const before = this.state.foodLibrary.length;
+    this.state.foodLibrary = this.state.foodLibrary.filter((f) => f && f.id !== id);
+    if (this.state.foodLibrary.length === before) return { ok: false, error: '未找到该食物条目' };
+    this._save();
+    return { ok: true, deletedId: id };
+  }
+
+  logMealFromFoodLibrary({ foodId, multiplier = 1, note = '', day = '' } = {}) {
+    const item = (this.state.foodLibrary || []).find((f) => f && f.id === foodId);
+    if (!item) return { ok: false, error: '未找到该食物条目' };
+    const mul = Number(multiplier);
+    const k = Number.isFinite(mul) && mul > 0 && mul <= 50 ? mul : 1;
+    const kcal = Math.round((Number(item.kcalPerServing) || 0) * k);
+    const p = Math.round((Number(item.proteinG) || 0) * k);
+    const c = Math.round((Number(item.carbsG) || 0) * k);
+    const f = Math.round((Number(item.fatG) || 0) * k);
+    const meal = {
+      id: 'meal_' + crypto.randomBytes(4).toString('hex'),
+      day: normalizeDayKey(day),
+      at: Date.now(),
+      source: 'food_library',
+      dishName: `${item.name}${k !== 1 ? ` × ${k}` : ''}`.slice(0, 60),
+      items: [{ name: item.name, portion: `${item.servingLabel} × ${k}`, kcal }],
+      caloriesKcal: kcal,
+      initialKcal: kcal,
+      proteinG: p,
+      carbsG: c,
+      fatG: f,
+      caption: String(note || `从食物库一键记入：${item.name}（${item.servingLabel} × ${k}）`).slice(0, 160),
+      tasteNotes: item.saltG != null ? `按实拍库：食盐约 ${(Number(item.saltG) * k).toFixed(2)}g` : (item.notes || ''),
+      confidence: 'high',
+      reasoning: `精确取自常吃食物营养库（${item.brand || item.category} · ${item.servingLabel} = ${item.kcalPerServing}kcal × ${k}）`,
+      revisions: [],
+    };
+    this.state.meals.push(meal);
+    this.state.meals = this.state.meals.slice(-400);
+    this._save();
+    return { ok: true, meal };
   }
 }
 

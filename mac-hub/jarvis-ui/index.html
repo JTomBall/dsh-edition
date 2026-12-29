@@ -1292,6 +1292,60 @@
       </div>
     </div>
 
+    <!-- Food & Condiment Nutrition Library -->
+    <div class="card">
+      <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <div class="card-title">📚 常吃食物 &amp; 调料营养数据库 <span class="tag tag-green" id="hfFoodLibCount">0 条已建档</span></div>
+          <div class="card-meta">拍照发给哈基米自动归类建档 · 支持按菜名/品牌/调料/低脂/高钠实时检索，点一下即可按份数记入今日饮食</div>
+        </div>
+        <button class="btn-ghost" onclick="toggleHfFoodAddForm()">＋ 手动入库</button>
+      </div>
+      <div class="input-row" style="margin-bottom:8px;">
+        <input id="hfFoodSearchIn" placeholder="🔍 检索食物、品牌、调料或备注（如：饺子 / 香醋 / 火鸡酱 / 零脂 / 高钠）…" oninput="renderFoodLibrary()" />
+        <select id="hfFoodCatSel" onchange="renderFoodLibrary()" style="max-width:130px;padding:8px 9px;border-radius:10px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:.82rem;">
+          <option value="全部">全部分类</option>
+          <option value="主食/速冻">主食/速冻</option>
+          <option value="调料/酱汁">调料/酱汁</option>
+          <option value="蛋白/肉蛋">蛋白/肉蛋</option>
+          <option value="饮品/乳品">饮品/乳品</option>
+          <option value="零食/甜品">零食/甜品</option>
+          <option value="蔬菜/水果">蔬菜/水果</option>
+          <option value="外食/外卖">外食/外卖</option>
+          <option value="其他">其他</option>
+        </select>
+      </div>
+      <div id="hfFoodAddBox" style="display:none;margin-bottom:10px;padding:10px 12px;border-radius:11px;background:var(--panel-2);border:1px dashed var(--line);">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px;margin-bottom:6px;">
+          <input id="hfAddName" placeholder="食物名称*" />
+          <input id="hfAddBrand" placeholder="品牌（如 恒顺 / 三养）" />
+          <select id="hfAddCat" style="padding:7px 8px;border-radius:9px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:.82rem;">
+            <option value="主食/速冻">主食/速冻</option>
+            <option value="调料/酱汁">调料/酱汁</option>
+            <option value="蛋白/肉蛋">蛋白/肉蛋</option>
+            <option value="饮品/乳品">饮品/乳品</option>
+            <option value="零食/甜品">零食/甜品</option>
+            <option value="蔬菜/水果">蔬菜/水果</option>
+            <option value="外食/外卖">外食/外卖</option>
+            <option value="其他">其他</option>
+          </select>
+          <input id="hfAddServing" placeholder="规格（如 1盒170g / 100ml）" />
+          <input id="hfAddKcal" type="number" step="1" placeholder="热量 kcal*" />
+          <input id="hfAddP" type="number" step="0.1" placeholder="蛋白 g" />
+          <input id="hfAddC" type="number" step="0.1" placeholder="碳水 g" />
+          <input id="hfAddF" type="number" step="0.1" placeholder="脂肪 g" />
+          <input id="hfAddSalt" type="number" step="0.01" placeholder="食盐 g" />
+        </div>
+        <div class="input-row">
+          <input id="hfAddNotes" placeholder="备注/标签（如：含蘸汁 / 低盐优选 / 隐藏高糖）" />
+          <button class="btn-primary" onclick="saveHfFoodItem()">💾 存入食物库</button>
+        </div>
+      </div>
+      <div id="hfFoodLibGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(265px,1fr));gap:9px;">
+        <div class="empty">加载食物营养库…</div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-hd" style="flex-wrap:wrap;gap:8px;">
         <div>
@@ -2945,6 +2999,7 @@ function renderHealthDashboard(d) {
     gymSel.innerHTML = '<option value="">不关联健身房</option>' + gyms.map((g) => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join('');
   }
   const gymGrid = document.getElementById('hfGymsGrid');
+  renderFoodLibrary();
   if (gymGrid) {
     gymGrid.innerHTML = gyms.map((g) => `
       <div style="background:var(--panel-2);border:1px solid var(--line);border-radius:11px;padding:11px 13px;display:flex;flex-direction:column;gap:7px;">
@@ -2980,6 +3035,114 @@ async function refreshHealthTab(toastOnOk) {
       if (toastOnOk) showToast('已同步最新 Apple Health、饮食与运动数据');
     }
   } catch (e) { showToast('健康数据刷新失败：' + (e.message || e)); }
+}
+
+function toggleHfFoodAddForm() {
+  const b = document.getElementById('hfFoodAddBox');
+  if (b) b.style.display = b.style.display === 'none' ? 'block' : 'none';
+}
+
+function renderFoodLibrary() {
+  const grid = document.getElementById('hfFoodLibGrid');
+  const cnt = document.getElementById('hfFoodLibCount');
+  if (!grid) return;
+  const all = Array.isArray(hfLastData && hfLastData.foodLibrary) ? hfLastData.foodLibrary : [];
+  const q = String(document.getElementById('hfFoodSearchIn')?.value || '').trim().toLowerCase();
+  const cat = String(document.getElementById('hfFoodCatSel')?.value || '全部');
+  const filtered = all.filter((f) => {
+    if (!f) return false;
+    if (cat && cat !== '全部' && f.category !== cat) return false;
+    if (!q) return true;
+    const hay = [f.name, f.brand, f.category, f.servingLabel, f.notes, ...(Array.isArray(f.tags) ? f.tags : [])].join(' ').toLowerCase();
+    return q.split(/\s+/).every((kw) => hay.includes(kw));
+  });
+  if (cnt) cnt.textContent = `${filtered.length} / ${all.length} 条`;
+  if (!filtered.length) {
+    grid.innerHTML = `<div class="empty" style="grid-column:1/-1;">${all.length ? '未命中匹配的食物，换个关键词试试' : '暂无入库食物（把营养表拍给哈基米，或点右上角「＋ 手动入库」）'}</div>`;
+    return;
+  }
+  grid.innerHTML = filtered.map((f) => {
+    const highSalt = f.saltG != null && Number(f.saltG) >= 2.0;
+    const highSugar = f.sugarG != null && Number(f.sugarG) >= 15.0;
+    const tagsHtml = [
+      `<span class="tag tag-cyan">${esc(f.category || '其他')}</span>`,
+      highSalt ? `<span class="tag tag-warn">⚠️ 高盐 ${f.saltG}g</span>` : (f.saltG != null ? `<span class="tag">盐 ${f.saltG}g</span>` : ''),
+      highSugar ? `<span class="tag tag-warn">🍬 糖 ${f.sugarG}g</span>` : '',
+      ...(Array.isArray(f.tags) ? f.tags.slice(0, 3).map((t) => `<span class="tag">${esc(t)}</span>`) : []),
+    ].filter(Boolean).join(' ');
+    return `
+      <div style="background:var(--panel-2);border:1px solid var(--line);border-radius:11px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px;">
+          <div>
+            <b style="font-size:.9rem;">${esc(f.name)}</b>
+            ${f.brand ? `<span style="font-size:.74rem;color:var(--muted);margin-left:5px;">${esc(f.brand)}</span>` : ''}
+          </div>
+          <span style="font-weight:800;color:#fbbf24;white-space:nowrap;font-size:.88rem;">${f.kcalPerServing} kcal</span>
+        </div>
+        <div style="font-size:.76rem;color:var(--muted);">
+          规格：<b>${esc(f.servingLabel || '每份')}</b> · 蛋白 <b>${f.proteinG}g</b> · 碳水 <b>${f.carbsG}g</b> · 脂肪 <b>${f.fatG}g</b>${f.kcalPer100 != null ? ` · 每100g/ml ${f.kcalPer100}kcal` : ''}
+        </div>
+        ${f.notes ? `<div style="font-size:.74rem;color:var(--text);opacity:.86;line-height:1.45;">${esc(f.notes)}</div>` : ''}
+        <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center;">${tagsHtml}</div>
+        <div style="display:flex;gap:6px;margin-top:2px;">
+          <button class="btn-primary" style="padding:4px 10px;font-size:.76rem;" onclick="logFoodFromLibrary('${esc(f.id)}','${esc(f.name)}','${esc(f.servingLabel)}')">＋ 记入今日</button>
+          <button class="btn-ghost" style="padding:4px 8px;font-size:.75rem;" onclick="deleteHfFoodItem('${esc(f.id)}','${esc(f.name)}')">🗑 删</button>
+        </div>
+      </div>`;
+  }).join('');
+}
+
+async function saveHfFoodItem() {
+  const name = String(document.getElementById('hfAddName')?.value || '').trim();
+  if (!name) return showToast('请填写食物名称');
+  const body = {
+    name,
+    brand: document.getElementById('hfAddBrand')?.value || '',
+    category: document.getElementById('hfAddCat')?.value || '其他',
+    servingLabel: document.getElementById('hfAddServing')?.value || '每份',
+    kcalPerServing: Number(document.getElementById('hfAddKcal')?.value || 0),
+    proteinG: Number(document.getElementById('hfAddP')?.value || 0),
+    carbsG: Number(document.getElementById('hfAddC')?.value || 0),
+    fatG: Number(document.getElementById('hfAddF')?.value || 0),
+    saltG: document.getElementById('hfAddSalt')?.value !== '' ? Number(document.getElementById('hfAddSalt')?.value) : null,
+    notes: document.getElementById('hfAddNotes')?.value || '',
+    source: 'manual',
+  };
+  const r = await apiFetch('/api/health/fitness/foods', { method: 'POST', body: JSON.stringify(body) });
+  if (r && r.ok) {
+    showToast(`📚 已入库：${name}`);
+    ['hfAddName', 'hfAddBrand', 'hfAddServing', 'hfAddKcal', 'hfAddP', 'hfAddC', 'hfAddF', 'hfAddSalt', 'hfAddNotes'].forEach((id) => { const e = document.getElementById(id); if (e) e.value = ''; });
+    toggleHfFoodAddForm();
+    refreshHealthTab(false);
+  } else {
+    showToast('入库失败：' + ((r && r.error) || ''));
+  }
+}
+
+async function logFoodFromLibrary(foodId, name, serving) {
+  const raw = prompt(`把「${name}」（规格：${serving}）记入今日饮食，请输入份数（如 1 / 0.25 / 4）：`, '1');
+  if (raw == null) return;
+  const mul = Number(String(raw).trim());
+  if (!Number.isFinite(mul) || mul <= 0) return showToast('请输入大于 0 的数字');
+  const r = await apiFetch('/api/health/fitness/foods/log', {
+    method: 'POST',
+    body: JSON.stringify({ foodId, multiplier: mul }),
+  });
+  if (r && r.ok && r.meal) {
+    showToast(`🍱 已记入：${r.meal.dishName}（${r.meal.caloriesKcal} kcal）`);
+    refreshHealthTab(false);
+  } else {
+    showToast('记入失败：' + ((r && r.error) || ''));
+  }
+}
+
+async function deleteHfFoodItem(id, name) {
+  if (!confirm(`确认从食物库删除「${name}」？`)) return;
+  const r = await apiFetch('/api/health/fitness/foods/delete', { method: 'POST', body: JSON.stringify({ id }) });
+  if (r && r.ok) {
+    showToast(`🗑 已删除：${name}`);
+    refreshHealthTab(false);
+  }
 }
 async function hfUploadMealPhoto(file) {
   if (!file) return;
