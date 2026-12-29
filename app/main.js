@@ -10879,9 +10879,60 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     return;
   }
 
-  // 4. /say 让电脑上的大肥鱼当场说话
+  // 4. /say 让桌面大肥鱼当场说话（支持路由到 Mac mini 床头 S5 / 漫步者 MR3 / 全屋阵列 / 哈基米声线）
   if (/^\/say(@\w+)?\s+(.+)/i.test(trimmed)) {
-    const sentence = trimmed.replace(/^\/say(@\w+)?\s+/i, '').trim();
+    let sentence = trimmed.replace(/^\/say(@\w+)?\s+/i, '').trim();
+    let macTarget = '';
+    let macRole = 'pet';
+    let broadcastAll = false;
+    let bypassSleepQuiet = false;
+    if (/^(?:床头|s5|bedside)\s+/i.test(sentence)) {
+      macTarget = 'bedside';
+      bypassSleepQuiet = true;
+      sentence = sentence.replace(/^(?:床头|s5|bedside)\s+/i, '').trim();
+    } else if (/^(?:阵列|全屋|array)\s+/i.test(sentence)) {
+      macTarget = 'array';
+      broadcastAll = true;
+      bypassSleepQuiet = true;
+      sentence = sentence.replace(/^(?:阵列|全屋|array)\s+/i, '').trim();
+    } else if (/^(?:mr3|漫步者)\s+/i.test(sentence)) {
+      macTarget = 'mr3';
+      sentence = sentence.replace(/^(?:mr3|漫步者)\s+/i, '').trim();
+    } else if (/^(?:老音箱|3\.5|wired)\s+/i.test(sentence)) {
+      macTarget = 'wired';
+      sentence = sentence.replace(/^(?:老音箱|3\.5|wired)\s+/i, '').trim();
+    }
+    if (/^(?:哈基米|参谋|hakimi)\s+/i.test(sentence)) {
+      macRole = 'advisor';
+      if (!macTarget) macTarget = 'mr3';
+      sentence = sentence.replace(/^(?:哈基米|参谋|hakimi)\s+/i, '').trim();
+    }
+    if (macTarget) {
+      try {
+        const base = (typeof getMacHubBaseUrl === 'function' ? getMacHubBaseUrl() : 'http://192.168.1.11:18790').replace(/\/+$/, '');
+        const r = await fetch(`${base}/api/audio/speak`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: sentence,
+            target: macTarget,
+            role: macRole,
+            broadcastAll,
+            bypassSleepQuiet,
+            urgent: bypassSleepQuiet,
+          }),
+          signal: AbortSignal.timeout(12000),
+        });
+        const j = await r.json().catch(() => ({}));
+        if (r.ok && j && j.ok) {
+          const devLabel = Array.isArray(j.macDevices) && j.macDevices.length ? `（${j.macDevices.join(' + ')}）` : '';
+          await notifier.sendTelegramMessage(`🔊 已路由至 Mac mini 播报${devLabel}：「${sentence}」`, { chatId });
+          return;
+        }
+      } catch (e) {
+        log('say mac-hub relay err: ' + ((e && e.message) || e));
+      }
+    }
     emitChatTurn(sentence);
     await notifier.sendTelegramMessage('已经让家里电脑上的我说出口啦：「' + sentence + '」', { chatId });
     return;

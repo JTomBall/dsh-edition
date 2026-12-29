@@ -890,7 +890,7 @@ class MobileNotifier {
             { command: 'qq_allow', description: 'QQ 群白名单管理（/qq_allow 群号）' },
             { command: 'qq_mem', description: '查看 QQ 群当前脱敏公共记忆池' },
             { command: 'qq_fu_intro', description: '向 fu 发送大肥鱼 QQ 功能自我介绍' },
-            { command: 'say', description: '让桌面大肥鱼当场说话（/say 内容）' },
+            { command: 'say', description: '指定音箱播报（/say [床头|mr3|阵列|哈基米] 内容）' },
             { command: 'uac', description: '查询当前 UAC 授权弹窗状态' },
             { command: 'notify', description: '远程开关推送/仅离席模式（/notify on|off|away）' },
             { command: 'logs', description: '查看最近运行日志（已脱敏）' },
