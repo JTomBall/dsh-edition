@@ -1300,6 +1300,7 @@
           <div class="card-meta">拍照发给哈基米自动归类建档 · 支持按菜名/品牌/调料/低脂/高钠实时检索，点一下即可按份数记入今日饮食</div>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn-primary" style="padding:6px 11px;font-size:12px;" onclick="hfSyncNutritionAppleHealth()">🍎 同步今日营养→Apple健康</button>
           <button class="btn-ghost" onclick="hfSyncWaterAppleHealth()">💧 饮水→Apple健康</button>
           <button class="btn-ghost" onclick="toggleHfFoodAddForm()">＋ 手动入库</button>
         </div>
@@ -3043,6 +3044,10 @@ async function refreshHealthTab(toastOnOk) {
 function toggleHfFoodAddForm() {
   const b = document.getElementById('hfFoodAddBox');
   if (b) b.style.display = b.style.display === 'none' ? 'block' : 'none';
+}
+
+function hfSyncNutritionAppleHealth() {
+  window.location.href = '/go/health?today=1';
 }
 
 function hfSyncWaterAppleHealth() {

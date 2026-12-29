@@ -5672,6 +5672,73 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>写入 Apple 健康 · ${ml} mL</title><meta http-equiv="refresh" content="0;url=${target}"></head><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:-apple-system,sans-serif;text-align:center;padding:24px;"><div><div style="font-size:44px;margin-bottom:10px;">💧</div><h2 style="margin:0 0 8px;">正在写入 Apple 健康：${ml} mL</h2><p style="color:#94a3b8;font-size:14px;margin:0 0 18px;">如未自动拉起「快捷指令」，点下方按钮即可写入</p><a href="${target}" style="display:inline-block;padding:12px 24px;border-radius:12px;background:#0ea5e9;color:#fff;font-weight:700;text-decoration:none;">💧 立即写入 ${ml} mL</a><script>setTimeout(function(){location.href=${JSON.stringify(target)};},120);</script></div></body></html>`);
         return;
       }
+      if (u.pathname === '/api/health/shortcut/LogHealth.shortcut' && req.method === 'GET') {
+        const scFile = path.join(__dirname, 'scripts', 'LogHealth.shortcut');
+        if (!fs.existsSync(scFile)) return send(404, { ok: false, error: 'LogHealth.shortcut not found' });
+        const buf = fs.readFileSync(scFile);
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Disposition': 'attachment; filename="LogHealth.shortcut"',
+          'Content-Length': buf.length,
+        });
+        res.end(buf);
+        return;
+      }
+      if (u.pathname === '/go/health' && req.method === 'GET') {
+        const useToday = u.searchParams.get('today') === '1' || u.searchParams.get('today') === 'true';
+        const payload = {};
+        if (useToday) {
+          const icloudData = readJsonSafe(path.join(USER_ACCOUNTS_DIR, 'health-icloud-days.json'), null);
+          const hmLatest = (healthGuard && healthGuard.state && healthGuard.state.latest) || {};
+          const dash = healthFitness.buildDashboard({ icloudData, healthMetrics: hmLatest });
+          const ts = (dash && dash.todaySummary) || {};
+          if (Number(ts.intakeKcal) > 0) payload.kcal = Math.round(Number(ts.intakeKcal));
+          if (Number(ts.proteinG) > 0) payload.protein = Math.round(Number(ts.proteinG));
+          if (Number(ts.carbsG) > 0) payload.carbs = Math.round(Number(ts.carbsG));
+          if (Number(ts.fatG) > 0) payload.fat = Math.round(Number(ts.fatG));
+          if (Number(ts.sodiumMg) > 0) payload.sodium = Math.round(Number(ts.sodiumMg));
+          if (Number(ts.sugarG) > 0) payload.sugar = Math.round(Number(ts.sugarG));
+          if (Number(ts.fiberG) > 0) payload.fiber = Number(Number(ts.fiberG).toFixed(1));
+          if (Number(ts.waterMl) > 0 && u.searchParams.get('skipWater') !== '1') payload.water = Math.round(Number(ts.waterMl));
+        }
+        const readPos = (key, max) => {
+          const v = u.searchParams.get(key);
+          if (v == null || v === '') return;
+          const n = Number(v);
+          if (Number.isFinite(n) && n > 0 && n <= max) payload[key] = Math.round(n * 10) / 10;
+        };
+        readPos('kcal', 10000);
+        readPos('protein', 500);
+        readPos('carbs', 1500);
+        readPos('fat', 500);
+        readPos('sodium', 25000);
+        readPos('sugar', 500);
+        readPos('fiber', 200);
+        readPos('water', 10000);
+        if (u.searchParams.get('salt') && !payload.sodium) {
+          const sg = Number(u.searchParams.get('salt'));
+          if (Number.isFinite(sg) && sg > 0 && sg <= 50) payload.sodium = Math.round(sg * 393.4);
+        }
+        if (u.searchParams.get('water') === '0') delete payload.water;
+        const jsonStr = JSON.stringify(payload);
+        const target = `shortcuts://run-shortcut?name=LogHealth&input=text&text=${encodeURIComponent(jsonStr)}`;
+        const labels = [
+          payload.kcal ? `🔥 热量 ${payload.kcal} kcal` : '',
+          payload.protein ? `🥩 蛋白质 ${payload.protein} g` : '',
+          payload.carbs ? `🍚 碳水 ${payload.carbs} g` : '',
+          payload.fat ? `🥑 总脂肪 ${payload.fat} g` : '',
+          payload.sodium ? `🧂 钠 ${payload.sodium} mg（≈盐 ${(payload.sodium / 393.4).toFixed(1)}g）` : '',
+          payload.sugar ? `🍬 糖分 ${payload.sugar} g` : '',
+          payload.fiber ? `🥬 膳食纤维 ${payload.fiber} g` : '',
+          payload.water ? `💧 水分 ${payload.water} mL` : '',
+        ].filter(Boolean);
+        const chipsHtml = labels.length
+          ? labels.map((t) => `<span style="display:inline-block;margin:4px;padding:6px 12px;border-radius:999px;background:#1e293b;border:1px solid #334155;font-size:13px;">${t}</span>`).join('')
+          : '<span style="color:#94a3b8;">暂无待写入的营养数据</span>';
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>写入 Apple 健康 · 全套营养</title><meta http-equiv="refresh" content="0;url=${target}"></head><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:-apple-system,sans-serif;text-align:center;padding:24px;"><div style="max-width:460px;"><div style="font-size:44px;margin-bottom:10px;">🍎</div><h2 style="margin:0 0 10px;">正在写入 Apple 健康</h2><div style="margin:0 0 18px;line-height:1.8;">${chipsHtml}</div><a href="${target}" style="display:inline-block;padding:13px 26px;border-radius:12px;background:#10b981;color:#fff;font-weight:700;text-decoration:none;margin-bottom:14px;">🍎 立即一键写入全部指标</a><div style="font-size:12px;color:#94a3b8;margin-top:8px;">首次使用请先安装快捷指令：<a href="/api/health/shortcut/LogHealth.shortcut" style="color:#38bdf8;">下载 LogHealth.shortcut</a></div><script>setTimeout(function(){location.href=${JSON.stringify(target)};},150);</script></div></body></html>`);
+        return;
+      }
       if (u.pathname === '/api/health/fitness/dashboard' && req.method === 'GET') {
         const icloudData = readJsonSafe(path.join(USER_ACCOUNTS_DIR, 'health-icloud-days.json'), null);
         const hmLatest = (healthGuard && healthGuard.state && healthGuard.state.latest) || {};

@@ -565,6 +565,53 @@ class HealthFitnessTracker {
     const proteinG = todayMeals.reduce((a, m) => a + (Number(m.proteinG) || 0), 0);
     const carbsG = todayMeals.reduce((a, m) => a + (Number(m.carbsG) || 0), 0);
     const fatG = todayMeals.reduce((a, m) => a + (Number(m.fatG) || 0), 0);
+    const inferMealMicros = (m) => {
+      let saltG = Number(m.saltG);
+      if (!Number.isFinite(saltG) || saltG < 0) {
+        const tn = String(m.tasteNotes || '');
+        const sm = tn.match(/食盐约?\s*([0-9]+(?:\.[0-9]+)?)\s*g/i);
+        saltG = sm ? Number(sm[1]) : 0;
+        if (!saltG && /煎饺/.test(String(m.dishName || '')) && Number(m.caloriesKcal) >= 1000) {
+          saltG = 5.2;
+        }
+      }
+      const sodiumMg = Number.isFinite(Number(m.sodiumMg)) && Number(m.sodiumMg) > 0
+        ? Math.round(Number(m.sodiumMg))
+        : Math.round((saltG || 0) * 393.4);
+      let sugarG = Number(m.sugarG);
+      if (!Number.isFinite(sugarG) || sugarG < 0) {
+        sugarG = (/必須アミノ酸飲料|必须氨基酸/.test(String(m.dishName || ''))) ? Math.round(Number(m.carbsG) || 0) : 0;
+      }
+      const fiberG = Number.isFinite(Number(m.fiberG)) && Number(m.fiberG) > 0 ? Number(m.fiberG) : 0;
+      let waterMl = Number(m.waterMl);
+      if (!Number.isFinite(waterMl) || waterMl < 0) {
+        const hay = `${m.dishName || ''} ${m.caption || ''} ${(Array.isArray(m.items) && m.items[0] && m.items[0].portion) || ''}`;
+        if (/饮水|纯饮用水|水|飲料|饮料|茶/.test(hay)) {
+          const capMl = String(m.caption || '').match(/(\d+(?:\.\d+)?)\s*ml/i);
+          if (capMl) {
+            waterMl = Math.round(Number(capMl[1]));
+          } else {
+            const ptn = String((Array.isArray(m.items) && m.items[0] && m.items[0].portion) || '');
+            const pm = ptn.match(/(\d+(?:\.\d+)?)\s*ml[^×x*]*[×x*]\s*(\d+(?:\.\d+)?)/i);
+            waterMl = pm ? Math.round(Number(pm[1]) * Number(pm[2])) : 0;
+          }
+        } else {
+          waterMl = 0;
+        }
+      }
+      return { saltG: Number((saltG || 0).toFixed(2)), sodiumMg, sugarG: Math.round(sugarG || 0), fiberG: Number((fiberG || 0).toFixed(1)), waterMl: Math.round(waterMl || 0) };
+    };
+    const microTotals = todayMeals.reduce((acc, m) => {
+      const x = inferMealMicros(m);
+      acc.saltG += x.saltG;
+      acc.sodiumMg += x.sodiumMg;
+      acc.sugarG += x.sugarG;
+      acc.fiberG += x.fiberG;
+      acc.waterMl += x.waterMl;
+      return acc;
+    }, { saltG: 0, sodiumMg: 0, sugarG: 0, fiberG: 0, waterMl: 0 });
+    microTotals.saltG = Number(microTotals.saltG.toFixed(2));
+    microTotals.fiberG = Number(microTotals.fiberG.toFixed(1));
 
     const todayIc = icDayMap.get(today) || {};
     const todayWorkouts = (this.state.workouts || []).filter((w) => w && w.day === today);
@@ -621,6 +668,11 @@ class HealthFitnessTracker {
         proteinG,
         carbsG,
         fatG,
+        saltG: microTotals.saltG,
+        sodiumMg: microTotals.sodiumMg,
+        sugarG: microTotals.sugarG,
+        fiberG: microTotals.fiberG,
+        waterMl: microTotals.waterMl,
         activeKcal: Math.max(activeKcal, manualWorkoutKcal),
         basalKcal,
         totalBurnKcal,
@@ -737,6 +789,16 @@ class HealthFitnessTracker {
     const p = Math.round((Number(item.proteinG) || 0) * k);
     const c = Math.round((Number(item.carbsG) || 0) * k);
     const f = Math.round((Number(item.fatG) || 0) * k);
+    const saltG = item.saltG != null ? Number((Number(item.saltG) * k).toFixed(2)) : null;
+    const sodiumMg = saltG != null ? Math.round(saltG * 393.4) : null;
+    const sugarG = item.sugarG != null ? Math.round(Number(item.sugarG) * k) : null;
+    const isDrink = /饮品|乳品|水|茶|飲料|饮料/.test(`${item.category || ''} ${item.name || ''}`);
+    let waterMl = 0;
+    if (isDrink) {
+      const mlMatch = String(item.servingLabel || '').match(/(\d+(?:\.\d+)?)\s*ml/i);
+      const baseMl = mlMatch ? Number(mlMatch[1]) : (Number(item.servingGrams) || 0);
+      if (baseMl > 0) waterMl = Math.round(baseMl * k);
+    }
     const meal = {
       id: 'meal_' + crypto.randomBytes(4).toString('hex'),
       day: normalizeDayKey(day),
@@ -749,6 +811,10 @@ class HealthFitnessTracker {
       proteinG: p,
       carbsG: c,
       fatG: f,
+      saltG,
+      sodiumMg,
+      sugarG,
+      waterMl,
       caption: String(note || `从食物库一键记入：${item.name}（${item.servingLabel} × ${k}）`).slice(0, 160),
       tasteNotes: item.saltG != null ? `按实拍库：食盐约 ${(Number(item.saltG) * k).toFixed(2)}g` : (item.notes || ''),
       confidence: 'high',
