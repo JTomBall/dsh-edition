@@ -90,6 +90,7 @@ function defaultState() {
       },
     ],
     gymCheckins: [],   // [{ id, gymId, day, at, durationMin, note, source }]
+    smokingLogs: [],   // [{ id, day, at, count, brand, tarMg, note, source }]
   };
 }
 
@@ -117,6 +118,7 @@ class HealthFitnessTracker {
             workouts: Array.isArray(raw.workouts) ? raw.workouts.slice(-400) : [],
             gyms: Array.isArray(raw.gyms) && raw.gyms.length ? raw.gyms : def.gyms,
             gymCheckins: Array.isArray(raw.gymCheckins) ? raw.gymCheckins.slice(-400) : [],
+            smokingLogs: Array.isArray(raw.smokingLogs) ? raw.smokingLogs.slice(-1200) : [],
           };
         }
       }
@@ -736,6 +738,7 @@ class HealthFitnessTracker {
         heightCm,
         targetWeightKg: this.state.profile.targetWeightKg || null,
       },
+      smokingSummary: this.getSmokingSummary(nowMs),
       vitals,
       todayMeals,
       recentMeals,
@@ -871,6 +874,91 @@ class HealthFitnessTracker {
     this.state.meals = this.state.meals.slice(-400);
     this._save();
     return { ok: true, meal };
+  }
+
+  logSmoke({ count = 1, brand = '中南海 8mg', tarMg = 8, note = '', day = '', at = 0, source = 'manual' } = {}) {
+    const n = Math.max(1, Math.min(20, Math.round(Number(count) || 1)));
+    const ts = Number(at) > 0 ? Number(at) : Date.now();
+    const dayKey = day ? normalizeDayKey(day) : getJstDayKey(ts);
+    const cleanBrand = String(brand || '中南海 8mg').trim().slice(0, 40) || '中南海 8mg';
+    const entry = {
+      id: 'smk_' + crypto.randomBytes(4).toString('hex'),
+      day: dayKey,
+      at: ts,
+      count: n,
+      brand: cleanBrand,
+      tarMg: Number.isFinite(Number(tarMg)) ? Number(tarMg) : 8,
+      note: String(note || '').trim().slice(0, 120),
+      source: String(source || 'manual'),
+    };
+    this.state.smokingLogs = Array.isArray(this.state.smokingLogs) ? this.state.smokingLogs : [];
+    this.state.smokingLogs.push(entry);
+    this.state.smokingLogs.sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0));
+    this.state.smokingLogs = this.state.smokingLogs.slice(-1200);
+    this._save();
+    return { ok: true, entry, summary: this.getSmokingSummary(Math.max(Date.now(), ts)) };
+  }
+
+  undoLastSmoke(day = '') {
+    this.state.smokingLogs = Array.isArray(this.state.smokingLogs) ? this.state.smokingLogs : [];
+    const targetDay = day ? normalizeDayKey(day) : getJstDayKey();
+    for (let i = this.state.smokingLogs.length - 1; i >= 0; i--) {
+      if (this.state.smokingLogs[i] && this.state.smokingLogs[i].day === targetDay) {
+        const removed = this.state.smokingLogs.splice(i, 1)[0];
+        this._save();
+        return { ok: true, removed, summary: this.getSmokingSummary() };
+      }
+    }
+    return { ok: false, error: '今日没有可撤销的吸烟记录' };
+  }
+
+  getSmokingSummary(nowMs = Date.now()) {
+    const today = getJstDayKey(nowMs);
+    const all = Array.isArray(this.state.smokingLogs) ? this.state.smokingLogs : [];
+    const fmtHm = (ts) => new Date(ts).toLocaleTimeString('zh-CN', { timeZone: 'Asia/Tokyo', hour12: false, hour: '2-digit', minute: '2-digit' });
+    const todayRaw = all.filter((x) => x && x.day === today).sort((a, b) => (a.at || 0) - (b.at || 0));
+    const todayLogs = todayRaw.map((x, idx) => {
+      const prevAt = idx > 0 ? (todayRaw[idx - 1].at || 0) : 0;
+      const gapMin = prevAt > 0 ? Math.max(0, Math.round(((x.at || 0) - prevAt) / 60000)) : null;
+      return {
+        id: x.id,
+        at: x.at,
+        hm: fmtHm(x.at),
+        count: Number(x.count) || 1,
+        brand: x.brand || '中南海 8mg',
+        tarMg: x.tarMg ?? 8,
+        note: x.note || '',
+        gapMin,
+      };
+    });
+    const todayCount = todayRaw.reduce((a, x) => a + (Number(x.count) || 1), 0);
+    const lastEntry = all.length ? all[all.length - 1] : null;
+    const sinceLastMin = lastEntry && lastEntry.at ? Math.max(0, Math.round((nowMs - lastEntry.at) / 60000)) : null;
+
+    const series14d = [];
+    let weekCount = 0;
+    let weekActiveDays = 0;
+    for (let i = 13; i >= 0; i--) {
+      const dk = getJstDayKey(nowMs - i * 86400000);
+      const cnt = all.filter((x) => x && x.day === dk).reduce((a, x) => a + (Number(x.count) || 1), 0);
+      series14d.push({ day: dk, count: cnt });
+      if (i < 7) {
+        weekCount += cnt;
+        if (cnt > 0) weekActiveDays += 1;
+      }
+    }
+    return {
+      today,
+      todayCount,
+      todayLogs,
+      lastAt: lastEntry ? lastEntry.at : 0,
+      lastHm: lastEntry && lastEntry.at ? fmtHm(lastEntry.at) : '',
+      lastBrand: (lastEntry && lastEntry.brand) || '中南海 8mg',
+      sinceLastMin,
+      weekCount,
+      weekAvg: weekActiveDays > 0 ? Number((weekCount / weekActiveDays).toFixed(1)) : 0,
+      series14d,
+    };
   }
 }
 

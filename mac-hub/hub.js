@@ -3472,6 +3472,39 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     }
   }
 
+  // /smoke 吸烟记录与控烟统计（支持 /smoke、/smoke +1、/smoke 品牌、/smoke undo）
+  if (/^\/smoke(?:@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const sm = trimmed.match(/^\/smoke(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    const arg = String((sm && sm[1]) || '').trim();
+    const smokeMarkup = {
+      inline_keyboard: [[
+        { text: '🚬 +1 支（中南海 8mg）', callback_data: 'ha:smoke:add' },
+        { text: '↩️ 撤销上一支', callback_data: 'ha:smoke:undo' },
+      ]],
+    };
+    if (/^(undo|撤销|取消|-1)$/i.test(arg)) {
+      const r = healthFitness.undoLastSmoke();
+      await notifier.sendTelegramMessage(r.ok ? `↩️ 已撤销上一支记录，今日剩余 **${r.summary.todayCount} 支**。` : `⚠️ ${r.error}`, { chatId, replyMarkup: smokeMarkup });
+      return;
+    }
+    if (/^(\+?\d+|1|记|抽|来一支)/i.test(arg) || (arg && !/^(stat|status|查|看|统计)$/i.test(arg))) {
+      const cntM = arg.match(/^\+?(\d+)\s*(.*)$/);
+      const cnt = cntM ? Number(cntM[1]) : 1;
+      const brand = (cntM ? cntM[2] : arg).replace(/^(\+?1|记|抽|来一支|支|本)\s*/i, '').trim() || '中南海 8mg';
+      const r = healthFitness.logSmoke({ count: cnt, brand, source: 'telegram' });
+      const s = r.summary;
+      const times = (s.todayLogs || []).map((x, i) => `#${i + 1} ${x.hm}${x.gapMin != null ? `(+${x.gapMin >= 60 ? Math.floor(x.gapMin / 60) + 'h' + (x.gapMin % 60) + 'm' : x.gapMin + 'm'})` : ''}`).join(' · ');
+      await notifier.sendTelegramMessage(`🚬 已记下今日第 **${s.todayCount} 支**（${brand}）\n• 今日时间线：${times}\n• 近7日日均：${s.weekAvg} 支/天`, { chatId, replyMarkup: smokeMarkup });
+      return;
+    }
+    const s = healthFitness.getSmokingSummary();
+    const times = (s.todayLogs || []).length
+      ? s.todayLogs.map((x, i) => `• #${i + 1} ${x.hm} · ${x.brand}${x.gapMin != null ? `（距上一支 ${x.gapMin >= 60 ? Math.floor(x.gapMin / 60) + '小时' + (x.gapMin % 60) + '分' : x.gapMin + '分钟'}）` : ''}`).join('\n')
+      : '• 今日暂无吸烟记录';
+    await notifier.sendTelegramMessage(`🚬 今日吸烟记录（${s.today}）：共 **${s.todayCount} 支**\n${times}\n• 近7日累计：${s.weekCount} 支（日均 ${s.weekAvg} 支）`, { chatId, replyMarkup: smokeMarkup });
+    return;
+  }
+
   // /food 检索常吃食物与调料营养数据库
   if (/^\/food(?:@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
     const fm = trimmed.match(/^\/food(?:@\w+)?(?:\s+([\s\S]+))?$/i);
@@ -3855,6 +3888,27 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       await notifier.answerCallbackQuery(callbackQueryId, '🩺 正在刷新体征看板…');
       await syncHealthFromIcloud({ silentAlerts: true }).catch(() => {});
       await notifier.sendTelegramMessage(healthGuard.formatStatusText(), { chatId });
+      return;
+    }
+    if (parts[1] === 'smoke') {
+      const sAct = parts[2] || 'add';
+      const smokeMarkup = {
+        inline_keyboard: [[
+          { text: '🚬 +1 支（中南海 8mg）', callback_data: 'ha:smoke:add' },
+          { text: '↩️ 撤销上一支', callback_data: 'ha:smoke:undo' },
+        ]],
+      };
+      if (sAct === 'undo') {
+        const r = healthFitness.undoLastSmoke();
+        await notifier.answerCallbackQuery(callbackQueryId, r.ok ? `已撤销，今日 ${r.summary.todayCount} 支` : (r.error || '无可撤销'));
+        await notifier.sendTelegramMessage(r.ok ? `↩️ 已撤销上一支，今日累计 **${r.summary.todayCount} 支**。` : `⚠️ ${r.error}`, { chatId, replyMarkup: smokeMarkup });
+        return;
+      }
+      const r = healthFitness.logSmoke({ count: 1, brand: '中南海 8mg', source: 'telegram-btn' });
+      const s = r.summary;
+      const times = (s.todayLogs || []).map((x, i) => `#${i + 1} ${x.hm}`).join(' / ');
+      await notifier.answerCallbackQuery(callbackQueryId, `🚬 已记今日第 ${s.todayCount} 支`);
+      await notifier.sendTelegramMessage(`🚬 已记下今日第 **${s.todayCount} 支**（中南海 8mg）\n• 今日时间点：${times}`, { chatId, replyMarkup: smokeMarkup });
       return;
     }
     if (parts[1] === 'pc') {
@@ -6383,6 +6437,19 @@ async function unlockTicket() {
         const r = healthFitness.recordGymCheckin(body || {});
         return send(r && r.ok ? 200 : 400, r);
       }
+      if (u.pathname === '/api/health/fitness/smoke' && req.method === 'GET') {
+        return send(200, { ok: true, smokingSummary: healthFitness.getSmokingSummary() });
+      }
+      if (u.pathname === '/api/health/fitness/smoke' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = healthFitness.logSmoke(body || {});
+        return send(r && r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/health/fitness/smoke/undo' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = healthFitness.undoLastSmoke((body && body.day) || '');
+        return send(r && r.ok ? 200 : 400, r);
+      }
       if (u.pathname === '/api/sync/diff' && req.method === 'GET') {
         return send(200, { ok: true, ...syncDiffGuard.getStatus() });
       }
@@ -6568,6 +6635,7 @@ function boot() {
     { command: 'sync_diff', description: '立即比对 Mac 与台式机代码/数据差异（每3h自动巡检）' },
     { command: 'say', description: '通过外部声源在 Mac mini 音箱播报' },
     { command: 'food', description: '检索已拍照建档的常吃食物/调料营养数据库' },
+    { command: 'smoke', description: '记录/查看今日吸烟次数、间隔与控烟统计' },
     { command: 'voice', description: '双端声线切换（大肥鱼1/2/3号/旧版、哈基米）与朗读开关' },
     { command: 'notify', description: '远程开关推送与策略' },
     { command: 'logs', description: '查看最近脱敏运行日志' },
