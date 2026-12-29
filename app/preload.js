@@ -207,6 +207,8 @@ contextBridge.exposeInMainWorld('pet', {
   removePriceWatch: (id) => ipcRenderer.invoke('pet:price-watch-remove', id),
   refreshPriceWatch: (id) => ipcRenderer.invoke('pet:price-watch-refresh', id),
   openPriceWatchUrl: (url) => ipcRenderer.invoke('pet:price-watch-open-url', url),
+  openExternal: (url) => ipcRenderer.invoke('pet:open-external', url),
+  openJarvis: (tab) => ipcRenderer.invoke('pet:open-jarvis', tab || ''),
   onPriceWatchUpdate: (cb) => {
     const fn = (_e, snap) => { try { cb(snap); } catch {} };
     ipcRenderer.on('pet:price-watch-update', fn);

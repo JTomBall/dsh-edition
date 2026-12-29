@@ -7065,6 +7065,10 @@ function refreshTrayMenu() {
       click: () => togglePetVisibility(petHidden),
     },
     {
+      label: '⚡ 打开 J.A.R.V.I.S. 控制台',
+      click: () => openJarvisConsole(),
+    },
+    {
       label: '🎮 二游更新日历',
       click: () => openGameCalendarWindow(),
     },
@@ -12373,6 +12377,36 @@ ipcMain.handle('pet:price-watch-refresh', async (_e, id) => {
 ipcMain.handle('pet:price-watch-open-url', async (_e, rawUrl) => {
   const u = String(rawUrl || '').trim();
   if (!/^https?:\/\//i.test(u)) return { ok: false };
+  await shell.openExternal(u);
+  return { ok: true };
+});
+
+async function openJarvisConsole(tab = '') {
+  try {
+    const base = String(MAC_HUB_BASE_URL || 'http://192.168.1.11:18790').replace(/\/+$/, '');
+    const params = new URLSearchParams();
+    params.set('lan', base);
+    const lanTok = typeof deriveLanPowerToken === 'function' ? deriveLanPowerToken() : '';
+    if (lanTok) params.set('token', lanTok);
+    const safeTab = String(tab || '').trim().toLowerCase().replace(/[^a-z]/g, '');
+    if (safeTab) params.set('tab', safeTab);
+    const targetUrl = `${base}/#${params.toString()}`;
+    await shell.openExternal(targetUrl);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || String(err) };
+  }
+}
+
+ipcMain.handle('pet:open-jarvis', async (_e, tab) => openJarvisConsole(tab));
+ipcMain.handle('pet:open-external', async (_e, rawUrl) => {
+  const u = String(rawUrl || '').trim();
+  if (!/^https?:\/\//i.test(u)) return { ok: false };
+  const base = String(MAC_HUB_BASE_URL || 'http://192.168.1.11:18790').replace(/\/+$/, '');
+  if (u === base || u.startsWith(base + '/') || u.startsWith(base + '#')) {
+    const m = u.match(/[#&?]tab=([a-z]+)/i);
+    return openJarvisConsole(m ? m[1] : '');
+  }
   await shell.openExternal(u);
   return { ok: true };
 });

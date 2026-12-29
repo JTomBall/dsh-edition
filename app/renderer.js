@@ -32,6 +32,7 @@ const modelSizeValueEl = el('modelSizeValue');
 const modelSizeDefaultEl = el('modelSizeDefault');
 const metaEl = el('pmeta');
 const closeEl = el('pclose');
+const jarvisButtonEl = el('pjarvis');
 const settingsButtonEl = el('psettings');
 const emotionButtonEl = el('pemotion');
 const emotionDashboardRootEl = el('emotionDashboardRoot');
@@ -13411,6 +13412,16 @@ function applyPetNameUi(rawName) {
   };
   if (card) card.addEventListener('click', openWin);
   if (openBtn) openBtn.addEventListener('click', openWin);
+  if (jarvisButtonEl) {
+    jarvisButtonEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (typeof window.pet.openJarvis === 'function') {
+        window.pet.openJarvis('').catch(() => {});
+      } else if (typeof window.pet.openExternal === 'function') {
+        window.pet.openExternal('http://192.168.1.11:18790/').catch(() => {});
+      }
+    });
+  }
   const kabuOpenBtn = document.getElementById('tdKabuDeskOpenBtn');
   if (kabuOpenBtn && typeof window.pet.openKabuDeskWindow === 'function') {
     kabuOpenBtn.addEventListener('click', (e) => {
@@ -13563,10 +13574,14 @@ function applyPetNameUi(rawName) {
         hfForm.style.display = hfForm.style.display === 'flex' ? 'none' : 'flex';
       });
     }
-    if (hfOpenJ && typeof window.pet.openExternal === 'function') {
+    if (hfOpenJ) {
       hfOpenJ.addEventListener('click', (e) => {
         e.stopPropagation();
-        window.pet.openExternal('http://192.168.1.11:18790/#tab=health');
+        if (typeof window.pet.openJarvis === 'function') {
+          window.pet.openJarvis('health').catch(() => {});
+        } else if (typeof window.pet.openExternal === 'function') {
+          window.pet.openExternal('http://192.168.1.11:18790/#tab=health').catch(() => {});
+        }
       });
     }
     if (hfRef) hfRef.addEventListener('click', (e) => { e.stopPropagation(); refreshHf(); });

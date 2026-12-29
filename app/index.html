@@ -3817,6 +3817,47 @@
     background:#fff;
     transform:scale(1.04);
   }
+  #panel[data-view] #pjarvis{
+    height:28px;
+    padding:0 9px 0 7px;
+    border-radius:999px;
+    cursor:pointer;
+    display:inline-flex;
+    align-items:center;
+    gap:4.5px;
+    border:1px solid rgba(255,255,255,.52);
+    color:rgba(255,255,255,.97);
+    background:linear-gradient(135deg,rgba(255,255,255,.22),rgba(174,232,255,.18));
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.32),0 2px 8px rgba(78,58,118,.14);
+    backdrop-filter:blur(8px);
+    -webkit-backdrop-filter:blur(8px);
+    font-size:10.5px;
+    font-weight:750;
+    letter-spacing:.05em;
+    white-space:nowrap;
+    flex-shrink:0;
+    transition:all .16s ease;
+  }
+  #panel[data-view] #pjarvis svg{
+    width:13px;
+    height:13px;
+    fill:none;
+    stroke:currentColor;
+    stroke-width:1.85;
+    stroke-linecap:round;
+    stroke-linejoin:round;
+    flex:0 0 auto;
+  }
+  #panel[data-view] #pjarvis:hover{
+    color:#5d4b8c;
+    border-color:rgba(255,255,255,.92);
+    background:rgba(255,255,255,.92);
+    box-shadow:0 4px 12px rgba(91,70,120,.18),inset 0 1px 0 #fff;
+    transform:translateY(-1px);
+  }
+  #panel[data-view] #pjarvis:active{
+    transform:translateY(0) scale(.96);
+  }
 
   /* 聊天/看板导航嵌进标题栏，选中态与情绪看板的粉色标签一致。 */
   #panel[data-view] .view-tabs{
@@ -5419,6 +5460,14 @@
     </div>
     <span class="panel-drag-grip" aria-hidden="true"></span>
     <div class="header-actions">
+      <button id="pjarvis" type="button" title="打开 J.A.R.V.I.S. 全屋智能控制台" aria-label="打开 J.A.R.V.I.S. 控制台">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="8.2"/>
+          <circle cx="12" cy="12" r="3.1"/>
+          <path d="M12 3.8v3.1M12 17.1v3.1M3.8 12h3.1M17.1 12h3.1"/>
+        </svg>
+        <span>J.A.R.V.I.S.</span>
+      </button>
       <button id="psettings" type="button" title="桌宠设置" aria-label="打开桌宠设置"
         aria-controls="settingsMenu" aria-expanded="false">
         <svg viewBox="0 0 24 24" aria-hidden="true">

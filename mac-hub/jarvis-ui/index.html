@@ -1585,7 +1585,8 @@ function applyUrlBootstrap() {
   if (sp.get('token')) { cur.token = sp.get('token').trim(); changed = true; }
   if (changed) {
     localStorage.setItem(STORE_KEY, JSON.stringify(cur));
-    history.replaceState(null, '', location.pathname + location.search);
+    const keepTab = sp.get('tab');
+    history.replaceState(null, '', location.pathname + location.search + (keepTab ? ('#tab=' + encodeURIComponent(keepTab)) : ''));
     showToast('已自动导入中枢连接配置 ✅');
   }
 }
@@ -4597,7 +4598,7 @@ applyTheme(localStorage.getItem('jarvis_theme_v1') || 'light');
 applyUrlBootstrap();
 initConnection();
 (function restoreSavedTab() {
-  const m = String(location.hash || '').match(/tab=(hud|home|study|tools|life|games|ai)/);
+  const m = String(location.hash || '').match(/tab=(hud|home|study|tools|life|games|kabu|health|ai)/);
   const saved = (m && m[1]) || localStorage.getItem('jarvis_active_tab') || '';
   if (saved && saved !== 'hud') openTab(saved);
 })();
