@@ -226,7 +226,8 @@ function createLlmRouter(cfg = {}) {
       }
       if (tier === 'geminiBackup') {
         if (useAgyCli && geminiBackupModel && geminiBackupModel !== geminiModel) {
-          const r2 = await callGeminiAgyCli(systemPrompt, messages, { ...opts, modelName: geminiBackupModel });
+          const pickedBackup = (opts && opts.modelName && opts.modelName !== geminiModel) ? opts.modelName : geminiBackupModel;
+          const r2 = await callGeminiAgyCli(systemPrompt, messages, { ...opts, modelName: pickedBackup });
           if (r2.ok) return { ...r2, tier };
           return r2;
         }
@@ -274,7 +275,7 @@ function createLlmRouter(cfg = {}) {
     const sig = opts && opts.signal ? opts.signal : null;
     if (sig && sig.aborted) return { ok: false, provider: 'none', text: '', error: 'aborted' };
 
-    const preferBackup = Boolean(opts.modelName && geminiBackupModel && opts.modelName === geminiBackupModel);
+    const preferBackup = Boolean(opts.modelName && opts.modelName !== geminiModel);
     const rawOrder = preferBackup
       ? ['geminiBackup', 'geminiPrimary', 'deepseek', 'glm']
       : ['geminiPrimary', 'geminiBackup', 'deepseek', 'glm'];

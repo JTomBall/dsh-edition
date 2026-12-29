@@ -29,6 +29,55 @@ const FFPROBE_BIN = fs.existsSync('/Users/jtomball/.local/bin/ffprobe')
 const VIDEO_EXT_RE = /\.(mp4|mov|webm|mkv|avi|flv|m4v|gif)$/i;
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|bmp|heic)$/i;
 const MEDIA_FILENAME_RE = /([A-Za-z0-9_\-\u4e00-\u9fa5().@+]{2,110}\.(?:mp4|mov|webm|mkv|gif|png|jpe?g|webp))/i;
+const X_MEDIA_ID_RE = /(?:^|[\s/\\([{"'【（])@?([A-Za-z0-9_]{2,24})[-_\s]+(\d{15,20})(?:[-_]\d{1,3})?(?:\.(?:mp4|mov|webm|mkv|gif|png|jpe?g|webp))?(?=$|[\s.,;:!?)\]】）"'/\\])/i;
+
+function extractXOriginHint(text) {
+  const s = String(text || '');
+  const urlM = s.match(/(?:x\.com|twitter\.com)\/([A-Za-z0-9_]{1,24})\/status\/(\d{15,20})/i);
+  if (urlM) return { screenName: urlM[1], tweetId: urlM[2] };
+  const fileM = s.match(X_MEDIA_ID_RE);
+  if (fileM) return { screenName: fileM[1], tweetId: fileM[2] };
+  return null;
+}
+
+async function lookupXOriginMeta(text, timeoutMs = 8000) {
+  const hint = extractXOriginHint(text);
+  if (!hint) return { ok: false };
+  const url = `https://api.fxtwitter.com/${encodeURIComponent(hint.screenName)}/status/${encodeURIComponent(hint.tweetId)}`;
+  try {
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return { ok: false, error: `fxtwitter-http-${res.status}`, ...hint };
+    const j = await res.json();
+    const tw = j && j.tweet;
+    if (!tw) return { ok: false, error: 'fxtwitter-empty', ...hint };
+    const authorName = (tw.author && tw.author.name) || hint.screenName;
+    const screenName = (tw.author && tw.author.screen_name) || hint.screenName;
+    const rawText = String(tw.text || '').trim();
+    const quoteText = tw.quote && tw.quote.text ? String(tw.quote.text).trim() : '';
+    const canonicalUrl = tw.url || `https://x.com/${screenName}/status/${hint.tweetId}`;
+    const summaryParts = [
+      `原推作者：${authorName} (@${screenName})`,
+      rawText ? `原推正文：${rawText}` : '',
+      quoteText ? `引用推文：${quoteText}` : '',
+      `链接：${canonicalUrl}`,
+    ].filter(Boolean);
+    return {
+      ok: true,
+      screenName,
+      authorName,
+      tweetId: hint.tweetId,
+      text: rawText,
+      quoteText,
+      url: canonicalUrl,
+      summary: summaryParts.join(' | '),
+    };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e), ...hint };
+  }
+}
 
 function runExec(bin, args, timeoutMs = 35000) {
   return new Promise((resolve) => {
@@ -245,9 +294,24 @@ function createVisionBridge({ stackDir, callOneBot, llm, log = () => {} } = {}) 
 
     // Check persistent visual memory cache first for named group files (instant hit across restarts, zero re-download!)
     const cacheLookupName = (mediaFiles[0] && (mediaFiles[0].name || mediaFiles[0].file)) || mentionedName || '';
+    const xOriginPromise = cacheLookupName ? lookupXOriginMeta(cacheLookupName).catch(() => ({ ok: false })) : Promise.resolve({ ok: false });
+
     if (cacheLookupName && !cleanImages.length) {
       const hit = lookupVisionCache(cacheLookupName);
       if (hit && hit.description) {
+        let desc = hit.description;
+        let xOrigin = hit.xOrigin || null;
+        if (!xOrigin) {
+          const xo = await xOriginPromise;
+          if (xo && xo.ok && xo.summary) {
+            xOrigin = xo;
+            if (!desc.includes('原推正文：')) {
+              desc = `${desc}\n【X 原推出处元数据】${xo.summary}`;
+            }
+            saveVisionCacheEntry(cacheLookupName, { ...hit, description: desc, xOrigin: xo });
+            log(`vision cache enriched with X origin name=${cacheLookupName} tweet=${xo.screenName}/${xo.tweetId}`);
+          }
+        }
         log(`vision cache hit name=${cacheLookupName}`);
         return {
           attempted: true,
@@ -257,7 +321,8 @@ function createVisionBridge({ stackDir, callOneBot, llm, log = () => {} } = {}) 
           mediaLabel: hit.mediaLabel || cacheLookupName,
           detectedGame: hit.detectedGame || '',
           detectedKeywords: hit.detectedKeywords || '',
-          description: hit.description,
+          description: desc,
+          xOrigin,
           isNsfw: Boolean(hit.isNsfw),
           provider: `${hit.provider || 'gemini-vision'}(memory-cache)`,
         };
@@ -346,6 +411,10 @@ function createVisionBridge({ stackDir, callOneBot, llm, log = () => {} } = {}) 
         return { attempted: true, ok: false, error: 'media-download-or-extract-failed', mediaLabel: mentionedName || '媒体文件' };
       }
 
+      const xOriginRes = await xOriginPromise;
+      const xOriginNote = (xOriginRes && xOriginRes.ok && xOriginRes.summary)
+        ? `文件原推来源元数据（真实可信，请直接结合识别游戏名与角色名）：${xOriginRes.summary}`
+        : '';
       const qHint = String(userQuestion || text || '').trim().slice(0, 180);
       const isDirectVideoFile = preparedImages.length === 1 && /\.(mp4|webm)$/i.test(preparedImages[0]);
       const visPrompt = [
@@ -354,6 +423,7 @@ function createVisionBridge({ stackDir, callOneBot, llm, log = () => {} } = {}) 
           : (isStoryboard
             ? `下面这张 storyboard.jpg 是从视频「${mediaLabel}」按时间顺序均匀抽取的 3×2 六宫格分镜图（从左到右、从上到下代表时间推进）。`
             : `请一次性查看当前目录下的全部 ${preparedImages.length} 张图片：${preparedImages.map((p) => path.basename(p)).join('、')}。`),
+        xOriginNote,
         qHint ? `用户的提问/附言是：「${qHint}」。` : '',
         '输出格式要求（严格遵守，不要输出文件路径或 Markdown 链接）：',
         '1. 安全检查：如果画面明显包含露骨色情/R-18 成人内容，请在第一行严格写 [NSFW_FLAG]，且不要详细描写露骨部位。',
@@ -394,7 +464,10 @@ function createVisionBridge({ stackDir, callOneBot, llm, log = () => {} } = {}) 
         if (kRaw && !/^(?:无|未知|none|n\/a)$/i.test(kRaw)) detectedKeywords = kRaw;
         cleaned = cleaned.replace(metaMatch[0], '').trim();
       }
-      const description = cleaned || rawDesc;
+      let description = cleaned || rawDesc;
+      if (xOriginRes && xOriginRes.ok && xOriginRes.summary && !description.includes('原推正文：')) {
+        description = `${description}\n【X 原推出处元数据】${xOriginRes.summary}`;
+      }
       const resultObj = {
         attempted: true,
         ok: true,
@@ -403,6 +476,7 @@ function createVisionBridge({ stackDir, callOneBot, llm, log = () => {} } = {}) 
         detectedGame,
         detectedKeywords,
         description,
+        xOrigin: (xOriginRes && xOriginRes.ok) ? xOriginRes : null,
         isNsfw,
         provider: res.provider || 'gemini-vision',
       };
@@ -419,7 +493,7 @@ function createVisionBridge({ stackDir, callOneBot, llm, log = () => {} } = {}) 
     }
   }
 
-  return { inspectMedia, detectMentionedMediaName, lookupVisionCache };
+  return { inspectMedia, detectMentionedMediaName, lookupVisionCache, extractXOriginHint, lookupXOriginMeta };
 }
 
 module.exports = { createVisionBridge };

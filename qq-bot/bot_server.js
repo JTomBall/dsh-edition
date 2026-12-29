@@ -1542,6 +1542,41 @@ function detectAmbientGroupIntent({ cleanText, imageUrls, hasRecentTweet, hasQuo
 const AMBIENT_TOPIC_CUE_RE = /[？?]|(?:吗|呢|吧|咋|怎么|什么|啥|为什么|为啥|推荐|有没有|求|哪个|哪款|好用|值不值|抽不抽|笑死|离谱|救命|卧槽|我靠|牛逼|绝了|绷不住|无语|原神|崩铁|星铁|绝区零|鸣潮|方舟|终末地|蓝色星原|白银之城|1999|少前|碧蓝|NIKKE|二游|抽卡|歪了|出金|新番|动漫|显卡|电脑|手机|苹果|Switch|PS5|晚安|早安|饿了|吃啥|吃什么|夜宵|熬夜)/i;
 const AMBIENT_NOISE_ONLY_RE = /^(?:[嗯哦啊哈嘿哇喔哟呃行好可okOK收到好的行吧哈哈呵呵嘿嘿666+？?！!。.~～…\s]{1,4})$/i;
 
+async function gatherMultiSourceEvidence(query, extraContext = '') {
+  const q = String(query || '').trim();
+  const combinedForX = `${q} ${String(extraContext || '')}`;
+  const isMediaOrGameIdentity = /(?:是谁|什么角色|哪个角色|出自哪|什么游戏|二游|动画|皮肤|配队|抽不抽|立绘|待机|PV)/i.test(combinedForX);
+
+  const [xMeta, ws, bili] = await Promise.all([
+    visionBridge && typeof visionBridge.lookupXOriginMeta === 'function'
+      ? visionBridge.lookupXOriginMeta(combinedForX, 8000).catch(() => null)
+      : Promise.resolve(null),
+    (webSearchLib && typeof webSearchLib.quickWebSearch === 'function' && q)
+      ? webSearchLib.quickWebSearch(q, { maxResults: 4 }).catch(() => null)
+      : Promise.resolve(null),
+    (isMediaOrGameIdentity && q && q.length <= 40 && !/^\s*[A-Za-z0-9_]+\s+\d{15,20}\s*$/.test(q))
+      ? tools.searchBilibiliGuides(q).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  const sections = [];
+  if (xMeta && xMeta.ok && xMeta.summary) {
+    sections.push(`【X/Twitter 原推实证元数据（最高可信度）】\n${xMeta.summary}`);
+  }
+  if (ws && ws.ok && Array.isArray(ws.results) && ws.results.length) {
+    const wsText = ws.results.slice(0, 4).map((r, i) => `${i + 1}. ${r.title}：${(r.snippet || '').slice(0, 140)}`).join('\n');
+    sections.push(`【实时网页搜索结果】\n${wsText}`);
+  }
+  if (bili && bili.ok && bili.text) {
+    sections.push(`【B站相关词条参考】\n${bili.text.slice(0, 360)}`);
+  }
+  return {
+    text: sections.join('\n\n'),
+    hasXOrigin: Boolean(xMeta && xMeta.ok),
+    hasWeb: Boolean(ws && ws.ok && Array.isArray(ws.results) && ws.results.length),
+  };
+}
+
 function buildAmbientChimeSystemPrompt(inActiveWindow, isImmediateFollowup = false) {
   const base = buildSystemPrompt('group');
   return [
@@ -1744,23 +1779,22 @@ async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText
           return am ? am[1].trim() : '';
         };
         const sq = getAttr('query') || t;
-        let webSnippets = '';
-        if (webSearchLib && typeof webSearchLib.quickWebSearch === 'function' && sq) {
-          const ws = await webSearchLib.quickWebSearch(sq, { maxResults: 4 }).catch(() => null);
-          if (ws && ws.ok && Array.isArray(ws.results) && ws.results.length) {
-            webSnippets = ws.results.slice(0, 4).map((r, i) => `${i + 1}. ${r.title}：${(r.snippet || '').slice(0, 140)}`).join('\n');
-          }
-        }
+        const recentCtxStr = [
+          gctx.slice(-6).map((x) => x.content).join(' '),
+          extraParts.join(' '),
+        ].join(' ');
+        const ev = await gatherMultiSourceEvidence(sq, recentCtxStr);
         if (ac.signal.aborted || activePriorityTasks > 0) return false;
         const synthPrompt = [
-          `【实时联网求证结果（紧挨着追问）】\n搜索词：${sq}`,
-          webSnippets ? `\n${webSnippets}` : '\n（未查到更多网页摘要，请诚实说明并结合已知信息自然作答）',
-          '\n请结合以上搜索结果，直接给群友自然、简洁、准确的最终回复（1~3句，不再输出 [[...]] 标签）。',
+          `【实时多源求证结果（紧挨着追问）】\n搜索词：${sq}`,
+          ev.text ? `\n${ev.text}` : '\n（未查到更多网页摘要，请诚实说明并结合已知信息自然作答）',
+          '\n请结合以上多源实证（尤其是 X 原推作者/正文/标签，若有），直接给群友自然、简洁、准确的最终回复（1~3句，不再输出 [[...]] 标签）。',
         ].join('\n');
+        const useDeepModel = Boolean(hTag || /(?:是谁|什么角色|出自|哪部|哪个|逻辑)/i.test(`${t} ${sq}`));
         const res2 = await llm.complete(
           sysPrompt,
           [...history.slice(-10), { role: 'user', content: synthPrompt }],
-          { ...llmOpts, maxTokens: 320 }
+          { ...llmOpts, maxTokens: 320, modelName: useDeepModel ? 'Gemini Carbon (High)' : llmOpts.modelName }
         );
         if (ac.signal.aborted || activePriorityTasks > 0) return false;
         if (res2 && res2.ok && res2.text) {
@@ -2842,30 +2876,29 @@ async function onOneBotEvent(evt) {
             };
             const reason = getAttr('reason') || '上下文逻辑核查';
             const sq = getAttr('query') || effectiveChatInput;
-            mainWatchdog.tick(hakimiTag ? '发现逻辑疑点，呼叫哈基米指令桥并联网求证中' : `联网求证「${sq.slice(0, 20)}」中`);
-            let webSnippets = '';
-            if (webSearchLib && typeof webSearchLib.quickWebSearch === 'function' && sq) {
-              const ws = await webSearchLib.quickWebSearch(sq, { maxResults: 4 }).catch(() => null);
-              if (ws && ws.ok && Array.isArray(ws.results) && ws.results.length) {
-                webSnippets = ws.results.slice(0, 4).map((r, i) => `${i + 1}. ${r.title}：${(r.snippet || '').slice(0, 140)}`).join('\n');
-              }
-            }
+            mainWatchdog.tick(hakimiTag ? '发现逻辑疑点，呼叫哈基米深度思考并多源求证中' : `多源联网求证「${sq.slice(0, 20)}」中`);
+            const ctxHintForSearch = [
+              quoteParts.join(' '),
+              history.slice(-6).map((x) => x.content).join(' '),
+            ].join(' ');
+            const ev = await gatherMultiSourceEvidence(sq, ctxHintForSearch);
             const bridgePrompt = [
               hakimiTag
-                ? `【哈基米指令桥 · 逻辑漏洞自检复核】\n触发原因：${reason}\n核查问题：${sq}`
-                : `【实时联网求证结果】\n搜索词：${sq}`,
-              webSnippets ? `\n【实时联网搜索证据】\n${webSnippets}` : '\n（联网未返回额外网页摘要，请基于严谨逻辑复核上下文）',
-              `\n请综合以上上下文与实时联网证据，直接修正逻辑漏洞并给出准确、自然、无矛盾的最终 QQ 回复（不要再输出 [[ASK_HAKIMI]] 或 [[WEB_SEARCH]] 标签）。`,
+                ? `【哈基米指令桥 · 深度逻辑自检复核】\n触发原因：${reason}\n核查问题：${sq}`
+                : `【实时多源联网求证结果】\n搜索词：${sq}`,
+              ev.text ? `\n${ev.text}` : '\n（联网未返回额外网页摘要，请基于严谨逻辑复核上下文）',
+              `\n请综合以上上下文与实时多源实证（若有 X 原推正文与标签，优先据此精准辨认角色/游戏/出处），直接修正并给出准确、自然、无矛盾的最终 QQ 回复（不要再输出 [[ASK_HAKIMI]] 或 [[WEB_SEARCH]] 标签）。`,
             ].join('\n');
 
+            const needDeepThinking = Boolean(hakimiTag || /(?:是谁|什么角色|出自|哪部|哪个游戏|为什么|逻辑|核查|复核)/i.test(`${effectiveChatInput} ${sq}`));
             const res2 = await llm.complete(
               sysPrompt,
               [...history.slice(-10), { role: 'user', content: bridgePrompt }],
-              { maxTokens: 600, modelName: hakimiTag ? (config.geminiBackupModel || 'Gemini Carbon (Medium)') : undefined }
+              { maxTokens: 600, modelName: needDeepThinking ? 'Gemini Carbon (High)' : (config.geminiBackupModel || 'Gemini Carbon (Medium)') }
             );
             if (res2 && res2.ok && res2.text) {
               rawReply = res2.text;
-              log(`autonomous ${hakimiTag ? 'ASK_HAKIMI' : 'WEB_SEARCH'} resolved q="${sq.slice(0, 40)}"`);
+              log(`autonomous ${hakimiTag ? 'ASK_HAKIMI' : 'WEB_SEARCH'} resolved q="${sq.slice(0, 40)}" xOrigin=${ev.hasXOrigin} deep=${needDeepThinking} provider=${res2.provider}`);
             }
             if (hakimiTag && /bug|报错|误触发|异常|漏洞/i.test(reason)) {
               sendOwnerTelegram(`🧠 【QQ 机器人主动呼叫哈基米复核】\n• 场景：${isGroup ? `群 ${groupId}` : `私聊 ${senderQq}`}\n• 发现疑点：${reason}\n• 联网求证词：${sq}\n• 已自动二次复核并修正回复。`).catch(() => {});
