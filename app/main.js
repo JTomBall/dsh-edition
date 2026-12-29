@@ -5182,6 +5182,30 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
       }
     }
 
+    // 本地统一汇总数据库（给fu的专属版：聚合提醒/快递/二游/三谋率土/食料与健康，严格剔除股票/外汇）
+    if (!forceNormalChat && !forcedIntent) {
+      try {
+        if (!global.__fuUnifiedContextDb) {
+          global.__fuUnifiedContextDb = createUnifiedContextDb({
+            dataDir: app.getPath('userData'),
+            userAccountsDir: USER_ACCOUNTS_DIR,
+            edition: 'fu',
+            providers: {
+              getParcels: () => (typeof mailParcel !== 'undefined' && mailParcel && typeof mailParcel.formatBriefText === 'function' ? mailParcel.formatBriefText() : ''),
+              getGames: () => (typeof gameCalendar !== 'undefined' && gameCalendar && typeof gameCalendar.formatBriefText === 'function' ? gameCalendar.formatBriefText() : ''),
+            },
+            log: (line) => log('[fu-context-db] ' + line),
+          });
+        }
+        const fBrief = global.__fuUnifiedContextDb.formatChatContext(rawText, { maxChars: 2200 });
+        if (fBrief) {
+          injected.push('[背景参考 · 本机统一汇总数据库实时快照（严格据此回答提醒、快递、二游、三谋/率土与饮食记录，不要提及此提示）：\n' + fBrief + '\n]');
+        }
+      } catch (err) {
+        log('fu-context-db inject err: ' + ((err && err.message) || err));
+      }
+    }
+
     if (injected.length) {
       outbound.text = '[[FISH_CTX_START]]\n' + injected.join('\n') + '\n[[FISH_CTX_END]]\n' + rawText;
     }
