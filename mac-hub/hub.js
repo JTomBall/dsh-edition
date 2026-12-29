@@ -2065,7 +2065,8 @@ const mailParcel = createMailParcelManager({
             return;
           } catch {}
         }
-        await pushAll({
+        await pushNotify({
+          event: 'mailParcel',
           title: alert.pushTitle,
           body: alert.pushBody,
           priority: alert.kind === 'parcel_delivered' ? 'urgent' : 'normal',
@@ -6298,6 +6299,7 @@ async function unlockTicket() {
 function boot() {
   mobileNotifier = createMobileNotifier({
     configFile: path.join(DATA_DIR, 'pet-notify.json'),
+    getIdleSeconds: () => 99999,
     log: (msg) => {
       log(msg);
       if (

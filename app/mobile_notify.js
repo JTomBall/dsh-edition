@@ -754,10 +754,12 @@ class MobileNotifier {
     if (eventKey && Object.prototype.hasOwnProperty.call(this.config.events, eventKey)) {
       if (!this.config.events[eventKey]) return false;
     }
-    // 硬件紧急告警随时推送；提醒在「提醒始终推手机」开启时也绕过离席限制
+    // 硬件紧急告警、行情/哨兵/价格盯梢、定时战报、二游日历、快递邮件与常驻提醒均绕过离席静默限制
     const bypassAway = priority === 'urgent'
       || eventKey === 'workDone'
       || eventKey === 'marketAlert' || eventKey === 'priceWatch'
+      || eventKey === 'dailyBrief' || eventKey === 'gameCalendar'
+      || eventKey === 'mailParcel' || eventKey === 'kabuAlert'
       || (eventKey === 'reminder' && this.config.reminderAlwaysPush !== false);
     if (!bypassAway && this.config.onlyWhenAway) {
       const idleSec = Number(this.getIdleSeconds()) || 0;
