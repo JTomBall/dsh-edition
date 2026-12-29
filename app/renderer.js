@@ -13427,6 +13427,11 @@ function applyPetNameUi(rawName) {
     const hfSteps = document.getElementById('tdHfSteps');
     const hfWeight = document.getElementById('tdHfWeight');
     const hfMealsPrev = document.getElementById('tdHfMealsPreview');
+    const hfMpTitle = document.getElementById('tdHfMpTitle');
+    const hfMpBody = document.getElementById('tdHfMpBody');
+    const hfMpToggleBtn = document.getElementById('tdHfMpToggleDayBtn');
+    let hfMpDayKey = new Date().getHours() >= 20 ? 'tomorrow' : 'today';
+    let lastHfData = null;
     const hfForm = document.getElementById('tdHfQuickForm');
     const hfToggle = document.getElementById('tdHfLogToggleBtn');
     const hfOpenJ = document.getElementById('tdHfOpenJarvisBtn');
@@ -13436,7 +13441,37 @@ function applyPetNameUi(rawName) {
     const hfWtIn = document.getElementById('tdHfWtIn');
     const hfWtSave = document.getElementById('tdHfWtSaveBtn');
 
+    function renderDesktopMealPlan(bundle) {
+      if (!hfMpTitle || !hfMpBody) return;
+      const p = bundle && (bundle[hfMpDayKey] || bundle.tomorrow || bundle.today);
+      if (!p) {
+        hfMpBody.textContent = '暂未同步到饮食规划';
+        return;
+      }
+      const dayTag = hfMpDayKey === 'tomorrow' ? '明日' : '今日';
+      hfMpTitle.textContent = `🍱 ${dayTag}规划（${p.dayKey} · ${p.reason || '减脂三餐'}）`;
+      if (hfMpToggleBtn) hfMpToggleBtn.textContent = hfMpDayKey === 'tomorrow' ? '看今日' : '看明日';
+      const b = p.breakfast || {};
+      const l = p.lunch || {};
+      const dn = p.dinner || {};
+      const tot = p.totals || {};
+      hfMpBody.innerHTML = [
+        `<div>🌅 <b>早</b>(${b.kcal || 0}kcal)：${String(b.title || '').slice(0, 44)}</div>`,
+        `<div>☀️ <b>中</b>(${l.kcal || 0}kcal)：${String(l.title || '').slice(0, 44)}</div>`,
+        `<div>🌙 <b>晚</b>(${dn.kcal || 0}kcal)：${String(dn.title || '').slice(0, 44)}</div>`,
+        `<div style="color:#047857;font-weight:700;margin-top:2px;">合计 ${tot.kcal || 0} kcal · 蛋白 ${tot.proteinG || 0}g · 脂肪 ${tot.fatG || 0}g</div>`,
+      ].join('');
+    }
+    if (hfMpToggleBtn) {
+      hfMpToggleBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        hfMpDayKey = hfMpDayKey === 'tomorrow' ? 'today' : 'tomorrow';
+        if (lastHfData && lastHfData.mealPlan) renderDesktopMealPlan(lastHfData.mealPlan);
+      });
+    }
+
     function renderDesktopHealthFitness(d) {
+      lastHfData = d;
       if (!d || !d.ok) {
         if (hfBadge) hfBadge.textContent = '中枢离线';
         return;
@@ -13454,6 +13489,7 @@ function applyPetNameUi(rawName) {
           ? '今日已记：' + meals.slice(0, 3).map((m) => `${m.dishName}(${m.caloriesKcal}kcal)`).join(' · ')
           : '暂无今日饮食（拍照发 Telegram 或点「＋记餐/体重」录入）';
       }
+      if (d.mealPlan) renderDesktopMealPlan(d.mealPlan);
     }
     const refreshHf = () => window.pet.getHealthFitness().then(renderDesktopHealthFitness).catch(() => {});
     if (hfToggle && hfForm) {

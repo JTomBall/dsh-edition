@@ -4748,6 +4748,24 @@ async function fetchLiveHaStatesForJarvis() {
   }
 }
 
+function getMealPlanBundle() {
+  try {
+    const nowMs = Date.now();
+    const toJstKey = (ms) => {
+      const d = new Date(ms + 9 * 3600 * 1000);
+      return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+    };
+    const todayKey = toJstKey(nowMs);
+    const tomorrowKey = toJstKey(nowMs + 86400000);
+    return {
+      today: mealPlanner.generateDayPlan(todayKey),
+      tomorrow: mealPlanner.generateDayPlan(tomorrowKey),
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function buildJarvisOverview() {
   const now = Date.now();
   const [ha, lecHealth, calEvents, rainText, trainText, quakeText, printerStatus] = await Promise.all([
@@ -4929,6 +4947,7 @@ async function buildJarvisOverview() {
     reminders,
     finance,
     health,
+    mealPlan: getMealPlanBundle(),
     jpLife: {
       rain: String(rainText || '').slice(0, 420),
       train: String(trainText || '').slice(0, 420),
@@ -6897,7 +6916,8 @@ async function unlockTicket() {
       if (u.pathname === '/api/health/fitness/dashboard' && req.method === 'GET') {
         const icloudData = readJsonSafe(path.join(USER_ACCOUNTS_DIR, 'health-icloud-days.json'), null);
         const hmLatest = (healthGuard && healthGuard.state && healthGuard.state.latest) || {};
-        return send(200, healthFitness.buildDashboard({ icloudData, healthMetrics: hmLatest }));
+        const dash = healthFitness.buildDashboard({ icloudData, healthMetrics: hmLatest });
+        return send(200, { ...dash, mealPlan: getMealPlanBundle() });
       }
       if (u.pathname === '/api/health/fitness/meal/photo' && req.method === 'POST') {
         const body = await readJsonBody(req, 12 * 1024 * 1024);
