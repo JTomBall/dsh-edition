@@ -1115,7 +1115,7 @@ async function fetchSilverPalace(region, bounds) {
     }
   } catch {}
 
-  // 兜底锚点：2026-12-14 全球公测
+  // 兜底锚点：2026-12-14 全球公测 + 2027-01-04 1.0 下半卡池「红蔷薇」+ 后续42天大更/21天下半卡池周期推算
   const launch = parseDateStr('2026-12-14');
   if (launch && !out.some((e) => e.date === '2026-12-14' && /公测/.test(e.title))) {
     out.push(makeEvent('silverpalace', region, {
@@ -1126,6 +1126,17 @@ async function fetchSilverPalace(region, bounds) {
       url: `${host}/zh-cn/news`,
     }));
   }
+  const v10b2 = parseDateStr('2027-01-04');
+  if (v10b2 && !out.some((e) => e.date === '2027-01-04' && /红蔷薇|下半/.test(e.title))) {
+    out.push(makeEvent('silverpalace', region, {
+      title: `1.0版本 下半卡池「红蔷薇」开启（${regLabel}）`,
+      date: v10b2,
+      category: 'banner',
+      source: 'anchor',
+      url: `${host}/zh-cn/news`,
+    }));
+  }
+  out.push(...predictVersionsForGame('silverpalace', region, out.filter(Boolean), bounds, { cycleDays: 42, secondHalfOffset: 21, previewBefore: 12 }));
 
   return out.filter(Boolean);
 }

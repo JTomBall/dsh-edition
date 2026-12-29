@@ -6379,7 +6379,16 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         });
       }
       if (u.pathname === '/api/games/ap-guide' && req.method === 'GET') {
-        return send(200, { ok: true, ...getApGuideRefreshSchedule() });
+        return send(200, { ok: true, ...getGameGuideRefreshSchedule('azurpromilia') });
+      }
+      if (u.pathname === '/api/games/guide-refresh' && req.method === 'GET') {
+        return send(200, {
+          ok: true,
+          games: {
+            azurpromilia: getGameGuideRefreshSchedule('azurpromilia'),
+            silverpalace: getGameGuideRefreshSchedule('silverpalace'),
+          },
+        });
       }
       if (u.pathname === '/api/games/daily/action' && req.method === 'POST') {
         const body = await readJsonBody(req);
@@ -7552,15 +7561,17 @@ function boot() {
   log('fishpet-hub booted OK! dataDir=' + DATA_DIR);
 }
 
-const AP_BOX_GUIDE_FILE = path.join(USER_ACCOUNTS_DIR, 'ap-box-guide.json');
-function loadApBoxGuideState() {
-  const def = {
+const GAME_GUIDE_DEFS = {
+  azurpromilia: {
+    file: path.join(USER_ACCOUNTS_DIR, 'ap-box-guide.json'),
     gameId: 'azurpromilia',
     gameName: '蓝色星原：旅谣',
+    trackCategories: ['version'],
     refreshOffsetsDays: [3, 5],
     updatedAt: '2026-12-29',
     ownedCount: 19,
     totalCount: 24,
+    extraHint: '结合新版本攻略与契约精灵（奇波）推荐重绘高清带头像一图流',
     box: [
       { name: '涂山小玉', star: 5, lv: 80, elem: '风/光', qibo: '森彩灵蝶' },
       { name: '枫糖', star: 4, lv: 80, elem: '光/木', qibo: '绒心布里尼' },
@@ -7582,22 +7593,71 @@ function loadApBoxGuideState() {
       { name: '芃芃', star: 4, lv: 1, elem: '火/地' },
       { name: '卡塔露', star: 4, lv: 1, elem: '地/火' },
     ],
+  },
+  silverpalace: {
+    file: path.join(USER_ACCOUNTS_DIR, 'silverpalace-box-guide.json'),
+    gameId: 'silverpalace',
+    gameName: '白银之城',
+    trackCategories: ['version', 'banner'],
+    bannerTitleRegex: /下半|卡池|红蔷薇|概率提升|版本/,
+    refreshOffsetsDays: [3, 5],
+    updatedAt: '2026-12-29',
+    ownedCount: 16,
+    totalCount: 21,
+    plannedPulls: ['红蔷薇'],
+    extraHint: '实测最新卡池与版本榜单，查询编队最优解并重绘带头像一图流',
+    box: [
+      { name: '厄什栗（灰姑娘）', star: 5, lv: 30, elem: '燃烧' },
+      { name: '汀思黎', star: 5, lv: 20, elem: '纯化' },
+      { name: '馨西亚二世', star: 5, lv: 20, elem: '纯化' },
+      { name: '侦探', star: 5, lv: 20, elem: '重力' },
+      { name: '阿芙', star: 4, lv: 20, elem: '燃烧' },
+      { name: '摩戈', star: 5, lv: 1, elem: '腐化' },
+      { name: '库拉蒂', star: 5, lv: 1, elem: '凝结' },
+      { name: '古科', star: 4, lv: 1, elem: '纯化' },
+      { name: '梭闪', star: 4, lv: 1, elem: '重力' },
+      { name: '考狄莱', star: 4, lv: 1, elem: '燃烧' },
+      { name: '咯噔队长', star: 4, lv: 1, elem: '辐射' },
+      { name: '边沁', star: 4, lv: 1, elem: '凝结' },
+      { name: '尔阁', star: 4, lv: 1, elem: '凝结' },
+      { name: '劳伦', star: 4, lv: 1, elem: '电激' },
+      { name: '格林', star: 4, lv: 1, elem: '电激' },
+      { name: '法索', star: 4, lv: 1, elem: '辐射' },
+    ],
+  },
+};
+
+function loadGameBoxGuideState(gameId) {
+  const def = GAME_GUIDE_DEFS[gameId];
+  if (!def) return null;
+  const base = {
+    gameId: def.gameId,
+    gameName: def.gameName,
+    trackCategories: def.trackCategories,
+    refreshOffsetsDays: def.refreshOffsetsDays,
+    updatedAt: def.updatedAt,
+    ownedCount: def.ownedCount,
+    totalCount: def.totalCount,
+    plannedPulls: def.plannedPulls || [],
+    box: def.box,
     triggered: {},
   };
-  const saved = readJsonSafe(AP_BOX_GUIDE_FILE, null);
+  const saved = readJsonSafe(def.file, null);
   if (!saved || typeof saved !== 'object' || !Array.isArray(saved.box)) {
-    try { fs.writeFileSync(AP_BOX_GUIDE_FILE, JSON.stringify(def, null, 2), 'utf8'); } catch {}
-    return def;
+    try { fs.writeFileSync(def.file, JSON.stringify(base, null, 2), 'utf8'); } catch {}
+    return base;
   }
-  return { ...def, ...saved, triggered: { ...(saved.triggered || {}) } };
+  return { ...base, ...saved, triggered: { ...(saved.triggered || {}) } };
 }
 
-function saveApBoxGuideState(st) {
+function saveGameBoxGuideState(gameId, st) {
+  const def = GAME_GUIDE_DEFS[gameId];
+  if (!def) return;
   try {
-    fs.mkdirSync(path.dirname(AP_BOX_GUIDE_FILE), { recursive: true });
-    fs.writeFileSync(AP_BOX_GUIDE_FILE, JSON.stringify(st, null, 2), 'utf8');
+    fs.mkdirSync(path.dirname(def.file), { recursive: true });
+    fs.writeFileSync(def.file, JSON.stringify(st, null, 2), 'utf8');
   } catch (e) {
-    log('ap-box-guide save err: ' + ((e && e.message) || e));
+    log(`game-box-guide(${gameId}) save err: ` + ((e && e.message) || e));
   }
 }
 
@@ -7608,27 +7668,40 @@ function addDaysYmd(ymd, deltaDays) {
   return dt.toISOString().slice(0, 10);
 }
 
-function getApGuideRefreshSchedule() {
-  const st = loadApBoxGuideState();
+function getGameGuideRefreshSchedule(gameId) {
+  const def = GAME_GUIDE_DEFS[gameId];
+  const st = loadGameBoxGuideState(gameId);
+  if (!def || !st) return { ok: false, error: 'unknown-game' };
   const snap = gameCalendar && typeof gameCalendar.getSnapshot === 'function' ? gameCalendar.getSnapshot() : {};
   const offsets = Array.isArray(st.refreshOffsetsDays) && st.refreshOffsetsDays.length ? st.refreshOffsetsDays : [3, 5];
+  const cats = Array.isArray(st.trackCategories) && st.trackCategories.length ? st.trackCategories : ['version'];
   const todayJst = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
-  const versions = (Array.isArray(snap.events) ? snap.events : [])
-    .filter((e) => e && e.gameId === st.gameId && e.category === 'version' && e.date)
+  const seenAnchorDate = new Set();
+  const events = (Array.isArray(snap.events) ? snap.events : [])
+    .filter((e) => {
+      if (!e || e.gameId !== st.gameId || !e.date || !cats.includes(e.category)) return false;
+      if (e.category === 'banner' && def.bannerTitleRegex && !def.bannerTitleRegex.test(String(e.title || ''))) return false;
+      if (e.date < '2026-12-30') return false;
+      const dedup = `${e.category}:${e.date}`;
+      if (seenAnchorDate.has(dedup)) return false;
+      seenAnchorDate.add(dedup);
+      return true;
+    })
     .sort((a, b) => (a.date < b.date ? -1 : 1));
   const milestones = [];
-  for (const ev of versions) {
+  for (const ev of events) {
     for (const off of offsets) {
       const targetDate = addDaysYmd(ev.date, off);
       if (!targetDate || targetDate < '2026-12-30') continue;
-      const key = `${ev.date}+${off}d`;
+      const key = `${st.gameId}:${ev.category}:${ev.date}+${off}d`;
       milestones.push({
         key,
-        versionTitle: ev.title,
-        versionDate: ev.date,
+        category: ev.category,
+        eventTitle: ev.title,
+        eventDate: ev.date,
         offsetDays: off,
         refreshDate: targetDate,
-        stageLabel: off <= 3 ? '初版榜单沉淀刷新' : '深度稳态终版刷新',
+        stageLabel: off <= 3 ? '初版榜单沉淀刷新' : '深度稳态最优解刷新',
         triggeredAt: Number((st.triggered && st.triggered[key]) || 0),
         dueToday: targetDate === todayJst,
       });
@@ -7638,10 +7711,11 @@ function getApGuideRefreshSchedule() {
     gameId: st.gameId,
     gameName: st.gameName,
     todayJst,
+    trackCategories: cats,
     refreshOffsetsDays: offsets,
     ownedCount: st.ownedCount,
     totalCount: st.totalCount,
-    upcoming: milestones.filter((m) => m.refreshDate >= todayJst).slice(0, 6),
+    upcoming: milestones.filter((m) => m.refreshDate >= todayJst).slice(0, 8),
   };
 }
 
@@ -7652,29 +7726,32 @@ function startGameGuideRefreshWatcher() {
       const jst = new Date(now + 9 * 3600 * 1000);
       const hr = jst.getUTCHours();
       if (hr < 10 || hr > 22) return;
-      const sched = getApGuideRefreshSchedule();
-      const due = (sched.upcoming || []).filter((m) => m.dueToday && !m.triggeredAt);
-      if (!due.length) return;
-      const st = loadApBoxGuideState();
-      for (const m of due) {
-        st.triggered[m.key] = now;
-        saveApBoxGuideState(st);
-        const body = [
-          `今天是《${sched.gameName}》大更「${m.versionTitle}」（${m.versionDate}）后的 **第 ${m.offsetDays} 天（${m.stageLabel}）**！`,
-          '如果这几天抽到了新角色、领了自选五星或拉高了练度，直接把最新角色列表截图发给我，我立刻按当前版本最新攻略+契约精灵重新出高清带头像一图流；',
-          '要是 BOX 没变动，也可以直接回复「刷新蓝色星原一图流」，我直接按现有 19 角色档案结合新版本环境重画发你～',
-        ].join('\n');
-        await pushNotify({
-          event: 'reminder',
-          title: `🎮 《${sched.gameName}》大更 +${m.offsetDays}天 一图流刷新提醒`,
-          body,
-          priority: 'normal',
-          barkCall: false,
-        });
-        log(`ap-guide-refresh pushed: ${m.key} (${m.versionTitle})`);
+      for (const gameId of Object.keys(GAME_GUIDE_DEFS)) {
+        const def = GAME_GUIDE_DEFS[gameId];
+        const sched = getGameGuideRefreshSchedule(gameId);
+        const due = (sched.upcoming || []).filter((m) => m.dueToday && !m.triggeredAt);
+        if (!due.length) continue;
+        const st = loadGameBoxGuideState(gameId);
+        for (const m of due) {
+          st.triggered[m.key] = now;
+          saveGameBoxGuideState(gameId, st);
+          const kindLabel = m.category === 'banner' ? '卡池刷新' : '大更';
+          const body = [
+            `今天是《${sched.gameName}》${kindLabel}「${m.eventTitle}」（${m.eventDate}）后的 **第 ${m.offsetDays} 天（${m.stageLabel}）**！`,
+            `如果抽到了新角色或拉高了练度，把最新角色列表发我就行；没变动也可以直接回复「刷新${sched.gameName}一图流」，我立刻${def.extraHint}～`,
+          ].join('\n');
+          await pushNotify({
+            event: 'reminder',
+            title: `🎮 《${sched.gameName}》${kindLabel} +${m.offsetDays}天 编队最优解刷新`,
+            body,
+            priority: 'normal',
+            barkCall: false,
+          });
+          log(`game-guide-refresh pushed: ${m.key} (${m.eventTitle})`);
+        }
       }
     } catch (e) {
-      log('ap-guide-refresh check err: ' + ((e && e.message) || e));
+      log('game-guide-refresh check err: ' + ((e && e.message) || e));
     }
   };
   setTimeout(checkOnce, 25000);
