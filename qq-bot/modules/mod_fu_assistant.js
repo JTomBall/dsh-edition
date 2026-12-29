@@ -195,7 +195,7 @@ function createFuAssistant({ dataDir, memoryFile, sendQqPrivate, notifyOwnerTele
     }
 
     // 2. List reminders
-    if (/^(?:\/rem_list|\/remind_list|查提醒|我的提醒|提醒列表)$/i.test(t)) {
+    if (/^(?:\/rem_list|\/remind_list|(?:帮我)?(?:查一?下|看看|查看)?(?:我的)?提醒(?:列表|清单)?|有啥提醒|还有什么提醒)[吗呢呀？?]*$/i.test(t)) {
       const active = (state.reminders || []).filter((r) => !r.done);
       if (!active.length) return '⏰ 你现在还没有待触发的提醒哦～直接跟我说「明天10点提醒我XX」就能新建！';
       const lines = ['⏰ 你的待触发提醒清单：'];
@@ -205,7 +205,7 @@ function createFuAssistant({ dataDir, memoryFile, sendQqPrivate, notifyOwnerTele
     }
 
     // 3. Delete reminder
-    const delRem = t.match(/^(?:\/rem_del|删提醒|取消提醒)\s+(.+)$/i);
+    const delRem = t.match(/^(?:\/rem_del|(?:帮我)?(?:删提醒|删除提醒|取消提醒|去掉提醒|别提醒了?))\s+(.+)$/i);
     if (delRem) {
       const q = delRem[1].trim();
       const idx = (state.reminders || []).findIndex((r) => !r.done && (r.id === q || r.text.includes(q) || String(state.reminders.indexOf(r) + 1) === q));
@@ -216,14 +216,14 @@ function createFuAssistant({ dataDir, memoryFile, sendQqPrivate, notifyOwnerTele
     }
 
     // 4. Add reminder (natural Chinese or /remind; let SLG module handle 三谋/率土 per-server reminders)
-    if ((/^\/remind\b|提醒我/.test(t)) && !/三谋|三国[:：]?谋定天下|率土/.test(t)) {
+    if ((/^\/remind\b|提醒我|喊我一?下|叫我一?下|定个?闹钟|设个?提醒/.test(t)) && !/三谋|三国[:：]?谋定天下|率土/.test(t)) {
       const parsed = parseSimpleReminderTime(t);
       if (!parsed) {
         return '⏰ 没听清具体时间哦～可以这样说：\n• 30分钟后提醒我喝水\n• 明天上午10点提醒我抢票\n• 每天22点提醒我护肤';
       }
       const cleanTask = t
         .replace(/^\/remind\s*/i, '')
-        .replace(/^.*提醒我\s*/i, '')
+        .replace(/^.*(?:提醒我|喊我一?下|叫我一?下|定个?闹钟|设个?提醒)\s*/i, '')
         .trim() || '到点啦！';
       const rec = {
         id: 'r' + crypto.randomBytes(2).toString('hex'),
@@ -240,7 +240,7 @@ function createFuAssistant({ dataDir, memoryFile, sendQqPrivate, notifyOwnerTele
     }
 
     // 5. List parcels
-    if (/^(?:\/parcel|\/parcels|查快递|我的快递|快递列表)$/i.test(t)) {
+    if (/^(?:\/parcel|\/parcels|(?:帮我)?(?:查一?下|看看|查看)?(?:我的)?快递(?:列表|清单|到哪了)?|还有啥快递)[吗呢呀？?]*$/i.test(t)) {
       const active = (state.parcels || []).filter((p) => !p.done);
       if (!active.length) return '📦 你现在没有在途快递记录哦～发「记快递 单号 商品名」就能帮你盯上！';
       const lines = ['📦 你的在途快递清单：'];
@@ -250,7 +250,7 @@ function createFuAssistant({ dataDir, memoryFile, sendQqPrivate, notifyOwnerTele
     }
 
     // 6. Add parcel
-    const addPkg = t.match(/^(?:\/parcel_add|记快递|加快递|快递单号)\s*[:：]?\s*(.+)$/i);
+    const addPkg = t.match(/^(?:\/parcel_add|(?:帮我)?(?:记快递|加快递|快递单号|盯个?快递))\s*[:：]?\s*(.+)$/i);
     if (addPkg) {
       const body = addPkg[1].trim();
       const numMatch = body.match(/[A-Za-z]{0,4}\d{9,18}/);
@@ -271,7 +271,7 @@ function createFuAssistant({ dataDir, memoryFile, sendQqPrivate, notifyOwnerTele
     }
 
     // 7. Mark parcel delivered
-    const donePkg = t.match(/^(?:\/parcel_done|收到了|划掉快递|快递到了)\s*[:：]?\s*(.+)$/i);
+    const donePkg = t.match(/^(?:\/parcel_done|收到了|签收了|拿到了|划掉快递|快递到了)\s*[:：]?\s*(.+)$/i);
     if (donePkg) {
       const q = donePkg[1].trim();
       const hit = (state.parcels || []).find((p) => !p.done && (p.tracking.includes(q) || (p.name && p.name.includes(q))));
@@ -283,7 +283,7 @@ function createFuAssistant({ dataDir, memoryFile, sendQqPrivate, notifyOwnerTele
     }
 
     // 8. Check mail digest (synced from Fu's desktop edition)
-    if (/^(?:\/mail|查邮件|邮件摘要|新邮件)$/i.test(t)) {
+    if (/^(?:\/mail|(?:帮我)?(?:查一?下|看看|查看)?(?:新)?(?:邮件|邮箱)(?:摘要)?|有新邮件吗)[吗呢呀？?]*$/i.test(t)) {
       if (!state.mailDigestCache || !state.mailDigestCache.length) {
         return '📧 你电脑版大肥鱼还没接通 QQ 中继同步邮件呢～等主人给你的版本推完小补丁，就能直接在 QQ 查最新邮件摘要和快递啦！';
       }

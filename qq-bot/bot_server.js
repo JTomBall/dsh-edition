@@ -31,6 +31,7 @@ const { createXCardRenderer } = require('./modules/mod_x_card');
 const { createImgTranslateHandler } = require('./modules/mod_img_translate');
 const { createGameCalendarModule } = require('./modules/mod_game_calendar');
 const { createSlgTrackerModule } = require('./modules/mod_slg_tracker');
+const { createQqIntentDisambiguator } = require('./modules/intent_disambig');
 const { sanitizeNow } = require('./memory_sanitizer');
 
 const STACK_DIR = process.env.QQ_STACK_DIR || path.join(process.env.HOME || '', 'qq-bot-stack');
@@ -381,6 +382,240 @@ const imgTranslate = createImgTranslateHandler({
   getOwnerWatermarkName: () => config.ownerWatermarkName || 'Atetrice',
   log,
 });
+const intentDisambig = createQqIntentDisambiguator();
+
+async function executeDisambigAction({
+  option,
+  pending,
+  bucketKey,
+  scope,
+  isGroup,
+  groupId,
+  senderQq,
+  senderName,
+  isOwner,
+}) {
+  const act = String((option && option.action) || '');
+  const replyHere = (txt, opts = {}) => (
+    isGroup ? sendQqGroup(groupId, txt, { atUserId: senderQq, ...opts }) : sendQqPrivate(senderQq, txt, opts)
+  );
+  const ctxData = (pending && pending.contextData) || {};
+  const imgUrls = Array.isArray(ctxData.imageUrls) ? ctxData.imageUrls : [];
+  const qText = String(ctxData.quotedText || '');
+  const origText = String((pending && pending.originalText) || '');
+
+  if (act === 'img_translate') {
+    const wd = createTaskWatchdog({ taskName: '外语图嵌字翻译', isGroup, groupId, senderQq, senderName, initialStage: '识别外语文字与排版' });
+    try {
+      await imgTranslate.handleTranslateImage({
+        isGroup,
+        groupId,
+        senderQq,
+        senderName,
+        cleanText: `嵌字翻译 ${origText}`,
+        imageUrls: imgUrls,
+        quotedText: qText,
+      });
+    } catch (err) {
+      await wd.fail(err);
+    } finally {
+      wd.stop();
+    }
+    return;
+  }
+
+  if (act === 'img_search') {
+    if (!imgUrls.length) { await replyHere('刚才的图片链接没拿到，麻烦重新发一下图～'); return; }
+    const r = await tools.reverseImageSearch(imgUrls[0], { saucenaoApiKey: config.saucenaoApiKey || '' });
+    if (!r.ok) { await replyHere(r.error || '以图搜图暂时失败了～'); return; }
+    if (isGroup && r.isAdult) {
+      await routeToTelegramReview({
+        groupId,
+        requesterQq: senderQq,
+        requesterName: senderName,
+        sourceType: 'image_search',
+        reason: '搜图结果含 R-18 / 成人标签',
+        originalPrompt: origText,
+        fullText: r.fullText || r.text,
+        textOnlyFallback: r.safeTextOnly || r.text,
+        imageUrl: r.previewThumb || imgUrls[0],
+        extraUrls: r.extUrls || [],
+      });
+      await replyHere('搜图结果带敏感/成人标签，怕封号我先发给老板审核啦～');
+      return;
+    }
+    await replyHere(r.found ? r.safeTextOnly : r.text);
+    return;
+  }
+
+  if (act === 'game_pass_ocr') {
+    const r = await gameCalMod.pluginModule.run({ cleanText: `记月卡 ${origText}`, imageUrls: imgUrls, scope, senderQq });
+    await replyHere((r && r.text) || '没识别到月卡天数，可以直接打字发我「游戏名 剩余XX天」秒录～');
+    return;
+  }
+
+  if (act === 'slg_box_ocr') {
+    const r = await slgTrackerMod.run({ scope, senderQq, groupId, cleanText: `配队复盘 ${origText}`, imageUrls: imgUrls, llm });
+    await replyHere((r && r.text) || '暂未识别到武将信息，可以附一句「三谋/率土配队」重试～');
+    return;
+  }
+
+  if (act === 'x_gif_keep' || act === 'x_gif_transparent' || act === 'x_mp4') {
+    const cmdText = act === 'x_mp4'
+      ? `${origText} 这些mp4`
+      : (act === 'x_gif_transparent' ? `${origText} 这些gif 扣透明底` : `${origText} 这些gif 不用扣`);
+    await xMedia.handleMediaRequest({
+      bucketKey,
+      isGroup,
+      groupId,
+      senderQq,
+      senderName,
+      cleanText: cmdText,
+      rawText: cmdText,
+      quotedText: qText,
+      quotedJsonCardText: '',
+    });
+    return;
+  }
+
+  if (act === 'x_card') {
+    const tw = xMedia.getRecentTweet(bucketKey);
+    if (!tw) { await replyHere('最近一条 X 推文缓存已过期，重新发一下链接我立刻生成翻译卡片～'); return; }
+    const rendered = await xCard.renderCards({ tw, mainZh: (tw.translation && tw.translation.text) || '', quoteZh: '', translateProvider: 'grok' });
+    if (rendered && rendered.ok && rendered.files.length) {
+      for (const card of rendered.files) {
+        await callOneBot(isGroup ? 'send_group_msg' : 'send_private_msg', {
+          ...(isGroup ? { group_id: Number(groupId) } : { user_id: Number(senderQq) }),
+          message: [{ type: 'image', data: { file: card.containerUrl } }],
+        });
+      }
+      await replyHere(`🐦 @${tw.screenName} 推文卡片已发出～\n${tw.url}`);
+    } else {
+      await replyHere(`🐦 @${tw.screenName}：${tw.rawText || ''}\n${tw.url}`);
+    }
+    return;
+  }
+
+  if (act === 'weather_city') {
+    const city = (option.payload && option.payload.city) || '东京';
+    const r = await tools.fetchCityWeather(city);
+    await replyHere(r.ok ? r.text : (r.error || '天气查询暂时失败～'));
+    return;
+  }
+
+  if (act === 'game_calendar_all') {
+    const r = await gameCalMod.pluginModule.run({ cleanText: '二游日历', imageUrls: [], scope, senderQq });
+    await replyHere((r && r.text) || tools.getPublicGachaIntro());
+    return;
+  }
+
+  if (act === 'game_pass_list') {
+    await replyHere(gameCalMod.formatUserPassesText(String(senderQq)));
+    return;
+  }
+
+  if (act === 'game_sub_list') {
+    const r = await gameCalMod.pluginModule.run({ cleanText: '我的二游订阅', imageUrls: [], scope, senderQq });
+    await replyHere((r && r.text) || '目前还没有订阅特定二游，发「订阅 原神 崩铁」就能开启提醒～');
+    return;
+  }
+
+  if (act === 'game_pass_help') {
+    await replyHere([
+      '💳 二游月卡 / 大月卡快捷录入示范（支持多行一起发，或直接发截图附「记月卡」）：',
+      '• 单条：`原神 35天 大月卡不记` / `崩铁 月卡61天 大月卡34天 未买`',
+      '• 续费：`鸣潮 月卡续费了`（自动 +30 天）',
+      '• 查倒计时：发「我的月卡」或「查月卡」',
+    ].join('\n'));
+    return;
+  }
+
+  if (act === 'slg_news_sanmou' || act === 'slg_news_stzb' || act === 'slg_news_all') {
+    const q = act === 'slg_news_sanmou' ? '查三谋最新公告' : (act === 'slg_news_stzb' ? '查率土最新公告' : '查三谋率土最新公告');
+    const r = await slgTrackerMod.run({ scope, senderQq, groupId, cleanText: q, imageUrls: [], llm });
+    await replyHere((r && r.text) || '官网公告暂时没拉到～');
+    return;
+  }
+
+  if (act === 'slg_overview') {
+    const r = await slgTrackerMod.run({ scope, senderQq, groupId, cleanText: '我的区服', imageUrls: [], llm });
+    await replyHere((r && r.text) || '还没绑定区服哦～');
+    return;
+  }
+
+  if (act === 'slg_team_advice') {
+    const r = await slgTrackerMod.run({ scope, senderQq, groupId, cleanText: origText || '三谋配队', imageUrls: imgUrls, llm });
+    await replyHere((r && r.text) || '请告诉我具体武将或发武将库截图，我按你本服赛季给你配将！');
+    return;
+  }
+
+  if (act === 'slg_help') {
+    const r = await slgTrackerMod.run({ scope, senderQq, groupId, cleanText: 'slg帮助', imageUrls: [], llm });
+    await replyHere((r && r.text) || '发「绑定三谋 区服 赛季」即可开始～');
+    return;
+  }
+
+  if (act === 'bili_guide_search') {
+    const r = await tools.searchBilibiliGuides(origText || '二游攻略');
+    await replyHere(r.ok ? r.text : (r.error || 'B 站攻略搜索暂时失败～'));
+    return;
+  }
+
+  if (act === 'fu_remind_help') {
+    await replyHere('⏰ 定时提醒直接口语发我就行，比如：\n• `30分钟后提醒我喝水`\n• `明天上午10点提醒我抢票`\n• `每天22点提醒我护肤`\n发「查提醒」可看全部待触发清单～');
+    return;
+  }
+
+  if (act === 'fu_parcel_help') {
+    await replyHere('📦 快递记账直接这样发：\n• 录入：`记快递 SF1234567890 新耳机`\n• 查清单：`查快递`\n• 签收划掉：`收到了 新耳机`');
+    return;
+  }
+
+  if (act === 'fu_list_all') {
+    const remTxt = await fuAssistant.handleFuMessage({ fuQq: senderQq, text: '查提醒' });
+    const pkgTxt = await fuAssistant.handleFuMessage({ fuQq: senderQq, text: '查快递' });
+    const mailTxt = await fuAssistant.handleFuMessage({ fuQq: senderQq, text: '查邮件' });
+    await replyHere([remTxt, pkgTxt, mailTxt].filter(Boolean).join('\n\n'));
+    return;
+  }
+
+  if (act === 'owner_bot_status' && isOwner) {
+    const muted = isGroup && isGroupMuted(groupId);
+    await replyHere(
+      `🤖 QQ 机器人实时状态\n`
+      + `• 在线状态：OneBot WS ${obConnected ? '已连接 ✅' : '断线 ⚠️'} · 当前任务数：${activePriorityTasks}\n`
+      + `• 本群监听：无 @ 接茬 ${config.ambientChimeEnabled !== false ? '开启' : '关闭'} · 静音：${muted ? '已静音' : '正常'}\n`
+      + `• 看门狗：每 ${Math.round(TASK_WATCHDOG_INTERVAL_MS / 1000)}s 无新循环发保活，连卡 ${TASK_WATCHDOG_MAX_STRIKES} 次自动私聊主号 + TG 报错`,
+    );
+    return;
+  }
+
+  if (isOwner && isGroup && act.startsWith('ctrl_')) {
+    if (act === 'ctrl_chime_on') {
+      config.ambientChimeEnabled = true;
+      saveConfig();
+      await sendQqGroup(groupId, '收到！已开启本群无 @ 自然接茬监听～');
+      return;
+    }
+    if (act === 'ctrl_chime_off') {
+      config.ambientChimeEnabled = false;
+      saveConfig();
+      await sendQqGroup(groupId, '收到！已关闭本群无 @ 自然接茬，现在只有 @ 我或喊我名字才回～');
+      return;
+    }
+    if (act === 'ctrl_mute') {
+      setGroupMuted(groupId, true);
+      cancelAllPendingInGroup(groupId);
+      await sendQqGroup(groupId, '收到老板！本群已暂停发言，需要时喊一声「可以说话了」就行～');
+      return;
+    }
+    if (act === 'ctrl_unmute') {
+      setGroupMuted(groupId, false);
+      await sendQqGroup(groupId, '收到老板！本群已解除静音，三核小脑袋重新上线～');
+      return;
+    }
+  }
+}
 
 // Per-group short-term contexts (strictly isolated per group) & owner DM context
 const groupContexts = new Map(); // groupId -> [{ role, content }]
@@ -1229,42 +1464,44 @@ async function onOneBotEvent(evt) {
     if (handledChoice) return;
   }
 
-  const branchKey = `${bucketKey}:${senderQq}`;
-  const pendingBranch = pendingBranchPrompts.get(branchKey);
-  if (pendingBranch) {
-    if (Date.now() - pendingBranch.createdAt > 5 * 60 * 1000) {
-      pendingBranchPrompts.delete(branchKey);
-    } else {
-      const ans = String(parsed.cleanText || '').trim();
-      if (pendingBranch.kind === 'fuzzy_image') {
-        const pickTranslate = /^(?:1|①|翻译|嵌字|汉化|中文|替换)/i.test(ans) || /翻译|嵌字|汉化/i.test(ans);
-        const pickSearch = /^(?:2|②|搜图|出处|画师|原图|搜番)/i.test(ans) || /搜图|出处|画师|原图/i.test(ans);
-        if (pickTranslate || pickSearch) {
-          pendingBranchPrompts.delete(branchKey);
-          await runPriorityTask('branch-followup', async () => {
-            await sendImmediateAck();
-            if (pickTranslate) {
-              await imgTranslate.handleTranslateImage({
-                isGroup,
-                groupId,
-                senderQq,
-                senderName,
-                cleanText: `嵌字翻译 ${ans}`,
-                imageUrls: pendingBranch.imageUrls,
-                quotedText: pendingBranch.quotedText,
-              });
-            } else {
-              const r = await tools.reverseImageSearch(pendingBranch.imageUrls[0], { saucenaoApiKey: config.saucenaoApiKey || '' });
-              const txt = r.ok ? (r.found ? r.safeTextOnly : r.text) : r.error;
-              if (isGroup) await sendQqGroup(groupId, txt, { atUserId: senderQq });
-              else await sendQqPrivate(senderQq, txt);
-            }
+  // 3.6 Handle pending universal intent disambiguation follow-up WITHOUT requiring @bot!
+  let disambigFallthroughToChatText = '';
+  if (intentDisambig.hasPending(bucketKey, senderQq)) {
+    const resChoice = intentDisambig.resolveReply(bucketKey, senderQq, parsed.cleanText);
+    if (resChoice.matched) {
+      if (resChoice.kind === 'cancel') {
+        const msg = '好嘞，先取消啦～有需要随时喊我！';
+        if (isGroup) await sendQqGroup(groupId, msg, { atUserId: senderQq });
+        else await sendQqPrivate(senderQq, msg);
+        return;
+      }
+      if (resChoice.kind === 'chat') {
+        disambigFallthroughToChatText = (resChoice.pending && resChoice.pending.originalText) || parsed.cleanText;
+      } else if (resChoice.kind === 'option' && resChoice.option) {
+        const scopeForChoice = isGroup ? 'group' : (isFu ? 'fu_dm' : 'owner_dm');
+        await runPriorityTask(`disambig:${resChoice.option.action}`, async () => {
+          const ackTxt = pickVariedAck(bucketKey, !isGroup && isFu);
+          if (isGroup) await sendQqGroup(groupId, ackTxt);
+          else await sendQqPrivate(senderQq, ackTxt);
+          await executeDisambigAction({
+            option: resChoice.option,
+            pending: resChoice.pending,
+            bucketKey,
+            scope: scopeForChoice,
+            isGroup,
+            groupId,
+            senderQq,
+            senderName,
+            isOwner,
           });
-          return;
-        }
+        });
+        return;
       }
     }
   }
+
+  const branchKey = `${bucketKey}:${senderQq}`;
+  if (pendingBranchPrompts.has(branchKey)) pendingBranchPrompts.delete(branchKey);
 
   // Pre-fetch quoted reply message whenever replyMsgId exists (supports quoting cards, images, links, and text — even without @bot!)
   let imageUrls = [...parsed.imageUrls];
@@ -1280,7 +1517,7 @@ async function onOneBotEvent(evt) {
       repliedToBot = true;
     }
   }
-  const directCall = Boolean(parsed.atBot || repliedToBot);
+  const directCall = Boolean(parsed.atBot || repliedToBot || disambigFallthroughToChatText);
   if (isGroup && directCall) {
     groupConsecutiveChimes.set(groupId, 0);
     groupMsgsSinceChime.set(groupId, 0);
@@ -1521,19 +1758,24 @@ async function onOneBotEvent(evt) {
     return;
   }
 
-  // Handle fuzzy image branch prompt in BOTH groups (ambient/@bot) and private DMs!
-  const isFuzzyImgText = imageUrls.length > 0 && /^(?:帮我)?(?:看看|看下)?(?:这张图)?(?:看不懂|这写的啥|啥意思|什么意思|这是什么|这啥|能翻吗|能搜吗|处理一下|帮我弄一下|帮我处理一下)[？?！!～~]*$/i.test(parsed.cleanText);
-  if (ambient.kind === 'fuzzy_image' || ((directCall || !isGroup) && isFuzzyImgText)) {
-    pendingBranchPrompts.set(branchKey, {
-      kind: 'fuzzy_image',
-      imageUrls: [...imageUrls],
+  // Handle universal fuzzy-intent disambiguation across ALL QQ modules (replaces old image-only prompt)
+  if (!disambigFallthroughToChatText && (directCall || !isGroup || ambient.kind === 'fuzzy_image')) {
+    const disambigHit = intentDisambig.detect(parsed.cleanText, {
+      bucketKey,
+      senderQq,
+      isGroup,
+      isOwner,
+      scope: isGroup ? 'group' : (isFu ? 'fu_dm' : 'owner_dm'),
+      imageUrls,
       quotedText,
-      createdAt: Date.now(),
+      hasRecentTweet: Boolean(xMedia.getRecentTweet(bucketKey)),
+      hasXUrl: Boolean(tools.extractXStatus(`${parsed.text} ${quotedText}`)),
     });
-    const ask = `瞅见这张图啦～你想走哪条分支？直接回序号或关键词${isGroup ? '（不用再 @ 我）' : ''}：\n1️⃣ 识别外语嵌字翻译成中文（带原作者 & 翻译水印）\n2️⃣ 海外以图搜图 / 查原画师与出处`;
-    if (isGroup) await sendQqGroup(groupId, ask, { atUserId: senderQq });
-    else await sendQqPrivate(senderQq, ask);
-    return;
+    if (disambigHit && disambigHit.promptText) {
+      if (isGroup) await sendQqGroup(groupId, disambigHit.promptText, { atUserId: senderQq });
+      else await sendQqPrivate(senderQq, disambigHit.promptText);
+      return;
+    }
   }
 
   // Rate limit for non-owner group chat (always acknowledge direct calls so no instruction is ghosted!)
@@ -1634,19 +1876,21 @@ async function onOneBotEvent(evt) {
   const targetDelay = isGroup ? (isOwner ? 800 : humanDelayMs()) : 400;
 
   try {
-    // 8. Try pluggable public modules first (game calendar, SLG tracker, weather, Bilibili guide, image search, gacha info)
-    const modRes = await modules.dispatch({
-      scope,
-      senderQq,
-      groupId,
-      cleanText: parsed.cleanText,
-      imageUrls,
-      quotedText,
-      config,
-      llm,
-      log,
-      disabledModules: config.disabledModules || [],
-    });
+    // 8. Try pluggable public modules first (skip when user explicitly picked "0. 都不是，正常聊天")
+    const modRes = disambigFallthroughToChatText
+      ? { handled: false }
+      : await modules.dispatch({
+          scope,
+          senderQq,
+          groupId,
+          cleanText: parsed.cleanText,
+          imageUrls,
+          quotedText,
+          config,
+          llm,
+          log,
+          disabledModules: config.disabledModules || [],
+        });
 
     let replyText = '';
     let replyImage = '';
@@ -1670,7 +1914,8 @@ async function onOneBotEvent(evt) {
       const quoteParts = [];
       if (quotedText) quoteParts.push(`[回复引用消息：${quotedText.slice(0, 260)}]`);
       if (resolvedLinkSummary) quoteParts.push(`[已自动解析的链接内容：\n${resolvedLinkSummary.slice(0, 320)}]`);
-      const userLine = quoteParts.length ? `${quoteParts.join('\n')}\n${parsed.cleanText}` : parsed.cleanText;
+      const effectiveChatInput = disambigFallthroughToChatText || parsed.cleanText;
+      const userLine = quoteParts.length ? `${quoteParts.join('\n')}\n${effectiveChatInput}` : effectiveChatInput;
       let history = [];
       if (scope === 'group') {
         const gctx = getGroupCtx(groupId).slice(-12);

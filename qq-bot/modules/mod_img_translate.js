@@ -41,7 +41,7 @@ function createImgTranslateHandler({
   function isTranslateImageCommand(cleanText, imageUrls) {
     const t = String(cleanText || '');
     if (!imageUrls || !imageUrls.length) return false;
-    return /(?:嵌字|汉化|翻图|翻译(?:这?张?|一下|成中文|图|图片|漫画|外语|外文)?|替换(?:成)?(?:中文|原文)|涂白|机翻图)/i.test(t)
+    return /(?:嵌字|汉化|翻图|翻成中文|帮翻|给翻一?下|翻一?下|翻译(?:这?张?|一?下|成中文|图|图片|漫画|外语|外文)?|替换(?:成)?(?:中文|原文)|涂白|机翻图)/i.test(t)
       && !/(?:搜图|出处|画师|哪一集|什么番|gif|mp4|下载视频)/i.test(t);
   }
 

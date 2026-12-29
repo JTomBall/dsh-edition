@@ -409,10 +409,10 @@ function createSlgTrackerModule({ dataDir, sendQqPrivate, sendQqGroup, log }) {
   function match({ cleanText, imageUrls }) {
     const t = String(cleanText || '').trim();
     if (!t) return false;
-    if (/^(?:slg|三谋|率土|三谋帮助|率土帮助|slg帮助|我的区服|区服列表|查区服)$/i.test(t)) return true;
-    if (/(?:绑定|登记|添加|新增|录入|解绑|删除|切换|修改|更新).{0,6}(?:三谋|率土|区服|霸业|开服日)/i.test(t)) return true;
+    if (/^(?:slg|三谋|率土|三谋帮助|率土帮助|slg帮助|(?:帮我)?(?:看看|查一?下)?(?:我的)?区服(?:列表)?|查区服)$/i.test(t)) return true;
+    if (/(?:绑定|登记|添加|新增|录入|解绑|删除|切换|修改|更新|我在).{0,8}(?:三谋|率土|区服|霸业|开服日)/i.test(t)) return true;
     if (/(?:三谋|三国[:：]?谋定天下|率土(?:之滨)?)/.test(t)) {
-      if (/(?:公告|维护|合服|更新|区服|赛季|霸业|开服|提醒|打城|开关|攻城|洛阳|配队|配将|阵容|战法|开荒|复盘|战报|武将|仓库|存武将|查|怎么配|怎么打|推荐|帮助)/i.test(t)) {
+      if (/(?:公告|维护|合服|更新|区服|赛季|霸业|开服|提醒|喊我|叫我|打城|开关|攻城|洛阳|配队|配将|阵容|战法|开荒|复盘|战报|武将|仓库|存武将|查|怎么配|咋配|怎么打|推荐|帮助|新公告|合服了吗)/i.test(t)) {
         return true;
       }
       if (imageUrls && imageUrls.length > 0) return true;

@@ -387,14 +387,15 @@ function createGameCalendarModule({
   function isPassRecordIntent(cleanText, imageUrls = [], scope = 'group') {
     const t = String(cleanText || '').trim();
     // Screenshot pass entry (in DMs or when explicitly mentioning 月卡/战令)
-    if (imageUrls.length > 0 && /(?:记|录|扫|存|看看)?.*(?:小?月卡|大月卡|战令|通行证|纪行|荣勋|城募|凭证)/.test(t)) {
+    if (imageUrls.length > 0 && /(?:记|录|扫|存|看看|帮记|帮录)?.*(?:小?月卡|大月卡|战令|通行证|纪行|荣勋|城募|凭证)/.test(t)) {
       return { kind: 'screenshot_pass' };
     }
-    if (/^(?:我的|查一下?|看看|查看)?(?:二游)?(?:小?月卡|大月卡|战令)(?:状态|倒计时|到期|账本|清单|列表|剩余)?[吗呢呀？?]*$/i.test(t)) {
+    if (/^(?:帮我|请)?(?:看看|查一?下|查看|我的)?(?:二游)?(?:小?月卡|大月卡|战令)(?:状态|倒计时|到期|快到期了吗|还剩几天|账本|清单|列表|剩余)?[吗呢呀？?]*$/i.test(t)
+      && /(?:我的|查|看|状态|倒计时|到期|剩余|清单|列表|账本|还剩几天)/.test(t)) {
       return { kind: 'query_pass' };
     }
     // Text pass logging (single or multi-line)
-    if (scope !== 'group' || /(?:小?月卡|大月卡|战令|记录如下|记月卡|录月卡)/.test(t)) {
+    if (scope !== 'group' || /(?:小?月卡|大月卡|战令|记录如下|记月卡|录月卡|续月卡|续费)/.test(t)) {
       const lines = t.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
       const today = getJstTodayYmd();
       const parsed = lines.map((l) => parsePassLine(l, today)).filter(Boolean);
@@ -407,14 +408,14 @@ function createGameCalendarModule({
 
   function isSubscriptionIntent(cleanText) {
     const t = String(cleanText || '').trim();
-    if (/^(?:我的|查看?|看看)?(?:二游|游戏)(?:日历)?订阅(?:列表)?[吗呢呀？?]*$/i.test(t)) {
+    if (/^(?:帮我|请)?(?:我的|查看?|看看|查一?下)?(?:二游|游戏)(?:日历)?订阅(?:列表)?[吗呢呀？?]*$/i.test(t)) {
       return { kind: 'list_sub' };
     }
-    if (/^(?:取消订阅|退订|别提醒|取消关注)\s*(.+)$/.test(t)) {
+    if (/^(?:帮我)?(?:取消订阅|退订|别提醒|别盯|取消关注)\s*(.+)$/.test(t)) {
       const gids = matchGamesInText(t);
       if (gids.length) return { kind: 'unsub', gids };
     }
-    if (/^(?:订阅|关注)(?:二游|游戏)?(?:日历)?\s*(.+)$/.test(t)) {
+    if (/^(?:帮我)?(?:订阅|关注|盯着?|盯梢)(?:二游|游戏)?(?:日历)?\s*(.+)$/.test(t)) {
       const gids = matchGamesInText(t);
       if (gids.length) return { kind: 'sub', gids };
     }
@@ -423,12 +424,12 @@ function createGameCalendarModule({
 
   function isCalendarQueryIntent(cleanText) {
     const t = String(cleanText || '').trim();
-    if (!t || t.length > 50) return false;
-    if (/^(?:二游|二游日历|游戏日历|查二游|查二游日历|最近二游|二游更新|卡池日历|最近卡池|游戏更新日历)[吗呢呀？?]*$/i.test(t)) {
+    if (!t || t.length > 56) return false;
+    if (/^(?:帮我|请)?(?:查一?下|看看)?(?:二游|二游日历|游戏日历|查二游|查二游日历|最近二游|二游更新|卡池日历|最近卡池|游戏更新日历|最近有啥二游更新|啥时候有新池子)[吗呢呀？?]*$/i.test(t)) {
       return true;
     }
     const gids = matchGamesInText(t);
-    if (gids.length && /(?:日历|大更|版本|更新|卡池|下半|上半|前瞻|维护|什么时候|几号|哪天|总力战|深渊)/.test(t)) {
+    if (gids.length && /(?:日历|大更|版本|更新|卡池|下个?池子|新池子|下半|上半|前瞻|维护|什么时候|啥时候|还有几天|几号|哪天|总力战|深渊)/.test(t)) {
       return true;
     }
     return false;

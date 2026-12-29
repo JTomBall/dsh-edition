@@ -14,14 +14,14 @@ const BUILTIN_MODULES = [
     id: 'weather',
     name: '公开城市天气',
     scope: ['group', 'owner_dm', 'fu_dm'],
-    match: ({ cleanText }) => /天气|气温|下雨|冷不冷|热不热/.test(cleanText) && cleanText.length <= 40,
+    match: ({ cleanText }) => /天气|气温|多少度|几度|下雨|带伞|冷不冷|热不热|穿啥|穿什么衣服/.test(cleanText) && cleanText.length <= 40,
     run: async ({ cleanText }) => {
       const city = cleanText
-        .replace(/^(?:查一下|查|问一下|看看|帮我查|请问)?\s*/, '')
-        .replace(/(?:今天|明天|后天|现在|最近|实时)?(?:的)?(?:天气|气温|下雨吗|冷不冷|热不热).*$/g, '')
+        .replace(/^(?:帮我|请|麻烦)?(?:查一?下|查|问一?下|看看|看一?下|帮我查|请问)?\s*/, '')
+        .replace(/(?:今天|明天|后天|现在|最近|实时)?(?:的)?(?:天气|气温|多少度|几度|下雨吗|会下雨吗|要带伞吗|冷不冷|热不热|穿啥|穿什么衣服).*$/g, '')
         .trim();
       if (!city) {
-        return { text: '🌤 告诉我具体哪个城市呀？比如「东京天气」「上海天气」～' };
+        return { text: '🌤 告诉我具体哪个城市呀？比如「东京天气」「白井天气」「上海天气」～' };
       }
       const r = await tools.fetchCityWeather(city);
       return { text: r.ok ? r.text : r.error };
@@ -31,11 +31,11 @@ const BUILTIN_MODULES = [
     id: 'bilibili_guide',
     name: 'B站专属游戏攻略推荐',
     scope: ['group', 'owner_dm', 'fu_dm'],
-    match: ({ cleanText }) => /(?:攻略|配队|养成|出装|手法|开荒|测评|卡池建议|怎么打|怎么过|推荐视频)/.test(cleanText),
+    match: ({ cleanText }) => /(?:攻略|配队|配将|养成|出装|遗器|圣遗物|声骸|手法|排轴|开荒|测评|强度|值不值得抽|抽不抽|卡池建议|怎么打|怎么过|推荐视频|B站搜|b站搜|搜下视频)/i.test(cleanText),
     run: async ({ cleanText }) => {
       const q = cleanText
-        .replace(/^(?:查一下|查|搜一下|搜|帮我找|找一下|推荐|B站|b站|哔哩哔哩)+/gi, '')
-        .replace(/(?:的视频|视频|推荐一下|看看)$/g, '')
+        .replace(/^(?:帮我|请)?(?:查一?下|查|搜一?下|搜下?|帮我找|找一?下|推荐|B站|b站|哔哩哔哩)+/gi, '')
+        .replace(/(?:的视频|视频|推荐一?下|看看)$/g, '')
         .trim();
       const r = await tools.searchBilibiliGuides(q || cleanText);
       return { text: r.ok ? r.text : r.error };
@@ -45,7 +45,7 @@ const BUILTIN_MODULES = [
     id: 'image_search',
     name: '海外以图搜图与搜番',
     scope: ['group', 'owner_dm', 'fu_dm'],
-    match: ({ cleanText, imageUrls }) => imageUrls.length > 0 && /(?:搜图|识图|出处|画师|哪一集|什么番|番名|原图|sauce|trace|这是谁|翻译)/i.test(cleanText),
+    match: ({ cleanText, imageUrls }) => imageUrls.length > 0 && /(?:搜图|识图|出处|画师|谁画的|哪一集|什么番|哪部番|什么动画|番名|原图|找原图|sauce|trace|这是谁|翻译)/i.test(cleanText),
     run: async ({ cleanText, imageUrls, config, llm }) => {
       const imgUrl = imageUrls[0];
       // If user explicitly asks for translation/recognition rather than reverse source search
