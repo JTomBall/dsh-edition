@@ -710,7 +710,8 @@ const pendingBranchPrompts = new Map(); // `${bucketKey}:${senderQq}` -> { kind,
 
 function detectAmbientGroupIntent({ cleanText, imageUrls, hasRecentTweet, hasQuotedMedia }) {
   const t = String(cleanText || '').trim();
-  if (!t || t.length > 80) return { triggered: false };
+  const nonUrlLen = t.replace(/https?:\/\/\S+/gi, '').trim().length;
+  if (!t || nonUrlLen > 80) return { triggered: false };
 
   // 1. Direct or fuzzy X media/GIF/MP4 command when tweet is in message, quoted, or recently seen in group
   if (xMedia.isMediaCommand(t) && (hasRecentTweet || hasQuotedMedia || /x\.com|twitter\.com/i.test(t))) {
@@ -979,7 +980,7 @@ async function onOneBotEvent(evt) {
 
     // 4b. X / Twitter full tweet card screenshot + native Grok translation (Original + Translated dual cards!)
     const xTarget = tools.extractXStatus(unescapedLinks);
-    const isDirectMediaCmd = (parsed.atBot || !isGroup) && xMedia.isMediaCommand(parsed.cleanText);
+    const isDirectMediaCmd = xMedia.isMediaCommand(parsed.cleanText);
     if (xTarget && !isDirectMediaCmd) {
       if (parsed.atBot || !isGroup) await sendImmediateAck();
       const tw = await tools.resolveXLink(unescapedLinks, groupId || senderQq, { skipDedup: Boolean(parsed.atBot) });
