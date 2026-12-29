@@ -678,6 +678,7 @@ const mealPlanner = createMealPlanner({
   },
   log,
 });
+mealPlanner.refreshJpHolidays().catch(() => {});
 
 // 每日 08:30 JST 自动推送当日饮食规划（休假日全三餐 / 2027年6月起工作日早+初始晚餐）
 setInterval(() => {
@@ -7008,6 +7009,11 @@ async function unlockTicket() {
         });
         if (!r || !r.ok) return send(400, r || { ok: false, error: 'adjust-failed' });
         return send(200, { ...r, message: mealPlanner.formatPlanMessage(r.plan) });
+      }
+      if (u.pathname === '/api/health/meal-plan/holiday' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = mealPlanner.addSpecialHoliday(body && body.day, (body && body.label) || '特别休校');
+        return send(r && r.ok ? 200 : 400, r && r.ok ? { ...r, message: mealPlanner.formatPlanMessage(r.plan) } : (r || { ok: false }));
       }
       if (u.pathname === '/api/health/gyms' && req.method === 'GET') {
         return send(200, { ok: true, gyms: healthFitness.listGymsWithStats() });

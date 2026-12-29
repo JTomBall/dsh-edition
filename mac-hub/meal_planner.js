@@ -185,10 +185,33 @@ function getJstDateParts(nowMs = Date.now()) {
   };
 }
 
+const BUILTIN_JP_HOLIDAYS_2027 = Object.freeze({
+  '2027-01-01': '元日',
+  '2027-01-11': '成人の日',
+  '2027-02-11': '建国記念の日',
+  '2027-02-23': '天皇誕生日',
+  '2027-03-21': '春分の日',
+  '2027-03-22': '春分の日 振替休日',
+  '2027-04-29': '昭和の日',
+  '2027-05-03': '憲法記念日',
+  '2027-05-04': 'みどりの日',
+  '2027-05-05': 'こどもの日',
+  '2027-07-19': '海の日',
+  '2027-08-11': '山の日',
+  '2027-09-20': '敬老の日',
+  '2027-09-23': '秋分の日',
+  '2027-10-11': 'スポーツの日',
+  '2027-11-03': '文化の日',
+  '2027-11-23': '勤労感謝の日',
+});
+
 function createMealPlanner({ stateFile, getFoodLibrary = () => [], getTodayMeals = () => [], log = () => {} } = {}) {
   let state = {
     config: { ...DEFAULT_CONFIG, holidayRanges: [...DEFAULT_CONFIG.holidayRanges] },
     lastMorningPushDay: '',
+    jpHolidays: { ...BUILTIN_JP_HOLIDAYS_2027 },
+    jpHolidaysFetchedAt: 0,
+    specialHolidays: {}, // dayKey -> label (e.g. "大原特别休校")
     plansByDay: {}, // dayKey -> { mode, breakfast, lunch, dinner, lunchActualKcal, adjustedAt, ... }
   };
 
@@ -207,6 +230,9 @@ function createMealPlanner({ stateFile, getFoodLibrary = () => [], getTodayMeals
               ? raw.config.holidayRanges
               : [...DEFAULT_CONFIG.holidayRanges],
           },
+          jpHolidays: { ...BUILTIN_JP_HOLIDAYS_2027, ...(raw.jpHolidays && typeof raw.jpHolidays === 'object' ? raw.jpHolidays : {}) },
+          jpHolidaysFetchedAt: Number(raw.jpHolidaysFetchedAt) || 0,
+          specialHolidays: raw.specialHolidays && typeof raw.specialHolidays === 'object' ? raw.specialHolidays : {},
           plansByDay: raw.plansByDay && typeof raw.plansByDay === 'object' ? raw.plansByDay : {},
         };
       }
@@ -232,6 +258,52 @@ function createMealPlanner({ stateFile, getFoodLibrary = () => [], getTodayMeals
 
   loadState();
 
+  async function refreshJpHolidays({ force = false } = {}) {
+    const staleMs = 7 * 24 * 3600 * 1000;
+    if (!force && state.jpHolidaysFetchedAt && (Date.now() - state.jpHolidaysFetchedAt) < staleMs) {
+      return { ok: true, cached: true, count: Object.keys(state.jpHolidays || {}).length };
+    }
+    try {
+      const res = await fetch('https://holidays-jp.github.io/api/v1/date.json', {
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return { ok: false, status: res.status };
+      const j = await res.json();
+      if (j && typeof j === 'object') {
+        state.jpHolidays = { ...BUILTIN_JP_HOLIDAYS_2027, ...j };
+        state.jpHolidaysFetchedAt = Date.now();
+        saveState();
+        log(`meal-planner synced official JP holidays count=${Object.keys(state.jpHolidays).length}`);
+        return { ok: true, count: Object.keys(state.jpHolidays).length };
+      }
+    } catch (e) {
+      log('meal-planner jp holidays fetch err: ' + ((e && e.message) || e));
+    }
+    return { ok: false, count: Object.keys(state.jpHolidays || {}).length };
+  }
+
+  function addSpecialHoliday(dayKey, label = '特别休校') {
+    const dk = String(dayKey || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dk)) return { ok: false, error: 'invalid-day-format' };
+    if (!state.specialHolidays) state.specialHolidays = {};
+    state.specialHolidays[dk] = String(label || '特别休校').trim();
+    if (state.plansByDay && state.plansByDay[dk]) delete state.plansByDay[dk];
+    const plan = generateDayPlan(dk);
+    saveState();
+    return { ok: true, dayKey: dk, label: state.specialHolidays[dk], plan };
+  }
+
+  function removeSpecialHoliday(dayKey) {
+    const dk = String(dayKey || '').trim();
+    if (state.specialHolidays && state.specialHolidays[dk]) {
+      delete state.specialHolidays[dk];
+      if (state.plansByDay && state.plansByDay[dk]) delete state.plansByDay[dk];
+      saveState();
+      return { ok: true, dayKey: dk };
+    }
+    return { ok: false, error: 'not-found' };
+  }
+
   function classifyDay(dayKey) {
     const cfg = state.config;
     const parts = dayKey.split('-').map(Number);
@@ -239,6 +311,9 @@ function createMealPlanner({ stateFile, getFoodLibrary = () => [], getTodayMeals
     const dow = dt.getUTCDay();
     const dowLabel = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][dow];
 
+    if (state.specialHolidays && state.specialHolidays[dayKey]) {
+      return { mode: 'holiday', reason: state.specialHolidays[dayKey], dow, dowLabel };
+    }
     for (const r of (cfg.holidayRanges || [])) {
       if (r && r.start && r.end && dayKey >= r.start && dayKey <= r.end) {
         return { mode: 'holiday', reason: r.label || '休假日', dow, dowLabel };
@@ -246,6 +321,9 @@ function createMealPlanner({ stateFile, getFoodLibrary = () => [], getTodayMeals
     }
     if (Array.isArray(cfg.extraHolidayDays) && cfg.extraHolidayDays.includes(dayKey)) {
       return { mode: 'holiday', reason: '指定休假日', dow, dowLabel };
+    }
+    if (state.jpHolidays && state.jpHolidays[dayKey]) {
+      return { mode: 'holiday', reason: `日本祝日 · ${state.jpHolidays[dayKey]}`, dow, dowLabel };
     }
     if (dow === 0 || dow === 6) {
       return { mode: 'holiday', reason: '周末休息日', dow, dowLabel };
@@ -463,6 +541,9 @@ function createMealPlanner({ stateFile, getFoodLibrary = () => [], getTodayMeals
 
   return {
     classifyDay,
+    refreshJpHolidays,
+    addSpecialHoliday,
+    removeSpecialHoliday,
     generateDayPlan,
     replanDinnerAfterLunch,
     formatPlanMessage,
