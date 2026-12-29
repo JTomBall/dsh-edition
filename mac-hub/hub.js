@@ -5665,11 +5665,246 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         }
         return send(r && r.ok ? 200 : 400, r);
       }
+      // ==================== 🍎 Apple Health 编号化一键导入 + 防二次点击 ====================
+      const HEALTH_TICKETS_FILE = path.join(USER_ACCOUNTS_DIR, 'health-import-tickets.json');
+      const HEALTH_METRIC_KEYS = ['kcal', 'protein', 'carbs', 'fat', 'sodium', 'sugar', 'fiber', 'water'];
+      const loadHealthTickets = () => {
+        const d = readJsonSafe(HEALTH_TICKETS_FILE, null);
+        if (d && typeof d === 'object') {
+          if (!d.daySeq || typeof d.daySeq !== 'object') d.daySeq = {};
+          if (!d.daySynced || typeof d.daySynced !== 'object') d.daySynced = {};
+          if (!d.tickets || typeof d.tickets !== 'object') d.tickets = {};
+          return d;
+        }
+        return { daySeq: {}, daySynced: {}, tickets: {} };
+      };
+      const saveHealthTickets = (st) => {
+        // Keep last 200 tickets
+        const keys = Object.keys(st.tickets || {});
+        if (keys.length > 200) {
+          keys.sort((a, b) => ((st.tickets[a] && st.tickets[a].createdAt) || 0) - ((st.tickets[b] && st.tickets[b].createdAt) || 0));
+          for (const k of keys.slice(0, keys.length - 200)) delete st.tickets[k];
+        }
+        writeJsonAtomic(HEALTH_TICKETS_FILE, st);
+      };
+      const getJstDayStr = (ms = Date.now()) => {
+        const d = new Date(ms + 9 * 3600 * 1000);
+        return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+      };
+      const fmtJstClock = (ms) => {
+        if (!ms) return '';
+        const d = new Date(ms + 9 * 3600 * 1000);
+        return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}:${String(d.getUTCSeconds()).padStart(2, '0')}`;
+      };
+      const sanitizeHealthPayload = (raw = {}) => {
+        const limits = { kcal: 10000, protein: 500, carbs: 1500, fat: 500, sodium: 25000, sugar: 500, fiber: 200, water: 10000 };
+        const out = {};
+        for (const k of HEALTH_METRIC_KEYS) {
+          const n = Number(raw[k]);
+          if (Number.isFinite(n) && n > 0 && n <= limits[k]) {
+            out[k] = k === 'fiber' ? Math.round(n * 10) / 10 : Math.round(n);
+          }
+        }
+        if (!out.sodium && raw.salt != null) {
+          const sg = Number(raw.salt);
+          if (Number.isFinite(sg) && sg > 0 && sg <= 50) out.sodium = Math.round(sg * 393.4);
+        }
+        return out;
+      };
+      const mintHealthTicket = ({ payload, label = '', day = '', source = 'manual', reuseUnused = false } = {}) => {
+        const clean = sanitizeHealthPayload(payload);
+        const dayStr = /^\d{4}-\d{2}-\d{2}$/.test(String(day || '')) ? String(day) : getJstDayStr();
+        const st = loadHealthTickets();
+        const sig = JSON.stringify(clean);
+        if (reuseUnused) {
+          const existing = Object.values(st.tickets).find((t) =>
+            t && !t.used && t.day === dayStr && JSON.stringify(t.payload || {}) === sig
+          );
+          if (existing) return existing;
+        }
+        const nextSeq = Number(st.daySeq[dayStr] || 0) + 1;
+        st.daySeq[dayStr] = nextSeq;
+        const compactDay = dayStr.replace(/-/g, '');
+        const id = `H-${compactDay}-${String(nextSeq).padStart(3, '0')}`;
+        const ticket = {
+          id,
+          day: dayStr,
+          label: String(label || '').slice(0, 80),
+          source: String(source || 'manual'),
+          payload: clean,
+          createdAt: Date.now(),
+          used: false,
+          usedAt: null,
+          usedCount: 0,
+        };
+        st.tickets[id] = ticket;
+        saveHealthTickets(st);
+        return ticket;
+      };
+      const renderHealthTicketHtml = ({ ticket, emptyReason = '', alreadySyncedToday = null } = {}) => {
+        const escHtml = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        if (!ticket) {
+          const syncedChips = alreadySyncedToday
+            ? [
+                alreadySyncedToday.kcal ? `🔥 热量 ${alreadySyncedToday.kcal} kcal` : '',
+                alreadySyncedToday.protein ? `🥩 蛋白 ${alreadySyncedToday.protein} g` : '',
+                alreadySyncedToday.carbs ? `🍚 碳水 ${alreadySyncedToday.carbs} g` : '',
+                alreadySyncedToday.fat ? `🥑 脂肪 ${alreadySyncedToday.fat} g` : '',
+                alreadySyncedToday.sodium ? `🧂 钠 ${alreadySyncedToday.sodium} mg` : '',
+                alreadySyncedToday.sugar ? `🍬 糖 ${alreadySyncedToday.sugar} g` : '',
+                alreadySyncedToday.water ? `💧 水 ${alreadySyncedToday.water} mL` : '',
+              ].filter(Boolean).map((t) => `<span style="display:inline-block;margin:4px;padding:5px 11px;border-radius:999px;background:#1e293b;border:1px solid #334155;font-size:12.5px;">${escHtml(t)}</span>`).join('')
+            : '';
+          return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Apple 健康同步 · 防重复拦截</title></head><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:-apple-system,sans-serif;text-align:center;padding:24px;"><div style="max-width:460px;background:#111827;border:1px solid #1f2937;border-radius:18px;padding:26px 22px;"><div style="font-size:44px;margin-bottom:10px;">🛡️</div><h2 style="margin:0 0 10px;color:#34d399;">无需重复写入</h2><p style="color:#cbd5e1;font-size:14px;line-height:1.65;margin:0 0 14px;">${escHtml(emptyReason || '今日已记数据均已同步至 Apple 健康，暂无新增未导入数据。')}</p>${syncedChips ? `<div style="margin:12px 0 4px;font-size:12px;color:#94a3b8;">今日已同步累计：</div><div style="line-height:1.8;">${syncedChips}</div>` : ''}</div></body></html>`;
+        }
+        const p = ticket.payload || {};
+        const labels = [
+          p.kcal ? `🔥 热量 ${p.kcal} kcal` : '',
+          p.protein ? `🥩 蛋白质 ${p.protein} g` : '',
+          p.carbs ? `🍚 碳水 ${p.carbs} g` : '',
+          p.fat ? `🥑 总脂肪 ${p.fat} g` : '',
+          p.sodium ? `🧂 钠 ${p.sodium} mg（≈盐 ${(p.sodium / 393.4).toFixed(1)}g）` : '',
+          p.sugar ? `🍬 糖分 ${p.sugar} g` : '',
+          p.fiber ? `🥬 膳食纤维 ${p.fiber} g` : '',
+          p.water ? `💧 水分 ${p.water} mL` : '',
+        ].filter(Boolean);
+        const chipsHtml = labels.map((t) => `<span style="display:inline-block;margin:4px;padding:6px 12px;border-radius:999px;background:#1e293b;border:1px solid #334155;font-size:13px;">${escHtml(t)}</span>`).join('');
+        const target = `shortcuts://run-shortcut?name=LogHealth&input=text&text=${encodeURIComponent(JSON.stringify(p))}`;
+        const usedTime = ticket.usedAt ? fmtJstClock(ticket.usedAt) : '';
+        const isUsed = Boolean(ticket.used);
+        return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>写入 Apple 健康 · ${escHtml(ticket.id)}</title></head><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:-apple-system,sans-serif;text-align:center;padding:20px;"><div style="max-width:460px;width:100%;background:#111827;border:1px solid ${isUsed ? '#f59e0b55' : '#10b98155'};border-radius:18px;padding:24px 20px;box-sizing:border-box;"><div style="display:inline-block;padding:4px 12px;border-radius:999px;background:${isUsed ? '#451a03' : '#052e16'};color:${isUsed ? '#fbbf24' : '#34d399'};border:1px solid ${isUsed ? '#f59e0b66' : '#10b98166'};font-size:12.5px;font-weight:700;letter-spacing:0.04em;margin-bottom:12px;">🎫 导入编号 #${escHtml(ticket.id)} · ${isUsed ? '已使用（防重复锁定）' : '待导入（单次有效）'}</div><div style="font-size:40px;margin-bottom:8px;">${isUsed ? '🛡️' : '🍎'}</div><h2 style="margin:0 0 8px;">${isUsed ? '已拦截重复点击' : '写入 Apple 健康'}</h2>${ticket.label ? `<div style="font-size:13px;color:#94a3b8;margin-bottom:10px;">${escHtml(ticket.label)}</div>` : ''}<div style="margin:0 0 18px;line-height:1.85;">${chipsHtml || '<span style="color:#94a3b8;">无有效指标</span>'}</div>${isUsed
+          ? `<div style="padding:12px 14px;border-radius:12px;background:#1c1917;border:1px solid #f59e0b55;color:#fcd34d;font-size:13.5px;line-height:1.6;margin-bottom:14px;">该编号已于 <b>${escHtml(usedTime || '稍早')}</b> 完成同步，系统已自动锁止，防止重复叠加数据。</div><button disabled style="width:100%;padding:13px 20px;border-radius:12px;border:none;background:#334155;color:#94a3b8;font-weight:700;font-size:15px;cursor:not-allowed;">✅ 已写入 · 防二次点击已锁定</button><details style="margin-top:14px;text-align:left;"><summary style="cursor:pointer;font-size:12px;color:#64748b;text-align:center;">若刚才快捷指令异常中断、确认未真正写入，点此解锁</summary><div style="margin-top:10px;text-align:center;"><button id="btnUnlock" onclick="unlockTicket()" style="padding:8px 16px;border-radius:10px;border:1px solid #f59e0b88;background:transparent;color:#fbbf24;font-size:12.5px;cursor:pointer;">🔓 确认未写入，解锁本编号重传</button></div></details>`
+          : `<div id="deskWarn" style="display:none;padding:10px 12px;border-radius:10px;background:#1e293b;color:#fbbf24;font-size:12.5px;margin-bottom:12px;">📱 检测到当前不是 iPhone/iPad，请用手机打开此编号链接（桌面打开不会消耗次数）</div><button id="btnSync" onclick="doSync()" style="width:100%;padding:14px 20px;border-radius:12px;border:none;background:#10b981;color:#fff;font-weight:700;font-size:15.5px;cursor:pointer;">🍎 确认一键写入（#${escHtml(ticket.id)}）</button><div id="syncMsg" style="font-size:12.5px;color:#94a3b8;margin-top:10px;">单次确认后即自动锁定，二次误点不会重复记账</div>`
+        }<div style="font-size:11.5px;color:#64748b;margin-top:14px;">首次使用可下载快捷指令：<a href="/api/health/shortcut/LogHealth.shortcut" style="color:#38bdf8;">LogHealth.shortcut</a></div></div><script>
+const TID = ${JSON.stringify(ticket.id)};
+const TARGET = ${JSON.stringify(target)};
+const IS_IOS = /iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+if (!IS_IOS) { const w = document.getElementById('deskWarn'); if (w) w.style.display = 'block'; }
+let busy = false;
+async function doSync() {
+  if (busy) return;
+  if (!IS_IOS && !confirm('当前似乎不是 iPhone，仍要继续并锁定编号 #' + TID + ' 吗？')) return;
+  busy = true;
+  const btn = document.getElementById('btnSync');
+  const msg = document.getElementById('syncMsg');
+  if (btn) { btn.disabled = true; btn.style.background = '#334155'; btn.style.color = '#94a3b8'; btn.textContent = '⏳ 正在锁定编号并唤起快捷指令…'; }
+  try {
+    const r = await fetch('/api/health/import-ticket/consume', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: TID }),
+      keepalive: true,
+    });
+    const j = await r.json();
+    if (!j || !j.ok || j.alreadyUsed) {
+      if (btn) btn.textContent = '🛡️ 已拦截：该编号已被使用过';
+      if (msg) msg.textContent = '检测到本编号已同步过，已取消重复写入。';
+      return;
+    }
+    if (btn) btn.textContent = '✅ 已写入并锁定（#' + TID + '）';
+    if (msg) msg.textContent = '编号 #' + TID + ' 已锁定防重复，正在跳转到 Apple 快捷指令…';
+    window.location.href = TARGET;
+  } catch (e) {
+    busy = false;
+    if (btn) { btn.disabled = false; btn.style.background = '#10b981'; btn.style.color = '#fff'; btn.textContent = '🍎 确认一键写入（#' + TID + '）'; }
+    if (msg) msg.textContent = '网络请求失败，编号未消耗，请重试：' + (e.message || e);
+  }
+}
+async function unlockTicket() {
+  if (!confirm('确认刚才 Apple 健康里确实没有写入 #' + TID + '，需要解锁重传吗？')) return;
+  const r = await fetch('/api/health/import-ticket/reset', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: TID }),
+  });
+  const j = await r.json();
+  if (j && j.ok) location.reload();
+  else alert('解锁失败：' + ((j && j.error) || '未知错误'));
+}
+</script></body></html>`;
+      };
+
+      if (u.pathname === '/api/health/import-tickets' && req.method === 'GET') {
+        const st = loadHealthTickets();
+        const list = Object.values(st.tickets || {}).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 40);
+        return send(200, { ok: true, today: getJstDayStr(), daySynced: st.daySynced[getJstDayStr()] || {}, tickets: list });
+      }
+      if (u.pathname === '/api/health/import-ticket' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const clean = sanitizeHealthPayload((body && body.payload) || body || {});
+        if (!Object.keys(clean).length) return send(400, { ok: false, error: '没有可写入的正数健康指标' });
+        const ticket = mintHealthTicket({
+          payload: clean,
+          label: (body && body.label) || '',
+          day: (body && body.day) || '',
+          source: (body && body.source) || 'api',
+          reuseUnused: Boolean(body && body.reuseUnused),
+        });
+        return send(200, {
+          ok: true,
+          ticket,
+          lanUrl: `http://192.168.1.11:${PORT}/go/health?tid=${encodeURIComponent(ticket.id)}`,
+          tailscaleUrl: `http://100.120.43.7:${PORT}/go/health?tid=${encodeURIComponent(ticket.id)}`,
+        });
+      }
+      if (u.pathname === '/api/health/import-ticket/consume' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const id = String((body && body.id) || '').trim();
+        const st = loadHealthTickets();
+        const ticket = st.tickets[id];
+        if (!ticket) return send(404, { ok: false, error: '编号不存在' });
+        if (ticket.used) {
+          return send(200, { ok: true, alreadyUsed: true, ticket });
+        }
+        ticket.used = true;
+        ticket.usedAt = Date.now();
+        ticket.usedCount = Number(ticket.usedCount || 0) + 1;
+        const dk = ticket.day || getJstDayStr();
+        if (!st.daySynced[dk] || typeof st.daySynced[dk] !== 'object') st.daySynced[dk] = {};
+        for (const k of HEALTH_METRIC_KEYS) {
+          const add = Number(ticket.payload && ticket.payload[k]) || 0;
+          if (add > 0) {
+            const cur = Number(st.daySynced[dk][k]) || 0;
+            st.daySynced[dk][k] = k === 'fiber' ? Math.round((cur + add) * 10) / 10 : Math.round(cur + add);
+          }
+        }
+        saveHealthTickets(st);
+        return send(200, { ok: true, alreadyUsed: false, ticket });
+      }
+      if (u.pathname === '/api/health/import-ticket/reset' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const id = String((body && body.id) || '').trim();
+        const st = loadHealthTickets();
+        const ticket = st.tickets[id];
+        if (!ticket) return send(404, { ok: false, error: '编号不存在' });
+        if (ticket.used) {
+          const dk = ticket.day || getJstDayStr();
+          if (st.daySynced[dk] && typeof st.daySynced[dk] === 'object') {
+            for (const k of HEALTH_METRIC_KEYS) {
+              const sub = Number(ticket.payload && ticket.payload[k]) || 0;
+              if (sub > 0) {
+                const cur = Number(st.daySynced[dk][k]) || 0;
+                st.daySynced[dk][k] = Math.max(0, k === 'fiber' ? Math.round((cur - sub) * 10) / 10 : Math.round(cur - sub));
+              }
+            }
+          }
+          ticket.used = false;
+          ticket.usedAt = null;
+          saveHealthTickets(st);
+        }
+        return send(200, { ok: true, ticket });
+      }
       if (u.pathname === '/go/water' && req.method === 'GET') {
-        const ml = Math.max(1, Math.min(5000, Math.round(Number(u.searchParams.get('ml') || 250))));
-        const target = `shortcuts://run-shortcut?name=LogWater&input=text&text=${encodeURIComponent(String(ml))}`;
+        const tid = String(u.searchParams.get('tid') || '').trim();
+        let ticket = null;
+        if (tid) {
+          ticket = loadHealthTickets().tickets[tid] || null;
+        } else {
+          const ml = Math.max(1, Math.min(5000, Math.round(Number(u.searchParams.get('ml') || 250))));
+          ticket = mintHealthTicket({ payload: { water: ml }, label: `饮水 ${ml} mL`, source: 'go_water', reuseUnused: true });
+        }
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>写入 Apple 健康 · ${ml} mL</title><meta http-equiv="refresh" content="0;url=${target}"></head><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:-apple-system,sans-serif;text-align:center;padding:24px;"><div><div style="font-size:44px;margin-bottom:10px;">💧</div><h2 style="margin:0 0 8px;">正在写入 Apple 健康：${ml} mL</h2><p style="color:#94a3b8;font-size:14px;margin:0 0 18px;">如未自动拉起「快捷指令」，点下方按钮即可写入</p><a href="${target}" style="display:inline-block;padding:12px 24px;border-radius:12px;background:#0ea5e9;color:#fff;font-weight:700;text-decoration:none;">💧 立即写入 ${ml} mL</a><script>setTimeout(function(){location.href=${JSON.stringify(target)};},120);</script></div></body></html>`);
+        res.end(renderHealthTicketHtml({ ticket, emptyReason: '未找到该饮水导入编号。' }));
         return;
       }
       if (u.pathname === '/api/health/shortcut/LogHealth.shortcut' && req.method === 'GET') {
@@ -5685,27 +5920,44 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         return;
       }
       if (u.pathname === '/go/health' && req.method === 'GET') {
+        const tid = String(u.searchParams.get('tid') || '').trim();
+        if (tid) {
+          const st = loadHealthTickets();
+          const ticket = st.tickets[tid] || null;
+          res.writeHead(ticket ? 200 : 404, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(renderHealthTicketHtml({ ticket, emptyReason: `未找到编号 #${tid}（可能已过期或编号拼写错误）。` }));
+          return;
+        }
         const useToday = u.searchParams.get('today') === '1' || u.searchParams.get('today') === 'true';
+        const st = loadHealthTickets();
+        const todayStr = getJstDayStr();
         const payload = {};
         if (useToday) {
           const icloudData = readJsonSafe(path.join(USER_ACCOUNTS_DIR, 'health-icloud-days.json'), null);
           const hmLatest = (healthGuard && healthGuard.state && healthGuard.state.latest) || {};
           const dash = healthFitness.buildDashboard({ icloudData, healthMetrics: hmLatest });
           const ts = (dash && dash.todaySummary) || {};
-          if (Number(ts.intakeKcal) > 0) payload.kcal = Math.round(Number(ts.intakeKcal));
-          if (Number(ts.proteinG) > 0) payload.protein = Math.round(Number(ts.proteinG));
-          if (Number(ts.carbsG) > 0) payload.carbs = Math.round(Number(ts.carbsG));
-          if (Number(ts.fatG) > 0) payload.fat = Math.round(Number(ts.fatG));
-          if (Number(ts.sodiumMg) > 0) payload.sodium = Math.round(Number(ts.sodiumMg));
-          if (Number(ts.sugarG) > 0) payload.sugar = Math.round(Number(ts.sugarG));
-          if (Number(ts.fiberG) > 0) payload.fiber = Number(Number(ts.fiberG).toFixed(1));
-          if (Number(ts.waterMl) > 0 && u.searchParams.get('skipWater') !== '1') payload.water = Math.round(Number(ts.waterMl));
+          const synced = (st.daySynced && st.daySynced[todayStr]) || {};
+          const rawToday = {
+            kcal: Math.round(Number(ts.intakeKcal) || 0),
+            protein: Math.round(Number(ts.proteinG) || 0),
+            carbs: Math.round(Number(ts.carbsG) || 0),
+            fat: Math.round(Number(ts.fatG) || 0),
+            sodium: Math.round(Number(ts.sodiumMg) || 0),
+            sugar: Math.round(Number(ts.sugarG) || 0),
+            fiber: Math.round((Number(ts.fiberG) || 0) * 10) / 10,
+            water: u.searchParams.get('skipWater') === '1' ? 0 : Math.round(Number(ts.waterMl) || 0),
+          };
+          for (const k of HEALTH_METRIC_KEYS) {
+            const diff = rawToday[k] - (Number(synced[k]) || 0);
+            if (diff > 0.05) payload[k] = k === 'fiber' ? Math.round(diff * 10) / 10 : Math.round(diff);
+          }
         }
         const readPos = (key, max) => {
           const v = u.searchParams.get(key);
           if (v == null || v === '') return;
           const n = Number(v);
-          if (Number.isFinite(n) && n > 0 && n <= max) payload[key] = Math.round(n * 10) / 10;
+          if (Number.isFinite(n) && n > 0 && n <= max) payload[key] = key === 'fiber' ? Math.round(n * 10) / 10 : Math.round(n);
         };
         readPos('kcal', 10000);
         readPos('protein', 500);
@@ -5720,23 +5972,24 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
           if (Number.isFinite(sg) && sg > 0 && sg <= 50) payload.sodium = Math.round(sg * 393.4);
         }
         if (u.searchParams.get('water') === '0') delete payload.water;
-        const jsonStr = JSON.stringify(payload);
-        const target = `shortcuts://run-shortcut?name=LogHealth&input=text&text=${encodeURIComponent(jsonStr)}`;
-        const labels = [
-          payload.kcal ? `🔥 热量 ${payload.kcal} kcal` : '',
-          payload.protein ? `🥩 蛋白质 ${payload.protein} g` : '',
-          payload.carbs ? `🍚 碳水 ${payload.carbs} g` : '',
-          payload.fat ? `🥑 总脂肪 ${payload.fat} g` : '',
-          payload.sodium ? `🧂 钠 ${payload.sodium} mg（≈盐 ${(payload.sodium / 393.4).toFixed(1)}g）` : '',
-          payload.sugar ? `🍬 糖分 ${payload.sugar} g` : '',
-          payload.fiber ? `🥬 膳食纤维 ${payload.fiber} g` : '',
-          payload.water ? `💧 水分 ${payload.water} mL` : '',
-        ].filter(Boolean);
-        const chipsHtml = labels.length
-          ? labels.map((t) => `<span style="display:inline-block;margin:4px;padding:6px 12px;border-radius:999px;background:#1e293b;border:1px solid #334155;font-size:13px;">${t}</span>`).join('')
-          : '<span style="color:#94a3b8;">暂无待写入的营养数据</span>';
+        const clean = sanitizeHealthPayload(payload);
+        if (!Object.keys(clean).length) {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(renderHealthTicketHtml({
+            ticket: null,
+            emptyReason: useToday ? '今日已记数据已全部写入 Apple 健康（无新增差额），系统已自动拦截防重复！' : '未提供有效健康数据。',
+            alreadySyncedToday: (st.daySynced && st.daySynced[todayStr]) || null,
+          }));
+          return;
+        }
+        const ticket = mintHealthTicket({
+          payload: clean,
+          label: String(u.searchParams.get('label') || (useToday ? '今日新增营养与水分' : '单次健康数据导入')),
+          source: useToday ? 'today_delta' : 'go_health',
+          reuseUnused: true,
+        });
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>写入 Apple 健康 · 全套营养</title><meta http-equiv="refresh" content="0;url=${target}"></head><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:-apple-system,sans-serif;text-align:center;padding:24px;"><div style="max-width:460px;"><div style="font-size:44px;margin-bottom:10px;">🍎</div><h2 style="margin:0 0 10px;">正在写入 Apple 健康</h2><div style="margin:0 0 18px;line-height:1.8;">${chipsHtml}</div><a href="${target}" style="display:inline-block;padding:13px 26px;border-radius:12px;background:#10b981;color:#fff;font-weight:700;text-decoration:none;margin-bottom:14px;">🍎 立即一键写入全部指标</a><div style="font-size:12px;color:#94a3b8;margin-top:8px;">首次使用请先安装快捷指令：<a href="/api/health/shortcut/LogHealth.shortcut" style="color:#38bdf8;">下载 LogHealth.shortcut</a></div><script>setTimeout(function(){location.href=${JSON.stringify(target)};},150);</script></div></body></html>`);
+        res.end(renderHealthTicketHtml({ ticket }));
         return;
       }
       if (u.pathname === '/api/health/fitness/dashboard' && req.method === 'GET') {
