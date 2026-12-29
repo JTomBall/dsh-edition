@@ -1464,6 +1464,20 @@ function createMailParcelManager(options = {}) {
   }
 
   // ---------------- Formatters ----------------
+  function resolveOrderGroupKey(p) {
+    if (!p || typeof p !== 'object') return '';
+    const direct = String(p.orderNo || p.orderGroup || '').trim();
+    if (direct) return direct.toUpperCase();
+    const blob = `${p.itemName || ''} ${p.gmailSubject || ''} ${p.cargoSummary || ''}`;
+    const mHash = blob.match(/#[A-Z]{2,10}\d{3,12}/i);
+    if (mHash) return mHash[0].toUpperCase();
+    const mAmz = blob.match(/\b\d{3}-\d{7}-\d{7}\b/);
+    if (mAmz) return mAmz[0];
+    const mRak = blob.match(/\b\d{6}-\d{8}-\d{10}\b/);
+    if (mRak) return mRak[0];
+    return '';
+  }
+
   function formatParcelLine(p, idx = null) {
     const cLabel = getCarrierInfo(p.carrier).label;
     const st = p.statusText || statusLabel(p.status);
@@ -1482,7 +1496,48 @@ function createMailParcelManager(options = {}) {
     if (!list.length) {
       return '当前没有已拉取的在途快递。\n• 手动录入：/pkg_add <单号> [商品名]\n• 自动抓单：发 /mail_clean 或等待每 15 分钟自动扫 Gmail 发货邮件！';
     }
-    return list.map((p, i) => formatParcelLine(p, i)).join('\n\n');
+
+    // Group split-shipment sub-packages sharing the same order number into one visual Order Collection!
+    const keyCounts = new Map();
+    for (const p of list) {
+      const k = resolveOrderGroupKey(p);
+      if (k) keyCounts.set(k, (keyCounts.get(k) || 0) + 1);
+    }
+
+    const blocks = [];
+    const emittedGroups = new Set();
+    let displayIdx = 0;
+
+    for (const p of list) {
+      const k = resolveOrderGroupKey(p);
+      if (k && (keyCounts.get(k) || 0) >= 2) {
+        if (emittedGroups.has(k)) continue;
+        emittedGroups.add(k);
+        const members = list.filter((x) => resolveOrderGroupKey(x) === k);
+        const firstSender = members.find((x) => x.senderName)?.senderName || '同一订单分箱';
+        const delivCnt = members.filter((x) => x.status === 'delivered' || x.done).length;
+        const transitCnt = members.length - delivCnt;
+        const progParts = [];
+        if (delivCnt > 0) progParts.push(`${delivCnt} 箱已达`);
+        if (transitCnt > 0) progParts.push(`${transitCnt} 箱在途/待发`);
+        const lines = [`${displayIdx + 1}. 📦 集合订单 ${k}（${firstSender} · 共 ${members.length} 箱：${progParts.join(' / ')}）`];
+        members.forEach((m, mi) => {
+          const branch = mi === members.length - 1 ? '└─' : '├─';
+          const cont = mi === members.length - 1 ? '   ' : '│  ';
+          const cLabel = getCarrierInfo(m.carrier).label;
+          const st = m.statusText || statusLabel(m.status);
+          const eta = m.etaDate ? `｜预计 ${m.etaDate}` : '';
+          lines.push(`   ${branch} [箱 ${mi + 1}/${members.length} · ${cLabel}] ${m.itemName}（${m.trackingNo}）`);
+          lines.push(`   ${cont}状态：${st}${eta}`);
+        });
+        blocks.push(lines.join('\n'));
+        displayIdx += 1;
+      } else {
+        blocks.push(formatParcelLine(p, displayIdx));
+        displayIdx += 1;
+      }
+    }
+    return blocks.join('\n\n');
   }
 
   function formatArchivePreviewText(scanRes) {
