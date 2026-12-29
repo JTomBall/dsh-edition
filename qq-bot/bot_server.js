@@ -257,6 +257,103 @@ const fuAssistant = createFuAssistant({
   log,
 });
 fuAssistant.startScheduler(config.fuQq);
+const TASK_WATCHDOG_INTERVAL_MS = 25_000;
+const TASK_WATCHDOG_MAX_STRIKES = 5;
+
+function createTaskWatchdog({
+  taskName = 'QQ 任务',
+  isGroup = false,
+  groupId = '',
+  senderQq = '',
+  senderName = '',
+  initialStage = '初始化中',
+  intervalMs = TASK_WATCHDOG_INTERVAL_MS,
+  maxStrikes = TASK_WATCHDOG_MAX_STRIKES,
+} = {}) {
+  const startedAt = Date.now();
+  let stage = String(initialStage || '处理中');
+  let strikes = 0;
+  let stopped = false;
+  let timer = null;
+
+  const notifyChat = (txt) => {
+    if (isGroup && groupId) return sendQqGroup(groupId, txt).catch(() => {});
+    if (senderQq) return sendQqPrivate(senderQq, txt).catch(() => {});
+    return Promise.resolve();
+  };
+
+  const reportToOwner = async (headline, detail) => {
+    const where = isGroup ? `QQ 群 ${groupId}` : `私聊 ${senderQq}`;
+    const who = senderName ? `${senderName}(${senderQq})` : String(senderQq || '未知');
+    const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+    const alertText = [
+      `🚨 【QQ 机器人任务报错】${headline}`,
+      `• 任务：${taskName}`,
+      `• 来源：${where} · 触发人：${who}`,
+      `• 卡点阶段：${stage}`,
+      `• 耗时：${elapsedSec}s${detail ? `\n• 详情：${detail}` : ''}`,
+    ].join('\n');
+    log(`task watchdog owner alert: ${taskName} stage=${stage} elapsed=${elapsedSec}s ${detail || ''}`);
+    if (config.ownerQq) {
+      await sendQqPrivate(config.ownerQq, alertText).catch(() => {});
+    }
+    await sendOwnerTelegram(alertText).catch(() => {});
+  };
+
+  const scheduleNext = () => {
+    if (stopped) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(async () => {
+      if (stopped) return;
+      strikes += 1;
+      const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+      if (strikes < maxStrikes) {
+        await notifyChat(`🛠️ 正在工程中（第 ${strikes}/${maxStrikes} 次保活 · 当前步骤：${stage} · 已耗时 ${elapsedSec}s），还没卡死，继续推进中～`);
+        scheduleNext();
+      } else {
+        stopped = true;
+        timer = null;
+        await notifyChat(`⚠️ 正在工程中（第 ${maxStrikes}/${maxStrikes} 次仍无新循环 · 已卡住 ${elapsedSec}s · 卡点：${stage}），疑似超时卡死，已自动向主号报错排查！`);
+        await reportToOwner(
+          `连续 ${maxStrikes} 次（${Math.round((intervalMs * maxStrikes) / 1000)}s）无新循环推进`,
+          `每 ${Math.round(intervalMs / 1000)}s 保活一次，连续 ${maxStrikes} 次未见下一循环`,
+        );
+      }
+    }, intervalMs);
+    timer.unref?.();
+  };
+
+  scheduleNext();
+
+  return {
+    tick(nextStage) {
+      if (stopped) return;
+      if (nextStage) stage = String(nextStage);
+      strikes = 0;
+      scheduleNext();
+    },
+    setStage(nextStage) {
+      if (nextStage) stage = String(nextStage);
+    },
+    async fail(err) {
+      const errStr = String((err && err.message) || err || '未知异常').slice(0, 200);
+      this.stop();
+      await notifyChat(`⚠️ 任务执行中断（${stage}）：${errStr}，已向主号报错～`);
+      await reportToOwner('任务执行异常中断', errStr);
+    },
+    stop() {
+      stopped = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+    getStats() {
+      return { stage, strikes, stopped, elapsedMs: Date.now() - startedAt };
+    },
+  };
+}
+
 const xMedia = createXMediaHandler({
   stackDir: STACK_DIR,
   callOneBot,
@@ -265,6 +362,7 @@ const xMedia = createXMediaHandler({
   routeToTelegramReview,
   checkHardBlock,
   checkNsfwReview,
+  createTaskWatchdog,
   log,
 });
 const xCard = createXCardRenderer({
@@ -1499,16 +1597,31 @@ async function onOneBotEvent(evt) {
 
   // 7.6 Image Foreign-Text OCR Translation + Typesetting + Author/Translator Watermark
   if (imgTranslate.isTranslateImageCommand(parsed.cleanText, imageUrls)) {
-    const handledImgTr = await imgTranslate.handleTranslateImage({
+    const trWatchdog = createTaskWatchdog({
+      taskName: '外语图嵌字翻译',
       isGroup,
       groupId,
       senderQq,
       senderName,
-      cleanText: parsed.cleanText,
-      imageUrls,
-      quotedText,
+      initialStage: '识别外语文字与排版',
     });
-    if (handledImgTr) return;
+    try {
+      const handledImgTr = await imgTranslate.handleTranslateImage({
+        isGroup,
+        groupId,
+        senderQq,
+        senderName,
+        cleanText: parsed.cleanText,
+        imageUrls,
+        quotedText,
+      });
+      if (handledImgTr) return;
+    } catch (err) {
+      await trWatchdog.fail(err);
+      return;
+    } finally {
+      trWatchdog.stop();
+    }
   }
 
   // Prepare abortable human-like delay for instant modules (Owner bypasses long delay)
@@ -1575,7 +1688,20 @@ async function onOneBotEvent(evt) {
         const fuMem = fuAssistant.loadFuMemory();
         history = (fuMem.recentTurns || []).slice(-12).map((x) => ({ role: x.role, content: x.text }));
       }
-      const res = await llm.complete(sysPrompt, history.length ? history : [{ role: 'user', content: userLine }], { maxTokens: 420 });
+      const llmWatchdog = createTaskWatchdog({
+        taskName: isGroup ? '群聊 AI 任务回复' : '私聊 AI 任务回复',
+        isGroup,
+        groupId,
+        senderQq,
+        senderName,
+        initialStage: '大脑思考整理中',
+      });
+      let res;
+      try {
+        res = await llm.complete(sysPrompt, history.length ? history : [{ role: 'user', content: userLine }], { maxTokens: 420 });
+      } finally {
+        llmWatchdog.stop();
+      }
       if (!res.ok) {
         replyText = '刚才脑子卡壳了一下，稍等再喊我试试～';
       } else {
@@ -1631,9 +1757,13 @@ async function onOneBotEvent(evt) {
     }
   } catch (err) {
     log('priority task err: ' + ((err && err.message) || err));
-    const fallback = '刚才处理这条指令时卡了一下，暂时没做成，稍后再喊我试试哈～';
+    const errStr = String((err && err.message) || err || '未知异常').slice(0, 200);
+    const fallback = '刚才处理这条指令时卡了一下，已自动向主号报错，稍后再喊我试试哈～';
     if (isGroup) await sendQqGroup(groupId, fallback).catch(() => {});
     else await sendQqPrivate(senderQq, fallback).catch(() => {});
+    const ownerAlert = `🚨 【QQ 机器人任务异常】\n• 来源：${isGroup ? `QQ 群 ${groupId}` : `私聊 ${senderQq}`} · 触发人：${senderName}(${senderQq})\n• 指令：${String(parsed.cleanText || '').slice(0, 80)}\n• 错误：${errStr}`;
+    if (config.ownerQq) await sendQqPrivate(config.ownerQq, ownerAlert).catch(() => {});
+    await sendOwnerTelegram(ownerAlert).catch(() => {});
   } finally {
     if (isGroup && pendingGroupCancels.has(groupId)) {
       pendingGroupCancels.get(groupId).delete(ac);

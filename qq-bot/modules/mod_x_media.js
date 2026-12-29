@@ -29,6 +29,7 @@ function createXMediaHandler({
   routeToTelegramReview,
   checkHardBlock,
   checkNsfwReview,
+  createTaskWatchdog = null,
   log,
 }) {
   const sharedHostDir = path.join(stackDir, 'llbot_config', 'shared_media');
@@ -149,8 +150,8 @@ function createXMediaHandler({
       }
     }
 
-    // 3. "全部" / "全都" / "全要" / "都要" / "全下" / "所有" / "四个都"
-    if (/(?:全部|全都|全要|全下|全扒|都要|所有|全弄|全都弄|都弄|[一二两三四五六七八九1-9]\s*(?:个|张|条|段|图)\s*都)/i.test(cleanPos)) {
+    // 3. "全部" / "全都" / "全要" / "这些" / "这几个" / "这一套" / "整套" / "四个都"
+    if (/(?:全部|全都|全要|全下|全扒|都要|所有|全弄|全都弄|都弄|这些|这几个|这几张|这几条|这几段|这一套|这套|整套|一整套|这一组|这组|这批|那些|那几个|都转|都发|全转|全发|[一二两三四五六七八九1-9]\s*(?:个|张|条|段|图)\s*都)/i.test(cleanPos)) {
       explicit = true;
       for (let i = 1; i <= maxN; i++) picked.add(i);
     }
@@ -361,28 +362,21 @@ function createXMediaHandler({
     return `（第 ${idxList} 个，共选 ${items.length}/${mediaTotal} 个）`;
   }
 
-  async function finalizeSingleGifItem(job, item, mode) {
+  async function finalizeSingleGifItem(job, item, mode, watchdog = null) {
     const gifName = `x_${job.tw.id}_p${item.mediaIndex}_${mode}_${Date.now()}.gif`;
     const gifPath = path.join(sharedHostDir, gifName);
     const modeLabel = mode === 'transparent' ? '透明底' : '原背景';
     const idxShort = job.mediaTotal > 1 ? `第 ${item.mediaIndex}/${job.mediaTotal} 个` : '这张';
     const notifyHere = (txt) => (job.isGroup ? sendQqGroup(job.groupId, txt) : sendQqPrivate(job.senderQq, txt));
     if (log) log(`converting gif (${modeLabel}) [${item.mediaIndex}/${job.mediaTotal}] from ${item.mp4Name}...`);
+    if (watchdog) watchdog.tick(`压图 ${idxShort}（${modeLabel}）`);
 
-    let convNoticeSent = false;
-    const convWatchdog = setTimeout(() => {
-      convNoticeSent = true;
-      notifyHere(`🛠️ ${idxShort}动图帧数偏多，正在${mode === 'transparent' ? '精细抠底并' : ''}压图施工中，没卡住哈，稍等马上就好～`).catch(() => {});
-    }, 12000);
     let conv = null;
-    try {
-      conv = await runGifWorker({ mp4Path: item.mp4Path, gifPath, mode, maxMb: '2.4' });
-      if (!conv || !conv.ok || !fs.existsSync(gifPath)) {
-        // Fallback cap up to 5.85MB only if video is too long to fit under 2.4MB
-        conv = await runGifWorker({ mp4Path: item.mp4Path, gifPath, mode, maxMb: '5.85' });
-      }
-    } finally {
-      clearTimeout(convWatchdog);
+    conv = await runGifWorker({ mp4Path: item.mp4Path, gifPath, mode, maxMb: '2.4' });
+    if (!conv || !conv.ok || !fs.existsSync(gifPath)) {
+      if (watchdog) watchdog.setStage(`二次压图 ${idxShort}（5.85MB档）`);
+      // Fallback cap up to 5.85MB only if video is too long to fit under 2.4MB
+      conv = await runGifWorker({ mp4Path: item.mp4Path, gifPath, mode, maxMb: '5.85' });
     }
     if (!conv || !conv.ok || !fs.existsSync(gifPath)) {
       const errMsg = `唔，第 ${item.mediaIndex} 个转${modeLabel} GIF 失败了：${(conv && conv.error) || '未知错误'}`;
@@ -398,34 +392,21 @@ function createXMediaHandler({
       return false;
     }
 
-    let uploadNoticeSent = false;
+    if (watchdog) watchdog.tick(`上传 ${idxShort}（${conv.sizeMB} MB）`);
     if (finalBytes >= 1.5 * 1024 * 1024) {
-      uploadNoticeSent = true;
       await notifyHere(`📦 ${idxShort}动图体积偏大（${conv.sizeMB} MB），正在跨海上传施工中，大概十几到几十秒，没卡住别急哦～`);
     }
 
-    const uploadWatchdog = setTimeout(() => {
-      if (!uploadNoticeSent) {
-        uploadNoticeSent = true;
-        notifyHere(`⏳ ${idxShort}动图（${conv.sizeMB} MB）正在跨海传给腾讯服务器施工中，马上出图，没卡住哈～`).catch(() => {});
-      }
-    }, 12000);
-
     const idxTag = job.mediaTotal > 1 ? `（第 ${item.mediaIndex}/${job.mediaTotal} 个）` : '';
     const caption = `✨ ${modeLabel} GIF${idxTag} 做好直接发出来啦！${conv.width}×${conv.height}｜${conv.frames} 帧｜${conv.sizeMB} MB（< 6MB，纯 .gif 直传）`;
-    let ok = false;
-    try {
-      ok = await sendMediaToQq({
-        isGroup: job.isGroup,
-        groupId: job.groupId,
-        senderQq: job.senderQq,
-        type: 'gif',
-        fileName: gifName,
-        caption,
-      });
-    } finally {
-      clearTimeout(uploadWatchdog);
-    }
+    const ok = await sendMediaToQq({
+      isGroup: job.isGroup,
+      groupId: job.groupId,
+      senderQq: job.senderQq,
+      type: 'gif',
+      fileName: gifName,
+      caption,
+    });
     if (ok === 'timeout') {
       const slowMsg = `⏳ ${idxShort} GIF（${conv.sizeMB} MB）仍在跨海上传施工中（稍慢但已在发了，不会重复发），我先继续处理下一个～`;
       await notifyHere(slowMsg);
@@ -436,6 +417,7 @@ function createXMediaHandler({
       await notifyHere(failMsg);
       return false;
     }
+    if (watchdog) watchdog.tick(`已完成 ${idxShort}`);
     return true;
   }
 
@@ -443,18 +425,35 @@ function createXMediaHandler({
     const list = Array.isArray(job.items) && job.items.length
       ? job.items
       : [{ mp4Path: job.mp4Path, mp4Name: job.mp4Name, mp4Bytes: job.mp4Bytes, mediaIndex: job.mediaIndex || 1 }];
+    const watchdog = typeof createTaskWatchdog === 'function'
+      ? createTaskWatchdog({
+          taskName: `X 动图批量转 GIF（共 ${list.length} 个）`,
+          isGroup: job.isGroup,
+          groupId: job.groupId,
+          senderQq: job.senderQq,
+          senderName: job.senderName,
+          initialStage: `准备处理第 1/${list.length} 个`,
+        })
+      : null;
     let okCount = 0;
-    for (let i = 0; i < list.length; i++) {
-      const sent = await finalizeSingleGifItem(job, list[i], mode);
-      if (sent) okCount++;
-      if (i < list.length - 1) {
-        await new Promise((r) => setTimeout(r, 700));
+    try {
+      for (let i = 0; i < list.length; i++) {
+        const sent = await finalizeSingleGifItem(job, list[i], mode, watchdog);
+        if (sent) okCount++;
+        if (i < list.length - 1) {
+          await new Promise((r) => setTimeout(r, 700));
+        }
       }
-    }
-    if (list.length > 1) {
-      const doneMsg = `✅ 批量转换完成：已成功发出 ${okCount}/${list.length} 个 GIF${okCount < list.length ? '（失败项见上方提示）' : '，全部搞定！'}`;
-      if (job.isGroup) await sendQqGroup(job.groupId, doneMsg);
-      else await sendQqPrivate(job.senderQq, doneMsg);
+      if (list.length > 1) {
+        const doneMsg = `✅ 批量转换完成：已成功发出 ${okCount}/${list.length} 个 GIF${okCount < list.length ? '（失败项见上方提示）' : '，全部搞定！'}`;
+        if (job.isGroup) await sendQqGroup(job.groupId, doneMsg);
+        else await sendQqPrivate(job.senderQq, doneMsg);
+      }
+    } catch (err) {
+      if (watchdog) await watchdog.fail(err);
+      else throw err;
+    } finally {
+      if (watchdog) watchdog.stop();
     }
   }
 
@@ -462,33 +461,51 @@ function createXMediaHandler({
     const list = Array.isArray(job.items) && job.items.length
       ? job.items
       : [{ mp4Path: job.mp4Path, mp4Name: job.mp4Name, mp4Bytes: job.mp4Bytes, mediaIndex: job.mediaIndex || 1 }];
+    const watchdog = typeof createTaskWatchdog === 'function'
+      ? createTaskWatchdog({
+          taskName: `X 原视频发送（共 ${list.length} 个）`,
+          isGroup: job.isGroup,
+          groupId: job.groupId,
+          senderQq: job.senderQq,
+          senderName: job.senderName,
+          initialStage: `上传第 1/${list.length} 个原视频`,
+        })
+      : null;
     let okCount = 0;
-    for (let i = 0; i < list.length; i++) {
-      const item = list[i];
-      const sizeStr = item.mp4Bytes >= 1024 * 1024
-        ? `${(item.mp4Bytes / 1024 / 1024).toFixed(2)} MB`
-        : `${Math.round(item.mp4Bytes / 1024)} KB`;
-      const idxTag = job.mediaTotal > 1 ? `（第 ${item.mediaIndex}/${job.mediaTotal} 个）` : '';
-      const ok = await sendMediaToQq({
-        isGroup: job.isGroup,
-        groupId: job.groupId,
-        senderQq: job.senderQq,
-        type: 'mp4',
-        fileName: item.mp4Name,
-        caption: `🎬 X 原视频${idxTag}发出来啦（@${job.tw.screenName}｜${sizeStr}）${i === list.length - 1 && multiTip ? multiTip : ''}`,
-      });
-      if (ok) okCount++;
-      else {
-        const failMsg = `第 ${item.mediaIndex} 个 MP4 已下载好（${sizeStr}），但 QQ 传视频失败了，稍后再试一次～`;
-        if (job.isGroup) await sendQqGroup(job.groupId, failMsg, { atUserId: job.senderQq });
-        else await sendQqPrivate(job.senderQq, failMsg);
+    try {
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (watchdog) watchdog.tick(`上传第 ${item.mediaIndex}/${job.mediaTotal} 个原视频`);
+        const sizeStr = item.mp4Bytes >= 1024 * 1024
+          ? `${(item.mp4Bytes / 1024 / 1024).toFixed(2)} MB`
+          : `${Math.round(item.mp4Bytes / 1024)} KB`;
+        const idxTag = job.mediaTotal > 1 ? `（第 ${item.mediaIndex}/${job.mediaTotal} 个）` : '';
+        const ok = await sendMediaToQq({
+          isGroup: job.isGroup,
+          groupId: job.groupId,
+          senderQq: job.senderQq,
+          type: 'mp4',
+          fileName: item.mp4Name,
+          caption: `🎬 X 原视频${idxTag}发出来啦（@${job.tw.screenName}｜${sizeStr}）${i === list.length - 1 && multiTip ? multiTip : ''}`,
+        });
+        if (ok) okCount++;
+        else {
+          const failMsg = `第 ${item.mediaIndex} 个 MP4 已下载好（${sizeStr}），但 QQ 传视频失败了，稍后再试一次～`;
+          if (job.isGroup) await sendQqGroup(job.groupId, failMsg, { atUserId: job.senderQq });
+          else await sendQqPrivate(job.senderQq, failMsg);
+        }
+        if (i < list.length - 1) await new Promise((r) => setTimeout(r, 700));
       }
-      if (i < list.length - 1) await new Promise((r) => setTimeout(r, 700));
-    }
-    if (list.length > 1) {
-      const doneMsg = `✅ 批量原视频发送完毕：成功 ${okCount}/${list.length} 个～`;
-      if (job.isGroup) await sendQqGroup(job.groupId, doneMsg);
-      else await sendQqPrivate(job.senderQq, doneMsg);
+      if (list.length > 1) {
+        const doneMsg = `✅ 批量原视频发送完毕：成功 ${okCount}/${list.length} 个～`;
+        if (job.isGroup) await sendQqGroup(job.groupId, doneMsg);
+        else await sendQqPrivate(job.senderQq, doneMsg);
+      }
+    } catch (err) {
+      if (watchdog) await watchdog.fail(err);
+      else throw err;
+    } finally {
+      if (watchdog) watchdog.stop();
     }
   }
 
@@ -518,9 +535,11 @@ function createXMediaHandler({
       // Chose GIF: check if they explicitly specified transparent/keep in the same reply
       const pref = detectExplicitTransparentInCommand(t);
       if (pref) {
+        const targetLabel = batchWord || '这张';
+        const seqWord = batchCount > 1 ? '依次' : '';
         const note = pref === 'transparent'
-          ? `好嘞，狐狸娘把${batchWord}抠透明底压到 6MB 内，稍等依次直接发 GIF！`
-          : `收到，保留原背景把${batchWord}压到 6MB 内，马上依次发 GIF！`;
+          ? `好嘞，狐狸娘把${targetLabel}抠透明底压到 6MB 内，稍等${seqWord}直接发 GIF！`
+          : `收到，保留原背景把${targetLabel}压到 6MB 内，马上${seqWord}发 GIF！`;
         if (isGroup) await sendQqGroup(groupId, note, { atUserId: senderQq });
         else await sendQqPrivate(senderQq, note);
         await finalizeGifJob(job, pref);
@@ -540,9 +559,11 @@ function createXMediaHandler({
     if (!pref) return false; // Not answering our transparent/keep prompt, let normal flow handle
     pendingGifJobs.delete(key);
 
+    const targetLabel = batchWord || '这张';
+    const seqWord = batchCount > 1 ? '依次' : '';
     const startNote = pref === 'transparent'
-      ? `好嘞，狐狸娘上场把${batchWord}抠透明底并压到 6MB 以内，稍等依次发 GIF！`
-      : `收到，保留原画质背景把${batchWord}压到 6MB 以内，马上依次发 GIF！`;
+      ? `好嘞，狐狸娘上场把${targetLabel}抠透明底并压到 6MB 以内，稍等${seqWord}发 GIF！`
+      : `收到，保留原画质背景把${targetLabel}压到 6MB 以内，马上${seqWord}发 GIF！`;
     if (isGroup) await sendQqGroup(groupId, startNote, { atUserId: senderQq });
     else await sendQqPrivate(senderQq, startNote);
 
@@ -623,25 +644,40 @@ function createXMediaHandler({
       ? `（推文共 ${mediaTotal} 个动图/视频，默认取第 1 个；要多个可直接说「全部 / 后三个 / P2-P4」）`
       : '';
 
+    const dlWatchdog = typeof createTaskWatchdog === 'function'
+      ? createTaskWatchdog({
+          taskName: `下载 X 原素材（共 ${sel.indices.length} 个）`,
+          isGroup,
+          groupId,
+          senderQq,
+          senderName,
+          initialStage: `下载第 ${sel.indices[0]}/${mediaTotal} 个`,
+        })
+      : null;
     const downloadedItems = [];
     const failedIndices = [];
-    for (const chosenIdx of sel.indices) {
-      const chosenVideo = videoList[chosenIdx - 1];
-      const mp4Name = `x_${tw.id}_p${chosenIdx}_${Date.now()}.mp4`;
-      const mp4Path = path.join(sharedHostDir, mp4Name);
-      try {
-        const mp4Bytes = await downloadFile(chosenVideo.url, mp4Path);
-        downloadedItems.push({
-          mp4Path,
-          mp4Name,
-          mp4Bytes,
-          mediaIndex: chosenIdx,
-          width: chosenVideo.width || 0,
-          height: chosenVideo.height || 0,
-        });
-      } catch (e) {
-        failedIndices.push(`${chosenIdx}(${(e && e.message) || '超时'})`);
+    try {
+      for (const chosenIdx of sel.indices) {
+        if (dlWatchdog) dlWatchdog.tick(`下载第 ${chosenIdx}/${mediaTotal} 个原视频`);
+        const chosenVideo = videoList[chosenIdx - 1];
+        const mp4Name = `x_${tw.id}_p${chosenIdx}_${Date.now()}.mp4`;
+        const mp4Path = path.join(sharedHostDir, mp4Name);
+        try {
+          const mp4Bytes = await downloadFile(chosenVideo.url, mp4Path);
+          downloadedItems.push({
+            mp4Path,
+            mp4Name,
+            mp4Bytes,
+            mediaIndex: chosenIdx,
+            width: chosenVideo.width || 0,
+            height: chosenVideo.height || 0,
+          });
+        } catch (e) {
+          failedIndices.push(`${chosenIdx}(${(e && e.message) || '超时'})`);
+        }
       }
+    } finally {
+      if (dlWatchdog) dlWatchdog.stop();
     }
 
     if (!downloadedItems.length) {
