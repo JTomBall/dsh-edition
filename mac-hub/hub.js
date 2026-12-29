@@ -279,13 +279,18 @@ function buildVoiceCommandCard() {
   const st = getVoicePresetsState();
   const lines = [
     '🎙️ 双端声线控制中心（BreezeBlue 云端声源）',
-    `• /chat 语音气泡：${on ? '🔊 已开启' : '🔇 已关闭'}（/voice on|off）`,
+    `• /chat 语音朗读：${on ? '🔊 已开启' : '🔇 已关闭'}（/voice_on /voice_off）`,
     `• 🐟 大肥鱼当前：${st.petVoiceName}`,
     `• 🐱 哈基米当前：${st.advisorVoiceName}`,
     '',
-    '点下方按钮即可一键切换并实时同步 Mac mini + 台式机：',
+    '点下方按钮即可一键开关朗读或切换声线（自动 Telegram + 语音播报确认）：',
   ];
-  const kb = [];
+  const kb = [
+    [{
+      text: on ? '🔇 关闭 /chat 语音朗读' : '🔊 开启 /chat 语音朗读',
+      callback_data: 'tgvoice:' + (on ? 'off' : 'on'),
+    }],
+  ];
   for (let i = 0; i < st.voicePresets.length; i += 2) {
     kb.push(st.voicePresets.slice(i, i + 2).map((p) => ({
       text: (p.id === st.petVoiceId ? '✅ ' : '🐟 ') + (p.short || p.name),
@@ -297,6 +302,56 @@ function buildVoiceCommandCard() {
     callback_data: 'voicepick:advisor:' + p.id,
   })));
   return { text: lines.join('\n'), replyMarkup: { inline_keyboard: kb } };
+}
+
+async function applyHubChatVoiceToggle(nextOn, { chatId, notifier, messageId = 0, oldText = '', source = 'cmd' } = {}) {
+  const enabled = Boolean(nextOn);
+  notifier.config.telegram.sendVoice = enabled;
+  notifier.saveConfig();
+  const st = getVoicePresetsState();
+  if (messageId) {
+    const baseText = String(oldText || '').replace(/\n\n(?:🔊|🔇) 已(?:开启|关闭) \/chat 语音朗读.*$/s, '');
+    await notifier.editTelegramMessageText(
+      chatId,
+      messageId,
+      baseText + '\n\n' + (enabled ? '🔊 已开启 /chat 语音朗读（BreezeBlue 外部 API）' : '🔇 已关闭 /chat 语音朗读（仅文字）'),
+      {
+        inline_keyboard: [[{
+          text: enabled ? '🔇 关闭 /chat 语音朗读' : '🔊 开启 /chat 语音朗读',
+          callback_data: 'tgvoice:' + (enabled ? 'off' : 'on'),
+        }]],
+      }
+    ).catch(() => {});
+  }
+  const spokenLine = enabled
+    ? '主人，我已经打开陪聊语音朗读啦，以后聊天的每句话都会用语音说给你听哦！'
+    : '收到啦主人，已经关闭陪聊语音朗读，接下来只给你发文字消息哦！';
+  const voiceRes = await synthesizeExternalVoice(spokenLine, { role: 'pet' });
+  let audioSent = false;
+  if (voiceRes && voiceRes.audio) {
+    const ar = await notifier.sendTelegramAudio(
+      voiceRes.audio,
+      enabled ? '大肥鱼 · 已开启语音朗读' : '大肥鱼 · 已关闭语音朗读',
+      { chatId, mime: voiceRes.mime }
+    );
+    audioSent = Boolean(ar && ar.ok);
+  }
+  let speakerNote = '';
+  if (!pcLastOnline) {
+    speakOnMacSpeaker(spokenLine, { role: 'pet' }).catch(() => {});
+    speakerNote = '\n• 🔈 Mac mini 音箱已同步语音确认';
+  }
+  const card = buildVoiceCommandCard();
+  const srcLabel = source === 'button' ? '按钮切换' : source === 'nl' ? '口语指令' : '命令切换';
+  const reportText = (enabled
+    ? `🔊 【语音朗读回报】已开启 /chat 外部语音朗读（${srcLabel}）`
+    : `🔇 【语音朗读回报】已关闭 /chat 外部语音朗读（${srcLabel}）`)
+    + `\n• 当前声线：${st.petVoiceName}（BreezeBlue 云端 API）`
+    + `\n• 语音播报回报：${audioSent ? '✅ 已发送 BreezeBlue 语音条确认' : '⚠️ 外部声源暂未返回音频，已保留文字回报'}`
+    + speakerNote
+    + `\n• 随时可用：/voice_on /voice_off /voice`;
+  await notifier.sendTelegramMessage(reportText, { chatId, replyMarkup: card.replyMarkup });
+  return { ok: true, enabled, audioSent };
 }
 
 async function synthesizeExternalVoice(text, { role = 'pet', voiceIdOverride = '', speedOverride = 0 } = {}) {
@@ -3939,20 +3994,42 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     return;
   }
 
-  // /voice 开关 & 声线切换控制中心
-  if (/^\/voice(@\w+)?(?:\s+(.*))?$/i.test(trimmed)) {
-    const vm = trimmed.match(/^\/voice(@\w+)?(?:\s+(.*))?$/i);
+  // /jarvis 快速打开 J.A.R.V.I.S. 控制台入口
+  if (/^\/jarvis(?:@\w+)?(?:\s+.*)?$/i.test(trimmed)) {
+    const on = notifier.config.telegram.sendVoice !== false;
+    await notifier.sendTelegramMessage(
+      `⚡ J.A.R.V.I.S. 全屋智能控制中枢在线\n`
+      + `• 外网 / Tailscale：https://ajaymac-mini.tail0429d3.ts.net/\n`
+      + `• 局域网直连：http://192.168.1.11:18790/\n`
+      + `• /chat 语音朗读：${on ? '🔊 已开启' : '🔇 已关闭'}（/voice_on /voice_off）`,
+      {
+        chatId,
+        noJarvisBtn: true,
+        replyMarkup: {
+          inline_keyboard: [
+            [{ text: '⚡ 进入 J.A.R.V.I.S.（Tailscale）↗', url: 'https://ajaymac-mini.tail0429d3.ts.net/' }],
+            [{
+              text: on ? '🔇 关闭 /chat 语音朗读' : '🔊 开启 /chat 语音朗读',
+              callback_data: 'tgvoice:' + (on ? 'off' : 'on'),
+            }],
+          ],
+        },
+      }
+    );
+    return;
+  }
+
+  // /voice /voice_on /voice_off /chat_voice 开关 & 声线切换控制中心（含 Telegram + 语音播报双回报）
+  if (/^\/(?:voice|chat_voice)(?:_(on|off))?(?:@\w+)?(?:\s+(.*))?$/i.test(trimmed)) {
+    const vm = trimmed.match(/^\/(?:voice|chat_voice)(?:_(on|off))?(?:@\w+)?(?:\s+(.*))?$/i);
+    const sub = String((vm && vm[1]) || '').trim().toLowerCase();
     const arg = String((vm && vm[2]) || '').trim().toLowerCase();
-    if (/^(on|开)$/i.test(arg)) {
-      notifier.config.telegram.sendVoice = true;
-      notifier.saveConfig();
-      await notifier.sendTelegramMessage('🔊 /chat 外部语音朗读：已开启', { chatId });
+    if (sub === 'on' || /^(on|true|open|enable|开|开启|打开)$/i.test(arg)) {
+      await applyHubChatVoiceToggle(true, { chatId, notifier, source: 'cmd' });
       return;
     }
-    if (/^(off|0|关)$/i.test(arg)) {
-      notifier.config.telegram.sendVoice = false;
-      notifier.saveConfig();
-      await notifier.sendTelegramMessage('🔇 /chat 外部语音朗读：已关闭', { chatId });
+    if (sub === 'off' || /^(off|0|false|close|disable|关|关闭|静音)$/i.test(arg)) {
+      await applyHubChatVoiceToggle(false, { chatId, notifier, source: 'cmd' });
       return;
     }
     if (/^(1|2|3|old|旧|旧版)$/i.test(arg)) {
@@ -3971,6 +4048,16 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     }
     const card = buildVoiceCommandCard();
     await notifier.sendTelegramMessage(card.text, { chatId, replyMarkup: card.replyMarkup });
+    return;
+  }
+
+  // 口语触发开关 /chat 语音朗读
+  if (/^(?:帮我|请)?(?:开启|打开|恢复|启用)(?:一下)?(?:\s*\/chat\s*)?(?:陪聊)?语音朗读[吧啊呀哦~～]*$/i.test(trimmed)) {
+    await applyHubChatVoiceToggle(true, { chatId, notifier, source: 'nl' });
+    return;
+  }
+  if (/^(?:帮我|请)?(?:关闭|关掉|停用|静音)(?:一下)?(?:\s*\/chat\s*)?(?:陪聊)?语音朗读[吧啊呀哦~～]*$/i.test(trimmed)) {
+    await applyHubChatVoiceToggle(false, { chatId, notifier, source: 'nl' });
     return;
   }
 
@@ -4174,6 +4261,13 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       chatId,
       replyMarkup: { inline_keyboard: [[{ text: '🔄 重新比对', callback_data: 'syncdiff:run' }]] },
     });
+    return;
+  }
+
+  if (parts[0] === 'tgvoice') {
+    const nextOn = parts[1] === 'on';
+    await notifier.answerCallbackQuery(callbackQueryId, nextOn ? '已开启 /chat 语音朗读 🔊' : '已关闭 /chat 语音朗读 🔇');
+    await applyHubChatVoiceToggle(nextOn, { chatId, notifier, messageId, oldText: text, source: 'button' });
     return;
   }
 
@@ -6320,6 +6414,14 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         const r = await proxyPcTheater('POST', body);
         return send(r && r.ok ? 200 : 503, r || { ok: false, error: 'pc-offline' });
       }
+      if (u.pathname === '/api/jarvis/chat-voice' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        if (typeof body.sendVoice === 'boolean' && mobileNotifier && mobileNotifier.config && mobileNotifier.config.telegram) {
+          mobileNotifier.config.telegram.sendVoice = body.sendVoice;
+          mobileNotifier.saveConfig();
+        }
+        return send(200, { ok: true, sendVoice: Boolean(mobileNotifier && mobileNotifier.config && mobileNotifier.config.telegram && mobileNotifier.config.telegram.sendVoice !== false) });
+      }
       if (u.pathname === '/api/jarvis/voices' && req.method === 'GET') {
         return send(200, { ok: true, ...getVoicePresetsState() });
       }
@@ -7294,76 +7396,61 @@ function boot() {
     { command: 'agy_new', description: '清空上下文，新开一段参谋话题' },
     { command: 'agy_stop', description: '中断当前正在执行的反重力任务' },
     { command: 'agy_help', description: '查看 /agy 全部下级指令与隐藏指令桥说明' },
-    { command: 'qa', description: '四段式质量门禁面板（先本地→哈基米审→DSH修→过审直通）' },
-    { command: 'qa_pass', description: '手动标记某任务过审直通（/qa_pass 任务key）' },
-    { command: 'qa_reset', description: '重置某任务为待重审（/qa_reset 任务key）' },
+    { command: 'qa', description: '四段式质量门禁面板（/qa_pass /qa_reset）' },
     { command: 'watch', description: 'Apple Watch 原生快捷指令对讲网关状态与接口' },
-    { command: 'chat', description: '切回 Mac mini 大肥鱼陪聊模式' },
+    { command: 'chat', description: '切回 Mac mini 大肥鱼陪聊模式（附语音朗读开关）' },
+    { command: 'voice', description: '开关 /chat 语音朗读与声线切换（/voice_on /voice_off）' },
+    { command: 'voice_on', description: '开启 /chat 语音朗读（Telegram 回报 + BreezeBlue 语音播报）' },
+    { command: 'voice_off', description: '关闭 /chat 语音朗读（Telegram 回报 + 语音确认）' },
+    { command: 'jarvis', description: '打开 J.A.R.V.I.S. 控制台直达入口（外网/局域网）' },
     { command: 'brief', description: '今日综合简报（天气/日程/行情/持仓/哨兵/二游/家居）' },
     { command: 'wol', description: '局域网一键远程开机家里 ASUS 台式机' },
-    { command: 'pc', description: '台式机远程电源面板（一键开机/休眠/关机）' },
+    { command: 'pc', description: '台式机远程电源面板（/pc_sleep /pc_shutdown）' },
     { command: 'pc_sleep', description: '一键远程休眠家里 ASUS 台式机' },
-    { command: 'pc_shutdown', description: '远程关闭家里 ASUS 台式机（附一键确认）' },
-    { command: 'screen', description: '远程截取当前桌面发图（附 Mac/虚拟机/台式机 切换钮）' },
-    { command: 'screen_mac', description: '远程截取 Mac mini 当前桌面发图' },
-    { command: 'screen_vm', description: '远程截取 Mac mini Win11 虚拟机桌面发图' },
+    { command: 'screen', description: '远程截屏（/screen_mac /screen_vm /screen_pc /screen_all）' },
     { command: 'screen_pc', description: '远程截取 ASUS 台式机当前桌面发图' },
     { command: 'screen_all', description: '三端连拍（Mac mini + 虚拟机 + 台式机）' },
     { command: 'home', description: '智能家居状态与开关（小米 Hub / HA）' },
     { command: 'ac', description: '调节老式空调（/ac 制热 24 或 /ac 关）' },
     { command: 'clean', description: '控制小米扫地机器人（/clean start|pause|dock|locate）' },
-    { command: 'xbox', description: 'Xbox Series X 状态与游戏模式（支持 /xbox_on /xbox_off）' },
-    { command: 'xbox_on', description: '远程唤醒 Xbox Series X 并联动切 HDMI' },
-    { command: 'xbox_off', description: '远程关闭 Xbox Series X 进入睡眠' },
+    { command: 'xbox', description: 'Xbox Series X 状态与开关（/xbox_on /xbox_off）' },
     { command: 'ns2', description: 'Nintendo Switch 2 底座功耗状态检测' },
-    { command: 'print', description: 'Epson EW-056A 远程打印与墨盒面板（/print 文字）' },
-    { command: 'print_ink', description: '查看 EW-056A 黑/青/品红/黄四色墨盒余量' },
-    { command: 'print_clean', description: '立即打印 4 色喷墨防堵头养护页' },
-    { command: 'lecture', description: 'M4 日语课堂实时副驾驶状态（发PDF+附言课本自动入库）' },
-    { command: 'lecture_books', description: '查看已建索引的 PDF 课本与日语术语库' },
-    { command: 'lecture_finish', description: '远程结束当前课堂并立刻整理推送精讲笔记' },
-    { command: 'quake', description: '日本实时地震情报与全屋避险守护状态' },
-    { command: 'quake_test', description: '安全演练一次地震速报全屋避险播报' },
-    { command: 'train', description: '通勤主干线守门员（白井↔東日本橋↔神保町，关东辅检）' },
-    { command: 'train_watch', description: '增删重点关注电车线路（/train_watch 京成本線）' },
+    { command: 'print', description: 'Epson EW-056A 远程打印与墨盒（/print_ink /print_clean）' },
+    { command: 'lecture', description: 'M4 日语课堂实时副驾驶（/lecture_books /lecture_finish）' },
+    { command: 'quake', description: '日本实时地震情报与全屋避险守护（/quake_test 演练）' },
+    { command: 'train', description: '通勤主干线守门员（/train_watch 增删路线）' },
     { command: 'rain', description: '白井+神保町/水道桥双点15分雨云雷达与抵达天气推算' },
-    { command: 'health', description: '身体体征看板与异常警告状态（支持 B+C 双路同步）' },
-    { command: 'health_test', description: '安全演练一次身体异常警告推送' },
+    { command: 'health', description: '身体体征看板与异常警告状态（/health_test 演练）' },
     { command: 'power', description: '4路 Tapo 插座实时功耗与电费（洗衣机/PC/Xbox/NS2）' },
-    { command: 'hair', description: '吹头发护闸模式（暂关空调腾12A+查洗衣机/电饭煲负载）' },
+    { command: 'hair', description: '吹头发护闸模式（/hair_done 恢复 /hair_status 倒计时）' },
     { command: 'hair_done', description: '吹完头发：立即恢复被暂停的空调' },
-    { command: 'hair_status', description: '查看当前吹发护闸倒计时与状态' },
     { command: 'clip', description: '跨端同步剪贴板（/clip 内容 或无参读取）' },
     { command: 'market', description: '自选行情、单股查询与增删（/market NVDA）' },
-    { command: 'pos', description: '持仓与实时收益面板（支持 /pos_buy /pos_sell /pos_history）' },
+    { command: 'pos', description: '持仓与实时收益面板（/pos_buy /pos_sell /pos_history）' },
     { command: 'pos_buy', description: '记录买入持仓（/pos_buy MX225 59480 10）' },
     { command: 'pos_sell', description: '记录卖出持仓（/pos_sell MX225 65000 5）' },
-    { command: 'pos_history', description: '查看交易流水与一键撤销' },
-    { command: 'guard', description: '锁盈抛售哨兵面板（支持 /guard_add /guard_trail /guard_edit /guard_test）' },
+    { command: 'guard', description: '锁盈抛售哨兵面板（/guard_add /guard_trail /guard_edit）' },
     { command: 'guard_add', description: '固定门槛锁盈（/guard_add MX225 10% 9.5%）' },
     { command: 'guard_trail', description: '移动追踪止盈（/guard_trail MX225 8% 1.5%）' },
-    { command: 'guard_edit', description: '修改已有锁盈哨兵参数（/guard_edit MX225 10% 1.5%）' },
     { command: 'guard_test', description: '演练三联抛售警报（Telegram+Bark+音箱语音）' },
     { command: 'kabu', description: 'UFJ kabuステーション 网关状态与风控笼子' },
     { command: 'kabu_sync', description: '同步 UFJ 真实持仓、买力与委托' },
-    { command: 'kabu_sim', description: '联调 UFJ 验证环境 (18081)' },
     { command: 'kabu_scan', description: '运行 kabu 策略顾问体检与做空对冲建议（只给建议）' },
     { command: 'kabu_short', description: '生成手动信用做空 3 分钟确认草案（默认 18081 模拟）' },
     { command: 'kabu_cover', description: '生成手动信用平空(返済買)确认草案' },
+    { command: 'kabu_stop', description: 'UFJ 网关一键紧急熔断' },
     { command: 'meal', description: '记录饮食并由 AI 估算热量（支持拍照/文字/口味修正）' },
     { command: 'weight', description: '记录今日体重与体脂（/weight 68.5）' },
     { command: 'workout', description: '记录今日运动或健身房训练（/workout 跑步 35 280）' },
     { command: 'gym', description: '查看或打卡两个健身房会员槽位' },
-    { command: 'kabu_stop', description: 'UFJ 网关一键紧急熔断' },
-    { command: 'ritual', description: '盘前 08:45 / 收盘 15:40 每日战报状态' },
-    { command: 'ritual_pre', description: '立即演练盘前作战简报' },
-    { command: 'ritual_post', description: '立即演练收盘盈亏复盘卡' },
+    { command: 'food', description: '检索已拍照建档的常吃食物/调料营养数据库' },
+    { command: 'smoke', description: '记录/查看今日吸烟次数、间隔与控烟统计' },
+    { command: 'ritual', description: '盘前 08:45 / 收盘 15:40 每日战报（/ritual_pre /ritual_post）' },
     { command: 'scan', description: '日本生活单据拍照一键识别入日历/提醒' },
-    { command: 'mail', description: 'Gmail 邮箱管家状态（/mail_digest /mail_clean /mail_setup）' },
+    { command: 'mail', description: 'Gmail 邮箱管家（/mail_digest /mail_clean /mail_setup）' },
     { command: 'mail_digest', description: '提前查看待汇报的新邮件归档摘要（定时 12:40 / 18:00）' },
     { command: 'mail_clean', description: '巡检 Gmail 抓快递并预览安全分类归档' },
-    { command: 'mail_setup', description: '配置 Gmail 16 位应用专用密码（IMAP 安全归档）' },
-    { command: 'pkg', description: '在途快递追踪卡片（支持 /pkg_list /pkg_add /pkg_refresh /pkg_done）' },
+    { command: 'pkg', description: '在途快递追踪卡片（/pkg_list /pkg_add /pkg_refresh /pkg_done）' },
     { command: 'pkg_list', description: '查询已拉取快递详单（含发出方与邮件货物摘要）' },
     { command: 'pkg_add', description: '手动录入快递单号（已自动抓过触发语音吐槽防重）' },
     { command: 'pkg_refresh', description: '刷新黑猫/佐川/日本郵便最新物流节点' },
@@ -7373,17 +7460,11 @@ function boot() {
     { command: 'ledger_smbc', description: '查看三井住友 (SMBC) 残高与最近流水' },
     { command: 'ledger_set', description: '更新银行残高（/ledger_set mufg 588386）' },
     { command: 'ledger_find', description: '按商户或金额核查消费与退款（/ledger_find じゃんぱら）' },
-    { command: 'ledger_bills', description: '查看每月年金转账与月末对账排期' },
-    { command: 'care', description: '每日护肤/护发/造型手册（自动匹配早晚）' },
-    { command: 'care_am', description: '早上出门 3 步（VC100防晒/路线A·B/SHIRO）' },
-    { command: 'care_pm', description: '晚上洗完澡 5 步（CeraVe圆罐/绿瓶/Y-LINE）' },
-    { command: 'care_bottles', description: '6款瓶身外观速认 + CeraVe 防拿错对照' },
+    { command: 'care', description: '每日护肤/护发/造型手册（/care_am /care_pm /care_bottles）' },
     { command: 'price', description: '海外商品盯梢（/price add 链接）' },
     { command: 'game', description: '二游更新日历与维护倒计时' },
-    { command: 'daily', description: '今日二游日课清单（同步卡片勾选 · 一键打卡）' },
+    { command: 'daily', description: '今日二游日课清单（/daily_done /daily_mp /daily_bp /daily_pass）' },
     { command: 'daily_done', description: '标记二游日课完成（/daily_done 原神 或 all）' },
-    { command: 'daily_mp', description: '登记/续费小月卡（/daily_mp 白银之城 30）' },
-    { command: 'daily_bp', description: '登记大月卡/战令周期与到期预警' },
     { command: 'daily_pass', description: '查看全部月卡与战令到期状态' },
     { command: 'today', description: '今日日程与待办提醒' },
     { command: 'cal', description: '近7天日程或新建（/cal add 明天 14:30 标题）' },
@@ -7401,20 +7482,14 @@ function boot() {
     { command: 'qq_status', description: 'QQ 沙盒机器人状态面板、待审与记忆池' },
     { command: 'qq_restart', description: '一键热重启 Mac mini QQ 沙盒机器人' },
     { command: 'qq_mute', description: 'QQ 机器人一键全局急停或单群静音' },
-    { command: 'food', description: '检索已拍照建档的常吃食物/调料营养数据库' },
-    { command: 'smoke', description: '记录/查看今日吸烟次数、间隔与控烟统计' },
-    { command: 'voice', description: '双端声线切换（大肥鱼1/2/3号/旧版、哈基米）与朗读开关' },
     { command: 'notify', description: '远程开关推送与策略' },
     { command: 'logs', description: '查看最近脱敏运行日志' },
-    { command: 'update', description: '远程 git pull 更新并自动重启' },
     { command: 'restart', description: '重启 Mac mini 大肥鱼中枢（自动建回滚点）' },
     { command: 'rollback', description: '查看或回滚最近3次重启快照' },
-    { command: 'sleep', description: 'Mac mini 睡眠（需20秒确认）' },
-    { command: 'reboot', description: 'Mac mini 重启（需20秒确认）' },
   ];
   mobileNotifier.helpTextBuilder = () => (
     '🍎 大肥鱼 Mac mini 永续家庭助手在线！\n'
-    + '🧠 首席参谋与门禁：/agy [问题|new|mode|cwd|status|stop] 直连反重力；/consult 带实时情报会诊；/qa [/qa_pass /qa_reset] 四段式质量门禁；/chat 切回陪聊\n'
+    + '🧠 首席参谋与门禁：/agy [问题|new|mode|cwd|status|stop] 直连反重力；/consult 带实时情报会诊；/qa [/qa_pass /qa_reset] 四段式质量门禁；/chat 切回陪聊；/voice [/voice_on /voice_off] 开关语音朗读与声线；/jarvis 控制台直达\n'
     + '⚡ 台式机 & 截屏 & 剪贴板：/screen [/screen_mac /screen_vm /screen_pc /screen_all] 三端桌面截屏发图；/wol 唤醒台式机；/pc [/pc_sleep /pc_shutdown] 远程休眠与关机；/clip [文字] 读写跨端剪贴板；/sync_diff 立即比对 Mac↔台式机双端差异（每3h自动巡检，台式机离线静默pass）\n'
     + '🏠 智能家居与主机：/home 面板；/ac 调空调；/hair [/hair_done /hair_status] 吹头发40A护闸；/clean 扫地机；/xbox [/xbox_on /xbox_off]；/ns2 底座功耗；/print [/print_ink /print_clean] 远程打印与墨盒；/power 4路Tapo电费\n'
     + '🇯🇵 日本生活守护：/quake [/quake_test] 地震速报全屋避险；/train [/train_watch] 白井↔神保町通勤守门；/rain [分钟或HH:MM] 白井+神保町/水道桥双点雷达与抵达天气推算；/health [/health_test] 身体体征异常警告\n'

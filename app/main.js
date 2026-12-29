@@ -8700,6 +8700,64 @@ function buildVoiceToggleMarkup(enabled) {
   };
 }
 
+async function applyPcChatVoiceToggle(nextOn, { chatId, notifier, messageId = 0, oldText = '', source = 'cmd' } = {}) {
+  const enabled = Boolean(nextOn);
+  notifier.config.telegram.sendVoice = enabled;
+  notifier.saveConfig();
+  // 同步通知 Mac mini 中枢保持 sendVoice 状态一致
+  try {
+    const lanTok = deriveLanPowerToken();
+    fetch('http://192.168.1.11:18790/api/jarvis/chat-voice', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(lanTok ? { Authorization: 'Bearer ' + lanTok } : {}) },
+      body: JSON.stringify({ sendVoice: enabled }),
+      signal: AbortSignal.timeout(3000),
+    }).catch(() => {});
+  } catch (e) {}
+  if (messageId) {
+    const baseText = String(oldText || '').replace(/\n\n(?:🔊|🔇) 已(?:开启|关闭) \/chat 语音朗读.*$/s, '');
+    await notifier.editTelegramMessageText(
+      chatId,
+      messageId,
+      baseText + '\n\n' + (enabled ? '🔊 已开启 /chat 语音朗读（BreezeBlue 外部 API）' : '🔇 已关闭 /chat 语音朗读（仅文字）'),
+      buildVoiceToggleMarkup(enabled)
+    ).catch(() => {});
+  }
+  const spokenLine = enabled
+    ? '主人，我已经打开陪聊语音朗读啦，以后聊天的每句话都会用语音说给你听哦！'
+    : '收到啦主人，已经关闭陪聊语音朗读，接下来只给你发文字消息哦！';
+  const voiceRes = await synthesizeBreezeOnlyAudio(spokenLine);
+  let audioSent = false;
+  if (voiceRes && voiceRes.audio) {
+    const ar = await notifier.sendTelegramAudio(
+      voiceRes.audio,
+      enabled ? '大肥鱼 · 已开启语音朗读' : '大肥鱼 · 已关闭语音朗读',
+      { chatId, mime: voiceRes.mime }
+    );
+    audioSent = Boolean(ar && ar.ok);
+  }
+  const pcVoiceAllowed = Boolean(petPrefs && petPrefs.voiceEnabled !== false);
+  if (pcVoiceAllowed) {
+    try { emitChatTurn(spokenLine); } catch (e) {}
+  }
+  const srcLabel = source === 'button' ? '按钮切换' : source === 'nl' ? '口语指令' : '命令切换';
+  const speakerNote = pcVoiceAllowed
+    ? '\n• 🔈 电脑桌面大肥鱼已同步语音播报确认'
+    : '\n• 🔇 PC 桌面大肥鱼处于静音锁定，仅发 Telegram 语音条确认';
+  const reportText = (enabled
+    ? `🔊 【语音朗读回报】已开启 /chat 外部语音朗读（${srcLabel}）`
+    : `🔇 【语音朗读回报】已关闭 /chat 外部语音朗读（${srcLabel}）`)
+    + `\n• 声源：BreezeBlue 云端外部 API（已同步 Mac mini）`
+    + `\n• 语音播报回报：${audioSent ? '✅ 已发送 BreezeBlue 语音条确认' : '⚠️ 外部声源暂未返回音频，已保留文字回报'}`
+    + speakerNote
+    + `\n• 快捷命令：/voice_on /voice_off /voice`;
+  await notifier.sendTelegramMessage(reportText, {
+    chatId,
+    replyMarkup: buildVoiceToggleMarkup(enabled),
+  });
+  return { ok: true, enabled, audioSent };
+}
+
 // 2026-12-07：主工作区（work 绑定会话）实时最终结果捕获 → 允许接收 work 时自动推 Telegram 完整最终结果 + Bark 简短引导直跳 Telegram
 let workSessionMeta = { sessionId: '', title: '' };
 let workTurnBuffer = { turn: null, messages: [], delta: '', startedAt: 0, lastActivityAt: 0, stepCount: 0, lastEventLabel: '待命' };
@@ -10571,39 +10629,62 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
 
   // 2026-12-07：诊断——记录进入 /work /chat /voice /target 处理
   try { log('telegram cmd see: ' + trimmed.slice(0, 40)); } catch (e) {}
-  // 0. /voice 开关 /chat 外部 API 语音朗读（默认开启）
+  // 0. /jarvis 快速打开 J.A.R.V.I.S. 控制台入口
+  if (/^\/jarvis(?:@\w+)?(?:\s+.*)?$/i.test(trimmed)) {
+    const on = notifier.config.telegram.sendVoice !== false;
+    await notifier.sendTelegramMessage(
+      `⚡ J.A.R.V.I.S. 全屋智能控制中枢入口\n`
+      + `• 外网 / Tailscale：https://ajaymac-mini.tail0429d3.ts.net/\n`
+      + `• 局域网直连：http://192.168.1.11:18790/\n`
+      + `• /chat 语音朗读：${on ? '🔊 已开启' : '🔇 已关闭'}（/voice_on /voice_off）`,
+      {
+        chatId,
+        noJarvisBtn: true,
+        replyMarkup: {
+          inline_keyboard: [
+            [{ text: '⚡ 进入 J.A.R.V.I.S.（Tailscale）↗', url: 'https://ajaymac-mini.tail0429d3.ts.net/' }],
+            [{
+              text: on ? '🔇 关闭 /chat 语音朗读' : '🔊 开启 /chat 语音朗读',
+              callback_data: 'tgvoice:' + (on ? 'off' : 'on'),
+            }],
+          ],
+        },
+      }
+    );
+    return;
+  }
+  // 0.1 /voice /voice_on /voice_off /chat_voice 开关 /chat 外部 API 语音朗读（带 Telegram + BreezeBlue 语音播报双回报）
   {
-    const voiceCmd = trimmed.match(/^\/voice(@\w+)?(?:\s+(.*))?$/i);
+    const voiceCmd = trimmed.match(/^\/(?:voice|chat_voice)(?:_(on|off))?(?:@\w+)?(?:\s+(.*))?$/i);
     if (voiceCmd) {
+      const sub = String(voiceCmd[1] || '').trim().toLowerCase();
       const arg = String(voiceCmd[2] || '').trim().toLowerCase();
-      if (!arg) {
+      if (!sub && !arg) {
         const on = notifier.config.telegram.sendVoice !== false;
         await notifier.sendTelegramMessage(
           (on ? '🔊 当前 /chat 语音朗读：已开启（默认，调用 BreezeBlue 外部 API）' : '🔇 当前 /chat 语音朗读：已关闭（仅发送文字）')
-          + '\n也可以直接发 /voice on 或 /voice off 切换～',
+          + '\n也可以直接发 /voice_on、/voice_off 或 /voice on|off 切换（带 Telegram + 语音播报双回报）～',
           { chatId, replyMarkup: buildVoiceToggleMarkup(on) }
         );
         return;
       }
-      if (/^(on|1|true|open|enable|开|开启|打开)$/i.test(arg)) {
-        notifier.config.telegram.sendVoice = true;
-        notifier.saveConfig();
-        await notifier.sendTelegramMessage('🔊 已开启 /chat 语音朗读（BreezeBlue 外部 API），之后陪聊回复会自动附带语音条～', {
-          chatId,
-          replyMarkup: buildVoiceToggleMarkup(true),
-        });
+      if (sub === 'on' || /^(on|1|true|open|enable|开|开启|打开)$/i.test(arg)) {
+        await applyPcChatVoiceToggle(true, { chatId, notifier, source: 'cmd' });
         return;
       }
-      if (/^(off|0|false|close|disable|关|关闭|静音)$/i.test(arg)) {
-        notifier.config.telegram.sendVoice = false;
-        notifier.saveConfig();
-        await notifier.sendTelegramMessage('🔇 已关闭 /chat 语音朗读，之后陪聊只发文字消息（随时发 /voice 重新打开）～', {
-          chatId,
-          replyMarkup: buildVoiceToggleMarkup(false),
-        });
+      if (sub === 'off' || /^(off|0|false|close|disable|关|关闭|静音)$/i.test(arg)) {
+        await applyPcChatVoiceToggle(false, { chatId, notifier, source: 'cmd' });
         return;
       }
-      await notifier.sendTelegramMessage('用法：/voice（查看与按钮切换）、/voice on（开启）、/voice off（关闭）', { chatId });
+      await notifier.sendTelegramMessage('用法：/voice（查看与按钮切换）、/voice_on（开启）、/voice_off（关闭）', { chatId });
+      return;
+    }
+    if (/^(?:帮我|请)?(?:开启|打开|恢复|启用)(?:一下)?(?:\s*\/chat\s*)?(?:陪聊)?语音朗读[吧啊呀哦~～]*$/i.test(trimmed)) {
+      await applyPcChatVoiceToggle(true, { chatId, notifier, source: 'nl' });
+      return;
+    }
+    if (/^(?:帮我|请)?(?:关闭|关掉|停用|静音)(?:一下)?(?:\s*\/chat\s*)?(?:陪聊)?语音朗读[吧啊呀哦~～]*$/i.test(trimmed)) {
+      await applyPcChatVoiceToggle(false, { chatId, notifier, source: 'nl' });
       return;
     }
   }
@@ -11776,18 +11857,8 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
   }
   if (parts[0] === 'tgvoice') {
     const nextOn = parts[1] === 'on';
-    notifier.config.telegram.sendVoice = nextOn;
-    notifier.saveConfig();
     await notifier.answerCallbackQuery(callbackQueryId, nextOn ? '已开启 /chat 语音朗读 🔊' : '已关闭 /chat 语音朗读 🔇');
-    if (messageId) {
-      const baseText = String(text || '').replace(/\n\n(?:🔊|🔇) 已(?:开启|关闭) \/chat 语音朗读.*$/s, '');
-      await notifier.editTelegramMessageText(
-        chatId,
-        messageId,
-        baseText + '\n\n' + (nextOn ? '🔊 已开启 /chat 语音朗读（BreezeBlue 外部 API）' : '🔇 已关闭 /chat 语音朗读（仅文字）'),
-        buildVoiceToggleMarkup(nextOn)
-      );
-    }
+    await applyPcChatVoiceToggle(nextOn, { chatId, notifier, messageId, oldText: text, source: 'button' });
     return;
   }
   if (parts[0] === 'pw') {
