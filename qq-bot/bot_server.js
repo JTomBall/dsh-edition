@@ -13,7 +13,7 @@
  *   - Hard politics/violence/crime filter + Telegram-ONLY NSFW/exposed approval gate (3 inline buttons)
  *   - Owner (`1156440113`) highest-priority preemption + in-group instant mute/unmute
  *   - Fu (`2943300650`) exclusive QQ assistant (reminders, parcels, mail/DSH relay, wish->Owner Telegram, auto friend intro)
- *   - 2.5s - 5.0s randomized human-like group reply delay (abortable instantly on Owner mute)
+ *   - 1.0s - 2.0s randomized human-like group reply delay (abortable instantly on Owner mute)
  */
 
 const fs = require('node:fs');
@@ -68,8 +68,8 @@ const DEFAULT_CONFIG = {
   introSentGroups: [],
   mutedGroups: [],
   globalMuted: false,
-  delayMinMs: 2500,
-  delayMaxMs: 5000,
+  delayMinMs: 1000,
+  delayMaxMs: 2000,
   saucenaoApiKey: '',
   geminiApiKey: '',
   geminiModel: 'Gemini Helium (Medium)',
@@ -288,8 +288,8 @@ function sleepAbortable(ms, signal) {
 }
 
 function humanDelayMs() {
-  const min = Math.max(500, Number(config.delayMinMs) || 2500);
-  const max = Math.max(min, Number(config.delayMaxMs) || 5000);
+  const min = Math.max(300, Number(config.delayMinMs) || 1000);
+  const max = Math.max(min, Number(config.delayMaxMs) || 2000);
   return Math.round(min + Math.random() * (max - min));
 }
 
