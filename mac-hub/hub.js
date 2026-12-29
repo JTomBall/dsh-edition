@@ -975,7 +975,12 @@ function startSafetyComfortWatcher() {
       }
       if (tapoRes.idlePcNight && !pcAutoSleepTimer) {
         const netAct = await checkWindowsPcActivity().catch(() => null);
-        if (netAct && netAct.ok && netAct.busyDownloading) {
+        const mmAct = await checkMainModelActiveCombined(netAct).catch(() => ({ active: false }));
+        if (mmAct && mmAct.active) {
+          log(`idlePcNight deferred: owner actively chatting with main model (${mmAct.reason})`);
+        } else if (netAct && netAct.ok && netAct.pcUserActive) {
+          log(`idlePcNight deferred: PC keyboard/mouse active (idle=${netAct.idleSeconds}s)`);
+        } else if (netAct && netAct.ok && netAct.busyDownloading) {
           log(`idlePcNight deferred: PC downloading/transferring (${formatSpeedKBps(netAct.downKBps)} down / ${formatSpeedKBps(netAct.upKBps)} up)`);
         } else {
           schedulePcAutoSleep(20);
@@ -1581,6 +1586,57 @@ async function controlWindowsPc(action, targetArg) {
   };
 }
 
+let lastOwnerInteractionAt = 0;
+
+function markOwnerInteraction() {
+  lastOwnerInteractionAt = Date.now();
+}
+
+async function checkMainModelActiveCombined(cachedPcAct = null, windowMs = 20 * 60 * 1000) {
+  const now = Date.now();
+  // 1) Mac mini local agy_bridge busy or recent chat
+  try {
+    if (typeof agyBridge !== 'undefined' && agyBridge) {
+      if (typeof agyBridge.isBusy === 'function' && agyBridge.isBusy()) {
+        return { active: true, reason: 'mac-agy-busy' };
+      }
+      if (typeof agyBridge.getState === 'function') {
+        const st = agyBridge.getState();
+        if (st && st.activeTurn && st.activeTurn.startedAt && (now - Number(st.activeTurn.startedAt)) < windowMs) {
+          return { active: true, reason: 'mac-agy-active-turn' };
+        }
+      }
+      if (typeof agyBridge.getChatLog === 'function') {
+        const logs = agyBridge.getChatLog(1);
+        const latest = Array.isArray(logs) && logs.length ? logs[logs.length - 1] : null;
+        const ts = latest ? (Number(latest.at || latest.ts) || Date.parse(latest.time || '') || 0) : 0;
+        if (ts > 0 && (now - ts) < windowMs) {
+          return { active: true, reason: `mac-chat-${Math.round((now - ts) / 60000)}m-ago` };
+        }
+      }
+    }
+  } catch {}
+
+  // 2) Recent owner interaction on Mac hub
+  if (lastOwnerInteractionAt > 0 && (now - lastOwnerInteractionAt) < windowMs) {
+    return { active: true, reason: `hub-owner-${Math.round((now - lastOwnerInteractionAt) / 60000)}m-ago` };
+  }
+
+  // 3) Windows PC agy_bridge (primary Antigravity host!) via /api/pc/activity
+  try {
+    const pcAct = cachedPcAct || await checkWindowsPcActivity().catch(() => null);
+    if (pcAct && pcAct.ok) {
+      if (pcAct.agyBusy) return { active: true, reason: 'pc-agy-busy' };
+      if (pcAct.agyRecentActive) {
+        const agoMin = pcAct.agyLastActiveAt ? Math.round((now - Number(pcAct.agyLastActiveAt)) / 60000) : 0;
+        return { active: true, reason: `pc-agy-recent-${agoMin}m-ago` };
+      }
+    }
+  } catch {}
+
+  return { active: false, reason: 'idle' };
+}
+
 const phonePcGuard = createPhonePcGuard({
   stateFile: path.join(USER_ACCOUNTS_DIR, 'phone-away-pc-guard.json'),
   fetchHaStates: fetchAllHaStatesQuick,
@@ -1600,6 +1656,7 @@ const phonePcGuard = createPhonePcGuard({
   },
   checkPcOnline: () => isWindowsPcOnlineQuick(),
   checkPcActivity: () => checkWindowsPcActivity(),
+  checkMainModelActive: (pcAct) => checkMainModelActiveCombined(pcAct),
   controlPc: (act) => controlWindowsPc(act),
   notify: (payload) => pushNotify(payload),
   speakDeskNudge: async (text, opts = {}) => {
@@ -1782,8 +1839,17 @@ function schedulePcAutoSleep(delayMin = 20) {
           return;
         }
       }
-      // 保险 2：核验 Windows 实时网络流量（正在下载/上传 >=300KB/s 或 >=200KB/s 不休眠！）
+      // 保险 2：核验 Windows 实时网络流量、键鼠活跃度与主模型对话状态（正在和主模型对话 / 键鼠活跃 / 下载中绝不休眠！）
       const netAct = await checkWindowsPcActivity().catch(() => null);
+      const mmAct = await checkMainModelActiveCombined(netAct).catch(() => ({ active: false }));
+      if (mmAct && mmAct.active) {
+        log(`pc auto-sleep aborted: owner actively chatting with main model (${mmAct.reason})`);
+        return;
+      }
+      if (netAct && netAct.ok && netAct.pcUserActive) {
+        log(`pc auto-sleep aborted: PC keyboard/mouse active (idle=${netAct.idleSeconds}s)`);
+        return;
+      }
       if (netAct && netAct.ok && netAct.busyDownloading) {
         log(`pc auto-sleep aborted: downloading (${formatSpeedKBps(netAct.downKBps)} down / ${formatSpeedKBps(netAct.upKBps)} up)`);
         pushNotify({

@@ -5052,7 +5052,54 @@ function startLanPowerBridge() {
           await new Promise((r) => setTimeout(r, 1200));
           await pollPcNetAdapterStatsOnce();
         }
-        return send(200, { ok: true, host: os.hostname(), ...getPcNetworkActivitySnapshot() });
+        let idleSeconds = 0;
+        try { idleSeconds = powerMonitor ? Number(powerMonitor.getSystemIdleTime()) || 0 : 0; } catch {}
+        let agyBusy = false;
+        let agyLastActiveAt = 0;
+        try {
+          if (typeof agyBridge !== 'undefined' && agyBridge) {
+            if (typeof agyBridge.isBusy === 'function' && agyBridge.isBusy()) agyBusy = true;
+            if (typeof agyBridge.getState === 'function') {
+              const st = agyBridge.getState();
+              if (st && st.activeTurn && st.activeTurn.startedAt) {
+                agyBusy = true;
+                agyLastActiveAt = Math.max(agyLastActiveAt, Number(st.activeTurn.startedAt) || 0);
+              }
+            }
+            if (typeof agyBridge.getChatLog === 'function') {
+              const logs = agyBridge.getChatLog(1);
+              const latest = Array.isArray(logs) && logs.length ? logs[logs.length - 1] : null;
+              const ts = latest ? (Number(latest.at || latest.ts) || Date.parse(latest.time || '') || 0) : 0;
+              if (ts > 0) agyLastActiveAt = Math.max(agyLastActiveAt, ts);
+            }
+          }
+          const userDataDir = app.getPath('userData');
+          const busyFlagPath = path.join(userDataDir, 'agy-busy.flag');
+          if (fs.existsSync(busyFlagPath)) {
+            const mtime = fs.statSync(busyFlagPath).mtimeMs || 0;
+            if (Date.now() - mtime < 25 * 60 * 1000) {
+              agyBusy = true;
+              agyLastActiveAt = Math.max(agyLastActiveAt, mtime);
+            }
+          }
+          const agyStatePath = path.join(userDataDir, 'agy-bridge.json');
+          if (fs.existsSync(agyStatePath)) {
+            const mtime = fs.statSync(agyStatePath).mtimeMs || 0;
+            agyLastActiveAt = Math.max(agyLastActiveAt, mtime);
+          }
+        } catch {}
+        const agyRecentActive = agyBusy || (agyLastActiveAt > 0 && (Date.now() - agyLastActiveAt) < 20 * 60 * 1000);
+        const pcUserActive = idleSeconds < 300;
+        return send(200, {
+          ok: true,
+          host: os.hostname(),
+          ...getPcNetworkActivitySnapshot(),
+          idleSeconds,
+          pcUserActive,
+          agyBusy,
+          agyLastActiveAt,
+          agyRecentActive,
+        });
       }
       if (req.url === '/api/pc/speak' && req.method === 'POST') {
         const expected = deriveLanPowerToken();

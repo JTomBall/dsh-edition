@@ -35,6 +35,7 @@ function createPhonePcGuard({
   requestPhoneUpdate,
   checkPcOnline,
   checkPcActivity,
+  checkMainModelActive,
   controlPc,
   notify,
   speakDeskNudge,
@@ -64,6 +65,9 @@ function createPhonePcGuard({
     lastWakePushAt: 0,
     lastWakeBriefAt: 0,
     lastSleepEndedAt: 0,
+    lastLocationAssessment: null,
+    lastExemptReason: '',
+    lastExemptAt: 0,
     bedtimeSensors: {
       deskEntityId: '',
       bedEntityId: '',
@@ -155,6 +159,89 @@ function createPhonePcGuard({
     const v = Number(kbps) || 0;
     if (v >= 1024) return `${(v / 1024).toFixed(1)} MB/s`;
     return `${Math.round(v)} KB/s`;
+  }
+
+  function haversineMeters(lat1, lon1, lat2, lon2) {
+    const a1 = Number(lat1), o1 = Number(lon1), a2 = Number(lat2), o2 = Number(lon2);
+    if (![a1, o1, a2, o2].every(Number.isFinite)) return null;
+    const R = 6371000;
+    const toRad = (d) => (d * Math.PI) / 180;
+    const dLat = toRad(a2 - a1);
+    const dLon = toRad(o2 - o1);
+    const s = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a1)) * Math.cos(toRad(a2)) * Math.sin(dLon / 2) ** 2;
+    return Math.round(2 * R * Math.atan2(Math.sqrt(s), Math.sqrt(1 - s)));
+  }
+
+  function getJstClock(now = Date.now()) {
+    const d = new Date(now + 9 * 3600 * 1000);
+    const hour = d.getUTCHours();
+    const minute = d.getUTCMinutes();
+    const isNightHomeWindow = hour >= 21 || hour < 7 || (hour === 7 && minute < 30);
+    return { hour, minute, hhmm: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`, isNightHomeWindow };
+  }
+
+  function assessOwnerLocation(states, personEnt, now = Date.now()) {
+    const clock = getJstClock(now);
+    const zoneHome = findEntity(states, ['zone.home'], /^zone\.home$/i);
+    const trackerEnt = findEntity(states, ['device_tracker.yin_jie_noiphone'], /^device_tracker\..*iphone/i);
+    const geoEnt = findEntity(states, ['sensor.yin_jie_noiphone_geocoded_location'], /^sensor\..*iphone.*geocoded_location$/i);
+    const locSrc = (trackerEnt && trackerEnt.attributes && Number.isFinite(Number(trackerEnt.attributes.latitude)))
+      ? trackerEnt
+      : personEnt;
+    const hLat = zoneHome && zoneHome.attributes ? Number(zoneHome.attributes.latitude) : NaN;
+    const hLon = zoneHome && zoneHome.attributes ? Number(zoneHome.attributes.longitude) : NaN;
+    const zoneRadius = (zoneHome && zoneHome.attributes && Number.isFinite(Number(zoneHome.attributes.radius)))
+      ? Number(zoneHome.attributes.radius)
+      : 100;
+    const pLat = locSrc && locSrc.attributes ? Number(locSrc.attributes.latitude) : NaN;
+    const pLon = locSrc && locSrc.attributes ? Number(locSrc.attributes.longitude) : NaN;
+    const acc = locSrc && locSrc.attributes && Number.isFinite(Number(locSrc.attributes.gps_accuracy))
+      ? Number(locSrc.attributes.gps_accuracy)
+      : 0;
+    const distM = (Number.isFinite(hLat) && Number.isFinite(hLon) && Number.isFinite(pLat) && Number.isFinite(pLon))
+      ? haversineMeters(hLat, hLon, pLat, pLon)
+      : null;
+
+    const personState = String((personEnt && personEnt.state) || (trackerEnt && trackerEnt.state) || '').trim();
+    const zClass = classifyZone(personState);
+    const homeRadiusM = Math.max(120, zoneRadius) + Math.min(80, Math.max(0, acc));
+    const gpsUpdTs = Math.max(
+      personEnt && personEnt.last_updated ? (Date.parse(personEnt.last_updated) || 0) : 0,
+      trackerEnt && trackerEnt.last_updated ? (Date.parse(trackerEnt.last_updated) || 0) : 0,
+    );
+    const gpsAgeMin = gpsUpdTs > 0 ? Math.max(0, Math.round((now - gpsUpdTs) / 60000)) : null;
+
+    const gpsAtHome = zClass.id === 'home' || (distM !== null && distM <= homeRadiusM);
+    const gpsConfirmedAway = !gpsAtHome
+      && zClass.id !== 'unknown'
+      && (
+        (zClass.id !== 'not_home' && zClass.id !== 'home')
+        || (distM !== null && distM > Math.max(250, homeRadiusM + 80))
+        || (distM === null && zClass.id === 'not_home' && !clock.isNightHomeWindow)
+      );
+
+    let verdict = 'uncertain';
+    if (gpsAtHome) verdict = 'at_home_gps';
+    else if (gpsConfirmedAway) verdict = 'away_confirmed';
+    else if (clock.isNightHomeWindow) verdict = 'likely_home_night';
+
+    return {
+      verdict,
+      personState,
+      zoneId: zClass.id,
+      zoneLabel: zClass.label || personState || '未知',
+      distM,
+      gpsAccuracyM: acc ? Math.round(acc) : null,
+      homeRadiusM: Math.round(homeRadiusM),
+      gpsAgeMin,
+      geocoded: geoEnt && geoEnt.state && !/^(unknown|unavailable)$/i.test(String(geoEnt.state))
+        ? String(geoEnt.state).replace(/\s+/g, ' ').trim()
+        : '',
+      jstTime: clock.hhmm,
+      isNightHomeWindow: clock.isNightHomeWindow,
+      gpsAtHome,
+      gpsConfirmedAway,
+    };
   }
 
   async function startSleepMode({ delaySec = 30, durationMin = 120, source = 'manual', silent = false } = {}) {
@@ -568,6 +655,8 @@ function createPhonePcGuard({
     const isWifi = /^wi-?fi$/i.test(connType);
     const isCellular = /^(cellular|5g|4g|lte|mobile)$/i.test(connType);
     const onHomeWifi = isWifi && isHomeWifiSsid(ssid);
+    const loc = assessOwnerLocation(states, personEnt, now);
+    state.lastLocationAssessment = loc;
 
     // 1. Connected to any home Wi-Fi -> reset away cellular timer cleanly
     if (onHomeWifi) {
@@ -579,23 +668,49 @@ function createPhonePcGuard({
       state.lastHomeWifiAt = now;
       state.cellularSince = 0;
       state.triggeredForTripAt = 0;
+      state.lastExemptReason = '';
       saveState();
-      return { ok: true, mode: 'home_wifi', ssid, battery };
+      return { ok: true, mode: 'home_wifi', ssid, battery, location: loc };
     }
 
     // 2. Disconnected from all home Wi-Fi AND switched to Cellular data
     if (isCellular) {
-      // Only arm timer once we have observed home Wi-Fi at least once (or owner is confirmed away & not napping)
-      const confirmedDeparture = state.wasOnHomeWifi || (personEnt && personEnt.state === 'not_home' && !state.sleepSession.active);
+      // Gate A: GPS + Time comprehensive location fusion!
+      // If GPS clearly places owner at home (person=home or distM <= homeRadiusM), switching to 5G/Cellular at home MUST NEVER trigger away display-off!
+      if (loc.gpsAtHome) {
+        if (state.cellularSince || state.triggeredForTripAt) {
+          log(`phone-pc-guard EXEMPT (GPS at home, dist=${loc.distM}m, ${loc.jstTime} JST): cellular at home -> resetting away timer`);
+        }
+        state.cellularSince = 0;
+        state.triggeredForTripAt = 0;
+        state.lastExemptReason = `gps_at_home(${loc.distM !== null ? loc.distM + 'm' : 'zone.home'},${loc.jstTime}JST)`;
+        state.lastExemptAt = now;
+        saveState();
+        return { ok: true, mode: 'home_cellular_exempt', ssid, battery, location: loc };
+      }
+
+      // Gate B: Active sleep session at home or night home window (21:00-07:30 JST) without strong GPS confirmation of leaving home (>250m)
+      if ((state.sleepSession && state.sleepSession.active) || (loc.isNightHomeWindow && !loc.gpsConfirmedAway)) {
+        state.cellularSince = 0;
+        state.lastExemptReason = state.sleepSession && state.sleepSession.active
+          ? 'sleep_session_at_home'
+          : `night_home_guard(${loc.jstTime}JST,gps=${loc.personState},dist=${loc.distM}m)`;
+        state.lastExemptAt = now;
+        saveState();
+        return { ok: true, mode: 'night_or_sleep_exempt', ssid, battery, location: loc };
+      }
+
+      // Only arm timer once we have observed home Wi-Fi at least once OR GPS confirms away
+      const confirmedDeparture = loc.gpsConfirmedAway || (state.wasOnHomeWifi && !loc.gpsAtHome);
       if (!confirmedDeparture) {
         saveState();
-        return { ok: true, mode: 'cellular_standby', ssid, battery };
+        return { ok: true, mode: 'cellular_standby', ssid, battery, location: loc };
       }
       if (!state.cellularSince) {
         state.cellularSince = now;
-        log(`phone-pc-guard: iPhone switched to Cellular (disconnected from home Wi-Fi), starting ${state.thresholdMin}m timer`);
+        log(`phone-pc-guard: iPhone away on Cellular (gps=${loc.personState}, dist=${loc.distM}m, ${loc.jstTime} JST), starting ${state.thresholdMin}m timer`);
         saveState();
-        return { ok: true, mode: 'cellular_counting', elapsedMin: 0 };
+        return { ok: true, mode: 'cellular_counting', elapsedMin: 0, location: loc };
       }
 
       const elapsedMs = now - state.cellularSince;
@@ -603,35 +718,80 @@ function createPhonePcGuard({
       const thresholdMs = Math.max(1, Number(state.thresholdMin) || 15) * 60 * 1000;
 
       if (elapsedMs >= thresholdMs && !state.triggeredForTripAt) {
-        state.triggeredForTripAt = now;
-        saveState();
+        // Gate C: Stale telemetry guard -> force a fresh iPhone location/network push first before acting on stale cache
+        const sensorAgeMin = latestSensorTs > 0 ? Math.round((now - latestSensorTs) / 60000) : 0;
+        if (sensorAgeMin >= 10 && typeof requestPhoneUpdate === 'function' && (now - (Number(state.lastWakePushAt) || 0)) >= 2 * 60 * 1000) {
+          state.lastWakePushAt = now;
+          requestPhoneUpdate().catch(() => {});
+          saveState();
+          log(`phone-pc-guard deferred: sensor telemetry stale (${sensorAgeMin}m old), requested live iPhone location refresh first`);
+          return { ok: true, mode: 'deferred_stale_refresh', elapsedMin, sensorAgeMin, location: loc };
+        }
 
         const pcOnline = typeof checkPcOnline === 'function' ? await checkPcOnline().catch(() => false) : false;
         if (!pcOnline) {
+          state.triggeredForTripAt = now;
+          saveState();
           log(`phone-pc-guard: cellular >= ${state.thresholdMin}m, PC is already offline -> skipped quietly`);
-          return { ok: true, mode: 'triggered_pc_offline', elapsedMin };
+          return { ok: true, mode: 'triggered_pc_offline', elapsedMin, location: loc };
         }
+
+        const netAct = typeof checkPcActivity === 'function'
+          ? await checkPcActivity().catch(() => null)
+          : null;
+
+        // Gate D: Main-model active dialogue exemption (主模型对话豁免 — 正在或近20分钟内与主模型交互绝不息屏/关机!)
+        let mainModelRes = null;
+        if (typeof checkMainModelActive === 'function') {
+          mainModelRes = await checkMainModelActive(netAct).catch(() => null);
+        }
+        const agyActiveFromPc = Boolean(netAct && netAct.ok && (netAct.agyBusy || netAct.agyRecentActive));
+        if ((mainModelRes && mainModelRes.active) || agyActiveFromPc) {
+          const reason = (mainModelRes && mainModelRes.reason) || (netAct && netAct.agyBusy ? 'pc-agy-busy' : 'pc-agy-recent');
+          state.lastExemptReason = `main_model_chat(${reason})`;
+          state.lastExemptAt = now;
+          // Push cellularSince forward slightly so it re-checks cleanly after conversation truly ends
+          state.cellularSince = now - Math.max(0, thresholdMs - 5 * 60 * 1000);
+          saveState();
+          log(`phone-pc-guard EXEMPT: owner actively chatting with main model (${reason}) -> skipped display_off`);
+          return { ok: true, mode: 'exempt_main_model_chat', reason, elapsedMin, location: loc };
+        }
+
+        // Gate E: PC keyboard/mouse actively used within 5 min -> owner is right in front of the PC!
+        if (netAct && netAct.ok && netAct.pcUserActive) {
+          state.cellularSince = 0;
+          state.triggeredForTripAt = 0;
+          state.lastExemptReason = `pc_input_active(idle=${netAct.idleSeconds}s)`;
+          state.lastExemptAt = now;
+          saveState();
+          log(`phone-pc-guard EXEMPT: PC keyboard/mouse active (idle=${netAct.idleSeconds}s) -> owner is at desk`);
+          return { ok: true, mode: 'exempt_pc_active', idleSeconds: netAct.idleSeconds, location: loc };
+        }
+
+        state.triggeredForTripAt = now;
+        saveState();
 
         // Turn off all 3 monitors immediately!
         const dispRes = typeof controlPc === 'function'
           ? await controlPc('display_off').catch((e) => ({ ok: false, error: e.message }))
           : { ok: false, error: 'no-control-fn' };
 
-        const netAct = typeof checkPcActivity === 'function'
-          ? await checkPcActivity().catch(() => null)
-          : null;
         const netLine = (netAct && netAct.ok && netAct.ready)
           ? (netAct.busyDownloading
               ? `\n⬇️ 注意：检测到台式机正在下载/传输（下行 ${formatSpeedKBps(netAct.downKBps)} / 上行 ${formatSpeedKBps(netAct.upKBps)}）`
               : `\n📶 当前网络流量：下行 ${formatSpeedKBps(netAct.downKBps)} / 上行 ${formatSpeedKBps(netAct.upKBps)}（无下载任务）`)
           : '';
+        const locLine = loc.distM !== null
+          ? `📍 GPS 综合核验：距家约 ${loc.distM}m（${loc.zoneLabel || loc.personState} · ${loc.jstTime} JST）`
+          : `📍 GPS 状态：${loc.zoneLabel || loc.personState}（${loc.jstTime} JST）`;
 
         if (typeof notify === 'function') {
           await notify({
             event: 'reminder',
-            title: `🌑 离家切数据满 ${elapsedMin} 分钟 · 已自动三屏息屏`,
+            title: `🌑 确认离家满 ${elapsedMin} 分钟 · 已自动三屏息屏`,
             body: [
-              `检测到你的 iPhone 已断开家里所有 Wi-Fi 并转为蜂窝数据超过 ${state.thresholdMin} 分钟，但主力 ASUS 台式机仍在运行。`,
+              `检测到你的 iPhone 已断开家 Wi-Fi 并切蜂窝数据超过 ${state.thresholdMin} 分钟，且 GPS 确认已离家、当前未与主模型对话，但 ASUS 台式机仍在运行。`,
+              locLine,
               dispRes && dispRes.ok
                 ? '✅ 已自动帮你关闭台式机三块显示器进入省电状态。'
                 : `⚠️ 尝试自动息屏未送达（${(dispRes && dispRes.error) || '请确认台式机新版大肥鱼运行中'}）。`,
@@ -651,12 +811,12 @@ function createPhonePcGuard({
             },
           });
         }
-        log(`phone-pc-guard TRIGGERED after ${elapsedMin}m on Cellular: display_off=${Boolean(dispRes && dispRes.ok)}`);
-        return { ok: true, mode: 'triggered_pc_online', elapsedMin, displayOffOk: Boolean(dispRes && dispRes.ok) };
+        log(`phone-pc-guard TRIGGERED after ${elapsedMin}m away on Cellular (dist=${loc.distM}m): display_off=${Boolean(dispRes && dispRes.ok)}`);
+        return { ok: true, mode: 'triggered_pc_online', elapsedMin, displayOffOk: Boolean(dispRes && dispRes.ok), location: loc };
       }
 
       saveState();
-      return { ok: true, mode: 'cellular_counting', elapsedMin, triggered: Boolean(state.triggeredForTripAt) };
+      return { ok: true, mode: 'cellular_counting', elapsedMin, triggered: Boolean(state.triggeredForTripAt), location: loc };
     }
 
     // 3. Connected to an outside Wi-Fi (neither home Wi-Fi nor cellular) -> pause cellular counter
@@ -689,6 +849,9 @@ function createPhonePcGuard({
       lastCheckedAt: state.lastCheckedAt,
       lastSensorUpdatedAt: state.lastSensorUpdatedAt || 0,
       sensorStaleMin: state.lastSensorUpdatedAt ? Math.max(0, Math.round((Date.now() - state.lastSensorUpdatedAt) / 60000)) : null,
+      lastLocationAssessment: state.lastLocationAssessment || null,
+      lastExemptReason: state.lastExemptReason || '',
+      lastExemptAt: state.lastExemptAt || 0,
     };
   }
 
