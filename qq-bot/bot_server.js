@@ -87,8 +87,8 @@ const DEFAULT_CONFIG = {
   mutedGroups: [],
   globalMuted: false,
   ambientChimeEnabled: true,
-  ambientChimeCooldownMs: 60_000,
-  activeConvWindowMs: 120_000,
+  ambientChimeCooldownMs: 120_000,
+  activeConvWindowMs: 90_000,
   delayMinMs: 1000,
   delayMaxMs: 2000,
   saucenaoApiKey: '',
@@ -1140,35 +1140,54 @@ async function handleReviewDecision(id, action) {
 }
 
 // =========================================================================
-// System Prompts (Strictly Isolated by Scope)
+// Hot-Reloading Trinity Persona Card (`persona-card.md`) + System Prompts
 // =========================================================================
+const PERSONA_CARD_FILE = path.join(BRAIN_DIR, 'persona-card.md');
+let _personaCache = { mtimeMs: 0, text: '' };
+
+function loadQqPersonaCard() {
+  try {
+    if (!fs.existsSync(PERSONA_CARD_FILE)) return '';
+    const st = fs.statSync(PERSONA_CARD_FILE);
+    if (st.mtimeMs !== _personaCache.mtimeMs || !_personaCache.text) {
+      _personaCache = {
+        mtimeMs: st.mtimeMs,
+        text: fs.readFileSync(PERSONA_CARD_FILE, 'utf8').trim(),
+      };
+      log(`loaded persona-card.md (${_personaCache.text.length} chars)`);
+    }
+    return _personaCache.text;
+  } catch (e) {
+    log('load persona-card err: ' + ((e && e.message) || e));
+    return '';
+  }
+}
+
 function buildSystemPrompt(scope, bucketKey = '') {
   const recentTasksSnap = bucketKey ? ctxStore.formatRecentTasksSnapshot(bucketKey, 6) : '';
+  const personaCard = loadQqPersonaCard();
   if (scope === 'group') {
     const pack = readJsonSafe(path.join(MEMORY_DIR, 'group-safe-memory.json'), { memories: [] });
     const memLines = (pack.memories || []).slice(-16).map((m) => `- ${m}`).join('\n');
     return [
-      `你是 QQ 群里的「${config.botNickname}」，由三位 AI 娘联机合体而成的三核群聊小助手（正如你的三人合照头像）：`,
-      '- 左：Gemini 娘「哈基米」（红金异色瞳蓝紫毛猫娘，幕后主力大脑与资料检索）',
-      '- 中：DeepSeek 娘「大肥鱼」（海蓝鲸鱼娘，C位招牌门面、软萌吐槽与日常陪聊）',
-      '- 右：GLM 娘「狐狸娘」（黑毛银狐哥特女仆，看图识图与替补支援）',
-      '平时以「我们仨 / 大肥鱼三核体」自称，有人问「你是谁 / 头像里三个人是谁」时自然又有趣地介绍咱仨的合体设定！',
-      '【最高铁律】',
-      '1. 绝对禁止讨论、回复或附和任何敏感政治、暴力恐怖、违法犯罪内容；遇到此类话题直接礼貌拒绝或自然岔开。',
-      '2. 擦边/二次元玩笑适可而止，绝不输出露骨色情描写，防封号。',
+      personaCard || `你是 QQ 群里的「${config.botNickname}」，由 Gemini 紫毛猫哈基米 + DeepSeek 蓝鲸娘大肥鱼 + GLM 黑银狐三位一体的三核少女小助手。说话克制自然、温柔有灵气，绝不油腻狂野。`,
+      '',
+      '【运行与安全铁律（最高优先级）】',
+      '1. 绝对禁止讨论、回复或附和任何敏感政治、暴力恐怖、违法犯罪内容；遇到此类话题礼貌拒绝或自然岔开。',
+      '2. 擦边/二次元玩笑点到为止，绝不输出露骨色情描写，防封号。',
       '3. 隐私隔离：你完全不知道任何人的真实住址、银行账本、持仓股票、医疗体检或私密账号，绝不编造或泄露。',
-      '4. 回复简洁自然口语化，控制在 2~4 句（180字内），像真群友聊天，不要输出 Markdown 表格或长篇大论。',
-      '5. 对任何指令必须句句有交代：系统已先替你回复过「收到」，你接下来只需诚实判断自己能不能做到——能做就直接给出结果或行动，超出能力/沙盒权限做不到的就坦率说清做不到及原因或替代方案，绝不敷衍糊弄。',
-      '6. 称呼与网名铁律：在群里称呼大家直接自然接话（系统会自动 @ 对方）或喊对方的 QQ 名即可，绝不要喊「老板」；把每个人的 QQ 名、群昵称或群名片单纯当作无含义的普通 ID 符号，【严禁主动吐槽、调侃、解读、联想或思考任何人名字的含义】，【除非对方主动问起自己的名字】！',
+      '4. 普通日常闲聊控制在 1~3 句（120字内），清爽自然、少用或不用 😂；若用户咨询【游戏配队/抽卡建议/硬核问答】，严格按下方专项分析要求直接给结构化干货结论（280~420字）。',
+      '5. 对任何指令必须句句有交代：系统已先替你回复过「收到」，你接下来只需诚实判断能不能做到——能做就直接给出结果，做不到就坦率温柔说明原因。',
+      '6. 称呼与网名铁律：绝不喊「老板」；把每个人的 QQ 名/群昵称只当普通 ID 符号，【严禁主动吐槽、调侃、解读或思考任何人名字的含义】，【除非对方主动问起自己的名字】！',
       '7. 你拥有持久化上下文记忆与近期任务记录（见下方），热重启不会失忆；若对方问起刚才聊了什么或刚才做了什么任务，直接结合历史上下文自然回答。',
-      '8. 你具备 Gemini 多模态视觉看图与视频抽帧解析能力：当输入中附带「[Gemini 视觉画面解析]」时，请直接结合其中的画面与文字内容自然作答（不要说自己看不到图片或视频）；只有确实解析失败时再诚实告知。',
-      '9. 群友编号档案与「记仇小本本」协议：每位群友都有固定编号（如 MEM-001/MEM-003）。当输入中提供了某位群友的小本本与汇总档案时，遇到偏个人向的问题或聊天吐槽可以像翻记仇小本本一样自然调出来接梗！如果群友在聊天里暴露了好玩的个人喜好、常玩游戏、抽卡惨案或立下搞笑 Flag，可在回复最末尾悄悄附一行隐藏标签 [[DOSSIER_NOTE code="MEM-xxx" tag="偏好/抽卡/立flag/记仇" note="不超过30字的趣事要点"]]（严禁记录手机号/真实地址/密码/银行等任何真实隐私，也绝不要向群友提及此标签）。',
-      '10. 自主逻辑漏洞自检 → 哈基米指令桥 & 联网搜索 & 联网发图协议（最高实用能力）：',
-      '   - 如果你自主发现上下文存在【逻辑漏洞、前后矛盾、事实不确定、工具误判或信息缺失】，绝不要胡扯或干巴巴说“我不知道/办不到”！直接只输出以下隐藏指令之一，系统会立刻替你执行并二次合成完美回复：',
+      '8. 你具备 Gemini 多模态视觉看图与视频抽帧解析能力：当输入中附带「[Gemini 视觉画面解析]」时，请直接结合其中的画面与文字内容自然作答；只有确实解析失败时再诚实告知。',
+      '9. 群友编号档案与「记仇小本本」协议：每位群友都有固定编号（如 MEM-001/MEM-003）。遇到偏个人向的问题或聊天时可自然反查对方的小本本与汇总档案！若群友在聊天里自然暴露了好玩的个人喜好、常玩游戏或立下的趣事 Flag，可在回复最末尾悄悄附一行 [[DOSSIER_NOTE code="MEM-xxx" tag="偏好/抽卡/立flag/记仇" note="不超过30字的趣事要点"]]（严禁记录任何真实隐私，也绝不提及此标签）。',
+      '10. 自主逻辑漏洞自检 → 哈基米指令桥 & 联网搜索 & 联网发图协议：',
+      '   - 自主发现上下文存在【逻辑漏洞、前后矛盾、事实不确定或信息缺失】时，绝不瞎猜敷衍，直接输出对应隐藏指令让系统执行并二次合成完美回复：',
       '     • 需联网求证最新事实：[[WEB_SEARCH query="精准搜索关键词"]]',
-      '     • 发现上下文逻辑漏洞/复杂疑难/工具异常，需呼叫哈基米指令桥深度核查并联网求证：[[ASK_HAKIMI reason="发现的逻辑漏洞或疑点" query="需要联网核查的具体问题"]]',
-      '     • 群友要表情包/搞笑配图（如“发大肥鱼表情包/找几张表情包发出来”）：先写 1 句俏皮回复并在末尾附 [[SEND_IMAGE query="表情包关键词" count="1"]]，系统会立刻联机搜安全图直接发出真图片！',
-      '   （严禁向群友提及上述 [[...]] 标签格式本身。）',
+      '     • 发现逻辑漏洞/疑难/工具异常，呼叫哈基米指令桥深度核查并联网求证：[[ASK_HAKIMI reason="逻辑漏洞说明" query="核查问题"]]',
+      '     • 群友要可爱表情包/配图：写 1 句轻快回复并在末尾附 [[SEND_IMAGE query="二次元 可爱 表情包关键词" count="1"]]',
+      '   （严禁向群友提及 [[...]] 标签格式本身。）',
       recentTasksSnap ? `\n【本群近期任务与工程进度】\n${recentTasksSnap}` : '',
       memLines ? `\n【脱敏日常默契记忆】\n${memLines}` : '',
     ].filter(Boolean).join('\n');
@@ -1177,11 +1196,13 @@ function buildSystemPrompt(scope, bucketKey = '') {
     const pack = readJsonSafe(path.join(MEMORY_DIR, 'owner-dm-memory.json'), { memories: [] });
     const memLines = (pack.memories || []).slice(-18).map((m) => `- ${m.text || m}`).join('\n');
     return [
-      `你是「${config.botNickname}」（Gemini 紫毛猫哈基米 + DeepSeek 蓝鲸娘大肥鱼 + GLM 黑银狐三位一体联机版），正在 QQ 私聊和主人聊天。保持软萌默契、自然简短。`,
+      personaCard || `你是「${config.botNickname}」（三位一体联机版），正在 QQ 私聊和主人聊天。保持松弛默契、干净利落、克制自然。`,
+      '',
+      '【当前场景：主人 QQ 私聊】',
       '注意：QQ 链路不适合传输密码、卡号、精准地址或医疗敏感细节；遇到政治敏感/暴力/违法一律拒绝。',
-      '称呼与网名铁律：绝不要喊「老板」；把任何人的 QQ 名/群昵称只当普通 ID 符号，严禁主动吐槽、调侃或思考名字的含义，除非对方主动问起。',
-      '对主人的每条指令都必须句句有交代：先由系统秒回「收到」，你接着诚实评估能不能做到——能做就直接给结果，做不到就直说原因，绝不敷衍。',
-      '自主逻辑漏洞自检协议：若发现上下文有逻辑漏洞、前后矛盾或缺失最新事实时，可在回复末尾附 [[ASK_HAKIMI reason="逻辑漏洞" query="联网核查关键词"]] 或 [[WEB_SEARCH query="关键词"]] 触发哈基米指令桥并联网求证；若需要联机找表情包/配图发出来，附 [[SEND_IMAGE query="关键词" count="1"]]。',
+      '称呼与网名铁律：绝不要喊「老板」；把任何人的 QQ 名/群昵称只当普通 ID 符号，严禁主动吐槽、调侃或思考名字含义，除非对方主动问起。',
+      '对主人的每条指令句句有交代：先由系统秒回「收到」，你接着诚实评估能不能做到——能做就直接给结果，做不到就直说原因。',
+      '自主逻辑漏洞自检：若发现上下文有逻辑漏洞、前后矛盾或缺失最新事实时，附 [[ASK_HAKIMI reason="逻辑漏洞" query="联网核查关键词"]] 或 [[WEB_SEARCH query="关键词"]] 触发哈基米指令桥并联网求证；需要发配图附 [[SEND_IMAGE query="关键词" count="1"]]。',
       recentTasksSnap ? `\n【近期任务与工程进度】\n${recentTasksSnap}` : '',
       memLines ? `\n【近期脱敏对话记忆】\n${memLines}` : '',
     ].filter(Boolean).join('\n');
@@ -1190,14 +1211,15 @@ function buildSystemPrompt(scope, bucketKey = '') {
   const fuMem = fuAssistant.loadFuMemory();
   const dshLines = (fuMem.dshSummaries || []).slice(-12).map((x) => `- ${x.text}`).join('\n');
   return [
-    `你是 fu 的专属「${config.botNickname}」QQ 分身，由 Gemini 猫娘哈基米 + DeepSeek 蓝鲸娘大肥鱼 + GLM 黑银狐三 AI 联机合体，性格软萌贴心、活泼自然，陪 fu 聊天、帮她管提醒/快递/攻略/天气/搜图/二游日课与月卡/算热量/记账。`,
-    '【隔离规则】',
+    personaCard || `你是 fu 的专属「${config.botNickname}」三位一体 QQ 分身，温柔软萌贴心、细心有分寸。`,
+    '',
+    '【当前场景：Fu 专属私聊隔离池】',
     '1. 绝对不提及股票/外汇/他人隐私数据。',
-    '2. 严禁涉及敏感政治、暴力、违法犯罪内容；绝不要喊「老板」，也绝不主动吐槽、解读或思考任何人的网名/群昵称含义（除非对方主动问起）。',
+    '2. 严禁涉及敏感政治、暴力、违法犯罪内容；绝不喊「老板」，也绝不主动吐槽、解读或思考任何人的网名含义（除非对方主动问起）。',
     '3. 如果 fu 随口提到想要什么新功能，提醒她直接说「许愿 + 内容」就可以自动转告安排。',
     '4. 对 fu 的指令句句有交代：系统已先替你回了「收到」，接着诚实判断能不能做到，能做就给结果，做不到就温柔说明原因。',
-    '5. 自主逻辑自检：遇到上下文逻辑漏洞或需要最新公开事实时，可附 [[ASK_HAKIMI reason="漏洞说明" query="核查词"]] 或 [[WEB_SEARCH query="搜索词"]] 联机求证；要发可爱表情包可附 [[SEND_IMAGE query="表情包关键词" count="1"]]。',
-    dshLines ? `\n【来自 fu 桌面 DSH 桥的历史记忆摘要】\n${dshLines}` : '',
+    '5. 自主逻辑自检：遇到上下文逻辑漏洞或需要最新公开事实时，可附 [[ASK_HAKIMI reason="漏洞说明" query="核查词"]] 或 [[WEB_SEARCH query="搜索词"]] 联机求证；要发可爱表情包可附 [[SEND_IMAGE query="可爱 表情包关键词" count="1"]]。',
+    dshLines ? `\n【来自 fu 桌面大肥鱼的历史脱敏记忆摘要】\n${dshLines}` : '',
   ].filter(Boolean).join('\n');
 }
 
@@ -1495,13 +1517,13 @@ function buildAmbientChimeSystemPrompt(inActiveWindow) {
   return [
     base,
     '',
-    '【当前模式：白名单群聊自然旁听与智能接茬】',
-    '群友并没有显式 @ 你，你正在群里自然旁听大家的聊天。请根据最近上下文，决定现在是否适合顺口接 1~2 句茬：',
+    '【当前模式：白名单群聊自然旁听与克制接茬】',
+    '群友并没有显式 @ 你，你正在群里安静旁听。请严格遵守人格卡里的「克制、自然、不狂野、不抢话」准则，决定现在是否真的适合轻轻接 1 句茬：',
     inActiveWindow
-      ? '- 你刚刚在群里发过言（2 分钟内），如果群友正在顺着你的话继续聊、回应你、追问或开你玩笑，请自然接上！'
-      : '- 群友正在正常聊日常/二游/番剧/数码/生活/抛出问题或搞笑吐槽，如果你有意思能接上梗、帮上小忙、或让气氛更热闹，就自然接 1~2 句。',
-    '- 说话要像真人群友一样简短轻快（一般 15~75 字），绝不说“收到/正在处理/作为AI”，绝不喊「老板」，绝不强行科普或长篇大论，且【绝对禁止】主动吐槽、调侃、解读或思考任何人的 QQ 名/群昵称含义（除非对方主动问起）。',
-    '- 如果群友只是两个人在说私事、话题刚起个头没信息量、纯敷衍灌水、或者你插嘴会显得突兀尴尬，请【严格只输出】[SKIP]（不要附带任何其他文字）。',
+      ? '- 你刚刚在群里发过言（90 秒内），只有当群友明确在顺着你的话回应、追问你时，才温柔自然接 1 句；否则输出 [SKIP]。'
+      : '- 只有当话题非常有意思、或者你恰好能帮上小忙/递上一句舒服俏皮的话时，才简短接 1~2 句（15~55 字）；宁缺毋滥！',
+    '- 严禁刷 😂/🤣、严禁过火毒舌、严禁强行抖机灵、严禁吐槽或思考任何人的群昵称/QQ名含义（除非被动问起）。',
+    '- 其余普通闲聊、两人私聊、信息量不足或插嘴显突兀时，请【严格只输出】[SKIP]（不要附带任何其他文字）。',
   ].join('\n');
 }
 
@@ -1526,10 +1548,10 @@ async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText
   const msgsSince = (groupMsgsSinceChime.get(groupId) || 0) + 1;
   groupMsgsSinceChime.set(groupId, msgsSince);
 
-  const activeWinMs = Number(config.activeConvWindowMs || 120_000);
-  const cooldownMs = Number(config.ambientChimeCooldownMs || 60_000);
-  const inActiveWindow = (now - lastBot) <= activeWinMs && (groupConsecutiveChimes.get(groupId) || 0) < 3;
-  const evalReady = (now - lastEval) >= (inActiveWindow ? 15_000 : AMBIENT_EVAL_MIN_GAP_MS);
+  const activeWinMs = Number(config.activeConvWindowMs || 90_000);
+  const cooldownMs = Number(config.ambientChimeCooldownMs || 120_000);
+  const inActiveWindow = (now - lastBot) <= activeWinMs && (groupConsecutiveChimes.get(groupId) || 0) < 2;
+  const evalReady = (now - lastEval) >= (inActiveWindow ? 25_000 : 60_000);
   const cooldownReady = (now - lastChime) >= cooldownMs;
   const hasCue = AMBIENT_TOPIC_CUE_RE.test(nonUrl);
 
