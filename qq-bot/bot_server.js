@@ -627,6 +627,50 @@ async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText }) {
   return false;
 }
 
+const QQ_ACK_POOLS = {
+  general: [
+    '收到啦，让我仨凑个脑袋看一下～',
+    '等咱几秒，哈基米正在疯狂翻大脑！',
+    '好嘞，我这就摇醒后台那俩一块儿看～',
+    '收到收到！正在扒拉资料，马上回来～',
+    '诶等等哈，容咱仨搓两下小手马上回你！',
+    '盯上了！脑子转起来了，稍等几秒～',
+    '收到咯～狐狸娘支棱起耳朵了，这就来！',
+    '先别走开，本鱼正在全力运转大脑中…',
+    '懂啦，稍等片刻，咱仨接力处理一下～',
+    'OK 收到！正在光速过一遍，马上给你答复～',
+    '嗯哼，接单了！等哈基米算两秒就回来～',
+    '收到啦～这就翻小本本去，别眨眼！',
+    '好的好的，三核小脑袋全速转起来了，马上！',
+    '稳住，咱仨已经开干啦，几秒后见～',
+    '收到！正在给你看呢，先喝口水等我一下下～',
+    '来啦来啦！脑内会议紧急召开中，马上出结果～',
+  ],
+  fu: [
+    '收到啦 fu～等鱼鱼想两秒马上回你！',
+    '来啦来啦，我这就去瞅一眼，稍等一下下～',
+    '好嘞 fu，咱仨凑过来帮你看看，马上回来！',
+    '收到咯～正在转小脑袋瓜，很快就好！',
+    '嗯嗯接单啦，等我几秒钟哈～',
+    '马上来！先别跑，鱼鱼正在光速处理～',
+    '收到收到～这就帮你翻一翻，稍等哦！',
+    '好呀，本鱼游过来干活啦，几秒就好～',
+  ],
+};
+const recentAckHistory = new Map();
+
+function pickVariedAck(bucketKey, isFuDm) {
+  const pool = isFuDm ? QQ_ACK_POOLS.fu : QQ_ACK_POOLS.general;
+  const recent = recentAckHistory.get(bucketKey) || [];
+  const candidates = pool.filter((line) => !recent.includes(line));
+  const list = candidates.length ? candidates : pool;
+  const picked = list[Math.floor(Math.random() * list.length)];
+  const maxRemember = Math.min(6, Math.max(1, pool.length - 2));
+  const nextRecent = [...recent, picked].slice(-maxRemember);
+  recentAckHistory.set(bucketKey, nextRecent);
+  return picked;
+}
+
 // =========================================================================
 // Main Message Event Handler
 // =========================================================================
@@ -768,7 +812,8 @@ async function onOneBotEvent(evt) {
   const sendImmediateAck = async () => {
     if (ackSent) return;
     ackSent = true;
-    const text = '👌 收到，正在处理～';
+    const bucket = isGroup ? `g:${groupId}` : `u:${senderQq}`;
+    const text = pickVariedAck(bucket, !isGroup && isFu);
     if (isGroup) await sendQqGroup(groupId, text);
     else await sendQqPrivate(senderQq, text);
   };

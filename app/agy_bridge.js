@@ -1952,16 +1952,7 @@ function createAgyBridge(options = {}) {
 
     let res;
     let progressMsgId = null;
-    let progressPending = true;
-    // 收到指令立刻先回「收到，正在处理」并复用同一条消息做后续进度心跳，完成后自动清理防刷屏
-    notifier.sendTelegramMessage('👌 收到，正在处理中…', {
-      chatId,
-      silent: true,
-      replyMarkup: buildBusyMarkup(),
-    }).then((r) => {
-      progressPending = false;
-      if (r && r.ok && r.messageId) progressMsgId = r.messageId;
-    }).catch(() => { progressPending = false; });
+    let progressPending = false;
     try {
       res = await ask(cleanPrompt, {
         forceNew,
