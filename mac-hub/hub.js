@@ -1562,6 +1562,14 @@ const phonePcGuard = createPhonePcGuard({
     // Soft goodnight whispered straight to bedside S5-SPEAKER once bed presence sensor captures owner in bed
     await speakOnMacSpeaker(text, { target: 'bedside', role: 'pet', bypassSleepQuiet: true, urgent: true, volume: 0.75 }).catch(() => {});
   },
+  onUnderBedWakeUp: async ({ source, sleepInfo, entityId }) => {
+    try {
+      await triggerBedsideWakeBrief({ source: source || 'under-bed-sensor', sleepInfo, sendTelegramBrief: true });
+      log(`under-bed-wake handled cleanly (entity=${entityId || ''})`);
+    } catch (e) {
+      log('under-bed-wake err: ' + ((e && e.message) || e));
+    }
+  },
   onGymAutoCheckin: async ({ gymId, zoneLabel, dwellMin }) => {
     try {
       const r = healthFitness.recordGymCheckin({
@@ -4415,6 +4423,102 @@ function startIntruderSirenLoop() {
   })().catch(() => {});
 }
 
+async function buildWakeupSpeechText({ role = 'pet', customText = '', sleepInfo = null } = {}) {
+  const custom = String(customText || '').trim();
+  if (custom) return custom;
+
+  const jstHour = Number(new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Tokyo', hour: '2-digit', hourCycle: 'h23' }).format(new Date())) % 24;
+  const greet = jstHour < 11 ? '主人早上好呀' : (jstHour < 17 ? '主人午休睡醒啦' : '主人睡醒啦');
+  const pStatus = phonePcGuard.getStatus();
+  const ss = pStatus && pStatus.sleepSession;
+  let sleptMins = 0;
+  if (sleepInfo && Number(sleepInfo.sleptMin) > 0) {
+    sleptMins = Number(sleepInfo.sleptMin);
+  } else if (ss && ss.active && ss.startedAt) {
+    sleptMins = Math.max(1, Math.round((Date.now() - ss.startedAt) / 60000));
+  }
+  let sleptPhrase = '';
+  if (sleptMins > 0) {
+    const h = Math.floor(sleptMins / 60);
+    const m = sleptMins % 60;
+    sleptPhrase = h > 0 ? `这次一共睡了${h}小时${m}分钟。` : `这次小憩了${m}分钟。`;
+  }
+
+  const [haStates, wxRes] = await Promise.all([
+    fetchAllHaStatesQuick().catch(() => []),
+    weather && typeof weather.fetchWeather === 'function'
+      ? Promise.race([weather.fetchWeather('白井市').catch(() => null), new Promise((r) => setTimeout(() => r(null), 2500))])
+      : Promise.resolve(null),
+  ]);
+  const airflow = homeScenarios.computeAirflowAdvice(haStates);
+  let roomPhrase = '';
+  if (airflow && Number.isFinite(airflow.indoorTemp)) {
+    roomPhrase = `房间里现在${Math.round(airflow.indoorTemp)}度${Number.isFinite(airflow.indoorHum) ? `，湿度百分之${Math.round(airflow.indoorHum)}` : ''}。`;
+  }
+  let wxPhrase = '';
+  if (wxRes && wxRes.ok && wxRes.summary) {
+    wxPhrase = `外面天气${String(wxRes.summary).replace(/\s+/g, ' ').slice(0, 36)}。`;
+  }
+  const parcelRaw = readJsonSafe(path.join(USER_ACCOUNTS_DIR, 'mail-parcel.json'), { parcels: [] });
+  const activeParcels = ((parcelRaw && parcelRaw.parcels) || []).filter((p) => !p.done).length;
+  const parcelPhrase = activeParcels > 0 ? `目前还有${activeParcels}个快递在路上。` : '';
+
+  const rawFacts = `${greet}！${sleptPhrase}${roomPhrase}${wxPhrase}${parcelPhrase}伸个懒腰，慢慢起床喝口水哦！`;
+  let spokenText = rawFacts;
+  if (aiService && typeof aiService.askText === 'function') {
+    try {
+      const persona = role === 'advisor'
+        ? '你是紫毛猫参谋哈基米，自然利落带温度地把下面事实改写成40到65字的床头起床播报台词，不要用标点符号堆砌、不要数字粘连。'
+        : '你是软萌贴心的桌宠大肥鱼，用自然可爱口语把下面事实改写成40到65字的床头起床播报台词，保留真实温度、时长与快递数字，不要表情符号。';
+      const polished = await Promise.race([
+        aiService.askText(`${persona}\n事实：${rawFacts}`, { maxTokens: 140 }),
+        new Promise((r) => setTimeout(() => r(''), 4000)),
+      ]);
+      if (polished && String(polished).trim().length >= 12) {
+        spokenText = String(polished).replace(/[\r\n*#`~]+/g, ' ').trim().slice(0, 140);
+      }
+    } catch {}
+  }
+  return spokenText;
+}
+
+async function triggerBedsideWakeBrief({ source = 'sleep-off', sleepInfo = null, role = 'pet', force = false, sendTelegramBrief = false } = {}) {
+  if (!force && !phonePcGuard.canFireWakeBrief()) {
+    log(`bedside-wake-brief skipped (dedup within 20m) source=${source}`);
+    return { ok: true, skippedDedup: true };
+  }
+  phonePcGuard.markWakeBriefFired();
+  const spokenText = await buildWakeupSpeechText({ role, sleepInfo });
+  const speakRes = await speakOnMacSpeaker(spokenText, {
+    target: 'bedside',
+    role,
+    urgent: true,
+    bypassSleepQuiet: true,
+    volume: 0.92,
+  });
+  log(`bedside-wake-brief fired source=${source} devices=${JSON.stringify((speakRes && speakRes.macDevices) || [])}`);
+  if (sendTelegramBrief && mobileNotifier && mobileNotifier.telegramReady()) {
+    const [haStates, lectureSnap] = await Promise.all([
+      fetchAllHaStatesQuick().catch(() => []),
+      homeScenarios.fetchLectureWatchdogSnapshot({
+        baseUrl: `http://127.0.0.1:${Number(hubConfig.lecturePort || 18795)}`,
+        token: hubConfig.apiToken || '',
+      }).catch(() => ({ ok: false, sessions: [] })),
+    ]);
+    const airflow = homeScenarios.computeAirflowAdvice(haStates);
+    const parcelRaw = readJsonSafe(path.join(USER_ACCOUNTS_DIR, 'mail-parcel.json'), { parcels: [] });
+    const briefText = homeScenarios.buildWakeUpBriefText({
+      sleepInfo: sleepInfo || { wasSleeping: true, sleptMin: 0 },
+      lectureSnap,
+      parcels: (parcelRaw && parcelRaw.parcels) || [],
+      airflow,
+      phoneStatus: phonePcGuard.getStatus(),
+    });
+    mobileNotifier.sendTelegramMessage(`🛏 【床下人感触发自动起床播报】\n${briefText}`).catch(() => {});
+  }
+  return { ok: true, spokenText, speakRes };
+}
+
 // 9. 本机 / Tailscale HTTP API（iPhone 背面轻点剪贴板 + 嘿 Siri 问大肥鱼 + 快捷 WoL）
 function readJsonBody(req, maxBytes = 1024 * 1024) {
   return new Promise((resolve) => {
@@ -5928,7 +6032,16 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         if (shouldPush && mobileNotifier && mobileNotifier.telegramReady()) {
           mobileNotifier.sendTelegramMessage(briefText).catch(() => {});
         }
-        return send(200, { ok: true, sleepInfo, airflow, lectureSnap, briefText });
+        // 睡眠模式关闭 -> 联动床头 S5-SPEAKER 自动语音起床播报（20 分钟防重，避免与床下人感/手动快捷指令重复播）
+        const skipAudio = u.searchParams.get('silent') === '1' || body.silent === true;
+        if (!skipAudio) {
+          triggerBedsideWakeBrief({
+            source: body.source || u.searchParams.get('source') || 'sleep-focus-off',
+            sleepInfo,
+            role: u.searchParams.get('role') === 'advisor' ? 'advisor' : 'pet',
+          }).catch((e) => log('wake bedside brief err: ' + ((e && e.message) || e)));
+        }
+        return send(200, { ok: true, sleepInfo, airflow, lectureSnap, briefText, bedsideAudioTriggered: !skipAudio });
       }
       if (u.pathname === '/api/jarvis/wakeup-audio.mp3' && req.method === 'GET') {
         try {
@@ -5938,57 +6051,8 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
           const voiceId = role === 'advisor' ? st.advisorVoiceId : st.petVoiceId;
           const speed = role === 'advisor' ? (Number(st.advisorSpeed) || 1.05) : (Number(st.petSpeed) || 1.05);
 
-          let spokenText = customText;
-          if (!spokenText) {
-            const jstHour = Number(new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Tokyo', hour: '2-digit', hour12: false }).format(new Date()));
-            const greet = jstHour < 11 ? '主人早上好呀' : (jstHour < 17 ? '主人午休睡醒啦' : '主人睡醒啦');
-            const pStatus = phonePcGuard.getStatus();
-            const ss = pStatus && pStatus.sleepSession;
-            let sleptPhrase = '';
-            if (ss && ss.active && ss.startedAt) {
-              const mins = Math.max(1, Math.round((Date.now() - ss.startedAt) / 60000));
-              const h = Math.floor(mins / 60);
-              const m = mins % 60;
-              sleptPhrase = h > 0 ? `这次一共睡了${h}小时${m}分钟。` : `这次小憩了${m}分钟。`;
-            }
-            const [haStates, wxRes] = await Promise.all([
-              fetchAllHaStatesQuick().catch(() => []),
-              weather && typeof weather.fetchWeather === 'function'
-                ? Promise.race([weather.fetchWeather('白井市').catch(() => null), new Promise((r) => setTimeout(() => r(null), 2500))])
-                : Promise.resolve(null),
-            ]);
-            const airflow = homeScenarios.computeAirflowAdvice(haStates);
-            let roomPhrase = '';
-            if (airflow && Number.isFinite(airflow.indoorTemp)) {
-              roomPhrase = `房间里现在${Math.round(airflow.indoorTemp)}度${Number.isFinite(airflow.indoorHum) ? `，湿度百分之${Math.round(airflow.indoorHum)}` : ''}。`;
-            }
-            let wxPhrase = '';
-            if (wxRes && wxRes.ok && wxRes.summary) {
-              wxPhrase = `外面天气${String(wxRes.summary).replace(/\s+/g, ' ').slice(0, 36)}。`;
-            }
-            const parcelRaw = readJsonSafe(path.join(USER_ACCOUNTS_DIR, 'mail-parcel.json'), { parcels: [] });
-            const activeParcels = ((parcelRaw && parcelRaw.parcels) || []).filter((p) => !p.done).length;
-            const parcelPhrase = activeParcels > 0 ? `目前还有${activeParcels}个快递在路上。` : '';
-
-            const rawFacts = `${greet}！${sleptPhrase}${roomPhrase}${wxPhrase}${parcelPhrase}伸个懒腰，慢慢起床喝口水哦！`;
-            spokenText = rawFacts;
-            // Polish naturally in Big Fat Fish / Hakimi voice with fast 4s timeout fallback
-            if (aiService && typeof aiService.askText === 'function') {
-              try {
-                const persona = role === 'advisor'
-                  ? '你是紫毛猫参谋哈基米，自然利落带温度地把下面事实改写成40到65字的床头叫醒语音台词，不要用标点符号堆砌、不要数字粘连。'
-                  : '你是软萌贴心的桌宠大肥鱼，用自然可爱口语把下面事实改写成40到65字的床头叫醒语音台词，保留真实温度、时长与快递数字，不要表情符号。';
-                const polished = await Promise.race([
-                  aiService.askText(`${persona}\n事实：${rawFacts}`, { maxTokens: 140 }),
-                  new Promise((r) => setTimeout(() => r(''), 4000)),
-                ]);
-                if (polished && String(polished).trim().length >= 12) {
-                  spokenText = String(polished).replace(/[\r\n*#`~]+/g, ' ').trim().slice(0, 140);
-                }
-              } catch {}
-            }
-          }
-
+          phonePcGuard.markWakeBriefFired();
+          const spokenText = await buildWakeupSpeechText({ role, customText });
           const synth = await voiceTts.synthesize(spokenText, {
             enabled: true,
             voiceIdOverride: voiceId,
@@ -6043,6 +6107,7 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         const r = phonePcGuard.setBedtimeSensors({
           deskEntityId: body && body.deskEntityId,
           bedEntityId: body && body.bedEntityId,
+          bedFloorEntityId: body && body.bedFloorEntityId,
         });
         return send(200, r);
       }

@@ -39,6 +39,7 @@ function createPhonePcGuard({
   notify,
   speakDeskNudge,
   speakBedGoodnight,
+  onUnderBedWakeUp,
   onGymAutoCheckin,
   onZoneDepart,
   log = () => {},
@@ -61,9 +62,12 @@ function createPhonePcGuard({
     lastCheckedAt: 0,
     lastSensorUpdatedAt: 0,
     lastWakePushAt: 0,
+    lastWakeBriefAt: 0,
+    lastSleepEndedAt: 0,
     bedtimeSensors: {
       deskEntityId: '',
       bedEntityId: '',
+      bedFloorEntityId: '',
     },
     zoneTrack: {
       currentZoneId: '',
@@ -217,13 +221,14 @@ function createPhonePcGuard({
     return { ok: true, pcOnline: pcUp, delaySec: waitSec, sleepSession: { ...state.sleepSession } };
   }
 
-  function endSleepMode(reason = 'wake') {
+  function endSleepMode(reason = 'wake', now = Date.now()) {
     if (pendingSleepTimer) {
       clearTimeout(pendingSleepTimer);
       pendingSleepTimer = null;
     }
     const prev = { ...state.sleepSession };
-    const sleptMin = prev.active && prev.startedAt ? Math.max(1, Math.round((Date.now() - prev.startedAt) / 60000)) : 0;
+    const sleptMin = prev.active && prev.startedAt ? Math.max(1, Math.round((now - prev.startedAt) / 60000)) : 0;
+    if (prev.active) state.lastSleepEndedAt = now;
     state.sleepSession = {
       active: false,
       startedAt: 0,
@@ -438,9 +443,6 @@ function createPhonePcGuard({
   const BEDTIME_NUDGE_GAPS_MS = [60 * 1000, 5 * 60 * 1000, 5 * 60 * 1000, 8 * 60 * 1000];
 
   async function processBedtimePresenceEscort(states, now) {
-    if (!state.sleepSession || !state.sleepSession.active) return;
-    if (state.sleepSession.escortState === 'in_bed_goodnight') return;
-
     const cfgSensors = state.bedtimeSensors || {};
     const deskCandidates = cfgSensors.deskEntityId
       ? [cfgSensors.deskEntityId]
@@ -448,13 +450,47 @@ function createPhonePcGuard({
     const bedCandidates = cfgSensors.bedEntityId
       ? [cfgSensors.bedEntityId]
       : ['binary_sensor.bedroom_bed_presence', 'binary_sensor.bed_presence'];
+    const bedFloorCandidates = cfgSensors.bedFloorEntityId
+      ? [cfgSensors.bedFloorEntityId]
+      : ['binary_sensor.bed_under_presence', 'binary_sensor.under_bed_presence', 'binary_sensor.bed_floor_presence'];
 
     const deskEnt = findEntity(states, deskCandidates, /^binary_sensor\..*(?:desk|study|computer|pc|书桌|书房).*(?:presence|occupancy|motion)$/i);
-    const bedEnt = findEntity(states, bedCandidates, /^binary_sensor\..*(?:bed|bedroom|床|卧室).*(?:presence|occupancy|motion)$/i);
-    if (!deskEnt && !bedEnt) return; // Sensors not yet paired in HA -> remain dormant gracefully
+    const bedEnt = findEntity(states, bedCandidates, /^binary_sensor\..*(?:bed|bedroom|床前|床上|卧室).*(?:presence|occupancy|motion)$/i);
+    const bedFloorEnt = findEntity(states, bedFloorCandidates, /^binary_sensor\..*(?:under_?bed|bed_?under|bed_?floor|床下|下床).*(?:presence|occupancy|motion)$/i);
 
-    const deskOn = deskEnt ? /^(on|home|detected|true)$/i.test(String(deskEnt.state || '').trim()) : false;
-    const bedOn = bedEnt ? /^(on|home|detected|true)$/i.test(String(bedEnt.state || '').trim()) : false;
+    const isEntOn = (e) => (e ? /^(on|home|detected|true)$/i.test(String(e.state || '').trim()) : false);
+    const deskOn = isEntOn(deskEnt);
+    const bedOn = isEntOn(bedEnt);
+    const bedFloorOn = isEntOn(bedFloorEnt);
+
+    // 0. Under-bed floor sensor wake-up trigger (床下人感联动起床播报 + 自动退出睡眠模式)
+    if (bedFloorEnt && bedFloorOn && canFireWakeBrief(now)) {
+      const jstHour = Number(new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Tokyo', hour: '2-digit', hourCycle: 'h23' }).format(new Date(now))) % 24;
+      if (state.sleepSession && state.sleepSession.active) {
+        const sleptMin = state.sleepSession.startedAt ? Math.floor((now - state.sleepSession.startedAt) / 60000) : 0;
+        // Guard against 00:00-05:59 midnight bathroom trips while Sleep Focus is still ON:
+        // auto-wake via under-bed sensor fires only between 06:00-22:59 JST after >= 15 min sleep
+        if (sleptMin >= 15 && jstHour >= 6 && jstHour < 23) {
+          const sleepInfo = endSleepMode('under-bed-sensor', now);
+          log(`under-bed-wake: ${bedFloorEnt.entity_id} triggered after ${sleptMin}m sleep -> ending sleep mode & firing wake brief`);
+          if (typeof onUnderBedWakeUp === 'function') {
+            onUnderBedWakeUp({ source: 'under-bed-sensor', sleepInfo, entityId: bedFloorEnt.entity_id }).catch(() => {});
+          }
+          return;
+        }
+      } else if (state.lastSleepEndedAt && (now - state.lastSleepEndedAt) <= 180 * 60 * 1000 && (state.lastWakeBriefAt || 0) < state.lastSleepEndedAt && jstHour >= 6 && jstHour < 23) {
+        // Sleep session ended recently (timer expired or Sleep Focus turned off silently) and wake brief hasn't played yet -> fire now on stepping out of bed
+        log(`under-bed-wake: ${bedFloorEnt.entity_id} triggered after sleep end -> firing wake brief`);
+        if (typeof onUnderBedWakeUp === 'function') {
+          onUnderBedWakeUp({ source: 'under-bed-after-sleep-off', sleepInfo: { wasSleeping: true, sleptMin: 0 }, entityId: bedFloorEnt.entity_id }).catch(() => {});
+        }
+        return;
+      }
+    }
+
+    if (!state.sleepSession || !state.sleepSession.active) return;
+    if (state.sleepSession.escortState === 'in_bed_goodnight') return;
+    if (!deskEnt && !bedEnt) return; // Sensors not yet paired in HA -> remain dormant gracefully
 
     // 1. Captured at bedside -> stop nudging, turn off PC monitors immediately, say Goodnight!
     if (bedOn && !deskOn) {
@@ -647,7 +683,9 @@ function createPhonePcGuard({
       cellularElapsedMin,
       triggeredForTripAt: state.triggeredForTripAt,
       zoneTrack: { ...state.zoneTrack },
+      bedtimeSensors: { ...state.bedtimeSensors },
       sleepSession: { ...state.sleepSession },
+      lastWakeBriefAt: state.lastWakeBriefAt || 0,
       lastCheckedAt: state.lastCheckedAt,
       lastSensorUpdatedAt: state.lastSensorUpdatedAt || 0,
       sensorStaleMin: state.lastSensorUpdatedAt ? Math.max(0, Math.round((Date.now() - state.lastSensorUpdatedAt) / 60000)) : null,
@@ -667,16 +705,28 @@ function createPhonePcGuard({
   function isQuietSleeping(now = Date.now()) {
     if (!state.sleepSession || !state.sleepSession.active) return false;
     if (state.sleepSession.endsAt > 0 && now >= state.sleepSession.endsAt) {
-      endSleepMode('timer-expired');
+      endSleepMode('timer-expired', now);
       return false;
     }
     return true;
   }
 
-  function setBedtimeSensors({ deskEntityId, bedEntityId } = {}) {
-    if (!state.bedtimeSensors) state.bedtimeSensors = { deskEntityId: '', bedEntityId: '' };
+  function canFireWakeBrief(now = Date.now()) {
+    const gapMs = 20 * 60 * 1000; // 20-minute dedup across Sleep Focus OFF / under-bed sensor / manual shortcut
+    return !state.lastWakeBriefAt || (now - state.lastWakeBriefAt) >= gapMs;
+  }
+
+  function markWakeBriefFired(now = Date.now()) {
+    state.lastWakeBriefAt = now;
+    saveState();
+    return state.lastWakeBriefAt;
+  }
+
+  function setBedtimeSensors({ deskEntityId, bedEntityId, bedFloorEntityId } = {}) {
+    if (!state.bedtimeSensors) state.bedtimeSensors = { deskEntityId: '', bedEntityId: '', bedFloorEntityId: '' };
     if (deskEntityId !== undefined) state.bedtimeSensors.deskEntityId = String(deskEntityId || '').trim();
     if (bedEntityId !== undefined) state.bedtimeSensors.bedEntityId = String(bedEntityId || '').trim();
+    if (bedFloorEntityId !== undefined) state.bedtimeSensors.bedFloorEntityId = String(bedFloorEntityId || '').trim();
     saveState();
     return { ok: true, bedtimeSensors: { ...state.bedtimeSensors } };
   }
@@ -686,6 +736,8 @@ function createPhonePcGuard({
     startSleepMode,
     endSleepMode,
     setBedtimeSensors,
+    canFireWakeBrief,
+    markWakeBriefFired,
     triggerPhoneRefresh,
     isQuietSleeping,
     getStatus,
