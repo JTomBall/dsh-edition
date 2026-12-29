@@ -576,6 +576,27 @@ function createPhonePcGuard({
     }
 
     if (!state.sleepSession || !state.sleepSession.active) return;
+
+    // Sleep-Mode Screen Keep-Dark Watchdog:
+    // Windows VIDEOIDLE=0 means any stray notification/GameViewer wake leaves monitors glowing all night.
+    // Every 10 min during active sleep (when desk sensor is clear & PC mouse/kbd idle >= 3 min), silently re-enforce display_off.
+    if (state.sleepSession.displayOffSentAt > 0 && !deskOn && typeof controlPc === 'function') {
+      const lastDarkAt = Number(state.sleepSession.lastReDarkenAt) || Number(state.sleepSession.displayOffSentAt) || 0;
+      if ((now - lastDarkAt) >= 10 * 60 * 1000) {
+        const pcUp = typeof checkPcOnline === 'function' ? await checkPcOnline().catch(() => false) : false;
+        if (pcUp) {
+          const act = typeof checkPcActivity === 'function' ? await checkPcActivity().catch(() => null) : null;
+          const idleSec = act && act.ok && typeof act.idleSeconds === 'number' ? act.idleSeconds : 999;
+          if (idleSec >= 180) {
+            state.sleepSession.lastReDarkenAt = now;
+            saveState();
+            const r = await controlPc('display_off').catch(() => null);
+            if (r && r.ok) log(`sleep-guard keep-dark: re-sent display_off (idle=${idleSec}s)`);
+          }
+        }
+      }
+    }
+
     if (state.sleepSession.escortState === 'in_bed_goodnight') return;
     if (!deskEnt && !bedEnt) return; // Sensors not yet paired in HA -> remain dormant gracefully
 
