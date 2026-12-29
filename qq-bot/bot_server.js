@@ -71,7 +71,7 @@ const DEFAULT_CONFIG = {
   delayMaxMs: 5000,
   saucenaoApiKey: '',
   geminiApiKey: '',
-  geminiModel: 'Gemini Helium (Low)',
+  geminiModel: 'Gemini Helium (Medium)',
   useAgyCli: true,
   fuRelayToken: '',
   disabledModules: [],

@@ -52,7 +52,7 @@ function loadDeepSeekKeyFromHost() {
 function createLlmRouter(cfg = {}) {
   const emptyCwd = cfg.emptyCwd || path.join(process.env.HOME || '', 'qq-bot-stack', 'empty-cwd');
   const agyBin = cfg.agyBin || '/Users/jtomball/.local/bin/agy';
-  const geminiModel = cfg.geminiModel || 'Gemini Helium (Low)';
+  const geminiModel = cfg.geminiModel || 'Gemini Helium (Medium)';
   const geminiApiKey = String(cfg.geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
   const deepseekKey = String(cfg.deepseekApiKey || process.env.DEEPSEEK_API_KEY || loadDeepSeekKeyFromHost() || '').trim();
   const glmKey = String(cfg.glmApiKey || process.env.GLM_API_KEY || loadGlmFallbackKey() || '').trim();

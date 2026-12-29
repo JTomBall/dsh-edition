@@ -14,7 +14,7 @@
   "delayMaxMs": 5000,
   "saucenaoApiKey": "",
   "geminiApiKey": "",
-  "geminiModel": "Gemini Helium (Low)",
+  "geminiModel": "Gemini Helium (Medium)",
   "useAgyCli": true,
   "disabledModules": []
 }
