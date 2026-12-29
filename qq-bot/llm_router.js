@@ -59,9 +59,20 @@ function createLlmRouter(cfg = {}) {
   const glmKey = String(cfg.glmApiKey || process.env.GLM_API_KEY || loadGlmFallbackKey() || '').trim();
   const allowGlmText = cfg.allowGlmText === true; // default FALSE per user preference: avoid GLM text
   const useAgyCli = cfg.useAgyCli !== false && fs.existsSync(agyBin);
+  const log = typeof cfg.log === 'function' ? cfg.log : () => {};
 
-  let geminiCooldownUntil = 0;
-  let deepseekCooldownUntil = 0;
+  const cooldownUntil = {
+    geminiPrimary: 0,
+    geminiBackup: 0,
+    deepseek: 0,
+    glm: 0,
+  };
+  const inFlight = {
+    geminiPrimary: 0,
+    geminiBackup: 0,
+    deepseek: 0,
+    glm: 0,
+  };
 
   function combineSignal(timeoutMs, extSignal) {
     const tSig = AbortSignal.timeout(timeoutMs);
@@ -193,58 +204,129 @@ function createLlmRouter(cfg = {}) {
     return { ok: true, provider: model, text };
   }
 
+  async function runTier(tier, systemPrompt, messages, opts) {
+    const sig = opts && opts.signal ? opts.signal : null;
+    if (sig && sig.aborted) return { ok: false, error: 'aborted' };
+    inFlight[tier] = (inFlight[tier] || 0) + 1;
+    try {
+      if (tier === 'geminiPrimary') {
+        if (geminiApiKey) {
+          try {
+            const r = await callGeminiRest(systemPrompt, messages, opts);
+            if (r.ok) return { ...r, tier };
+          } catch {}
+          if (sig && sig.aborted) return { ok: false, error: 'aborted' };
+        }
+        if (useAgyCli) {
+          const r1 = await callGeminiAgyCli(systemPrompt, messages, { ...opts, modelName: geminiModel });
+          if (r1.ok) return { ...r1, tier };
+          return r1;
+        }
+        return { ok: false, error: 'gemini-primary-unavailable' };
+      }
+      if (tier === 'geminiBackup') {
+        if (useAgyCli && geminiBackupModel && geminiBackupModel !== geminiModel) {
+          const r2 = await callGeminiAgyCli(systemPrompt, messages, { ...opts, modelName: geminiBackupModel });
+          if (r2.ok) return { ...r2, tier };
+          return r2;
+        }
+        return { ok: false, error: 'gemini-backup-unavailable' };
+      }
+      if (tier === 'deepseek') {
+        if (!deepseekKey) return { ok: false, error: 'no-deepseek-key' };
+        const r = await callOpenAiCompat(DEEPSEEK_ENDPOINT, deepseekKey, 'deepseek-chat', systemPrompt, messages, opts);
+        return r.ok ? { ...r, tier } : r;
+      }
+      if (tier === 'glm') {
+        if (!glmKey) return { ok: false, error: 'no-glm-key' };
+        for (const m of ['glm-4.5-flash', 'glm-4-flash-250414', 'glm-4-flash']) {
+          if (sig && sig.aborted) return { ok: false, error: 'aborted' };
+          try {
+            const r = await callOpenAiCompat(GLM_ENDPOINT, glmKey, m, systemPrompt, messages, opts);
+            if (r.ok) return { ...r, tier };
+          } catch {}
+        }
+        return { ok: false, error: 'glm-failed' };
+      }
+      return { ok: false, error: `unknown-tier-${tier}` };
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) };
+    } finally {
+      inFlight[tier] = Math.max(0, (inFlight[tier] || 1) - 1);
+    }
+  }
+
+  function isTierConfigured(tier, opts = {}) {
+    if (tier === 'geminiPrimary') return Boolean(geminiApiKey || useAgyCli);
+    if (tier === 'geminiBackup') return Boolean(useAgyCli && geminiBackupModel && geminiBackupModel !== geminiModel);
+    if (tier === 'deepseek') return Boolean(deepseekKey && !opts.noDeepSeek && !opts.noFallback);
+    if (tier === 'glm') return Boolean(glmKey && !opts.noFallback && (allowGlmText || opts.allowGlmBusyOverflow !== false));
+    return false;
+  }
+
+  function tierCooldownMs(tier) {
+    if (tier === 'deepseek') return 60_000;
+    if (tier === 'glm') return 30_000;
+    return 20_000;
+  }
+
   async function complete(systemPrompt, messages, opts = {}) {
-    const now = Date.now();
     const sig = opts && opts.signal ? opts.signal : null;
     if (sig && sig.aborted) return { ok: false, provider: 'none', text: '', error: 'aborted' };
-    // 1. Gemini Ultra FIRST (Primary + Secondary Gemini Ultra model before ever touching paid DeepSeek!)
-    if (now >= geminiCooldownUntil) {
-      if (geminiApiKey) {
-        try {
-          const r = await callGeminiRest(systemPrompt, messages, opts);
-          if (r.ok) return r;
-        } catch {}
-        if (sig && sig.aborted) return { ok: false, provider: 'none', text: '', error: 'aborted' };
+
+    const preferBackup = Boolean(opts.modelName && geminiBackupModel && opts.modelName === geminiBackupModel);
+    const rawOrder = preferBackup
+      ? ['geminiBackup', 'geminiPrimary', 'deepseek', 'glm']
+      : ['geminiPrimary', 'geminiBackup', 'deepseek', 'glm'];
+    const orderedTiers = rawOrder.filter((t) => isTierConfigured(t, opts));
+    const cascadeOnBusy = opts.cascadeOnBusy !== false;
+    const skippedBusy = [];
+    let attemptedHigher = false;
+
+    // Pass 1: Strict ordered cascade — if higher tier is busy (inFlight > 0), immediately hand off to next tier!
+    for (const tier of orderedTiers) {
+      if (sig && sig.aborted) return { ok: false, provider: 'none', text: '', error: 'aborted' };
+      const now = Date.now();
+      if (now < (cooldownUntil[tier] || 0)) {
+        attemptedHigher = true;
+        continue;
       }
-      if (useAgyCli) {
-        const r1 = await callGeminiAgyCli(systemPrompt, messages, { ...opts, modelName: geminiModel });
-        if (r1.ok) return r1;
-        if (sig && sig.aborted) return { ok: false, provider: 'none', text: '', error: 'aborted' };
-        // Fallback within Google AI Ultra quota first (zero paid API spend)
-        if (!opts.noFallback && geminiBackupModel && geminiBackupModel !== geminiModel) {
-          const r2 = await callGeminiAgyCli(systemPrompt, messages, { ...opts, modelName: geminiBackupModel });
-          if (r2.ok) return r2;
+      // Keep GLM strictly as busy-overflow / error-fallback unless allowGlmText is explicitly enabled
+      if (tier === 'glm' && !allowGlmText && !skippedBusy.length && !attemptedHigher) {
+        continue;
+      }
+      if (cascadeOnBusy && (inFlight[tier] || 0) > 0) {
+        skippedBusy.push(tier);
+        log(`llm cascade: tier=${tier} busy(inFlight=${inFlight[tier]}) -> handoff next`);
+        continue;
+      }
+      if (tier !== 'glm') attemptedHigher = true;
+      const r = await runTier(tier, systemPrompt, messages, opts);
+      if (r.ok) {
+        if (skippedBusy.length) {
+          log(`llm cascade: handoff ${skippedBusy.join('>')} -> ${tier}(${r.provider}) ok`);
         }
-        if (sig && sig.aborted) return { ok: false, provider: 'none', text: '', error: 'aborted' };
-        if (!opts.noFallback) geminiCooldownUntil = Date.now() + 20_000;
+        return { ...r, handoffFrom: skippedBusy };
+      }
+      if (sig && sig.aborted) return { ok: false, provider: 'none', text: '', error: 'aborted' };
+      if (r.error !== 'aborted' && r.error !== 'aborted-by-task-priority') {
+        cooldownUntil[tier] = Date.now() + tierCooldownMs(tier);
+        log(`llm cascade: tier=${tier} failed(${String(r.error || '').slice(0, 80)}) -> fallback next`);
+      }
+      if (opts.noFallback && tier === orderedTiers[0]) {
+        return { ok: false, provider: 'none', text: '', error: r.error || 'primary-unavailable' };
       }
     }
 
-    if (opts.noFallback || (sig && sig.aborted)) {
-      return { ok: false, provider: 'none', text: '', error: (sig && sig.aborted) ? 'aborted' : 'primary-unavailable' };
+    // Pass 2: Every available tier was simultaneously busy — queue onto the highest priority busy tier so nothing drops!
+    if (skippedBusy.length && !(sig && sig.aborted)) {
+      const waitTier = skippedBusy[0];
+      log(`llm cascade: all tiers busy(${skippedBusy.join(',')}), queueing on ${waitTier}`);
+      const r = await runTier(waitTier, systemPrompt, messages, opts);
+      if (r.ok) return { ...r, handoffFrom: skippedBusy, queuedOnBusy: true };
     }
 
-    // 2. DeepSeek ONLY as last-resort backup when Gemini Ultra is unreachable
-    if (deepseekKey && now >= deepseekCooldownUntil) {
-      try {
-        const r = await callOpenAiCompat(DEEPSEEK_ENDPOINT, deepseekKey, 'deepseek-chat', systemPrompt, messages, opts);
-        if (r.ok) return r;
-      } catch {
-        deepseekCooldownUntil = Date.now() + 90_000;
-      }
-    }
-
-    // 3. GLM text disabled by default (only used if explicitly opted in via allowGlmText: true)
-    if (allowGlmText && glmKey) {
-      for (const m of ['glm-4.5-flash', 'glm-4-flash-250414', 'glm-4-flash']) {
-        try {
-          const r = await callOpenAiCompat(GLM_ENDPOINT, glmKey, m, systemPrompt, messages, opts);
-          if (r.ok) return r;
-        } catch {}
-      }
-    }
-
-    return { ok: false, provider: 'none', text: '', error: 'all-providers-unavailable' };
+    return { ok: false, provider: 'none', text: '', error: (sig && sig.aborted) ? 'aborted' : 'all-providers-unavailable' };
   }
 
   function cleanAgyVisionOutput(raw) {
@@ -264,6 +346,8 @@ function createLlmRouter(cfg = {}) {
       if (!list.length) return resolve({ ok: false, error: 'no-files' });
       const workDir = path.dirname(list[0]);
       const pickedModel = modelName || geminiModel;
+      const visionTier = (geminiBackupModel && pickedModel === geminiBackupModel) ? 'geminiBackup' : 'geminiPrimary';
+      inFlight[visionTier] = (inFlight[visionTier] || 0) + 1;
       const absList = list.map((p) => path.resolve(p)).join('、');
       const fullPrompt = `你是一个沙盒多模态视觉解析助手。请立刻调用 read_file 读取以下图片或视频文件：${absList}\n禁止访问工作目录以外的任何文件，禁止运行终端命令。\n\n${promptText}`;
       let settled = false;
@@ -271,6 +355,7 @@ function createLlmRouter(cfg = {}) {
       const finish = (val) => {
         if (settled) return;
         settled = true;
+        inFlight[visionTier] = Math.max(0, (inFlight[visionTier] || 1) - 1);
         if (signal && onAbort) {
           try { signal.removeEventListener('abort', onAbort); } catch {}
         }
@@ -384,11 +469,13 @@ function createLlmRouter(cfg = {}) {
 
   function status() {
     return {
-      priority: allowGlmText ? ['gemini', 'deepseek', 'glm'] : ['gemini', 'deepseek'],
+      priority: ['geminiPrimary', 'geminiBackup', 'deepseek', 'glm(busy-overflow)'],
+      busyHandoffEnabled: true,
+      inFlight: { ...inFlight },
       geminiMode: geminiApiKey ? 'rest-api' : (useAgyCli ? `ultra(${geminiModel} -> ${geminiBackupModel})` : 'unavailable'),
       visionMode: useAgyCli ? `gemini-ultra-vision(${geminiModel}) -> glm-4v-flash` : (glmKey ? 'glm-4v-flash' : 'unavailable'),
       deepseekReady: Boolean(deepseekKey),
-      glmReady: Boolean(allowGlmText && glmKey),
+      glmReady: Boolean(glmKey),
       glmTextDisabled: !allowGlmText,
     };
   }

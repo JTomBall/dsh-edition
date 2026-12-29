@@ -284,6 +284,7 @@ const llm = createLlmRouter({
   geminiBackupModel: config.geminiBackupModel,
   allowGlmText: Boolean(config.allowGlmText),
   useAgyCli: config.useAgyCli,
+  log,
 });
 const reviewStore = createReviewStore();
 const gameCalMod = createGameCalendarModule({
@@ -1541,18 +1542,26 @@ function detectAmbientGroupIntent({ cleanText, imageUrls, hasRecentTweet, hasQuo
 const AMBIENT_TOPIC_CUE_RE = /[？?]|(?:吗|呢|吧|咋|怎么|什么|啥|为什么|为啥|推荐|有没有|求|哪个|哪款|好用|值不值|抽不抽|笑死|离谱|救命|卧槽|我靠|牛逼|绝了|绷不住|无语|原神|崩铁|星铁|绝区零|鸣潮|方舟|终末地|蓝色星原|白银之城|1999|少前|碧蓝|NIKKE|二游|抽卡|歪了|出金|新番|动漫|显卡|电脑|手机|苹果|Switch|PS5|晚安|早安|饿了|吃啥|吃什么|夜宵|熬夜)/i;
 const AMBIENT_NOISE_ONLY_RE = /^(?:[嗯哦啊哈嘿哇喔哟呃行好可okOK收到好的行吧哈哈呵呵嘿嘿666+？?！!。.~～…\s]{1,4})$/i;
 
-function buildAmbientChimeSystemPrompt(inActiveWindow) {
+function buildAmbientChimeSystemPrompt(inActiveWindow, isImmediateFollowup = false) {
   const base = buildSystemPrompt('group');
   return [
     base,
     '',
-    '【当前模式：白名单群聊自然旁听与克制接茬】',
-    '群友并没有显式 @ 你，你正在群里安静旁听。请严格遵守人格卡里的「克制、自然、不狂野、不抢话」准则，决定现在是否真的适合轻轻接 1 句茬：',
-    inActiveWindow
-      ? '- 你刚刚在群里发过言（90 秒内），只有当群友明确在顺着你的话回应、追问你时，才温柔自然接 1 句；否则输出 [SKIP]。'
-      : '- 只有当话题非常有意思、或者你恰好能帮上小忙/递上一句舒服俏皮的话时，才简短接 1~2 句（15~55 字）；宁缺毋滥！',
+    isImmediateFollowup
+      ? '【当前模式：紧挨着发言 · 自动承接追问与搭茬】'
+      : '【当前模式：白名单群聊自然旁听与克制接茬】',
+    isImmediateFollowup
+      ? '你刚刚在群里发完上一条回复，对方【紧挨着你的话】直接开口了（没有再特意 @ 你）。请结合上下文与视觉记忆判断：'
+      : '群友并没有显式 @ 你，你正在群里安静旁听。请严格遵守人格卡里的「克制、自然、不狂野、不抢话」准则，决定现在是否真的适合轻轻接 1 句茬：',
+    isImmediateFollowup
+      ? '- 只要对方是在追问、接着聊你刚才说的话题（例如“你知道这个人是谁吗”“还有吗”“具体说说”“真的假的”等）或顺势互动，就【主动自然接话 1~3 句】！如果涉及你不确定的人物/作品/最新事实，可直接输出 [[WEB_SEARCH query="精准关键词"]] 让系统联网求证后再给出准确答案。'
+      : (inActiveWindow
+        ? '- 你刚刚在群里发过言（90 秒内），只有当群友明确在顺着你的话回应、追问你时，才温柔自然接 1 句；否则输出 [SKIP]。'
+        : '- 只有当话题非常有意思、或者你恰好能帮上小忙/递上一句舒服俏皮的话时，才简短接 1~2 句（15~55 字）；宁缺毋滥！'),
     '- 严禁刷 😂/🤣、严禁过火毒舌、严禁强行抖机灵、严禁吐槽或思考任何人的群昵称/QQ名含义（除非被动问起）。',
-    '- 其余普通闲聊、两人私聊、信息量不足或插嘴显突兀时，请【严格只输出】[SKIP]（不要附带任何其他文字）。',
+    isImmediateFollowup
+      ? '- 只有当对方明显是在点名找群里另一个人聊完全无关的事、或纯刷屏无意义字符时，才输出 [SKIP]。'
+      : '- 其余普通闲聊、两人私聊、信息量不足或插嘴显突兀时，请【严格只输出】[SKIP]（不要附带任何其他文字）。',
   ].join('\n');
 }
 
@@ -1577,17 +1586,17 @@ function buildIcebreakerSystemPrompt(silenceMinutes) {
 async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText, quotedText, isOwner, imageUrls = [] }) {
   if (config.ambientChimeEnabled === false) return false;
   if (isGroupMuted(groupId)) return false;
-  if (ambientChimeInFlight.has(groupId)) return false;
+  const gid = String(groupId);
+  if (ambientChimeInFlight.has(gid)) return false;
 
-  // Hard Task-First Rule: NEVER run ambient chime while ANY real task is active or just finished!
+  // Hard Task-First Rule: NEVER run ambient chime while ANY real priority task is currently running!
   const now = Date.now();
-  if (activePriorityTasks > 0 || (now - lastPriorityTaskEndAt) < POST_TASK_AMBIENT_QUIET_MS) {
+  if (activePriorityTasks > 0) {
     return false;
   }
 
   // Detect Quiet-Room Icebreaker: bot spoke last, silence >= icebreakerSilenceMs (default 5 min),
   // and this is the VERY FIRST human message since the bot spoke (survives hot restarts via persisted gctx!).
-  const gid = String(groupId);
   const icebreakerMs = Math.max(60 * 1000, Number(config.icebreakerSilenceMs || 5 * 60 * 1000));
   const gctxAll = getGroupCtx(groupId);
   const prevTurn = gctxAll.length >= 2 ? gctxAll[gctxAll.length - 2] : null;
@@ -1610,58 +1619,167 @@ async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText
   const hasImg = Array.isArray(imageUrls) && imageUrls.length > 0;
   if (!hasImg && (!nonUrl || nonUrl.length < 2 || AMBIENT_NOISE_ONLY_RE.test(nonUrl))) return false;
 
-  const lastBot = lastGroupBotReplyAt.get(groupId) || 0;
-  const lastChime = lastAmbientChimeAt.get(groupId) || 0;
-  const lastEval = lastAmbientEvalAt.get(groupId) || 0;
-  const msgsSince = (groupMsgsSinceChime.get(groupId) || 0) + 1;
-  groupMsgsSinceChime.set(groupId, msgsSince);
+  const lastBot = Math.max(
+    lastGroupBotReplyAt.get(gid) || 0,
+    lastGroupAnyBotSendAt.get(gid) || 0,
+    (prevTurn && prevTurn.role === 'assistant' && prevTurn.at) ? Number(prevTurn.at) : 0,
+  );
+  const lastChime = lastAmbientChimeAt.get(gid) || 0;
+  const lastEval = lastAmbientEvalAt.get(gid) || 0;
+  const msgsSince = (groupMsgsSinceChime.get(gid) || 0) + 1;
+  groupMsgsSinceChime.set(gid, msgsSince);
 
   const activeWinMs = Number(config.activeConvWindowMs || 90_000);
   const cooldownMs = Number(config.ambientChimeCooldownMs || 120_000);
-  const inActiveWindow = (now - lastBot) <= activeWinMs && (groupConsecutiveChimes.get(groupId) || 0) < 2;
-  const evalReady = (now - lastEval) >= (inActiveWindow ? 25_000 : 60_000);
+  const msSinceBot = lastBot ? (now - lastBot) : Infinity;
+  // Immediate Follow-Up Auto-Chime: user speaks right after bot replied (even right after a task ends!)
+  const isImmediateFollowup = Boolean(
+    !isIcebreaker
+    && msSinceBot <= activeWinMs
+    && (groupConsecutiveChimes.get(gid) || 0) < 3
+    && ((prevTurn && prevTurn.role === 'assistant') || msSinceBot <= 45_000)
+  );
+  const inActiveWindow = isImmediateFollowup || (msSinceBot <= activeWinMs && (groupConsecutiveChimes.get(gid) || 0) < 2);
+
+  // Passive background eavesdropping still waits 18s after priority tasks; immediate follow-ups & icebreakers bypass it!
+  if (!isImmediateFollowup && !isIcebreaker && (now - lastPriorityTaskEndAt) < POST_TASK_AMBIENT_QUIET_MS) {
+    return false;
+  }
+
+  const evalGapMs = isImmediateFollowup ? 2_500 : (inActiveWindow ? 25_000 : 60_000);
+  const evalReady = (now - lastEval) >= evalGapMs;
   const cooldownReady = (now - lastChime) >= cooldownMs;
   const hasCue = AMBIENT_TOPIC_CUE_RE.test(nonUrl);
 
-  if (!isIcebreaker) {
+  if (!isIcebreaker && !isImmediateFollowup) {
     if (!evalReady) return false;
     if (!inActiveWindow && !(cooldownReady && (hasCue || msgsSince >= 2))) {
       return false;
     }
+  } else if (isImmediateFollowup && !evalReady) {
+    return false;
   }
   if (!isOwner && !checkRateLimit(groupId)) return false;
 
   const ac = new AbortController();
-  ambientChimeInFlight.add(groupId);
-  ambientChimeAborts.set(groupId, ac);
-  lastAmbientEvalAt.set(groupId, now);
+  ambientChimeInFlight.add(gid);
+  ambientChimeAborts.set(gid, ac);
+  lastAmbientEvalAt.set(gid, now);
   try {
     const silenceMin = Math.max(1, Math.round(silenceMs / 60000));
     const sysPrompt = isIcebreaker
       ? buildIcebreakerSystemPrompt(silenceMin)
-      : buildAmbientChimeSystemPrompt(inActiveWindow);
-    const gctx = gctxAll.slice(-10);
-    const latestLine = quotedText
+      : buildAmbientChimeSystemPrompt(inActiveWindow, isImmediateFollowup);
+    const gctx = gctxAll.slice(-12);
+
+    // Enrich immediate follow-ups with recent 10-min visual memory & member dossier so "你知道这个人是谁吗" works!
+    const extraParts = [];
+    if (isImmediateFollowup || isIcebreaker) {
+      const userDbBlock = qqUserSummaryDb.formatPromptBlock(senderQq, {
+        groupId: gid,
+        qqNick: senderName,
+        text: t,
+        mentionedQqs: [],
+      });
+      if (userDbBlock) extraParts.push(userDbBlock);
+      const cachedVis = recentVisionByBucket.get(`g:${gid}`);
+      if (cachedVis && cachedVis.visionContext && cachedVis.visionContext.ok && (Date.now() - cachedVis.at) < 10 * 60 * 1000) {
+        const v = cachedVis.visionContext;
+        extraParts.push(`[刚才看过的画面/视频视觉记忆 · ${v.mediaLabel}：\n${v.description}]`);
+      }
+    }
+    const baseLine = quotedText
       ? `${senderName}（回复「${quotedText.slice(0, 120)}」）：${t || '[图片]'}`
       : `${senderName}：${t || '[图片]'}`;
+    const latestLine = extraParts.length ? `${extraParts.join('\n')}\n${baseLine}` : baseLine;
     const history = gctx.length
       ? [...gctx.slice(0, -1), { role: 'user', content: latestLine }]
       : [{ role: 'user', content: latestLine }];
 
-    // Low-priority call: abortable immediately when any task starts, never falls back to paid DeepSeek!
-    // Icebreaker FORCES Hakimi deep model (Gemini Carbon) to judge new-topic vs old-topic carefully.
-    const res = await llm.complete(sysPrompt, history, {
-      maxTokens: 180,
-      timeoutMs: isIcebreaker ? 28000 : 20000,
-      signal: ac.signal,
-      noFallback: true,
-      modelName: isIcebreaker ? (config.geminiBackupModel || 'Gemini Carbon (Medium)') : undefined,
-    });
+    // Ordered busy-handoff model cascade:
+    // - Immediate follow-up: Tier 1 (Gemini Helium) -> busy handoff -> Tier 2 (Gemini Carbon) -> Tier 3 (DeepSeek) -> Tier 4 (GLM-4.5-Flash)
+    // - Icebreaker: starts at Gemini Carbon -> busy handoff -> Gemini Helium -> DeepSeek -> GLM-4.5-Flash
+    // - Passive ambient eavesdrop: Gemini Helium -> Gemini Carbon -> GLM-4.5-Flash (no paid DeepSeek)
+    const llmOpts = isIcebreaker
+      ? {
+          maxTokens: 220,
+          timeoutMs: 28000,
+          signal: ac.signal,
+          cascadeOnBusy: true,
+          noFallback: false,
+          allowGlmBusyOverflow: true,
+          modelName: config.geminiBackupModel || 'Gemini Carbon (Medium)',
+        }
+      : (isImmediateFollowup
+        ? {
+            maxTokens: 320,
+            timeoutMs: 25000,
+            signal: ac.signal,
+            cascadeOnBusy: true,
+            noFallback: false,
+            allowGlmBusyOverflow: true,
+          }
+        : {
+            maxTokens: 180,
+            timeoutMs: 20000,
+            signal: ac.signal,
+            cascadeOnBusy: true,
+            noDeepSeek: true,
+            allowGlmBusyOverflow: true,
+          });
+
+    let res = await llm.complete(sysPrompt, history, llmOpts);
     if (ac.signal.aborted || activePriorityTasks > 0) return false;
     if (!res.ok || !res.text) return false;
-    const out = String(res.text || '').trim();
+    let out = String(res.text || '').trim();
+
+    // Allow immediate follow-ups to resolve [[WEB_SEARCH]] / [[ASK_HAKIMI]] so factual follow-ups ("你知道这个人是谁吗") actually search!
+    if (isImmediateFollowup) {
+      const hTag = out.match(/\[\[ASK_HAKIMI\s+([^\]]+)\]\]/i);
+      const wTag = !hTag ? out.match(/\[\[WEB_SEARCH\s+([^\]]+)\]\]/i) : null;
+      if (hTag || wTag) {
+        const attrs = (hTag || wTag)[1];
+        const getAttr = (k) => {
+          const am = attrs.match(new RegExp(`${k}\\s*=\\s*"([^"]+)"`, 'i')) || attrs.match(new RegExp(`${k}\\s*=\\s*'([^']+)'`, 'i'));
+          return am ? am[1].trim() : '';
+        };
+        const sq = getAttr('query') || t;
+        let webSnippets = '';
+        if (webSearchLib && typeof webSearchLib.quickWebSearch === 'function' && sq) {
+          const ws = await webSearchLib.quickWebSearch(sq, { maxResults: 4 }).catch(() => null);
+          if (ws && ws.ok && Array.isArray(ws.results) && ws.results.length) {
+            webSnippets = ws.results.slice(0, 4).map((r, i) => `${i + 1}. ${r.title}：${(r.snippet || '').slice(0, 140)}`).join('\n');
+          }
+        }
+        if (ac.signal.aborted || activePriorityTasks > 0) return false;
+        const synthPrompt = [
+          `【实时联网求证结果（紧挨着追问）】\n搜索词：${sq}`,
+          webSnippets ? `\n${webSnippets}` : '\n（未查到更多网页摘要，请诚实说明并结合已知信息自然作答）',
+          '\n请结合以上搜索结果，直接给群友自然、简洁、准确的最终回复（1~3句，不再输出 [[...]] 标签）。',
+        ].join('\n');
+        const res2 = await llm.complete(
+          sysPrompt,
+          [...history.slice(-10), { role: 'user', content: synthPrompt }],
+          { ...llmOpts, maxTokens: 320 }
+        );
+        if (ac.signal.aborted || activePriorityTasks > 0) return false;
+        if (res2 && res2.ok && res2.text) {
+          res = res2;
+          out = String(res2.text || '').trim();
+        }
+      }
+    }
+
+    out = out
+      .replace(/\[\[(?:ASK_HAKIMI|WEB_SEARCH|SEND_IMAGE)\s+[^\]]+\]\]/gi, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    const parsedDossier = qqUserSummaryDb.extractAndApplyDossierTags(out, senderQq);
+    out = (parsedDossier.cleaned || out).trim();
+
+    const modeTag = isIcebreaker ? `icebreaker(silence=${silenceMin}m)` : (isImmediateFollowup ? 'immediate-followup' : 'chime');
     if (!out || /^\[?SKIP\]?$/i.test(out) || out.includes('[SKIP]')) {
-      log(`ambient ${isIcebreaker ? 'icebreaker' : 'chime'} skipped group=${groupId} silenceMin=${isIcebreaker ? silenceMin : 0} active=${inActiveWindow}`);
+      log(`ambient ${modeTag} skipped group=${gid} active=${inActiveWindow}`);
       return false;
     }
 
@@ -1672,7 +1790,9 @@ async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText
 
     if (!pendingGroupCancels.has(groupId)) pendingGroupCancels.set(groupId, new Set());
     pendingGroupCancels.get(groupId).add(ac);
-    const pauseMs = 900 + Math.floor(Math.random() * 900);
+    const pauseMs = isImmediateFollowup
+      ? (250 + Math.floor(Math.random() * 350))
+      : (900 + Math.floor(Math.random() * 900));
     const okWait = await sleepAbortable(pauseMs, ac.signal);
     pendingGroupCancels.get(groupId).delete(ac);
     if (!okWait || ac.signal.aborted || activePriorityTasks > 0 || isGroupMuted(groupId)) return false;
@@ -1680,18 +1800,19 @@ async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText
     const sent = await sendQqGroup(groupId, out, { conversational: true });
     if (sent) {
       pushCtx(getGroupCtx(groupId), 'assistant', out);
-      lastAmbientChimeAt.set(groupId, Date.now());
-      groupMsgsSinceChime.set(groupId, 0);
-      groupConsecutiveChimes.set(groupId, isIcebreaker ? 1 : (groupConsecutiveChimes.get(groupId) || 0) + 1);
-      log(`ambient ${isIcebreaker ? `icebreaker(silence=${silenceMin}m)` : 'chime'} sent group=${groupId} provider=${res.provider}`);
+      lastAmbientChimeAt.set(gid, Date.now());
+      groupMsgsSinceChime.set(gid, 0);
+      groupConsecutiveChimes.set(gid, isIcebreaker ? 1 : (groupConsecutiveChimes.get(gid) || 0) + 1);
+      const handoffNote = Array.isArray(res.handoffFrom) && res.handoffFrom.length ? ` handoffFrom=${res.handoffFrom.join('>')}` : '';
+      log(`ambient ${modeTag} sent group=${gid} provider=${res.provider}${handoffNote}`);
     }
     return sent;
   } catch (err) {
     if (!ac.signal.aborted) log('ambient chime err: ' + ((err && err.message) || err));
     return false;
   } finally {
-    ambientChimeInFlight.delete(groupId);
-    if (ambientChimeAborts.get(groupId) === ac) ambientChimeAborts.delete(groupId);
+    ambientChimeInFlight.delete(gid);
+    if (ambientChimeAborts.get(gid) === ac) ambientChimeAborts.delete(gid);
   }
 }
 
