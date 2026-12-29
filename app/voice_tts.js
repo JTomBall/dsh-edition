@@ -64,7 +64,8 @@ const DEFAULT_CONFIG = Object.freeze({
     voiceName: '大肥鱼·软萌天然呆少女（1号）',
     languageCode: 'zh',
     modelId: '',
-    speed: 1.05,
+    speed: 1.18,
+    volume: 1.35,
     advisorVoiceId: 'voc_2msv3gywnwjj',
     advisorVoiceName: '哈基米参谋（小恶魔古灵精怪版）',
     advisorSpeed: 1.08,
@@ -205,6 +206,11 @@ function normalizeConfig(rawValue, envValue = process.env) {
         const value = Number(rawBreeze.speed);
         if (!Number.isFinite(value)) return DEFAULT_CONFIG.breeze.speed;
         return Math.max(0.5, Math.min(2, value));
+      })(),
+      volume: (() => {
+        const value = Number(rawBreeze.volume);
+        if (!Number.isFinite(value)) return DEFAULT_CONFIG.breeze.volume;
+        return Math.max(0.1, Math.min(2, value));
       })(),
       advisorVoiceId: text(
         rawBreeze.advisorVoiceId,
@@ -983,9 +989,10 @@ async function synthesizeBreeze(config, speech, emotion) {
     const body = { text: textToSpeak };
     if (langCode) body.language_code = langCode;
     if (modelId) body.model_id = modelId;
-    if (config.breeze.speed && config.breeze.speed !== 1) {
-      body.voice_settings = { speed: config.breeze.speed };
-    }
+    const vs = {};
+    if (config.breeze.speed && config.breeze.speed !== 1) vs.speed = config.breeze.speed;
+    if (config.breeze.volume && config.breeze.volume !== 1) vs.volume = config.breeze.volume;
+    if (Object.keys(vs).length) body.voice_settings = vs;
     return fetch(endpoint, {
       method: 'POST',
       headers: {
@@ -1190,6 +1197,7 @@ class VoiceTts {
       provider: effConfig.provider,
       voice: effVoice,
       speed: effConfig.breeze ? effConfig.breeze.speed : '',
+      volume: effConfig.breeze ? effConfig.breeze.volume : '',
       text: cleaned.speech,
       emotion: effConfig.emotionProsody ? emotion : '',
       rate: effConfig.rate,

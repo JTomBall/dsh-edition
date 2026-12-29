@@ -147,9 +147,9 @@ function saveHubConfig() {
 try { aiService.configure({ userDataDir: DATA_DIR }); } catch {}
 const VOICE_CONFIG_FILE = path.join(DATA_DIR, 'pet-voice.json');
 const DEFAULT_PET_VOICE_PRESETS = Object.freeze([
-  { id: 'voc_6a9te9g736kk', name: '1号 · 软萌天然呆少女（新主声线）', short: '1号 软萌天然呆', speed: 1.05, tag: '主声线' },
-  { id: 'voc_6u4ke5wq3adh', name: '2号 · 软乎乎治愈小迷糊（备用）', short: '2号 治愈小迷糊', speed: 1.05, tag: '备用' },
-  { id: 'voc_fsh8r3dkxjs9', name: '3号 · 元气甜糯呆萌少女（备用）', short: '3号 元气甜糯', speed: 1.05, tag: '备用' },
+  { id: 'voc_6a9te9g736kk', name: '1号 · 软萌天然呆少女（新主声线）', short: '1号 软萌天然呆', speed: 1.18, tag: '主声线' },
+  { id: 'voc_6u4ke5wq3adh', name: '2号 · 软乎乎治愈小迷糊（备用）', short: '2号 治愈小迷糊', speed: 1.15, tag: '备用' },
+  { id: 'voc_fsh8r3dkxjs9', name: '3号 · 元气甜糯呆萌少女（备用）', short: '3号 元气甜糯', speed: 1.15, tag: '备用' },
   { id: 'voc_8yud7hz7c9q2', name: '旧版 · 原版经典大肥鱼（备份）', short: '旧版 原版备份', speed: 1.2, tag: '旧版备份' },
 ]);
 const DEFAULT_ADVISOR_VOICE_PRESETS = Object.freeze([

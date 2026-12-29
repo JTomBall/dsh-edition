@@ -10207,7 +10207,7 @@ async function playSingleAudioBuffer(audioBytes, requestSerial, lipSync = true) 
   const gain = VOICE.context.createGain();
   analyser.fftSize = 512;
   analyser.smoothingTimeConstant = 0.58;
-  gain.gain.value = 0.92;
+  gain.gain.value = 1.18;
   source.buffer = buffer;
   source.connect(analyser);
   analyser.connect(gain);
@@ -10306,7 +10306,7 @@ async function playVoicePayload(payload, requestSerial) {
   const gain = VOICE.context.createGain();
   analyser.fftSize = 512;
   analyser.smoothingTimeConstant = 0.58;
-  gain.gain.value = 0.92;
+  gain.gain.value = 1.18;
   source.buffer = buffer;
   source.connect(analyser);
   analyser.connect(gain);
