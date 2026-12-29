@@ -764,6 +764,15 @@ async function onOneBotEvent(evt) {
     if (qm.jsonCardText) quotedJsonCardText = qm.jsonCardText;
   }
 
+  let ackSent = false;
+  const sendImmediateAck = async () => {
+    if (ackSent) return;
+    ackSent = true;
+    const text = '👌 收到，正在处理～';
+    if (isGroup) await sendQqGroup(groupId, text);
+    else await sendQqPrivate(senderQq, text);
+  };
+
   // 4. Silent Auto-Parsers in allowed groups & DMs (Bilibili shortlink/card + X/Twitter safe parser)
   const combinedForLinks = `${parsed.text} ${parsed.jsonCardText} ${parsed.atBot ? quotedText : ''} ${parsed.atBot ? quotedJsonCardText : ''}`;
   const unescapedLinks = combinedForLinks.replace(/\\+\//g, '/');
@@ -772,6 +781,7 @@ async function onOneBotEvent(evt) {
     // 4a. Bilibili shortlink / card (supports QQ Mini-App qqdocurl with escaped \/)
     const biliTarget = tools.extractBiliTargets(unescapedLinks);
     if (biliTarget.shortUrl || biliTarget.bvid) {
+      if (parsed.atBot || !isGroup) await sendImmediateAck();
       const resolved = await tools.resolveBilibiliLink(unescapedLinks, groupId || senderQq, { skipDedup: Boolean(parsed.atBot) });
       if (resolved && resolved.ok && !resolved.skippedDedup) {
         const hardBili = checkHardBlock(resolved.text);
@@ -813,6 +823,7 @@ async function onOneBotEvent(evt) {
     // 4b. X / Twitter link safe parser + translation
     const xTarget = tools.extractXStatus(unescapedLinks);
     if (xTarget) {
+      if (parsed.atBot || !isGroup) await sendImmediateAck();
       const tw = await tools.resolveXLink(unescapedLinks, groupId || senderQq, { skipDedup: Boolean(parsed.atBot) });
       if (tw && tw.ok && !tw.skippedDedup) {
         const hardTw = checkHardBlock(tw.rawText);
@@ -909,7 +920,10 @@ async function onOneBotEvent(evt) {
     return;
   }
 
-  // Prepare abortable human-like delay for group replies (Owner bypasses long delay if desired, still uses brief 800ms)
+  // Immediately acknowledge active instructions before slow module/Gemini processing
+  await sendImmediateAck();
+
+  // Prepare abortable human-like delay for instant modules (Owner bypasses long delay)
   const ac = new AbortController();
   if (isGroup) {
     if (!pendingGroupCancels.has(groupId)) pendingGroupCancels.set(groupId, new Set());
