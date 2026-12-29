@@ -53,9 +53,11 @@ function createLlmRouter(cfg = {}) {
   const emptyCwd = cfg.emptyCwd || path.join(process.env.HOME || '', 'qq-bot-stack', 'empty-cwd');
   const agyBin = cfg.agyBin || '/Users/jtomball/.local/bin/agy';
   const geminiModel = cfg.geminiModel || 'Gemini Helium (Medium)';
+  const geminiBackupModel = cfg.geminiBackupModel || 'Gemini Carbon (Medium)';
   const geminiApiKey = String(cfg.geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
   const deepseekKey = String(cfg.deepseekApiKey || process.env.DEEPSEEK_API_KEY || loadDeepSeekKeyFromHost() || '').trim();
   const glmKey = String(cfg.glmApiKey || process.env.GLM_API_KEY || loadGlmFallbackKey() || '').trim();
+  const allowGlmText = cfg.allowGlmText === true; // default FALSE per user preference: avoid GLM text
   const useAgyCli = cfg.useAgyCli !== false && fs.existsSync(agyBin);
 
   let geminiCooldownUntil = 0;
@@ -87,10 +89,11 @@ function createLlmRouter(cfg = {}) {
     return { ok: true, provider: 'gemini-rest', text };
   }
 
-  function callGeminiAgyCli(systemPrompt, messages, { timeoutMs = 24000 } = {}) {
+  function callGeminiAgyCli(systemPrompt, messages, { timeoutMs = 35000, modelName = '' } = {}) {
     return new Promise((resolve) => {
       if (!useAgyCli) return resolve({ ok: false, error: 'no-agy-cli' });
       try { fs.mkdirSync(emptyCwd, { recursive: true }); } catch {}
+      const pickedModel = modelName || geminiModel;
       const historyBlock = messages
         .slice(-10)
         .map((m) => `${m.role === 'assistant' ? '大肥鱼' : '用户'}：${String(m.content || '').slice(0, 600)}`)
@@ -101,13 +104,13 @@ function createLlmRouter(cfg = {}) {
         [
           '--sandbox',
           '--disable-slash-commands',
-          '--model', geminiModel,
-          '--print-timeout', `${Math.max(10, Math.round(timeoutMs / 1000))}s`,
+          '--model', pickedModel,
+          '--print-timeout', `${Math.max(15, Math.round(timeoutMs / 1000))}s`,
           `-p=${fullPrompt}`,
         ],
         {
           cwd: emptyCwd,
-          timeout: timeoutMs + 3000,
+          timeout: timeoutMs + 4000,
           maxBuffer: 1024 * 1024,
           env: {
             ...process.env,
@@ -116,15 +119,15 @@ function createLlmRouter(cfg = {}) {
         },
         (err, stdout, stderr) => {
           if (err) {
-            return resolve({ ok: false, error: `agy-err: ${(err.message || stderr || '').slice(0, 120)}` });
+            return resolve({ ok: false, error: `agy-err(${pickedModel}): ${(err.message || stderr || '').slice(0, 120)}` });
           }
           const lines = String(stdout || '')
             .split(/\r?\n/)
             .filter((l) => !/^warning:/i.test(l.trim()))
             .join('\n')
             .trim();
-          if (!lines) return resolve({ ok: false, error: 'agy-empty' });
-          resolve({ ok: true, provider: 'gemini-ultra-agy', text: lines });
+          if (!lines) return resolve({ ok: false, error: `agy-empty(${pickedModel})` });
+          resolve({ ok: true, provider: `gemini-ultra(${pickedModel})`, text: lines });
         },
       );
     });
@@ -161,35 +164,38 @@ function createLlmRouter(cfg = {}) {
 
   async function complete(systemPrompt, messages, opts = {}) {
     const now = Date.now();
-    // 1. Gemini (REST key first, else Ultra agy CLI)
+    // 1. Gemini Ultra FIRST (Primary + Secondary Gemini Ultra model before ever touching paid DeepSeek!)
     if (now >= geminiCooldownUntil) {
       if (geminiApiKey) {
         try {
           const r = await callGeminiRest(systemPrompt, messages, opts);
           if (r.ok) return r;
-        } catch (e) {
-          geminiCooldownUntil = Date.now() + 120_000;
-        }
+        } catch {}
       }
-      if (useAgyCli && !opts.fastOnly) {
-        const r = await callGeminiAgyCli(systemPrompt, messages, opts);
-        if (r.ok) return r;
-        geminiCooldownUntil = Date.now() + 90_000;
+      if (useAgyCli) {
+        const r1 = await callGeminiAgyCli(systemPrompt, messages, { ...opts, modelName: geminiModel });
+        if (r1.ok) return r1;
+        // Fallback within Google AI Ultra quota first (zero paid API spend)
+        if (geminiBackupModel && geminiBackupModel !== geminiModel) {
+          const r2 = await callGeminiAgyCli(systemPrompt, messages, { ...opts, modelName: geminiBackupModel });
+          if (r2.ok) return r2;
+        }
+        geminiCooldownUntil = Date.now() + 20_000;
       }
     }
 
-    // 2. DeepSeek
+    // 2. DeepSeek ONLY as last-resort backup when Gemini Ultra is unreachable
     if (deepseekKey && now >= deepseekCooldownUntil) {
       try {
         const r = await callOpenAiCompat(DEEPSEEK_ENDPOINT, deepseekKey, 'deepseek-chat', systemPrompt, messages, opts);
         if (r.ok) return r;
-      } catch (e) {
-        deepseekCooldownUntil = Date.now() + 120_000;
+      } catch {
+        deepseekCooldownUntil = Date.now() + 90_000;
       }
     }
 
-    // 3. Free GLM fallback
-    if (glmKey) {
+    // 3. GLM text disabled by default (only used if explicitly opted in via allowGlmText: true)
+    if (allowGlmText && glmKey) {
       for (const m of ['glm-4.5-flash', 'glm-4-flash-250414', 'glm-4-flash']) {
         try {
           const r = await callOpenAiCompat(GLM_ENDPOINT, glmKey, m, systemPrompt, messages, opts);
@@ -236,10 +242,11 @@ function createLlmRouter(cfg = {}) {
 
   function status() {
     return {
-      priority: ['gemini', 'deepseek', 'glm'],
-      geminiMode: geminiApiKey ? 'rest-api' : (useAgyCli ? `ultra-agy-cli(${geminiModel})` : 'unavailable'),
+      priority: allowGlmText ? ['gemini', 'deepseek', 'glm'] : ['gemini', 'deepseek'],
+      geminiMode: geminiApiKey ? 'rest-api' : (useAgyCli ? `ultra(${geminiModel} -> ${geminiBackupModel})` : 'unavailable'),
       deepseekReady: Boolean(deepseekKey),
-      glmReady: Boolean(glmKey),
+      glmReady: Boolean(allowGlmText && glmKey),
+      glmTextDisabled: !allowGlmText,
     };
   }
 

@@ -65,6 +65,7 @@ const DEFAULT_CONFIG = {
   controlPort: 18798,
   groupWhitelistEnabled: true,
   allowedGroups: [],
+  introSentGroups: [],
   mutedGroups: [],
   globalMuted: false,
   delayMinMs: 2500,
@@ -72,6 +73,8 @@ const DEFAULT_CONFIG = {
   saucenaoApiKey: '',
   geminiApiKey: '',
   geminiModel: 'Gemini Helium (Medium)',
+  geminiBackupModel: 'Gemini Carbon (Medium)',
+  allowGlmText: false,
   useAgyCli: true,
   fuRelayToken: '',
   disabledModules: [],
@@ -199,6 +202,8 @@ const llm = createLlmRouter({
   emptyCwd: path.join(STACK_DIR, 'empty-cwd'),
   geminiApiKey: config.geminiApiKey,
   geminiModel: config.geminiModel,
+  geminiBackupModel: config.geminiBackupModel,
+  allowGlmText: Boolean(config.allowGlmText),
   useAgyCli: config.useAgyCli,
 });
 const reviewStore = createReviewStore();
@@ -459,6 +464,32 @@ function buildSystemPrompt(scope) {
   ].filter(Boolean).join('\n');
 }
 
+function buildGroupIntroMessage() {
+  return [
+    `🐟 大家好呀～我是「${config.botNickname}」，刚搬来本群报到！`,
+    '平时直接 @我 或者喊「大肥鱼」就能跟我聊天啦，顺带会这些小技能：',
+    '• 🌤 查任意城市实时天气与未来三天预报（比如：@大肥鱼 东京天气）',
+    '• 🎮 B 站游戏攻略精选推荐 & 公开二游情报（比如：@大肥鱼 鸣潮攻略）',
+    '• 📺 群里丢 B 站短链 / 小程序卡片 / X(Twitter) 链接自动帮大家整理要点和翻译',
+    '• 🔍 发图或引用别人的图 @我「搜图 / 哪一集 / 翻译」直接找出处和番剧集数',
+    '以后请多多指教，祝群里天天出金不歪～✨',
+  ].join('\n');
+}
+
+async function maybeSendGroupIntro(groupId, { force = false } = {}) {
+  const gid = String(groupId || '').trim();
+  if (!gid) return false;
+  if (!Array.isArray(config.introSentGroups)) config.introSentGroups = [];
+  if (!force && config.introSentGroups.includes(gid)) return false;
+  const ok = await sendQqGroup(gid, buildGroupIntroMessage());
+  if (ok) {
+    if (!config.introSentGroups.includes(gid)) config.introSentGroups.push(gid);
+    saveConfig();
+    log(`sent group self-intro to ${gid}`);
+  }
+  return ok;
+}
+
 // =========================================================================
 // Owner Highest-Priority Control Commands (In-Group or Private DM)
 // =========================================================================
@@ -501,6 +532,11 @@ async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText }) {
     if (!config.allowedGroups.includes(gid)) config.allowedGroups.push(gid);
     saveConfig();
     sendOwnerTelegram(`✅ 【QQ白名单】已将群 ${gid} 加入白名单，现在可以 @大肥鱼 聊天了！`).catch(() => {});
+    maybeSendGroupIntro(gid).catch(() => {});
+    return true;
+  }
+  if (isGroup && /^(?:\/group_intro|自我介绍)$/i.test(t)) {
+    await maybeSendGroupIntro(groupId, { force: true });
     return true;
   }
   if (isGroup && /^(?:\/deny_group|移除白名单|退出白名单)$/i.test(t)) {
@@ -546,11 +582,30 @@ async function onOneBotEvent(evt) {
           saveConfig();
         }
         log(`auto-accepted owner group invite ${gid} & whitelisted: ok=${Boolean(r && r.retcode === 0)}`);
-        sendOwnerTelegram(`🎉 QQ 小号已自动接受主人邀请入群（群号 ${gid}）并自动加入白名单！现在群里可以直接 @${config.botNickname} 开聊啦～`).catch(() => {});
+        sendOwnerTelegram(`🎉 QQ 小号已自动接受主人邀请入群（群号 ${gid}）并自动加入白名单！稍后自动向群里打招呼～`).catch(() => {});
+        setTimeout(() => { maybeSendGroupIntro(gid).catch(() => {}); }, 3500);
       } else {
         log(`ignored non-owner group invite group=${gid} inviter=${inviter}`);
       }
       return;
+    }
+    return;
+  }
+
+  // Auto-intro when bot itself joins an allowed group (e.g. direct pull by owner)
+  if (evt.post_type === 'notice' && evt.notice_type === 'group_increase') {
+    const uid = String(evt.user_id || '');
+    const gid = String(evt.group_id || '');
+    const op = String(evt.operator_id || '');
+    if (botSelfId && uid === botSelfId && gid) {
+      if (op === String(config.ownerQq) && !config.allowedGroups.includes(gid)) {
+        config.allowedGroups.push(gid);
+        saveConfig();
+        sendOwnerTelegram(`🎉 检测到主人将小号直接拉入群 ${gid}，已自动加白名单并发送入群自我介绍！`).catch(() => {});
+      }
+      if (!config.groupWhitelistEnabled || config.allowedGroups.includes(gid)) {
+        setTimeout(() => { maybeSendGroupIntro(gid).catch(() => {}); }, 3000);
+      }
     }
     return;
   }
@@ -667,7 +722,7 @@ async function onOneBotEvent(evt) {
           const tr = await llm.complete(
             '你是精准简洁的推文翻译官。只输出自然流畅的中文翻译，不加多余解释；若涉及敏感政治暴力违法，只回复 [BLOCK]。',
             [{ role: 'user', content: tw.rawText.slice(0, 600) }],
-            { maxTokens: 240, fastOnly: true },
+            { maxTokens: 240 },
           );
           if (tr.ok && !/\[BLOCK\]/i.test(tr.text)) zhTrans = tr.text;
         }
