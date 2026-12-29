@@ -215,8 +215,8 @@ function createFuAssistant({ dataDir, memoryFile, sendQqPrivate, notifyOwnerTele
       return `✅ 已取消提醒：${removed.label} — ${removed.text}`;
     }
 
-    // 4. Add reminder (natural Chinese or /remind)
-    if (/^\/remind\b|提醒我/.test(t)) {
+    // 4. Add reminder (natural Chinese or /remind; let SLG module handle 三谋/率土 per-server reminders)
+    if ((/^\/remind\b|提醒我/.test(t)) && !/三谋|三国[:：]?谋定天下|率土/.test(t)) {
       const parsed = parseSimpleReminderTime(t);
       if (!parsed) {
         return '⏰ 没听清具体时间哦～可以这样说：\n• 30分钟后提醒我喝水\n• 明天上午10点提醒我抢票\n• 每天22点提醒我护肤';

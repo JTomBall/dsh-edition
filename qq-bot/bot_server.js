@@ -30,6 +30,7 @@ const { createXMediaHandler } = require('./modules/mod_x_media');
 const { createXCardRenderer } = require('./modules/mod_x_card');
 const { createImgTranslateHandler } = require('./modules/mod_img_translate');
 const { createGameCalendarModule } = require('./modules/mod_game_calendar');
+const { createSlgTrackerModule } = require('./modules/mod_slg_tracker');
 const { sanitizeNow } = require('./memory_sanitizer');
 
 const STACK_DIR = process.env.QQ_STACK_DIR || path.join(process.env.HOME || '', 'qq-bot-stack');
@@ -241,7 +242,13 @@ const gameCalMod = createGameCalendarModule({
 });
 gameCalMod.start();
 gameCalMod.startFuDailyScheduler(config.fuQq);
-const modules = createModuleRegistry([gameCalMod.pluginModule]);
+const slgTrackerMod = createSlgTrackerModule({
+  dataDir: path.join(STACK_DIR, 'data'),
+  sendQqPrivate,
+  sendQqGroup,
+  log,
+});
+const modules = createModuleRegistry([gameCalMod.pluginModule, slgTrackerMod]);
 const fuAssistant = createFuAssistant({
   dataDir: BRAIN_DIR,
   memoryFile: path.join(MEMORY_DIR, 'fu-memory.json'),
@@ -857,8 +864,8 @@ function detectAmbientGroupIntent({ cleanText, imageUrls, hasRecentTweet, hasQuo
   if (imageUrls.length > 0 && /^(?:帮我)?(?:搜图|搜一下图|查出处|找原图|哪一集|什么番)[？?]?$/i.test(t)) {
     return { triggered: true, kind: 'module' };
   }
-  // 5. Direct game calendar queries without needing @bot
-  if (/^(?:查一下?|看看)?(?:二游日历|游戏日历|查二游|最近二游更新|卡池日历)[？?]?$/i.test(t)) {
+  // 5. Direct game calendar & SLG queries without needing @bot
+  if (/^(?:查一下?|看看)?(?:二游日历|游戏日历|查二游|最近二游更新|卡池日历|查三谋|查率土|查率土公告|查三谋公告|我的区服|slg帮助)[？?]?$/i.test(t)) {
     return { triggered: true, kind: 'module' };
   }
   return { triggered: false };
@@ -1514,10 +1521,11 @@ async function onOneBotEvent(evt) {
   const targetDelay = isGroup ? (isOwner ? 800 : humanDelayMs()) : 400;
 
   try {
-    // 8. Try pluggable public modules first (weather, Bilibili guide, image search, gacha info)
+    // 8. Try pluggable public modules first (game calendar, SLG tracker, weather, Bilibili guide, image search, gacha info)
     const modRes = await modules.dispatch({
       scope,
       senderQq,
+      groupId,
       cleanText: parsed.cleanText,
       imageUrls,
       quotedText,
