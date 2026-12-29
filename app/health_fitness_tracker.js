@@ -90,7 +90,8 @@ function defaultState() {
       },
     ],
     gymCheckins: [],   // [{ id, gymId, day, at, durationMin, note, source }]
-    smokingLogs: [],   // [{ id, day, at, count, brand, tarMg, note, source }]
+    smokingLogs: [],   // [{ id, day, at, count, brand, tarMg, nicotineMg, note, source }]
+    tobaccoLibrary: [], // [{ id, brand, type, tarMg, nicotineMg, packInfo, priceJpy, notes, createdAt, updatedAt }]
   };
 }
 
@@ -119,6 +120,7 @@ class HealthFitnessTracker {
             gyms: Array.isArray(raw.gyms) && raw.gyms.length ? raw.gyms : def.gyms,
             gymCheckins: Array.isArray(raw.gymCheckins) ? raw.gymCheckins.slice(-400) : [],
             smokingLogs: Array.isArray(raw.smokingLogs) ? raw.smokingLogs.slice(-1200) : [],
+            tobaccoLibrary: Array.isArray(raw.tobaccoLibrary) ? raw.tobaccoLibrary.slice(-100) : [],
           };
         }
       }
@@ -739,6 +741,7 @@ class HealthFitnessTracker {
         targetWeightKg: this.state.profile.targetWeightKg || null,
       },
       smokingSummary: this.getSmokingSummary(nowMs),
+      tobaccoLibrary: Array.isArray(this.state.tobaccoLibrary) ? this.state.tobaccoLibrary : [],
       vitals,
       todayMeals,
       recentMeals,
@@ -876,18 +879,75 @@ class HealthFitnessTracker {
     return { ok: true, meal };
   }
 
-  logSmoke({ count = 1, brand = '中南海 8mg', tarMg = 8, note = '', day = '', at = 0, source = 'manual' } = {}) {
+  upsertTobaccoBrand(spec = {}) {
+    const brand = String(spec.brand || spec.name || '').trim().slice(0, 60);
+    if (!brand) return { ok: false, error: '銘柄名称不能为空' };
+    this.state.tobaccoLibrary = Array.isArray(this.state.tobaccoLibrary) ? this.state.tobaccoLibrary : [];
+    const key = brand.toLowerCase();
+    const existing = this.state.tobaccoLibrary.find((x) => x && (x.id === spec.id || String(x.brand || '').toLowerCase() === key));
+    const now = Date.now();
+    const tarVal = (spec.tarMg !== undefined && spec.tarMg !== null && spec.tarMg !== '' && Number.isFinite(Number(spec.tarMg)))
+      ? Number(Number(spec.tarMg).toFixed(1)) : null;
+    const nicVal = (spec.nicotineMg !== undefined && spec.nicotineMg !== null && spec.nicotineMg !== '' && Number.isFinite(Number(spec.nicotineMg)))
+      ? Number(Number(spec.nicotineMg).toFixed(2)) : null;
+    const rec = {
+      id: (existing && existing.id) || ('tob_' + crypto.randomBytes(4).toString('hex')),
+      brand,
+      type: String(spec.type || (existing && existing.type) || '紙巻たばこ').slice(0, 30),
+      tarMg: tarVal !== null ? tarVal : (existing ? existing.tarMg : null),
+      nicotineMg: nicVal !== null ? nicVal : (existing ? existing.nicotineMg : null),
+      packInfo: String(spec.packInfo || (existing && existing.packInfo) || '').slice(0, 40),
+      priceJpy: Number(spec.priceJpy ?? (existing && existing.priceJpy) ?? 0) || 0,
+      notes: String(spec.notes || (existing && existing.notes) || '').slice(0, 160),
+      createdAt: (existing && existing.createdAt) || now,
+      updatedAt: now,
+    };
+    if (existing) Object.assign(existing, rec);
+    else this.state.tobaccoLibrary.unshift(rec);
+    // Backfill matching smoking logs missing nicotineMg/tarMg
+    for (const lg of (this.state.smokingLogs || [])) {
+      if (lg && String(lg.brand || '').toLowerCase().includes(key.slice(0, 3))) {
+        if (rec.tarMg != null && lg.tarMg == null) lg.tarMg = rec.tarMg;
+        if (rec.nicotineMg != null && (lg.nicotineMg == null || lg.nicotineMg === undefined)) lg.nicotineMg = rec.nicotineMg;
+      }
+    }
+    this._save();
+    return { ok: true, item: rec, total: this.state.tobaccoLibrary.length };
+  }
+
+  deleteTobaccoBrand(id) {
+    this.state.tobaccoLibrary = Array.isArray(this.state.tobaccoLibrary) ? this.state.tobaccoLibrary : [];
+    const before = this.state.tobaccoLibrary.length;
+    this.state.tobaccoLibrary = this.state.tobaccoLibrary.filter((x) => x && x.id !== id);
+    if (this.state.tobaccoLibrary.length === before) return { ok: false, error: '未找到该銘柄' };
+    this._save();
+    return { ok: true };
+  }
+
+  logSmoke({ count = 1, brand = '', tarMg = null, nicotineMg = null, note = '', day = '', at = 0, source = 'manual' } = {}) {
     const n = Math.max(1, Math.min(20, Math.round(Number(count) || 1)));
     const ts = Number(at) > 0 ? Number(at) : Date.now();
     const dayKey = day ? normalizeDayKey(day) : getJstDayKey(ts);
-    const cleanBrand = String(brand || '中南海 8mg').trim().slice(0, 40) || '中南海 8mg';
+    const lib = Array.isArray(this.state.tobaccoLibrary) ? this.state.tobaccoLibrary : [];
+    const rawBrand = String(brand || '').trim();
+    const matched = rawBrand
+      ? lib.find((x) => x && (String(x.brand || '').toLowerCase().includes(rawBrand.toLowerCase()) || rawBrand.toLowerCase().includes(String(x.brand || '').toLowerCase().slice(0, 3))))
+      : (lib[0] || null);
+    const cleanBrand = (matched && matched.brand) || rawBrand || '中南海 ライト 8mg';
+    const effTar = (tarMg !== null && tarMg !== undefined && tarMg !== '' && Number.isFinite(Number(tarMg)))
+      ? Number(Number(tarMg).toFixed(1))
+      : (matched && matched.tarMg != null ? matched.tarMg : null);
+    const effNic = (nicotineMg !== null && nicotineMg !== undefined && nicotineMg !== '' && Number.isFinite(Number(nicotineMg)))
+      ? Number(Number(nicotineMg).toFixed(2))
+      : (matched && matched.nicotineMg != null ? matched.nicotineMg : null);
     const entry = {
       id: 'smk_' + crypto.randomBytes(4).toString('hex'),
       day: dayKey,
       at: ts,
       count: n,
-      brand: cleanBrand,
-      tarMg: Number.isFinite(Number(tarMg)) ? Number(tarMg) : 8,
+      brand: cleanBrand.slice(0, 60),
+      tarMg: effTar,
+      nicotineMg: effNic,
       note: String(note || '').trim().slice(0, 120),
       source: String(source || 'manual'),
     };
@@ -925,13 +985,16 @@ class HealthFitnessTracker {
         at: x.at,
         hm: fmtHm(x.at),
         count: Number(x.count) || 1,
-        brand: x.brand || '中南海 8mg',
-        tarMg: x.tarMg ?? 8,
+        brand: x.brand || '中南海 ライト 8mg',
+        tarMg: x.tarMg ?? null,
+        nicotineMg: x.nicotineMg ?? null,
         note: x.note || '',
         gapMin,
       };
     });
     const todayCount = todayRaw.reduce((a, x) => a + (Number(x.count) || 1), 0);
+    const todayTarMg = Number(todayRaw.reduce((a, x) => a + (Number(x.tarMg) || 0) * (Number(x.count) || 1), 0).toFixed(1));
+    const todayNicotineMg = Number(todayRaw.reduce((a, x) => a + (Number(x.nicotineMg) || 0) * (Number(x.count) || 1), 0).toFixed(2));
     const lastEntry = all.length ? all[all.length - 1] : null;
     const sinceLastMin = lastEntry && lastEntry.at ? Math.max(0, Math.round((nowMs - lastEntry.at) / 60000)) : null;
 
@@ -950,10 +1013,12 @@ class HealthFitnessTracker {
     return {
       today,
       todayCount,
+      todayTarMg,
+      todayNicotineMg,
       todayLogs,
       lastAt: lastEntry ? lastEntry.at : 0,
       lastHm: lastEntry && lastEntry.at ? fmtHm(lastEntry.at) : '',
-      lastBrand: (lastEntry && lastEntry.brand) || '中南海 8mg',
+      lastBrand: (lastEntry && lastEntry.brand) || '中南海 ライト 8mg',
       sinceLastMin,
       weekCount,
       weekAvg: weekActiveDays > 0 ? Number((weekCount / weekActiveDays).toFixed(1)) : 0,

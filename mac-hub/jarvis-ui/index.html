@@ -1232,7 +1232,7 @@
         <div class="kb-kpi"><div class="kb-kpi-lbl">🔥 运动活动消耗</div><div class="kb-kpi-val" id="hfKpiBurn" style="color:#10b981;">0 kcal</div><div class="kb-kpi-sub" id="hfKpiBurnSub">基础代谢 — · 净收支 —</div></div>
         <div class="kb-kpi"><div class="kb-kpi-lbl">👣 今日步数 / 运动量</div><div class="kb-kpi-val" id="hfKpiSteps">0 步</div><div class="kb-kpi-sub" id="hfKpiMoveSub">锻炼 0 分钟 · 0.00 km</div></div>
         <div class="kb-kpi"><div class="kb-kpi-lbl">⚖️ 最新体重变化</div><div class="kb-kpi-val" id="hfKpiWeight" style="color:#38bdf8;">—</div><div class="kb-kpi-sub" id="hfKpiWeightSub">7日变化 — · 体脂 —</div></div>
-        <div class="kb-kpi"><div class="kb-kpi-lbl">🚬 今日吸烟记录</div><div class="kb-kpi-val" id="hfKpiSmoke" style="color:#f59e0b;">0 支</div><div class="kb-kpi-sub" id="hfKpiSmokeSub">今日暂无记录</div><div style="display:flex;gap:5px;margin-top:6px;"><button class="btn-primary" style="padding:3px 9px;font-size:11px;" onclick="hfLogSmoke()">+1 支</button><button class="btn-ghost" style="padding:3px 8px;font-size:11px;" onclick="hfUndoSmoke()">↩ 撤销</button></div></div>
+        <div class="kb-kpi"><div class="kb-kpi-lbl">🚬 今日吸烟与銘柄</div><div class="kb-kpi-val" id="hfKpiSmoke" style="color:#f59e0b;">0 支</div><div class="kb-kpi-sub" id="hfKpiSmokeSub">今日暂无记录</div><div style="display:flex;gap:4px;margin-top:6px;flex-wrap:wrap;"><select id="hfSmokeBrandSel" style="font-size:11px;padding:3px 5px;max-width:128px;"></select><button class="btn-primary" style="padding:3px 9px;font-size:11px;" onclick="hfLogSmoke()">+1</button><button class="btn-ghost" style="padding:3px 7px;font-size:11px;" onclick="hfUndoSmoke()">↩</button></div></div>
       </div>
     </div>
 
@@ -2974,10 +2974,17 @@ function renderHealthDashboard(d) {
   const smTimes = Array.isArray(sm.todayLogs) && sm.todayLogs.length
     ? sm.todayLogs.map((x) => x.hm).join(' / ')
     : '今日未记录';
-  const smSince = sm.sinceLastMin != null
-    ? (sm.sinceLastMin >= 60 ? `${Math.floor(sm.sinceLastMin / 60)}h${sm.sinceLastMin % 60}m前` : `${sm.sinceLastMin}分前`)
-    : '';
-  setT('hfKpiSmokeSub', `${sm.lastBrand || '中南海 8mg'} · ${smTimes}${smSince ? ' · 距上次 ' + smSince : ''}`);
+  const smTn = sm.todayTarMg > 0 ? ` · T ${sm.todayTarMg}mg / N ${sm.todayNicotineMg}mg` : '';
+  setT('hfKpiSmokeSub', `${smTimes}${smTn}`);
+  const sbSel = document.getElementById('hfSmokeBrandSel');
+  if (sbSel) {
+    const tob = Array.isArray(d.tobaccoLibrary) && d.tobaccoLibrary.length
+      ? d.tobaccoLibrary
+      : [{ brand: '中南海 ライト 8mg', tarMg: 8, nicotineMg: 0.7 }];
+    const curVal = sbSel.value;
+    sbSel.innerHTML = tob.map((t) => `<option value="${esc(t.brand)}">${esc(t.brand)}${t.tarMg != null ? ` (${t.tarMg}/${t.nicotineMg ?? '-'})` : ''}</option>`).join('');
+    if (curVal && tob.some((t) => t.brand === curVal)) sbSel.value = curVal;
+  }
 
   const mealBox = document.getElementById('hfMealList');
   const meals = Array.isArray(d.todayMeals) && d.todayMeals.length ? d.todayMeals : (Array.isArray(d.recentMeals) ? d.recentMeals.slice(0, 6) : []);
@@ -3221,7 +3228,9 @@ async function hfDeleteMeal(mealId) {
     if (r && r.ok) { showToast('🗑 已删除饮食记录'); refreshHealthTab(false); }
   } catch {}
 }
-async function hfLogSmoke(brand = '中南海 8mg') {
+async function hfLogSmoke(brandArg) {
+  const sel = document.getElementById('hfSmokeBrandSel');
+  const brand = brandArg || (sel && sel.value) || '中南海 ライト 8mg';
   try {
     const r = await apiFetch('/api/health/fitness/smoke', { method: 'POST', body: JSON.stringify({ count: 1, brand }), timeoutMs: 7000 });
     if (r && r.ok && r.summary) {

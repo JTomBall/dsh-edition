@@ -3499,9 +3499,10 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     }
     const s = healthFitness.getSmokingSummary();
     const times = (s.todayLogs || []).length
-      ? s.todayLogs.map((x, i) => `• #${i + 1} ${x.hm} · ${x.brand}${x.gapMin != null ? `（距上一支 ${x.gapMin >= 60 ? Math.floor(x.gapMin / 60) + '小时' + (x.gapMin % 60) + '分' : x.gapMin + '分钟'}）` : ''}`).join('\n')
+      ? s.todayLogs.map((x, i) => `• #${i + 1} ${x.hm} · ${x.brand}${x.tarMg != null ? `（T:${x.tarMg}mg${x.nicotineMg != null ? `/N:${x.nicotineMg}mg` : ''}）` : ''}${x.gapMin != null ? ` · 间隔 ${x.gapMin >= 60 ? Math.floor(x.gapMin / 60) + '小时' + (x.gapMin % 60) + '分' : x.gapMin + '分钟'}` : ''}`).join('\n')
       : '• 今日暂无吸烟记录';
-    await notifier.sendTelegramMessage(`🚬 今日吸烟记录（${s.today}）：共 **${s.todayCount} 支**\n${times}\n• 近7日累计：${s.weekCount} 支（日均 ${s.weekAvg} 支）`, { chatId, replyMarkup: smokeMarkup });
+    const tnLine = s.todayTarMg > 0 ? `\n• 今日累计摄入：タール **${s.todayTarMg} mg** ｜ ニコチン **${s.todayNicotineMg} mg**` : '';
+    await notifier.sendTelegramMessage(`🚬 今日吸烟记录（${s.today}）：共 **${s.todayCount} 支**${tnLine}\n${times}\n• 近7日累计：${s.weekCount} 支（日均 ${s.weekAvg} 支）`, { chatId, replyMarkup: smokeMarkup });
     return;
   }
 
@@ -6448,6 +6449,19 @@ async function unlockTicket() {
       if (u.pathname === '/api/health/fitness/smoke/undo' && req.method === 'POST') {
         const body = await readJsonBody(req);
         const r = healthFitness.undoLastSmoke((body && body.day) || '');
+        return send(r && r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/health/fitness/tobacco' && req.method === 'GET') {
+        return send(200, { ok: true, items: healthFitness.state.tobaccoLibrary || [] });
+      }
+      if (u.pathname === '/api/health/fitness/tobacco' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = healthFitness.upsertTobaccoBrand(body || {});
+        return send(r && r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/health/fitness/tobacco/delete' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = healthFitness.deleteTobaccoBrand(body && body.id);
         return send(r && r.ok ? 200 : 400, r);
       }
       if (u.pathname === '/api/sync/diff' && req.method === 'GET') {
