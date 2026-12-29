@@ -726,7 +726,7 @@ const BUILTIN_SCRIPTS = [
     beats: [
       {
         speaker: 'fish',
-        template: '{{text}} 顺便偷看了一眼你的手表，今天 HRV 飙到 {{hrv}} 毫秒，静息心率稳在 {{rhr}}，满血复活啦！',
+        template: '{{text}} 顺便偷看了一眼你的手表，现在 HRV 飙到 {{hrv}} 毫秒，静息心率稳在 {{rhr}}，满血复活啦！',
         bubblePrefix: '🐟 大肥鱼：',
         emotion: 'excited',
         lipSync: true,
