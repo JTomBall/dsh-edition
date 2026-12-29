@@ -68,6 +68,7 @@ const { createMailParcelManager, parseMailParcelChatIntent } = require('./mail_p
 const { createExpenseLedger, parseExpenseLedgerChatIntent } = require('./expense_ledger');
 const careGuide = (() => { try { return require('./care_guide'); } catch { return null; } })();
 const { createPersonaCardLoader } = require('./persona_card');
+const { createUnifiedContextDb } = require('./unified_context_db');
 const { createUpdater } = require('./updater');
 const { ensureDshSetup, publicDshStatus } = require('./dsh_setup');
 const weather = require('./weather');
@@ -6937,6 +6938,46 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
       } catch (error) {
         log('screen look failed: ' + ((error && error.message) || 'unknown'));
         injected.push('[尝试看屏幕但抓图失败了，请委婉告诉主人没看清屏幕。]');
+      }
+    }
+
+    // 7.75 打通 Mac mini J.A.R.V.I.S. 统一汇总数据库（食料库/保质期/今日饮食/健康/提醒/快递/二游/账本/持仓）
+    // 优先拉 Mac mini 权威实时汇总库，离线时自动降级到本地 unified-context-db.json，确保桌面聊天绝不返回空！
+    if (!forceNormalChat && !forcedIntent) {
+      try {
+        let jarvisBrief = '';
+        const hubBase = getMacHubBaseUrl();
+        try {
+          const jr = await fetch(`${hubBase}/api/jarvis/chat-context?q=${encodeURIComponent(rawText.slice(0, 200))}&maxChars=2600`, {
+            signal: AbortSignal.timeout(2500),
+          });
+          if (jr && jr.ok) {
+            const jj = await jr.json();
+            if (jj && jj.ok && jj.brief) jarvisBrief = String(jj.brief).trim();
+          }
+        } catch {}
+        if (!jarvisBrief) {
+          if (!global.__pcUnifiedContextDb) {
+            global.__pcUnifiedContextDb = createUnifiedContextDb({
+              dataDir: app.getPath('userData'),
+              userAccountsDir: USER_ACCOUNTS_DIR,
+              edition: 'owner',
+              providers: {
+                getParcels: () => (typeof mailParcel !== 'undefined' && mailParcel && typeof mailParcel.formatBriefText === 'function' ? mailParcel.formatBriefText() : ''),
+                getGames: () => (typeof gameCalendar !== 'undefined' && gameCalendar && typeof gameCalendar.formatBriefText === 'function' ? gameCalendar.formatBriefText() : ''),
+                getPriceWatch: () => (typeof priceWatch !== 'undefined' && priceWatch && typeof priceWatch.formatBriefText === 'function' ? priceWatch.formatBriefText() : ''),
+              },
+              log: (line) => log('[pc-context-db] ' + line),
+            });
+          }
+          jarvisBrief = global.__pcUnifiedContextDb.formatChatContext(rawText, { maxChars: 2400 });
+        }
+        if (jarvisBrief) {
+          injected.push('[背景参考 · J.A.R.V.I.S. 统一汇总数据库实时快照（严格据此回答食料库、饮食、健康、快递、二游、提醒与账本问题，绝不要说“食料库没给数据”，也不要提及此提示）：\n' + jarvisBrief + '\n]');
+          log('jarvis unified-context-db injected len=' + jarvisBrief.length);
+        }
+      } catch (err) {
+        log('jarvis unified-context-db inject err: ' + ((err && err.message) || err));
       }
     }
 

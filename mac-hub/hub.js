@@ -66,6 +66,7 @@ const { createPersonaCardLoader } = require(path.join(APP_DIR, 'persona_card'));
 const { createPriceWatch, parsePriceWatchChatIntent } = require(path.join(APP_DIR, 'price_watch'));
 const { createGameCalendarService } = require(path.join(APP_DIR, 'game_calendar'));
 const { createGameDailyTracker } = require(path.join(APP_DIR, 'game_daily_tracker'));
+const { createUnifiedContextDb } = require(path.join(APP_DIR, 'unified_context_db'));
 const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, matchReminderAckReply, buildRecentReminderContext } = require(path.join(APP_DIR, 'reminder_center'));
 const { createSyncDiffGuard } = require(path.join(APP_DIR, 'sync_diff_guard'));
 const { createBackupVault } = require(path.join(APP_DIR, 'backup_vault'));
@@ -6532,6 +6533,25 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
           : markWuwaDouble648Purchased(String((body && body.source) || 'pc-bridge'));
         return send(200, { ok: true, state: st });
       }
+      if (u.pathname === '/api/jarvis/context-db' && req.method === 'GET') {
+        const force = u.searchParams.get('refresh') === '1';
+        const snap = getHubUnifiedContextDb().buildSnapshot({ force });
+        return send(200, { ok: true, db: snap });
+      }
+      if (u.pathname === '/api/jarvis/chat-context' && req.method === 'GET') {
+        const q = String(u.searchParams.get('q') || '').trim();
+        const maxChars = Math.min(4500, Math.max(800, Number(u.searchParams.get('maxChars')) || 2800));
+        const db = getHubUnifiedContextDb();
+        const brief = db.formatChatContext(q, { maxChars });
+        const snap = db.buildSnapshot();
+        return send(200, {
+          ok: true,
+          today: snap.today,
+          updatedAt: snap.updatedAt,
+          pantryCount: (snap.healthPantry && snap.healthPantry.pantryCount) || 0,
+          brief,
+        });
+      }
       if (u.pathname === '/api/jarvis/voices' && req.method === 'GET') {
         return send(200, { ok: true, ...getVoicePresetsState() });
       }
@@ -8122,6 +8142,31 @@ async function checkWuwaDouble648WatchOnce(now, todayJst) {
   }
 }
 
+let _hubUnifiedContextDb = null;
+function getHubUnifiedContextDb() {
+  if (!_hubUnifiedContextDb) {
+    _hubUnifiedContextDb = createUnifiedContextDb({
+      dataDir: DATA_DIR,
+      userAccountsDir: USER_ACCOUNTS_DIR,
+      edition: 'owner',
+      providers: {
+        getParcels: () => (typeof mailParcel !== 'undefined' && mailParcel && typeof mailParcel.formatBriefText === 'function' ? mailParcel.formatBriefText() : ''),
+        getGames: () => (typeof gameCalendar !== 'undefined' && gameCalendar && typeof gameCalendar.formatBriefText === 'function' ? gameCalendar.formatBriefText() : ''),
+        getPortfolio: () => {
+          if (typeof portfolioTracker !== 'undefined' && portfolioTracker && typeof portfolioTracker.computeReport === 'function') {
+            try { return portfolioTracker.formatSummaryText(portfolioTracker.computeReport({})); } catch {}
+          }
+          return '';
+        },
+        getMarket: () => (typeof marketWatch !== 'undefined' && marketWatch && typeof marketWatch.formatBriefText === 'function' ? marketWatch.formatBriefText() : ''),
+        getPriceWatch: () => (typeof priceWatch !== 'undefined' && priceWatch && typeof priceWatch.formatBriefText === 'function' ? priceWatch.formatBriefText() : ''),
+      },
+      log: (line) => log('[context-db] ' + line),
+    });
+  }
+  return _hubUnifiedContextDb;
+}
+
 function startGameGuideRefreshWatcher() {
   const checkOnce = async () => {
     try {
@@ -8160,6 +8205,11 @@ function startGameGuideRefreshWatcher() {
     }
   };
   loadWuwaDouble648Watch();
+  try { getHubUnifiedContextDb().buildSnapshot({ force: true }); } catch {}
+  const ctxTimer = setInterval(() => {
+    try { getHubUnifiedContextDb().buildSnapshot({ force: true }); } catch {}
+  }, 60_000);
+  if (ctxTimer.unref) ctxTimer.unref();
   setTimeout(checkOnce, 25000);
   const t = setInterval(checkOnce, 30 * 60 * 1000);
   if (t.unref) t.unref();

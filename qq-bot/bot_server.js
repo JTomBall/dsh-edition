@@ -38,6 +38,7 @@ const { createGroupPriceWatchModule } = require('./modules/mod_group_price_watch
 const { createGameDailyModule } = require('./modules/mod_game_daily');
 const { createPersonalLifeModules } = require('./modules/mod_personal_life');
 const { createVisionBridge } = require('./modules/mod_vision_bridge');
+const { createQqUserSummaryDb } = require('./modules/context_db');
 const { sanitizeNow } = require('./memory_sanitizer');
 
 const STACK_DIR = process.env.QQ_STACK_DIR || path.join(process.env.HOME || '', 'qq-bot-stack');
@@ -291,6 +292,7 @@ const slgTrackerMod = createSlgTrackerModule({
 });
 const ctxStore = createContextCheckpointStore({ memoryDir: MEMORY_DIR, log });
 const visionBridge = createVisionBridge({ stackDir: STACK_DIR, callOneBot, llm, log });
+const qqUserSummaryDb = createQqUserSummaryDb({ stackDir: STACK_DIR, fuQq: config.fuQq, log });
 const publicUtilsMods = createPublicUtilsModules({
   stackDir: STACK_DIR,
   llm,
@@ -2215,6 +2217,8 @@ async function onOneBotEvent(evt) {
       //    With automatic Gemini Multimodal Vision pre-pass for images, videos, and group media files!
       const sysPrompt = buildSystemPrompt(scope, bucketKey);
       const quoteParts = [];
+      const userDbBlock = qqUserSummaryDb.formatPromptBlock(senderQq, { groupId: isGroup ? groupId : '' });
+      if (userDbBlock) quoteParts.push(userDbBlock);
       if (quotedText) quoteParts.push(`[回复引用消息：${quotedText.slice(0, 260)}]`);
       if (resolvedLinkSummary) quoteParts.push(`[已自动解析的链接内容：\n${resolvedLinkSummary.slice(0, 320)}]`);
       const effectiveChatInput = disambigFallthroughToChatText || parsed.cleanText;
@@ -2591,6 +2595,16 @@ const server = http.createServer(async (req, res) => {
     const gid = String(u.searchParams.get('groupId') || (config.allowedGroups || [])[0] || '').trim();
     const r = await getQqGroupNotices(gid);
     return send(r.ok ? 200 : 500, r);
+  }
+
+  if (u.pathname === '/api/fu/context-db' && req.method === 'GET') {
+    const auth = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    if (!config.fuRelayToken || auth !== config.fuRelayToken) {
+      return send(403, { ok: false, error: 'forbidden' });
+    }
+    const summary = qqUserSummaryDb.collectForUser(config.fuQq, {});
+    const promptBlock = qqUserSummaryDb.formatPromptBlock(config.fuQq, {});
+    return send(200, { ok: true, summary, promptBlock });
   }
 
   if (u.pathname === '/api/group-notice' && req.method === 'POST') {
