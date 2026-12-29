@@ -886,6 +886,7 @@ class MobileNotifier {
             { command: 'screen_pc', description: '远程截取 ASUS 台式机当前桌面发图' },
             { command: 'screen_all', description: '三端连拍（Mac mini + 虚拟机 + 台式机）' },
             { command: 'qq_status', description: 'QQ 沙盒机器人状态面板、待审与记忆池' },
+            { command: 'qq_restart', description: '一键热重启 Mac mini QQ 沙盒机器人' },
             { command: 'qq_mute', description: 'QQ 机器人一键全局急停或单群静音' },
             { command: 'qq_allow', description: 'QQ 群白名单管理（/qq_allow 群号）' },
             { command: 'qq_mem', description: '查看 QQ 群当前脱敏公共记忆池' },

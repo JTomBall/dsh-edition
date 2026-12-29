@@ -3778,11 +3778,12 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     }
   }
 
-  // /qq_* Mac mini 隔离 QQ 机器人远程状态、急停、白名单、记忆查看与 Fu 介绍
-  if (/^\/qq_(status|mute|allow|mem|fu_intro)(?:@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
-    const qm = trimmed.match(/^\/qq_(status|mute|allow|mem|fu_intro)(?:@\w+)?(?:\s+([\s\S]+))?$/i);
-    const sub = String(qm[1] || '').toLowerCase();
-    const arg = String(qm[2] || '').trim();
+  // /qq_* + 自然语言热重启 Mac mini 隔离 QQ 机器人（状态、热重启、急停、白名单、记忆查看与 Fu 介绍）
+  const RESTART_QQ_BOT_RE = /^(?:(?:大肥鱼|小肥鱼|哈基米|你)[,，\s]*)?(?:请|帮我|麻烦|赶紧|快)?(?:把)?(?:(?:QQ|qq)\s*(?:沙盒)?(?:机器人|大肥鱼|小号|bot)|(?:群|QQ群|qq群)\s*(?:机器人|bot))(?:卡住了|卡了|抽风了|有点卡)?(?:给我|帮我)?(?:热重启|重启|重新启动|重开|刷新)(?:一下|下|吧)?[吧呀呢哦~～!！。.]*$|^(?:(?:大肥鱼|小肥鱼|哈基米|你)[,，\s]*)?(?:请|帮我|麻烦|赶紧|快)?(?:热重启|重启|重新启动|重开)(?:一下|下)?(?:那个|一下)?(?:(?:QQ|qq)\s*(?:沙盒)?(?:机器人|大肥鱼|小号|bot)|(?:群|QQ群|qq群)\s*(?:机器人|bot))[吧呀呢哦~～!！。.]*$/i;
+  if (/^\/qq_(status|mute|allow|mem|fu_intro|restart)(?:@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed) || RESTART_QQ_BOT_RE.test(trimmed)) {
+    const qm = trimmed.match(/^\/qq_(status|mute|allow|mem|fu_intro|restart)(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    const sub = qm ? String(qm[1] || '').toLowerCase() : 'restart';
+    const arg = qm ? String(qm[2] || '').trim() : '';
     const callQq = async (p, method = 'GET', body = null) => {
       try {
         const res = await fetch(`http://127.0.0.1:18798${p}`, {
@@ -3799,15 +3800,33 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     const qqMarkup = {
       inline_keyboard: [
         [
+          { text: '♻️ 热重启 QQ 机器人', callback_data: 'qq:restart' },
           { text: '🔇/🔊 切换全局急停', callback_data: 'qq:mute' },
+        ],
+        [
           { text: '🔄 强刷脱敏记忆', callback_data: 'qq:sync_mem' },
+          { text: '📊 刷新 QQ 状态', callback_data: 'qq:status' },
         ],
         [
           { text: '🤝 发 Fu 自我介绍', callback_data: 'qq:fu_intro' },
-          { text: '📊 刷新 QQ 状态', callback_data: 'qq:status' },
         ],
       ],
     };
+    if (sub === 'restart') {
+      try {
+        const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
+        await new Promise((resolve, reject) => {
+          execFile('launchctl', ['kickstart', '-k', `gui/${uid}/com.fishpet.qqbot`], { timeout: 10000 }, (err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        });
+        await notifier.sendTelegramMessage('♻️ 已向 Mac mini 发出 **QQ 沙盒机器人热重启** 指令（`com.fishpet.qqbot`），约 2~3 秒后自动重连上线并回报状态～', { chatId, replyMarkup: qqMarkup });
+      } catch (e) {
+        await notifier.sendTelegramMessage(`⚠️ 热重启 QQ 机器人失败：${(e && e.message) || e}`, { chatId, replyMarkup: qqMarkup });
+      }
+      return;
+    }
     if (sub === 'mute') {
       const r = await callQq('/api/mute', 'POST', arg ? { groupId: arg, muted: true } : {});
       await notifier.sendTelegramMessage(
@@ -4072,6 +4091,11 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
   }
   if (String(data || '').startsWith('qq:')) {
     const sub = String(data || '').slice(3);
+    if (sub === 'restart') {
+      await notifier.answerCallbackQuery(callbackQueryId, '正在热重启 QQ 机器人…');
+      await handleTelegramCommand({ chatId, text: '/qq_restart', notifier });
+      return;
+    }
     if (sub === 'mute') {
       await notifier.answerCallbackQuery(callbackQueryId, '正在切换 QQ 急停状态…');
       await handleTelegramCommand({ chatId, text: '/qq_mute', notifier });
@@ -7132,6 +7156,20 @@ async function unlockTicket() {
         const r = healthFitness.recordGymCheckin(body || {});
         return send(r && r.ok ? 200 : 400, r);
       }
+      if (u.pathname === '/api/qq/restart' && req.method === 'POST') {
+        try {
+          const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
+          await new Promise((resolve, reject) => {
+            execFile('launchctl', ['kickstart', '-k', `gui/${uid}/com.fishpet.qqbot`], { timeout: 10000 }, (err) => {
+              if (err) reject(err);
+              else resolve();
+            });
+          });
+          return send(200, { ok: true, restarted: true, service: 'com.fishpet.qqbot' });
+        } catch (e) {
+          return send(500, { ok: false, error: (e && e.message) || String(e) });
+        }
+      }
       if (u.pathname.startsWith('/api/qq/')) {
         const subPath = u.pathname.replace(/^\/api\/qq/, '/api');
         const body = req.method === 'POST' ? await readJsonBody(req) : null;
@@ -7358,6 +7396,9 @@ function boot() {
     { command: 'status', description: 'Mac mini 状态与台式机在线检测' },
     { command: 'sync_diff', description: '立即比对 Mac 与台式机代码/数据差异（每3h自动巡检）' },
     { command: 'say', description: '通过外部声源在 Mac mini 音箱播报' },
+    { command: 'qq_status', description: 'QQ 沙盒机器人状态面板、待审与记忆池' },
+    { command: 'qq_restart', description: '一键热重启 Mac mini QQ 沙盒机器人' },
+    { command: 'qq_mute', description: 'QQ 机器人一键全局急停或单群静音' },
     { command: 'food', description: '检索已拍照建档的常吃食物/调料营养数据库' },
     { command: 'smoke', description: '记录/查看今日吸烟次数、间隔与控烟统计' },
     { command: 'voice', description: '双端声线切换（大肥鱼1/2/3号/旧版、哈基米）与朗读开关' },

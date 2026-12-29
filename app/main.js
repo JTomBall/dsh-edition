@@ -6056,7 +6056,22 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
   }
 
     if (!forceNormalChat && !forcedIntent) {
-    // 0. 聊天快捷重启桌宠
+    // 0. 聊天快捷重启桌宠 / 热重启 QQ 沙盒机器人
+    if (RESTART_QQ_BOT_PATTERN.test(trimmedText)) {
+      emitChatTurn('收到～这就帮主人把 Mac mini 上的 QQ 机器人热重启一下，几秒后自动上线报到！');
+      fetch(`${MAC_HUB_BASE_URL}/api/qq/restart`, {
+        method: 'POST',
+        headers: (() => {
+          const h = { 'Content-Type': 'application/json' };
+          const t = typeof deriveLanPowerToken === 'function' ? deriveLanPowerToken() : '';
+          if (t) h.Authorization = 'Bearer ' + t;
+          return h;
+        })(),
+        body: JSON.stringify({ reason: 'desktop-chat' }),
+        signal: AbortSignal.timeout(10000),
+      }).catch(() => {});
+      return localAck();
+    }
     if (RESTART_PET_PATTERN.test(trimmedText)) {
       emitChatTurn('好呀，我先眨个眼重启一下，马上回来～');
       setTimeout(() => restartPetApp('chat'), 1400);
@@ -7142,6 +7157,7 @@ function refreshTrayMenu() {
 }
 
 const RESTART_PET_PATTERN = /^(?!.*(?:电脑|系统|机器|主机|路由器|网络|手机|服务器|游戏|浏览器|微信|QQ|软件|服务|IDE|VS\s*Code|DSH))(?:(?:大肥鱼|桌宠|小肥鱼|你)[,，\s]*)?(?:请|帮我|麻烦|卡住了|有点卡)?(?:把?(?:桌宠|大肥鱼|小肥鱼|自己|你))?(?:重启|重新启动|重开|刷新)(?:一下|下)?(?:桌宠|大肥鱼|小肥鱼|自己|程序|你)?[吧呀呢哦~～!！。.]*$/i;
+const RESTART_QQ_BOT_PATTERN = /^(?:(?:大肥鱼|小肥鱼|哈基米|你)[,，\s]*)?(?:请|帮我|麻烦|赶紧|快)?(?:把)?(?:(?:QQ|qq)\s*(?:沙盒)?(?:机器人|大肥鱼|小号|bot)|(?:群|QQ群|qq群)\s*(?:机器人|bot))(?:卡住了|卡了|抽风了|有点卡)?(?:给我|帮我)?(?:热重启|重启|重新启动|重开|刷新)(?:一下|下|吧)?[吧呀呢哦~～!！。.]*$|^(?:(?:大肥鱼|小肥鱼|哈基米|你)[,，\s]*)?(?:请|帮我|麻烦|赶紧|快)?(?:热重启|重启|重新启动|重开)(?:一下|下)?(?:那个|一下)?(?:(?:QQ|qq)\s*(?:沙盒)?(?:机器人|大肥鱼|小号|bot)|(?:群|QQ群|qq群)\s*(?:机器人|bot))[吧呀呢哦~～!！。.]*$/i;
 let petRestarting = false;
 let _rollbackManager = null;
 
@@ -10781,18 +10797,22 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     return;
   }
 
-  // 2.9 /qq_* 代理到 Mac mini 隔离 QQ 机器人控制面板与急停/白名单/记忆指令
-  if (/^\/qq_(status|mute|allow|mem|fu_intro)(?:@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
-    const qm = trimmed.match(/^\/qq_(status|mute|allow|mem|fu_intro)(?:@\w+)?(?:\s+([\s\S]+))?$/i);
-    const sub = String(qm[1] || '').toLowerCase();
-    const arg = String(qm[2] || '').trim();
+  // 2.9 /qq_* + 自然语言热重启，代理到 Mac mini 隔离 QQ 机器人控制面板与急停/白名单/记忆指令
+  if (/^\/qq_(status|mute|allow|mem|fu_intro|restart)(?:@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed) || RESTART_QQ_BOT_PATTERN.test(trimmed)) {
+    const qm = trimmed.match(/^\/qq_(status|mute|allow|mem|fu_intro|restart)(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    const sub = qm ? String(qm[1] || '').toLowerCase() : 'restart';
+    const arg = qm ? String(qm[2] || '').trim() : '';
     const callMacQq = async (p, method = 'GET', body = null) => {
       try {
+        const headers = {};
+        const lanTok = typeof deriveLanPowerToken === 'function' ? deriveLanPowerToken() : '';
+        if (lanTok) headers.Authorization = 'Bearer ' + lanTok;
+        if (body) headers['Content-Type'] = 'application/json';
         const res = await fetch(`http://192.168.1.11:18790/api/qq${p}`, {
           method,
-          headers: body ? { 'Content-Type': 'application/json' } : undefined,
+          headers: Object.keys(headers).length ? headers : undefined,
           body: body ? JSON.stringify(body) : undefined,
-          signal: AbortSignal.timeout(9000),
+          signal: AbortSignal.timeout(10000),
         });
         return await res.json();
       } catch (e) {
@@ -10802,15 +10822,28 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     const qqMarkup = {
       inline_keyboard: [
         [
+          { text: '♻️ 热重启 QQ 机器人', callback_data: 'qq:restart' },
           { text: '🔇/🔊 切换全局急停', callback_data: 'qq:mute' },
+        ],
+        [
           { text: '🔄 强刷脱敏记忆', callback_data: 'qq:sync_mem' },
+          { text: '📊 刷新 QQ 状态', callback_data: 'qq:status' },
         ],
         [
           { text: '🤝 发 Fu 自我介绍', callback_data: 'qq:fu_intro' },
-          { text: '📊 刷新 QQ 状态', callback_data: 'qq:status' },
         ],
       ],
     };
+    if (sub === 'restart') {
+      const r = await callMacQq('/restart', 'POST', { reason: 'telegram' });
+      await notifier.sendTelegramMessage(
+        r.ok
+          ? '♻️ 已向 Mac mini 发出 **QQ 沙盒机器人热重启** 指令（`com.fishpet.qqbot`），约 2~3 秒后自动重连上线并回报状态～'
+          : `⚠️ 热重启 QQ 机器人失败：${r.error || '离线'}`,
+        { chatId, replyMarkup: qqMarkup },
+      );
+      return;
+    }
     if (sub === 'mute') {
       const r = await callMacQq('/mute', 'POST', arg ? { groupId: arg, muted: true } : {});
       await notifier.sendTelegramMessage(
@@ -11782,6 +11815,11 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
   }
   if (parts[0] === 'qq') {
     const sub = String(parts[1] || '');
+    if (sub === 'restart') {
+      await notifier.answerCallbackQuery(callbackQueryId, '正在热重启 QQ 机器人…');
+      await handleTelegramCommand({ chatId, text: '/qq_restart', notifier });
+      return;
+    }
     if (sub === 'mute') {
       await notifier.answerCallbackQuery(callbackQueryId, '正在切换 QQ 急停状态…');
       await handleTelegramCommand({ chatId, text: '/qq_mute', notifier });

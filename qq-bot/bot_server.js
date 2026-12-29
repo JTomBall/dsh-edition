@@ -668,9 +668,40 @@ async function maybeSendGroupIntro(groupId, { force = false } = {}) {
 // =========================================================================
 // Owner Highest-Priority Control Commands (In-Group or Private DM)
 // =========================================================================
-async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText }) {
+const OWNER_RESTART_QQ_RE = /^(?!.*(?:电脑|系统|台式机|主机|路由器|网络|手机|服务器|游戏|浏览器|微信|桌宠|中枢|mac|Mac|虚拟机|DSH|空调|灯|指令|功能|代码|为什么|怎么))(?:(?:大肥鱼|肥鱼|鱼鱼|哈基米|小狐狸|你)[,，\s]*)?(?:请|帮我|麻烦|赶紧|快|卡住了|有点卡|抽风了)?(?:把?(?:QQ机器人|qq机器人|QQ小号|qq小号|群机器人|机器人|自己|你|小号|bot))?(?:卡住了|卡了|抽风了|有点卡)?(?:给我|帮我)?(?:热重启|重启|重新启动|重开)(?:一下|下|吧)?(?:QQ机器人|qq机器人|QQ小号|qq小号|群机器人|机器人|自己|你|小号|bot)?[吧呀呢哦~～!！。.]*$/i;
+let qqSelfRestarting = false;
+
+function triggerSelfHotRestart(reason = 'manual') {
+  if (qqSelfRestarting) return false;
+  qqSelfRestarting = true;
+  log(`hot-restarting qq-bot-brain (reason=${reason})...`);
+  try { abortAllAmbientChimes('hot-restart'); } catch {}
+  try { cancelAllPendingEverywhere(); } catch {}
+  try { saveConfig(); } catch {}
+  setTimeout(() => {
+    try { if (obWs) obWs.close(); } catch {}
+    try { server.close(); } catch {}
+    process.exit(0);
+  }, 650);
+  return true;
+}
+
+async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText, atBot = false }) {
   const t = String(cleanText || rawText || '').trim();
+  const raw = String(rawText || t).trim();
   if (!t) return false;
+
+  const isSlashRestart = /^\/(?:qq_)?restart(?:@\w+)?$/i.test(t);
+  const isNaturalRestart = OWNER_RESTART_QQ_RE.test(t) || OWNER_RESTART_QQ_RE.test(raw);
+  const groupRestartExplicit = !isGroup || atBot || /(?:QQ|qq|机器人|大肥鱼|肥鱼|鱼鱼|哈基米|小狐狸|小号|bot|热重启)/i.test(raw);
+  if (isSlashRestart || (isNaturalRestart && groupRestartExplicit)) {
+    const reply = '🔄 收到主人指令，我这就热重启一下，几秒后自动上线报到～';
+    if (isGroup) await sendQqGroup(groupId, reply);
+    else await sendQqPrivate(config.ownerQq, reply);
+    sendOwnerTelegram(`🔄 【QQ 机器人热重启】收到主人 QQ ${isGroup ? `群 ${groupId} ` : '私聊'}指令，正在热重启 com.fishpet.qqbot，几秒后自动上线回报～`).catch(() => {});
+    triggerSelfHotRestart(isGroup ? `owner-group-${groupId}` : 'owner-dm');
+    return true;
+  }
 
   if (/^(?:\/muteall|全局闭嘴|全部闭嘴|全群静音)$/i.test(t)) {
     config.globalMuted = true;
@@ -1024,6 +1055,7 @@ async function onOneBotEvent(evt) {
       groupId,
       cleanText: parsed.cleanText,
       rawText: parsed.text,
+      atBot: parsed.atBot,
     });
     if (handledCtrl) return;
   }
@@ -1779,6 +1811,13 @@ const server = http.createServer(async (req, res) => {
       fu: fuAssistant.getStatus(),
       lastMemorySync: lastSanitizeRes,
     });
+  }
+
+  if (u.pathname === '/api/restart' && req.method === 'POST') {
+    const body = await readBody(req);
+    const reason = String((body && body.reason) || 'api').slice(0, 60);
+    const ok = triggerSelfHotRestart(reason);
+    return send(200, { ok, restarting: true, reason });
   }
 
   if (u.pathname === '/api/mute' && req.method === 'POST') {
