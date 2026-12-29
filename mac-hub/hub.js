@@ -2885,9 +2885,12 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     const first = items[0];
     const isDoc = first.isDoc;
 
-    // 处于 /agy 参谋对话模式且非显式打印/课本/单据/快递指令时：组团多图合并成 1 张确认卡！
+    // 统一智能发图路由菜单：
+    // - 处于 /agy 模式时：所有图片与文件均隔离询问；
+    // - 处于 /chat 模式时：凡发来图片（非显式打印/课本/单据/快递附言），也弹出选人菜单并支持一键自动切换对象！
+    const isImageItem = items.some((it) => !it.isDoc || /^image\//i.test(String(it.mime || '')));
     const explicitSpecialCap = capText && /(?:打印|印一下|打出来|\/print|课本|教材|讲义|教科書|\/lecture|置き配|放哪|门口|邮箱|郵便受け|快递柜|宅配ボックス|定位|快递照|识别|扫描|单据|入日历|写日历|\/scan)/i.test(capText);
-    if (getHubTelegramTarget() === 'agy' && !explicitSpecialCap) {
+    if ((getHubTelegramTarget() === 'agy' || isImageItem) && !explicitSpecialCap) {
       const nowMs = Date.now();
       for (const [k, v] of hubPendingAgyAttachments.entries()) {
         if (!v || v.expiresAt < nowMs) hubPendingAgyAttachments.delete(k);
@@ -2900,21 +2903,27 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
         expiresAt: nowMs + 10 * 60 * 1000,
       });
       const kindLabel = isBatch ? `一组共 ${items.length} 份图片/附件` : (isDoc ? `文件「${first.originalName}」` : '图片');
+      const curTargetLabel = getHubTelegramTarget() === 'agy' ? '🧠 哈基米（/agy）' : '🐟 大肥鱼闲聊（/chat）';
       const capLine = capText ? `\n• 附言：${capText.slice(0, 120)}` : '';
       const hubAttKeyboard = {
         inline_keyboard: [
           [
-            { text: isBatch ? `🧠 全部直接发（${items.length} 份）` : '🧠 直接发给哈基米', callback_data: 'hubagyfile:send:' + token },
-            { text: isBatch ? `✍️ 补备注再发（${items.length} 份）` : '✍️ 添加备注再发', callback_data: 'hubagyfile:note:' + token },
+            { text: isBatch ? `🧠 发哈基米·切/agy（${items.length}份）` : '🧠 发哈基米（切 /agy）', callback_data: 'hubagyfile:send:' + token },
+            { text: isBatch ? `✍️ 补备注发哈基米（${items.length}份）` : '✍️ 补备注发哈基米', callback_data: 'hubagyfile:note:' + token },
           ],
           [
-            { text: isBatch ? `📦 全部交给大肥鱼存档（${items.length} 份）` : '📦 交给大肥鱼上传存档', callback_data: 'hubagyfile:backup:' + token },
+            { text: '🐟 大肥鱼闲聊（切 /chat）', callback_data: 'hubagyfile:chat:' + token },
+            ...(!isDoc ? [{ text: '🍱 记饮食/算热量', callback_data: 'hubagyfile:meal:' + token }] : []),
+          ],
+          [
+            ...(!isDoc ? [{ text: '📄 识别单据入日历', callback_data: 'hubagyfile:scan:' + token }] : []),
+            { text: isBatch ? `📦 仅存备份箱（${items.length}份）` : '📦 仅存备份箱', callback_data: 'hubagyfile:backup:' + token },
             { text: '❌ 取消丢弃', callback_data: 'hubagyfile:cancel:' + token },
           ],
         ],
       };
       await notifier.sendTelegramMessage(
-        `📎 已隔离自动存档（当前正与反重力参谋对话，未写入备份箱也未传给 AI）\n• 附件：${kindLabel}${capLine}\n\n请问要怎么处理？（10 分钟内有效，90 秒未点选会轻轻提醒你一次）`,
+        `📎 已暂存${isBatch ? '这组附件' : '这份附件'}（未擅自上传备份，点选后自动切换对应对象）\n• 当前对象：${curTargetLabel}\n• 附件：${kindLabel}${capLine}\n\n请问要发给谁处理？（10 分钟内有效，90 秒未点选会轻轻提醒你一次）`,
         { chatId, replyMarkup: hubAttKeyboard }
       );
       setTimeout(() => {
@@ -2923,7 +2932,7 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
         const waitingNote = hubPendingAgyAttachmentNote.get(String(chatId));
         if (waitingNote && waitingNote.token === token) return;
         notifier.sendTelegramMessage(
-          `⏰ 轻提醒一下：你刚才发来的「${kindLabel}」还没点选去向哦（已等待 90 秒），要发给哈基米还是存备份箱？点下方按钮即可 👇`,
+          `⏰ 轻提醒一下：你刚才发来的「${kindLabel}」还没点选去向哦（已等待 90 秒），要发给哈基米、大肥鱼闲聊还是存备份箱？点下方按钮即可 👇`,
           { chatId, replyMarkup: hubAttKeyboard }
         ).catch(() => {});
       }, 90_000).unref?.();
@@ -4297,6 +4306,7 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       return;
     }
     if (act === 'note') {
+      if (getHubTelegramTarget() !== 'agy') setHubTelegramTarget('agy');
       entry.expiresAt = Date.now() + 10 * 60 * 1000;
       hubPendingAgyAttachmentNote.set(String(chatId), {
         token: tok,
@@ -4304,9 +4314,9 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
         origText: text || '附件处理',
         expiresAt: entry.expiresAt,
       });
-      await notifier.answerCallbackQuery(callbackQueryId, '✍️ 请直接发送备注文字（支持语音）');
+      await notifier.answerCallbackQuery(callbackQueryId, '✍️ 已切给哈基米，请直接发送备注（支持语音）');
       await notifier.sendTelegramMessage(
-        '✍️ 请直接回复你要补充的备注或问题（文字或语音条均可，会自动附在这份附件上一起发给哈基米；发送 /cancel 可取消）：',
+        '✍️ 已自动切至 🧠 哈基米（/agy）——请直接回复你要补充的备注或问题（文字或语音条均可，会自动附在这份附件上一起发给哈基米；发送 /cancel 可取消）：',
         {
           chatId,
           replyMarkup: {
@@ -4357,13 +4367,65 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       await notifier.sendTelegramMessage(`✅ 已批量安全备份 ${okCount}/${entry.items.length} 份附件到 Mac mini 保险箱！\n• 文件：${savedNames.slice(0, 6).join('、')}`, { chatId });
       return;
     }
+    if (act === 'meal') {
+      await notifier.answerCallbackQuery(callbackQueryId, '🍱 正在估算食物热量…');
+      const firstIt = entry.items[0];
+      const dl = firstIt ? await notifier.downloadTelegramFile(firstIt.fileId) : null;
+      if (!dl || !dl.ok) {
+        await notifier.sendTelegramMessage('下载食物照片失败，请重试。', { chatId });
+        return;
+      }
+      if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || '附件处理') + '\n\n🍱 正在识别食物热量…').catch(() => {});
+      const r = await healthFitness.addMealFromPhoto({
+        imageBase64: dl.buffer.toString('base64'),
+        mime: firstIt.mime || 'image/jpeg',
+        caption: entry.capText || '',
+      }).catch((e) => ({ ok: false, error: (e && e.message) || 'meal-failed' }));
+      if (r && r.ok && r.meal) {
+        await notifier.sendTelegramMessage(healthFitness.formatMealTelegramText(r.meal), { chatId });
+      } else {
+        await notifier.sendTelegramMessage('⚠️ 饮食热量识别失败：' + ((r && r.error) || '请附一句菜品描述重试'), { chatId });
+      }
+      return;
+    }
+    if (act === 'scan') {
+      await notifier.answerCallbackQuery(callbackQueryId, '📄 正在识别生活单据…');
+      const firstIt = entry.items[0];
+      const dl = firstIt ? await notifier.downloadTelegramFile(firstIt.fileId) : null;
+      if (!dl || !dl.ok) {
+        await notifier.sendTelegramMessage('下载单据照片失败，请重试。', { chatId });
+        return;
+      }
+      if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || '附件处理') + '\n\n📄 正在识别单据入日历…').catch(() => {});
+      await telegramBotExt.handleScannedImage({
+        chatId,
+        buffer: dl.buffer,
+        mime: firstIt.mime || 'image/jpeg',
+        caption: entry.capText,
+        notifier,
+      });
+      return;
+    }
+    if (act === 'chat') {
+      setHubTelegramTarget('chat');
+      await notifier.answerCallbackQuery(callbackQueryId, '🐟 已切至大肥鱼闲聊（/chat）并转交');
+      if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || '附件处理') + '\n\n🔀 已自动切至 🐟 大肥鱼闲聊（/chat）').catch(() => {});
+      const capStr = String(entry.capText || '').trim();
+      const chatPrompt = capStr
+        ? `主人刚给你发了 ${entry.items.length} 张图片，并说：${capStr}`
+        : `主人刚给你发了 ${entry.items.length} 张图片（无附言），请自然亲切地问问主人这张图是想聊什么或需要什么帮忙～`;
+      await handleTelegramCommand({ chatId, text: chatPrompt, notifier });
+      return;
+    }
     if (act === 'send') {
-      await notifier.answerCallbackQuery(callbackQueryId, `🧠 正在一次性转交 ${entry.items.length} 份给哈基米…`);
+      const prev = getHubTelegramTarget();
+      if (prev !== 'agy') setHubTelegramTarget('agy');
+      await notifier.answerCallbackQuery(callbackQueryId, `🧠 已切至 /agy，正在转交 ${entry.items.length} 份给哈基米…`);
       await deliverHubPendingAgyAttachment(entry, {
         chatId,
         notifier,
         messageId,
-        origText: text || '附件处理',
+        origText: (text || '附件处理') + (prev !== 'agy' ? '\n🔀 已自动切至 🧠 哈基米（/agy）' : ''),
       });
       return;
     }

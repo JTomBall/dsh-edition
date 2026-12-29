@@ -9610,7 +9610,13 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       }
     }
 
-    if (getTelegramChatTarget() === 'agy') {
+    // 统一智能发图路由菜单：
+    // - 处于 /agy 模式时：所有图片与文件均隔离询问；
+    // - 处于 /chat 或 /work（大肥鱼）模式时：凡发来图片（非显式打印/课本/单据/快递附言），也弹出三路选人菜单并自动切换目标！
+    const isImageItem = items.some((it) => !it.isDoc || /^image\//i.test(String(it.mime || '')));
+    const explicitSpecialCap = effectiveCapText && /(?:打印|印一下|打出来|\/print|课本|教材|讲义|教科書|\/lecture|置き配|放哪|门口|邮箱|郵便受け|快递柜|宅配ボックス|定位|快递照|识别单据|扫描单据|单据入日历|\/scan)/i.test(effectiveCapText);
+    const shouldShowRouteMenu = (getTelegramChatTarget() === 'agy') || (isImageItem && !explicitSpecialCap);
+    if (shouldShowRouteMenu) {
       cleanupExpiredAgyAttachments();
       const token = require('crypto').randomBytes(4).toString('hex');
       const totalSize = items.reduce((a, b) => a + (Number(b.fileSize) || 0), 0);
@@ -9631,18 +9637,28 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       const kindLabel = isBatch
         ? `一组共 ${items.length} 份图片/附件`
         : (isDoc ? `文件「${first.originalName}」` : '图片');
+      const curTarget = getTelegramChatTarget();
+      const curTargetLabel = curTarget === 'agy'
+        ? '🧠 哈基米（反重力参谋）'
+        : (curTarget === 'work' ? '🛠️ 大肥鱼主工作区（/work）' : '🐟 大肥鱼闲聊（/chat）');
       const busyTip = getAgyBridge().isBusy()
-        ? '\n• ⏳ 哈基米正在处理上一轮，点「发给哈基米查看」会自动进入插话队列（重启不丢）'
+        ? '\n• ⏳ 哈基米正在处理上一轮，点「发给哈基米」会自动进入插话队列（重启不丢）'
         : '';
       const capLine = (effectiveCapText ? `\n• 附言：${effectiveCapText.slice(0, 120)}` : '') + busyTip;
-      const sendBtnText = isBatch ? `🧠 全部直接发（${items.length} 份）` : '🧠 直接发给哈基米';
-      const noteBtnText = isBatch ? `✍️ 补备注再发（${items.length} 份）` : '✍️ 添加备注再发';
-      const backupBtnText = isBatch ? `📦 全部交给大肥鱼存档（${items.length} 份）` : '📦 交给大肥鱼上传存档';
+      const sendBtnText = isBatch ? `🧠 发哈基米·切/agy（${items.length}份）` : '🧠 发哈基米（切 /agy）';
+      const noteBtnText = isBatch ? `✍️ 补备注发哈基米（${items.length}份）` : '✍️ 补备注发哈基米';
+      const chatBtnText = isBatch ? `🐟 大肥鱼闲聊·切/chat` : '🐟 大肥鱼闲聊（切 /chat）';
+      const workBtnText = isBatch ? `🛠️ 大肥鱼工作区·切/work` : '🛠️ 大肥鱼工作区（切 /work）';
+      const backupBtnText = isBatch ? `📦 仅存备份箱（${items.length}份）` : '📦 仅存备份箱';
       const attKeyboard = {
         inline_keyboard: [
           [
             { text: sendBtnText, callback_data: 'agyfile:send:' + token },
             { text: noteBtnText, callback_data: 'agyfile:note:' + token },
+          ],
+          [
+            { text: chatBtnText, callback_data: 'agyfile:chat:' + token },
+            { text: workBtnText, callback_data: 'agyfile:work:' + token },
           ],
           ...(!isDoc ? [[
             { text: '🍱 记饮食/算热量', callback_data: 'agyfile:meal:' + token },
@@ -9655,9 +9671,10 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
         ],
       };
       await notifier.sendTelegramMessage(
-        `📎 已隔离自动存档（当前正与反重力参谋对话，未写入备份箱也未传给 AI）\n`
+        `📎 已暂存${isBatch ? '这组附件' : '这份附件'}（未擅自上传备份，点选后自动切换对应对象）\n`
+        + `• 当前对象：${curTargetLabel}\n`
         + `• 附件：${kindLabel}${sizePart ? `（${sizePart}）` : ''}${capLine}\n\n`
-        + `请问要怎么处理${isBatch ? '这组附件' : '这份附件'}？（10 分钟内有效，90 秒未点选会轻轻提醒你一次）`,
+        + `请问要发给谁处理？（10 分钟内有效，90 秒未点选会轻轻提醒一次）`,
         { chatId, replyMarkup: attKeyboard }
       );
       // 90s gentle reminder if user forgot to click an action button
@@ -9667,7 +9684,7 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
         const waitingNote = pendingAgyAttachmentNote.get(String(chatId));
         if (waitingNote && waitingNote.token === token) return;
         notifier.sendTelegramMessage(
-          `⏰ 轻提醒一下：你刚才发来的「${kindLabel}」还没点选去向哦（已等待 90 秒），要发给哈基米还是存备份箱？点下方按钮即可 👇`,
+          `⏰ 轻提醒一下：你刚才发来的「${kindLabel}」还没点选去向哦（已等待 90 秒），要发给哈基米、大肥鱼闲聊/工作区还是存备份箱？点下方按钮即可 👇`,
           { chatId, replyMarkup: attKeyboard }
         ).catch(() => {});
       }, 90_000).unref?.();
@@ -11536,6 +11553,12 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       return;
     }
     if (afAct === 'note') {
+      const prevTarget = getTelegramChatTarget();
+      if (prevTarget !== 'agy') {
+        setTelegramChatTarget('agy');
+        clearStrictUnlockTimer();
+        telegramReceiveScope = 'both';
+      }
       entry.expiresAt = Date.now() + AGY_ATTACHMENT_TTL_MS;
       savePendingAgyAttachmentsToDisk();
       pendingAgyAttachmentNote.set(String(chatId), {
@@ -11544,9 +11567,9 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
         origText: text || '附件处理',
         expiresAt: entry.expiresAt,
       });
-      await notifier.answerCallbackQuery(callbackQueryId, '✍️ 请直接发送备注文字');
+      await notifier.answerCallbackQuery(callbackQueryId, '✍️ 已切给哈基米，请直接发送备注');
       await notifier.sendTelegramMessage(
-        '✍️ 请直接回复你要补充的备注或问题（下一条消息会自动附在这份附件上一起发给哈基米；发送 /cancel 可取消）：',
+        '✍️ 已自动切至 🧠 哈基米（/agy）——请直接回复你要补充的备注或问题（下一条消息会自动附在这份附件上一起发给哈基米；发送 /cancel 可取消）：',
         {
           chatId,
           replyMarkup: {
@@ -11680,14 +11703,62 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       });
       return;
     }
+    if (afAct === 'chat' || afAct === 'work') {
+      const entryItems = Array.isArray(entry.items) && entry.items.length ? entry.items : [entry];
+      const isWork = afAct === 'work';
+      const targetLabel = isWork ? '🛠️ 大肥鱼主工作区（/work）' : '🐟 大肥鱼闲聊（/chat）';
+      await notifier.answerCallbackQuery(callbackQueryId, `已切至 ${isWork ? '/work 主工作区' : '/chat 闲聊'}，正在转交 ${entryItems.length} 份附件…`);
+      if (isWork) {
+        setTelegramChatTarget('work');
+        armWorkStrictLock(chatId);
+        try { if (!agentStreams.work) startAgentStream('work'); } catch {}
+      } else {
+        setTelegramChatTarget('chat');
+        enterChatStrictMode(chatId);
+      }
+      const savedList = [];
+      for (const it of entryItems) {
+        const dl = await notifier.downloadTelegramFile(it.fileId);
+        if (!dl || !dl.ok) continue;
+        const originalName = it.isDoc ? it.originalName : path.basename(dl.filePath || it.originalName || 'photo.jpg');
+        const ext = path.extname(originalName) || path.extname(dl.filePath || '') || it.ext;
+        try {
+          const tmpPath = saveTempAgyAttachment(dl.buffer, originalName, ext);
+          savedList.push({ tmpPath, originalName, isDoc: it.isDoc });
+        } catch {}
+      }
+      if (messageId) {
+        await notifier.editTelegramMessageText(
+          chatId,
+          messageId,
+          (text || '附件处理') + `\n\n🔀 已自动切换至 ${targetLabel} 并转交 ${savedList.length}/${entryItems.length} 份附件`
+        ).catch(() => {});
+      }
+      if (!savedList.length) {
+        await notifier.sendTelegramMessage(`下载附件失败，已先为你切换到 ${targetLabel}。`, { chatId });
+        return;
+      }
+      const capStr = String(entry.capText || '').trim();
+      const forwardPrompt = savedList.length === 1
+        ? `[主人通过 Telegram 发来一张${savedList[0].isDoc ? '文件' : '图片'}，已保存在本机：${savedList[0].tmpPath}]${capStr ? '\n主人说：' + capStr : '\n请查看这份图片并结合上下文回复主人。'}`
+        : `[主人通过 Telegram 组团发来 ${savedList.length} 份图片/附件，已保存在本机：\n${savedList.map((s, idx) => `${idx + 1}. ${s.tmpPath}`).join('\n')}]${capStr ? '\n主人说：' + capStr : '\n请查看这组图片并回复主人。'}`;
+      await handleTelegramCommand({ chatId, text: forwardPrompt, notifier });
+      return;
+    }
     if (afAct === 'send') {
       const entryItems = Array.isArray(entry.items) && entry.items.length ? entry.items : [entry];
-      await notifier.answerCallbackQuery(callbackQueryId, `🧠 正在把 ${entryItems.length} 份附件交给哈基米查看…`);
+      const switchedFrom = getTelegramChatTarget();
+      if (switchedFrom !== 'agy') {
+        setTelegramChatTarget('agy');
+        clearStrictUnlockTimer();
+        telegramReceiveScope = 'both';
+      }
+      await notifier.answerCallbackQuery(callbackQueryId, `🧠 已切至 /agy，正在把 ${entryItems.length} 份附件交给哈基米…`);
       await deliverPendingAgyAttachmentToBridge(entry, {
         chatId,
         notifier,
         messageId,
-        origText: text || '附件处理',
+        origText: (text || '附件处理') + (switchedFrom !== 'agy' ? '\n🔀 已自动切换对话对象 → 🧠 哈基米（/agy）' : ''),
       });
       return;
     }
