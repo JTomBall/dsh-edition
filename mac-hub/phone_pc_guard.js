@@ -36,6 +36,7 @@ function createPhonePcGuard({
   checkPcActivity,
   controlPc,
   notify,
+  speakDeskNudge,
   onGymAutoCheckin,
   onZoneDepart,
   log = () => {},
@@ -56,6 +57,10 @@ function createPhonePcGuard({
     lastFocusActive: false,
     lastFocusName: '',
     lastCheckedAt: 0,
+    bedtimeSensors: {
+      deskEntityId: '',
+      bedEntityId: '',
+    },
     zoneTrack: {
       currentZoneId: '',
       currentZoneRaw: '',
@@ -76,6 +81,10 @@ function createPhonePcGuard({
       source: '',
       displayOffSentAt: 0,
       delaySec: 30,
+      escortState: 'none', // 'none' | 'waiting_bed' | 'in_bed_goodnight'
+      nudgeCount: 0,
+      lastNudgeAt: 0,
+      inBedAt: 0,
     },
   };
 
@@ -97,6 +106,7 @@ function createPhonePcGuard({
             checkedInDayByGym: { ...(raw.zoneTrack && raw.zoneTrack.checkedInDayByGym ? raw.zoneTrack.checkedInDayByGym : {}) },
             lastDepartPushAtByZone: { ...(raw.zoneTrack && raw.zoneTrack.lastDepartPushAtByZone ? raw.zoneTrack.lastDepartPushAtByZone : {}) },
           },
+          bedtimeSensors: { ...state.bedtimeSensors, ...(raw.bedtimeSensors || {}) },
           sleepSession: { ...state.sleepSession, ...(raw.sleepSession || {}) },
         };
       }
@@ -151,6 +161,10 @@ function createPhonePcGuard({
       source,
       displayOffSentAt: 0,
       delaySec: waitSec,
+      escortState: 'none',
+      nudgeCount: 0,
+      lastNudgeAt: 0,
+      inBedAt: 0,
     };
     saveState();
 
@@ -214,6 +228,10 @@ function createPhonePcGuard({
       source: '',
       displayOffSentAt: 0,
       delaySec: 30,
+      escortState: 'none',
+      nudgeCount: 0,
+      lastNudgeAt: 0,
+      inBedAt: 0,
     };
     saveState();
     log(`sleep-guard ended (${reason}), sleptMin=${sleptMin}`);
@@ -392,6 +410,100 @@ function createPhonePcGuard({
     state.lastFocusActive = isSleepFocus;
     state.lastFocusName = focusName;
 
+  const BEDTIME_NUDGE_LINES = [
+    { speaker: 'pet', text: '主人，已经进睡眠模式啦，怎么还赖在书桌电脑前呀？再收尾两分钟就快去床上躺着吧。' },
+    { speaker: 'advisor', text: '喂喂，书桌人感器还抓着你坐在电脑前呢！快存盘离座，床前人感正等着给你道晚安呢。' },
+    { speaker: 'pet', text: '主人再不去睡明天身体要抗议啦，电脑后台交给我和哈基米守着，快乖乖上床嘛。' },
+    { speaker: 'advisor', text: '最后催一遍哦，再赖在椅子上我就直接把三块屏摁灭啦，快去床上闭眼睡觉！' },
+  ];
+  const BEDTIME_NUDGE_GAPS_MS = [60 * 1000, 5 * 60 * 1000, 5 * 60 * 1000, 8 * 60 * 1000];
+
+  async function processBedtimePresenceEscort(states, now) {
+    if (!state.sleepSession || !state.sleepSession.active) return;
+    if (state.sleepSession.escortState === 'in_bed_goodnight') return;
+
+    const cfgSensors = state.bedtimeSensors || {};
+    const deskCandidates = cfgSensors.deskEntityId
+      ? [cfgSensors.deskEntityId]
+      : ['binary_sensor.study_presence', 'binary_sensor.desk_presence'];
+    const bedCandidates = cfgSensors.bedEntityId
+      ? [cfgSensors.bedEntityId]
+      : ['binary_sensor.bedroom_bed_presence', 'binary_sensor.bed_presence'];
+
+    const deskEnt = findEntity(states, deskCandidates, /^binary_sensor\..*(?:desk|study|computer|pc|书桌|书房).*(?:presence|occupancy|motion)$/i);
+    const bedEnt = findEntity(states, bedCandidates, /^binary_sensor\..*(?:bed|bedroom|床|卧室).*(?:presence|occupancy|motion)$/i);
+    if (!deskEnt && !bedEnt) return; // Sensors not yet paired in HA -> remain dormant gracefully
+
+    const deskOn = deskEnt ? /^(on|home|detected|true)$/i.test(String(deskEnt.state || '').trim()) : false;
+    const bedOn = bedEnt ? /^(on|home|detected|true)$/i.test(String(bedEnt.state || '').trim()) : false;
+
+    // 1. Captured at bedside -> stop nudging, turn off PC monitors immediately, say Goodnight!
+    if (bedOn && !deskOn) {
+      state.sleepSession.escortState = 'in_bed_goodnight';
+      state.sleepSession.inBedAt = now;
+      if (pendingSleepTimer) {
+        clearTimeout(pendingSleepTimer);
+        pendingSleepTimer = null;
+      }
+      if (!state.sleepSession.displayOffSentAt && typeof controlPc === 'function') {
+        const pcUp = typeof checkPcOnline === 'function' ? await checkPcOnline().catch(() => false) : false;
+        if (pcUp) {
+          const r = await controlPc('display_off').catch(() => null);
+          if (r && r.ok) state.sleepSession.displayOffSentAt = now;
+        }
+      }
+      saveState();
+      log(`bedtime-escort: bed sensor captured owner (${bedEnt.entity_id}) -> goodnight & full quiet`);
+      if (typeof notify === 'function') {
+        await notify({
+          event: 'reminder',
+          title: '🌙 捕捉到主人乖乖上床啦，晚安！',
+          body: '床前人感器已确认你躺好，书房三块屏幕已关闭，全屋正式切入静音守护模式。好梦哦～',
+          priority: 'quiet',
+          skipPcBridge: true,
+          barkCall: false,
+        });
+      }
+      return;
+    }
+
+    // 2. Still sitting at desk in Sleep Mode -> pause premature display_off and gently nudge via MR3 + Telegram
+    if (deskOn && !bedOn) {
+      if (pendingSleepTimer) {
+        clearTimeout(pendingSleepTimer);
+        pendingSleepTimer = null;
+      }
+      state.sleepSession.escortState = 'waiting_bed';
+      const count = Number(state.sleepSession.nudgeCount) || 0;
+      if (count >= BEDTIME_NUDGE_LINES.length) return;
+      const requiredGap = BEDTIME_NUDGE_GAPS_MS[count] || (5 * 60 * 1000);
+      const refAt = Number(state.sleepSession.lastNudgeAt) || Number(state.sleepSession.startedAt) || now;
+      if (now - refAt < requiredGap) return;
+
+      const pick = BEDTIME_NUDGE_LINES[count];
+      state.sleepSession.nudgeCount = count + 1;
+      state.sleepSession.lastNudgeAt = now;
+      saveState();
+      log(`bedtime-escort: desk still occupied (${deskEnt.entity_id}) -> nudge #${count + 1} (${pick.speaker})`);
+      if (typeof speakDeskNudge === 'function') {
+        speakDeskNudge(pick.text, { speaker: pick.speaker }).catch(() => {});
+      }
+      if (typeof notify === 'function') {
+        await notify({
+          event: 'reminder',
+          title: `😴 催睡提醒（第 ${count + 1} 次）`,
+          body: pick.text,
+          priority: 'quiet',
+          skipPcBridge: true,
+          barkCall: false,
+        });
+      }
+    }
+  }
+
+    // Dual-presence bedtime escort (desk presence nudge -> bedside presence goodnight)
+    await processBedtimePresenceEscort(states, now).catch((e) => log('bedtime-escort err: ' + ((e && e.message) || e)));
+
     // Zone arrival/dwell/departure tracking (auto gym check-in + return-home ETA weather/train push)
     await processZoneTracking(personEnt, now).catch((e) => log('zone-track err: ' + ((e && e.message) || e)));
 
@@ -527,10 +639,19 @@ function createPhonePcGuard({
     return true;
   }
 
+  function setBedtimeSensors({ deskEntityId, bedEntityId } = {}) {
+    if (!state.bedtimeSensors) state.bedtimeSensors = { deskEntityId: '', bedEntityId: '' };
+    if (deskEntityId !== undefined) state.bedtimeSensors.deskEntityId = String(deskEntityId || '').trim();
+    if (bedEntityId !== undefined) state.bedtimeSensors.bedEntityId = String(bedEntityId || '').trim();
+    saveState();
+    return { ok: true, bedtimeSensors: { ...state.bedtimeSensors } };
+  }
+
   return {
     pollOnce,
     startSleepMode,
     endSleepMode,
+    setBedtimeSensors,
     isQuietSleeping,
     getStatus,
     isHomeWifiSsid,

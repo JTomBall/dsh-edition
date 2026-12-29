@@ -1426,6 +1426,10 @@ const phonePcGuard = createPhonePcGuard({
   checkPcActivity: () => checkWindowsPcActivity(),
   controlPc: (act) => controlWindowsPc(act),
   notify: (payload) => pushNotify(payload),
+  speakDeskNudge: async (text) => {
+    // Desk bedtime nudge: only speaks to awake owner sitting in front of PC MR3!
+    await speakOnMacSpeaker(text, { urgent: true }).catch(() => {});
+  },
   onGymAutoCheckin: async ({ gymId, zoneLabel, dwellMin }) => {
     try {
       const r = healthFitness.recordGymCheckin({
@@ -5840,6 +5844,14 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         } catch (e) {
           return send(500, { ok: false, error: (e && e.message) || 'wakeup-audio-err' });
         }
+      }
+      if (u.pathname === '/api/jarvis/bedtime-sensors' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = phonePcGuard.setBedtimeSensors({
+          deskEntityId: body && body.deskEntityId,
+          bedEntityId: body && body.bedEntityId,
+        });
+        return send(200, r);
       }
       if (u.pathname === '/api/jarvis/pc-display-off' && req.method === 'POST') {
         const r = await controlWindowsPc('display_off');
