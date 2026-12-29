@@ -293,31 +293,90 @@ function humanDelayMs() {
   return Math.round(min + Math.random() * (max - min));
 }
 
-// Extract text, @bot, images, json cards, and quoted reply ID from OneBot 11 message payload
+function parseQqMarkdownSegment(mdRaw) {
+  const md = String(mdRaw || '');
+  const isOfficialBotCard = /mqqapi:\/\/aio\/inlinecmd|mqqapi:\/\/markdown\/mention/i.test(md);
+  const mdImages = [];
+  for (const m of md.matchAll(/!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/g)) {
+    mdImages.push(m[1]);
+  }
+  let cleaned = md
+    .replace(/\[\]\(%7B[^)]*%7D\)/gi, '')
+    .replace(/^>\s*\[[^\]]*\]\(mqqapi:\/\/aio\/inlinecmd[^)]*\)\s*$/gim, '')
+    .replace(/\[([^\]]+)\]\(mqqapi:\/\/[^)]*\)/gi, '$1')
+    .replace(/!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/g, '[图片]')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '$1 ($2)')
+    .replace(/\r/g, '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .join(' ');
+  return { text: cleaned.trim(), imageUrls: mdImages, isOfficialBotCard };
+}
+
+function summarizeJsonCard(rawJson) {
+  try {
+    const obj = JSON.parse(String(rawJson || ''));
+    const prompt = String(obj.prompt || '').trim();
+    const meta = obj.meta || {};
+    const detail = meta.detail_1 || meta.news || meta.music || meta.contact || {};
+    const title = String(detail.title || detail.desc || '').trim();
+    const desc = String(detail.desc && detail.desc !== title ? detail.desc : '').trim();
+    const appName = String(detail.title && meta.detail_1 && meta.detail_1.title ? meta.detail_1.title : '').trim();
+    const parts = [];
+    if (prompt) parts.push(prompt);
+    if (appName && !prompt.includes(appName)) parts.push(appName);
+    if (desc && !prompt.includes(desc) && desc !== appName) parts.push(desc);
+    const joined = parts.join(' - ').slice(0, 180);
+    return joined ? `[QQ卡片: ${joined}]` : '[QQ卡片]';
+  } catch (_) {
+    return '[QQ卡片]';
+  }
+}
+
+// Extract text, @bot, images, markdown, json cards, and quoted reply ID from OneBot 11 message payload
 function parseMessagePayload(evt) {
   const msg = evt.message;
   const raw = String(evt.raw_message || '');
   let textParts = [];
+  let ctxExtra = [];
   let imageUrls = [];
   let replyMsgId = '';
   let jsonCards = [];
   let atBot = false;
+  let isOfficialBotCard = false;
 
   if (Array.isArray(msg)) {
     for (const seg of msg) {
       if (!seg || typeof seg !== 'object') continue;
       if (seg.type === 'text' && seg.data && seg.data.text) {
         textParts.push(String(seg.data.text));
+      } else if (seg.type === 'markdown' && seg.data && seg.data.content) {
+        const mdParsed = parseQqMarkdownSegment(seg.data.content);
+        if (mdParsed.text) textParts.push(mdParsed.text);
+        if (mdParsed.imageUrls.length) imageUrls.push(...mdParsed.imageUrls);
+        if (mdParsed.isOfficialBotCard) isOfficialBotCard = true;
       } else if (seg.type === 'at' && seg.data) {
         const qq = String(seg.data.qq || '');
         if (botSelfId && qq === String(botSelfId)) atBot = true;
       } else if (seg.type === 'image' && seg.data) {
         const u = seg.data.url || seg.data.file || '';
         if (/^https?:\/\//i.test(u)) imageUrls.push(u);
+        ctxExtra.push(seg.data.summary ? `[图片:${seg.data.summary}]` : '[图片]');
       } else if (seg.type === 'reply' && seg.data && seg.data.id) {
         replyMsgId = String(seg.data.id);
       } else if (seg.type === 'json' && seg.data && seg.data.data) {
-        jsonCards.push(String(seg.data.data));
+        const rawCard = String(seg.data.data);
+        jsonCards.push(rawCard);
+        ctxExtra.push(summarizeJsonCard(rawCard));
+      } else if (seg.type === 'mface' && seg.data) {
+        ctxExtra.push(seg.data.summary ? `[表情:${seg.data.summary}]` : '[表情]');
+      } else if (seg.type === 'forward') {
+        ctxExtra.push('[合并转发消息]');
+      } else if (seg.type === 'video') {
+        ctxExtra.push('[视频]');
+      } else if (seg.type === 'file' && seg.data) {
+        ctxExtra.push(`[文件:${seg.data.name || seg.data.file || ''}]`);
       }
     }
   } else {
@@ -331,6 +390,7 @@ function parseMessagePayload(evt) {
   }
 
   const text = textParts.join(' ').replace(/\s+/g, ' ').trim();
+  const ctxText = [text, ...ctxExtra].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
   const aliasCalled = (config.triggerAliases || [config.botNickname]).some((a) => {
     const k = String(a || '').trim();
     return k && (text.startsWith(k) || text.includes(`@${k}`));
@@ -343,8 +403,10 @@ function parseMessagePayload(evt) {
   }
   return {
     text,
-    cleanText: cleanText || text,
+    ctxText,
+    cleanText: cleanText || text || ctxExtra.join(' '),
     atBot: atBot || aliasCalled,
+    isOfficialBotCard,
     imageUrls,
     replyMsgId,
     jsonCardText: jsonCards.join(' '),
@@ -356,7 +418,7 @@ async function fetchQuotedMessageMedia(replyMsgId) {
   const r = await callOneBot('get_msg', { message_id: Number(replyMsgId) });
   if (!r || !r.data) return { text: '', imageUrls: [] };
   const parsed = parseMessagePayload({ message: r.data.message, raw_message: r.data.raw_message || '' });
-  return { text: parsed.text, imageUrls: parsed.imageUrls };
+  return { text: parsed.ctxText || parsed.text, imageUrls: parsed.imageUrls };
 }
 
 // =========================================================================
@@ -661,9 +723,15 @@ async function onOneBotEvent(evt) {
     if (!isOwner && !isFu) return;
   }
 
-  // Record passive group message into that group's short-term context (for natural conversation flow)
-  if (isGroup && parsed.text) {
-    pushCtx(getGroupCtx(groupId), 'user', `${senderName}：${parsed.text}`);
+  // Record passive group message (including parsed markdown/cards/images) into short-term context
+  if (isGroup && parsed.ctxText) {
+    pushCtx(getGroupCtx(groupId), 'user', `${senderName}：${parsed.ctxText}`);
+  }
+
+  // Prevent bot-vs-bot loops on official QQ bot markdown template cards (e.g., auto-welcome banners)
+  if (isGroup && parsed.isOfficialBotCard && !isOwner) {
+    log(`recorded official-bot markdown card from ${senderName}(${senderQq}) into group ${groupId} ctx without triggering reply`);
+    return;
   }
 
   // 3. Hard Policy Filter on inbound message (politics / violence / crime)
