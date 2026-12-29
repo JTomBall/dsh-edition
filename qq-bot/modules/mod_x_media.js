@@ -365,17 +365,28 @@ function createXMediaHandler({
     const gifName = `x_${job.tw.id}_p${item.mediaIndex}_${mode}_${Date.now()}.gif`;
     const gifPath = path.join(sharedHostDir, gifName);
     const modeLabel = mode === 'transparent' ? '透明底' : '原背景';
+    const idxShort = job.mediaTotal > 1 ? `第 ${item.mediaIndex}/${job.mediaTotal} 个` : '这张';
+    const notifyHere = (txt) => (job.isGroup ? sendQqGroup(job.groupId, txt) : sendQqPrivate(job.senderQq, txt));
     if (log) log(`converting gif (${modeLabel}) [${item.mediaIndex}/${job.mediaTotal}] from ${item.mp4Name}...`);
 
-    let conv = await runGifWorker({ mp4Path: item.mp4Path, gifPath, mode, maxMb: '2.4' });
-    if (!conv || !conv.ok || !fs.existsSync(gifPath)) {
-      // Fallback cap up to 5.85MB only if video is too long to fit under 2.4MB
-      conv = await runGifWorker({ mp4Path: item.mp4Path, gifPath, mode, maxMb: '5.85' });
+    let convNoticeSent = false;
+    const convWatchdog = setTimeout(() => {
+      convNoticeSent = true;
+      notifyHere(`🛠️ ${idxShort}动图帧数偏多，正在${mode === 'transparent' ? '精细抠底并' : ''}压图施工中，没卡住哈，稍等马上就好～`).catch(() => {});
+    }, 12000);
+    let conv = null;
+    try {
+      conv = await runGifWorker({ mp4Path: item.mp4Path, gifPath, mode, maxMb: '2.4' });
+      if (!conv || !conv.ok || !fs.existsSync(gifPath)) {
+        // Fallback cap up to 5.85MB only if video is too long to fit under 2.4MB
+        conv = await runGifWorker({ mp4Path: item.mp4Path, gifPath, mode, maxMb: '5.85' });
+      }
+    } finally {
+      clearTimeout(convWatchdog);
     }
     if (!conv || !conv.ok || !fs.existsSync(gifPath)) {
       const errMsg = `唔，第 ${item.mediaIndex} 个转${modeLabel} GIF 失败了：${(conv && conv.error) || '未知错误'}`;
-      if (job.isGroup) await sendQqGroup(job.groupId, errMsg);
-      else await sendQqPrivate(job.senderQq, errMsg);
+      await notifyHere(errMsg);
       return false;
     }
 
@@ -383,31 +394,46 @@ function createXMediaHandler({
     if (finalBytes >= MAX_GIF_BYTES) {
       try { fs.unlinkSync(gifPath); } catch {}
       const overMsg = `⚠️ 第 ${item.mediaIndex} 个转换后体积为 ${(finalBytes / 1024 / 1024).toFixed(2)} MB，仍超过 6MB 限制，已按规矩拦截未${job.isGroup ? '发进群' : '发出'}～`;
-      if (job.isGroup) await sendQqGroup(job.groupId, overMsg);
-      else await sendQqPrivate(job.senderQq, overMsg);
+      await notifyHere(overMsg);
       return false;
     }
 
+    let uploadNoticeSent = false;
+    if (finalBytes >= 1.5 * 1024 * 1024) {
+      uploadNoticeSent = true;
+      await notifyHere(`📦 ${idxShort}动图体积偏大（${conv.sizeMB} MB），正在跨海上传施工中，大概十几到几十秒，没卡住别急哦～`);
+    }
+
+    const uploadWatchdog = setTimeout(() => {
+      if (!uploadNoticeSent) {
+        uploadNoticeSent = true;
+        notifyHere(`⏳ ${idxShort}动图（${conv.sizeMB} MB）正在跨海传给腾讯服务器施工中，马上出图，没卡住哈～`).catch(() => {});
+      }
+    }, 12000);
+
     const idxTag = job.mediaTotal > 1 ? `（第 ${item.mediaIndex}/${job.mediaTotal} 个）` : '';
     const caption = `✨ ${modeLabel} GIF${idxTag} 做好直接发出来啦！${conv.width}×${conv.height}｜${conv.frames} 帧｜${conv.sizeMB} MB（< 6MB，纯 .gif 直传）`;
-    const ok = await sendMediaToQq({
-      isGroup: job.isGroup,
-      groupId: job.groupId,
-      senderQq: job.senderQq,
-      type: 'gif',
-      fileName: gifName,
-      caption,
-    });
+    let ok = false;
+    try {
+      ok = await sendMediaToQq({
+        isGroup: job.isGroup,
+        groupId: job.groupId,
+        senderQq: job.senderQq,
+        type: 'gif',
+        fileName: gifName,
+        caption,
+      });
+    } finally {
+      clearTimeout(uploadWatchdog);
+    }
     if (ok === 'timeout') {
-      const slowMsg = `⏳ 第 ${item.mediaIndex} 个 GIF（${conv.sizeMB} MB）正在跨海传给腾讯服务器（稍慢但已在发了，不会重复发），我先继续处理下一个～`;
-      if (job.isGroup) await sendQqGroup(job.groupId, slowMsg);
-      else await sendQqPrivate(job.senderQq, slowMsg);
+      const slowMsg = `⏳ ${idxShort} GIF（${conv.sizeMB} MB）仍在跨海上传施工中（稍慢但已在发了，不会重复发），我先继续处理下一个～`;
+      await notifyHere(slowMsg);
       return true;
     }
     if (!ok) {
       const failMsg = `第 ${item.mediaIndex} 个 GIF 已经压好在 6MB 内了，但 QQ 发送接口刚才抽风没传出去，稍后再试一次～`;
-      if (job.isGroup) await sendQqGroup(job.groupId, failMsg);
-      else await sendQqPrivate(job.senderQq, failMsg);
+      await notifyHere(failMsg);
       return false;
     }
     return true;
