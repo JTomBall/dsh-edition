@@ -429,10 +429,18 @@ async function queryCarrierLive(carrier, trackingNo) {
       if (/伝票番号未登録|誤り/.test(html)) {
         return { ok: true, status: 'pending', statusText: 'ヤマト暂未录入系统（刚打单/待揽收）' };
       }
-      // Extract status summary headline or last tracking row
+      // Extract status summary headline and the LATEST (last) tracking row branch + date!
       const headM = html.match(/class="tracking-invoice-block-state-title"[^>]*>([\s\S]*?)<\/div>/i)
         || html.match(/<font[^>]*>\s*(配達完了|配達中|作業店通過|発送|荷物受付|ご不在[^<]{0,20}|持戻[^<]{0,20}|宅配ボックス[^<]{0,20})\s*<\/font>/i);
-      const officeM = html.match(/class="tracking-invoice-block-detail"[\s\S]{0,1200}?<div class="name">([^<]+)<\/div>/i);
+      const detailM = html.match(/class="tracking-invoice-block-detail"[\s\S]*?<\/ol>/i)
+        || html.match(/class="tracking-invoice-block-detail"[\s\S]{0,4000}/i);
+      const detailBlock = detailM ? detailM[0] : '';
+      const allNames = [...detailBlock.matchAll(/<div class="name"[^>]*>([\s\S]*?)<\/div>/gi)]
+        .map((m) => m[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+      const allDates = [...detailBlock.matchAll(/<div class="date"[^>]*>([\s\S]*?)<\/div>/gi)]
+        .map((m) => m[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
       const plain = html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
       let rawSt = headM ? headM[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim() : '';
       if (!rawSt) {
@@ -440,11 +448,13 @@ async function queryCarrierLive(carrier, trackingNo) {
         if (fb) rawSt = fb[1];
       }
       if (!rawSt) return { ok: false, reason: 'yamato_parse_empty' };
-      const office = officeM ? officeM[1].trim() : '';
+      const latestOffice = allNames.length ? allNames[allNames.length - 1] : '';
+      const latestDate = allDates.length ? allDates[allDates.length - 1] : '';
+      const locTag = [latestDate, latestOffice].filter(Boolean).join(' · ');
       return {
         ok: true,
         status: mapJapaneseStatus(rawSt),
-        statusText: office ? `${rawSt}（${office}）` : rawSt,
+        statusText: locTag ? `${rawSt}（${locTag}）` : rawSt,
       };
     }
 
