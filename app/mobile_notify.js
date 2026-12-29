@@ -878,7 +878,11 @@ class MobileNotifier {
             { command: 'status', description: '电脑硬件状态 / 温度' },
             { command: 'sync_diff', description: '比对 Mac 与台式机双端差异（每3h自动巡检）' },
             { command: 'fan', description: '查看或调节 ASUS 风扇（/fan 65）' },
-            { command: 'screen', description: '远程截屏查看电脑桌面' },
+            { command: 'screen', description: '远程截屏当前桌面（附 Mac/虚拟机/台式机 切换钮）' },
+            { command: 'screen_mac', description: '远程截取 Mac mini 当前桌面发图' },
+            { command: 'screen_vm', description: '远程截取 Mac mini Win11 虚拟机桌面发图' },
+            { command: 'screen_pc', description: '远程截取 ASUS 台式机当前桌面发图' },
+            { command: 'screen_all', description: '三端连拍（Mac mini + 虚拟机 + 台式机）' },
             { command: 'say', description: '让桌面大肥鱼当场说话（/say 内容）' },
             { command: 'uac', description: '查询当前 UAC 授权弹窗状态' },
             { command: 'notify', description: '远程开关推送/仅离席模式（/notify on|off|away）' },
@@ -1139,7 +1143,7 @@ class MobileNotifier {
           + '💳 双银行记账对账：/ledger [/ledger_mufg /ledger_smbc /ledger_set /ledger_find /ledger_bills] MUFG/SMBC 分账管理、邮件 0-Token 自动记账、直传银行明细 PDF 自动平账到 ¥0；/chat 口语支持「记录MUFG残高 xxx」「这个月花了多少」「じゃんぱら退款查一下」\n'
           + '⏰ 提醒同步：/remind 18:30 买牛奶 或直接发「明天下午3点提醒我开会」；/reminders 查看/取消\n'
           + '📦 备份保险箱：发图片/文件自动备份到电脑；/backup 文本；/backups 列表；/find 关键词 找回\n'
-          + '🖥 电脑与排错：/status 温度硬件；/sync_diff 双端差异比对（每3h自动巡检）；/fan 65 调风扇；/screen 截屏；/uac 查授权；/notify 切推送；/logs 查日志；/say 说话\n'
+          + '🖥 电脑与排错：/status 温度硬件；/sync_diff 双端差异比对（每3h自动巡检）；/fan 65 调风扇；/screen [/screen_mac /screen_vm /screen_pc /screen_all] 三端桌面截屏发图；/uac 查授权；/notify 切推送；/logs 查日志；/say 说话\n'
           + '⚡ 电源管理：/lock 锁屏；/sleep 睡眠；/restart 重启桌宠（自动建回滚点）；/rollback 查看/回滚最近3次快照；/reboot 重启；/shutdown 关机；/logoff 注销（高危操作需20秒内确认）\n'
           + '🧠 首席参谋与门禁：/agy [问题|help|status|mode|usage|alert|escalate|brief|new|cwd|model|stop]（亦支持 /agy_status 等快捷斜杠）；/consult 带实时情报会诊；/watch 查看 Apple Watch 原生对讲网关；/qa [/qa_pass /qa_reset] 四段式质量门禁（先本地→哈基米审→DSH修1次→复查过审直通）；/balance（/dsh_balance）查 DeepSeek/DSH 实时余额与一键充值入口\n'
           + '💬 会话模式：/agy 反重力参谋、/work 主工作区（/work_status 查进度，均带20分钟阶梯心跳守护）；/chat 陪聊（智能上下文+原声语音）；喊「大肥鱼/哈基米/主工作区」自动交接切换；/voice 开关语音；/theater 双声线抢麦剧场（/theater_test 试演）；/target 查状态');

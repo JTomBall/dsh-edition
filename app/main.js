@@ -5330,6 +5330,26 @@ function startLanPowerBridge() {
         });
         return;
       }
+      if (req.url === '/api/pc/screen' && req.method === 'GET') {
+        const expected = deriveLanPowerToken();
+        const auth = String(req.headers.authorization || '');
+        if (!expected || auth !== 'Bearer ' + expected) {
+          return send(401, { ok: false, error: 'unauthorized' });
+        }
+        (async () => {
+          try {
+            const gate = await isDshScreenAllowed();
+            if (!gate.ok) return send(403, { ok: false, error: gate.message || 'screen-disabled' });
+            const frame = await captureDisplayForAgent({ maxWidth: 1600, maxHeight: 1000, quality: 82 });
+            if (!frame || !frame.data) return send(500, { ok: false, error: 'capture-empty' });
+            res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': frame.data.length });
+            res.end(frame.data);
+          } catch (err) {
+            send(500, { ok: false, error: (err && err.message) || 'capture-failed' });
+          }
+        })();
+        return;
+      }
       if (req.url === '/api/pc/power' && req.method === 'POST') {
         const expected = deriveLanPowerToken();
         const auth = String(req.headers.authorization || '');
@@ -10686,24 +10706,63 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     return;
   }
 
-  // 3. /screen 远程截屏（/work 或 /agy 模式下仅显式 /screen 触发）
-  if (/^\/screen(@\w+)?$/i.test(trimmed) || (getTelegramChatTarget() === 'chat' && /^(?:请|麻烦|帮我)?(?:看看|发张|截个?)?(?:家里电脑)?(?:屏幕|截屏|截图)(?:看看|给我)?[吧呀呢哦？?。]*$/i.test(trimmed))) {
-    try {
-      const gate = await isDshScreenAllowed();
-      if (!gate.ok) {
-        await notifier.sendTelegramMessage(gate.message || '屏幕查看权限当前已关闭。', { chatId });
+  // 3. /screen 远程多端截屏（支持 /screen /screen_mac /screen_vm /screen_pc /screen_all 与口语）
+  const screenCmdMatch = trimmed.match(/^\/screen(?:_(mac|vm|pc|all))?(@\w+)?(?:\s+(mac|vm|pc|all|桌面|虚拟机|台式机|全部))?$/i);
+  const screenNlMatch = (!screenCmdMatch && getTelegramChatTarget() === 'chat')
+    ? trimmed.match(/^(?:请|麻烦|帮我)?(?:看看|发张|截一下|截个?|截取)(?:当前|家里)?(mac(?:\s*mini)?|苹果|虚拟机|win11|vm|台式机|家里电脑|电脑|全部|三端)?(?:的)?(?:桌面|屏幕|截屏|截图)(?:发给我|看看|给我)?[吧呀呢哦？?。]*$/i)
+    : null;
+  if (screenCmdMatch || screenNlMatch) {
+    const rawT = String((screenCmdMatch && (screenCmdMatch[1] || screenCmdMatch[3])) || (screenNlMatch && screenNlMatch[1]) || '').trim().toLowerCase();
+    const normTarget = !rawT
+      ? 'pc'
+      : (/mac|苹果/.test(rawT) ? 'mac' : (/vm|虚拟|win11/.test(rawT) ? 'vm' : (/all|全部|三端/.test(rawT) ? 'all' : 'pc')));
+    const screenMarkup = {
+      inline_keyboard: [
+        [
+          { text: '🖥️ 截 Mac mini', callback_data: 'screen:mac' },
+          { text: '🪟 截 Win11 虚拟机', callback_data: 'screen:vm' },
+        ],
+        [
+          { text: '💻 截台式机', callback_data: 'screen:pc' },
+          { text: '📸 三端连拍', callback_data: 'screen:all' },
+        ],
+      ],
+    };
+    const sendOneScreen = async (t, withMarkup) => {
+      const opts = withMarkup ? { chatId, replyMarkup: screenMarkup } : { chatId };
+      if (t === 'pc') {
+        const gate = await isDshScreenAllowed();
+        if (!gate.ok) { await notifier.sendTelegramMessage(gate.message || '屏幕查看权限当前已关闭。', opts); return; }
+        const frame = await captureDisplayForAgent({ maxWidth: 1600, maxHeight: 1000, quality: 82 });
+        await notifier.sendTelegramPhoto(frame.data, '💻 台式机当前桌面（' + formatCurrentTimeTag() + '）', opts);
         return;
       }
-      const frame = await captureDisplayForAgent({ maxWidth: 1280, maxHeight: 800, quality: 78 });
-      await notifier.sendTelegramPhoto(frame.data, '家里电脑当前屏幕（' + formatCurrentTimeTag() + '）', { chatId });
+      const label = t === 'mac' ? '🖥️ Mac mini 当前桌面' : '🪟 Win11 虚拟机当前桌面';
+      const resp = await fetch(`http://192.168.1.11:18790/api/screen/capture?target=${encodeURIComponent(t)}`, {
+        signal: AbortSignal.timeout(12000),
+      });
+      const ct = String(resp.headers.get('content-type') || '');
+      if (resp.ok && ct.includes('image/')) {
+        const buf = Buffer.from(await resp.arrayBuffer());
+        await notifier.sendTelegramPhoto(buf, `${label}（${formatCurrentTimeTag()}）`, opts);
+      } else {
+        const errJson = await resp.json().catch(() => ({}));
+        await notifier.sendTelegramMessage(`⚠️ ${label}截取失败：${(errJson && errJson.error) || ('HTTP ' + resp.status)}`, opts);
+      }
+    };
+    try {
+      const targets = normTarget === 'all' ? ['mac', 'vm', 'pc'] : [normTarget];
+      for (let i = 0; i < targets.length; i++) {
+        await sendOneScreen(targets[i], i === targets.length - 1).catch(async (err) => {
+          const reason = String((err && err.message) || 'unknown');
+          const tip = reason === 'screen-locked'
+            ? '电脑目前锁屏了，不能截屏哦。'
+            : (reason === 'private-app' ? '前台是隐私应用，已自动保护不截屏。' : `截屏失败(${targets[i]})：${reason}`);
+          await notifier.sendTelegramMessage(tip, i === targets.length - 1 ? { chatId, replyMarkup: screenMarkup } : { chatId });
+        });
+      }
     } catch (error) {
-      const reason = String((error && error.message) || 'unknown');
-      const tip = reason === 'screen-locked'
-        ? '电脑目前锁屏了，不能截屏哦。'
-        : reason === 'private-app'
-          ? '前台是隐私应用，已自动保护不截屏。'
-          : '截屏失败：' + reason;
-      await notifier.sendTelegramMessage(tip, { chatId });
+      await notifier.sendTelegramMessage('截屏失败：' + String((error && error.message) || 'unknown'), { chatId, replyMarkup: screenMarkup });
     }
     return;
   }
@@ -11374,6 +11433,12 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       return;
     }
     await notifier.answerCallbackQuery(callbackQueryId);
+    return;
+  }
+  if (parts[0] === 'screen') {
+    const sTarget = String(parts[1] || 'pc').toLowerCase();
+    await notifier.answerCallbackQuery(callbackQueryId, `正在截取 ${sTarget === 'all' ? '三端桌面' : sTarget.toUpperCase()}…`);
+    await handleTelegramCommand({ chatId, text: sTarget === 'all' ? '/screen_all' : `/screen_${sTarget}`, notifier });
     return;
   }
   if (parts[0] === 'uacr') {

@@ -1518,18 +1518,138 @@ function schedulePcAutoSleep(delayMin = 20) {
   if (pcAutoSleepTimer.unref) pcAutoSleepTimer.unref();
 }
 
+function buildScreenMarkup() {
+  return {
+    inline_keyboard: [
+      [
+        { text: '🖥️ 截 Mac mini', callback_data: 'ha:screen:mac' },
+        { text: '🪟 截 Win11 虚拟机', callback_data: 'ha:screen:vm' },
+      ],
+      [
+        { text: '💻 截台式机', callback_data: 'ha:screen:pc' },
+        { text: '📸 三端连拍', callback_data: 'ha:screen:all' },
+      ],
+    ],
+  };
+}
+
+function resolveUtmVmIpForScreen() {
+  try {
+    const txt = fs.readFileSync('/var/db/dhcpd_leases', 'utf8');
+    const blocks = txt.split(/\{/).slice(1);
+    for (const b of blocks) {
+      const m = b.match(/ip_address=([0-9.]+)/);
+      if (m && m[1].startsWith('192.168.64.')) return m[1];
+    }
+  } catch {}
+  return '192.168.64.2';
+}
+
+async function captureScreenTarget(target = 'mac') {
+  const t = String(target || 'mac').toLowerCase();
+  if (t === 'mac') {
+    const outFile = `/tmp/hub-screen-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.jpg`;
+    try {
+      await new Promise((resolve, reject) => {
+        execFile('/usr/sbin/screencapture', ['-x', '-t', 'jpg', outFile], { timeout: 8000 }, (err, _so, se) => {
+          if (err) reject(new Error(String(se || err.message || 'screencapture-failed').trim()));
+          else resolve();
+        });
+      });
+      if (!fs.existsSync(outFile) || fs.statSync(outFile).size < 200) {
+        throw new Error('macOS 屏幕录制权限未授权（请在 Mac mini 系统设置 → プライバシーとセキュリティ → 画面収録とシステムオーディオ録音 中开启 node 或终端权限）');
+      }
+      await new Promise((resolve) => {
+        execFile('/usr/bin/sips', ['-Z', '1600', outFile], { timeout: 6000 }, () => resolve());
+      });
+      const buf = fs.readFileSync(outFile);
+      return { ok: true, buffer: buf, label: '🖥️ Mac mini 当前桌面' };
+    } catch (err) {
+      const raw = String((err && err.message) || err || 'unknown');
+      const hint = /could not create image|not permitted|permission/i.test(raw)
+        ? 'Mac mini 尚未授予屏幕录制权限：请在 Mac mini「システム設定 → プライバシーとセキュリティ → 画面収録とシステムオーディオ録音」里把 node（/Users/jtomball/.local/bin/node）打开开关后即刻可用'
+        : raw;
+      return { ok: false, error: hint };
+    } finally {
+      try { if (fs.existsSync(outFile)) fs.unlinkSync(outFile); } catch {}
+    }
+  }
+  if (t === 'vm') {
+    const outFile = `/tmp/hub-vm-screen-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.jpg`;
+    try {
+      const jxa = "ObjC.import('CoreGraphics');ObjC.import('Foundation');var raw=$.CGWindowListCopyWindowInfo($.kCGWindowListOptionAll,$.kCGNullWindowID);var list=ObjC.deepUnwrap(ObjC.castRefToObject(raw));var hits=list.filter(function(w){var b=w.kCGWindowBounds||{};return String(w.kCGWindowOwnerName||'')==='UTM'&&Number(w.kCGWindowLayer)===0&&(b.Width||0)>=600&&(b.Height||0)>=400;}).sort(function(a,b){var ba=a.kCGWindowBounds||{},bb=b.kCGWindowBounds||{};return ((bb.Width||0)*(bb.Height||0))-((ba.Width||0)*(ba.Height||0));});hits.length?String(hits[0].kCGWindowNumber):'';";
+      const wid = await new Promise((resolve, reject) => {
+        execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', jxa], { timeout: 5000 }, (err, so, se) => {
+          if (err) reject(new Error(String(se || err.message || 'jxa-failed').trim()));
+          else resolve(String(so || '').trim());
+        });
+      });
+      if (!wid || !/^\d+$/.test(wid)) {
+        return { ok: false, error: '未检测到正在运行的 UTM Win11 虚拟机窗口（请确认 UTM 虚拟机窗口已打开）' };
+      }
+      await new Promise((resolve, reject) => {
+        execFile('/usr/sbin/screencapture', ['-x', '-o', '-l', wid, '-t', 'jpg', outFile], { timeout: 8000 }, (err, _so, se) => {
+          if (err) reject(new Error(String(se || err.message || 'screencapture-vm-failed').trim()));
+          else resolve();
+        });
+      });
+      if (!fs.existsSync(outFile) || fs.statSync(outFile).size < 200) {
+        throw new Error('could not create image from display');
+      }
+      await new Promise((resolve) => {
+        execFile('/usr/bin/sips', ['-Z', '1600', outFile], { timeout: 6000 }, () => resolve());
+      });
+      const buf = fs.readFileSync(outFile);
+      return { ok: true, buffer: buf, label: `🪟 Win11 虚拟机桌面（UTM #${wid}）` };
+    } catch (err) {
+      const raw = String((err && err.message) || err || 'unknown');
+      const hint = /could not create image|not permitted|permission/i.test(raw)
+        ? 'Mac mini 尚未授予屏幕录制权限：请在 Mac mini「システム設定 → プライバシーとセキュリティ → 画面収録とシステムオーディオ録音」里把 node（/Users/jtomball/.local/bin/node）打开开关后，Mac mini 与 Win11 虚拟机截屏将同时可用'
+        : raw;
+      return { ok: false, error: hint };
+    } finally {
+      try { if (fs.existsSync(outFile)) fs.unlinkSync(outFile); } catch {}
+    }
+  }
+  if (t === 'pc') {
+    const pcTarget = hubConfig.wolTargets && hubConfig.wolTargets[0];
+    if (!pcTarget || !pcTarget.ip) return { ok: false, error: '未配置 Windows 台式机 IP' };
+    const token = deriveLanPowerToken();
+    const port = Number(pcTarget.powerPort || hubConfig.windowsLanBridgePort || 18791);
+    try {
+      const r = await fetch(`http://${pcTarget.ip}:${port}/api/pc/screen`, {
+        headers: token ? { Authorization: 'Bearer ' + token } : {},
+        signal: AbortSignal.timeout(9000),
+      });
+      const ct = String(r.headers.get('content-type') || '');
+      if (!r.ok || !ct.includes('image/')) {
+        const j = await r.json().catch(() => ({}));
+        return { ok: false, error: (j && j.error) || `台式机截屏失败（HTTP ${r.status}）` };
+      }
+      const buf = Buffer.from(await r.arrayBuffer());
+      return { ok: true, buffer: buf, label: `💻 台式机当前桌面（${pcTarget.ip}）` };
+    } catch {
+      return { ok: false, error: `台式机 ${pcTarget.ip} 当前离线/休眠中，无法截屏` };
+    }
+  }
+  return { ok: false, error: '未知截屏目标：' + t };
+}
+
 function buildPcPowerMarkup() {
   return {
     inline_keyboard: [
       [
         { text: '⚡ 远程开机 (/wol)', callback_data: 'ha:pc:wol' },
-        { text: '🌑 三屏息屏', callback_data: 'ha:pc:display_off' },
+        { text: '📸 截屏看桌面', callback_data: 'ha:screen:pc' },
       ],
       [
+        { text: '🌑 三屏息屏', callback_data: 'ha:pc:display_off' },
         { text: '😴 远程休眠', callback_data: 'ha:pc:sleep' },
-        { text: '⏻ 远程关机', callback_data: 'ha:pc:shutdown' },
       ],
-      [{ text: '⚡ 查6路插座功耗', callback_data: 'ha:jp:power' }],
+      [
+        { text: '⏻ 远程关机', callback_data: 'ha:pc:shutdown' },
+        { text: '⚡ 查6路插座功耗', callback_data: 'ha:jp:power' },
+      ],
     ],
   };
 }
@@ -2599,6 +2719,31 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     return;
   }
 
+  // /screen（含 /screen_mac /screen_vm /screen_pc /screen_all 及自然口语）三端桌面远程截屏发图
+  const screenCmdMatch = trimmed.match(/^\/screen(?:_(mac|vm|pc|all))?(@\w+)?(?:\s+(mac|vm|pc|all|桌面|虚拟机|台式机|全部))?$/i);
+  const screenNlMatch = (!screenCmdMatch && getHubTelegramTarget() === 'chat')
+    ? trimmed.match(/^(?:请|麻烦|帮我)?(?:看看|发张|截一下|截个?|截取)(?:当前|家里)?(mac(?:\s*mini)?|苹果|虚拟机|win11|vm|台式机|家里电脑|电脑|全部|三端)?(?:的)?(?:桌面|屏幕|截屏|截图)(?:发给我|看看|给我)?[吧呀呢哦？?。]*$/i)
+    : null;
+  if (screenCmdMatch || screenNlMatch) {
+    const rawT = String((screenCmdMatch && (screenCmdMatch[1] || screenCmdMatch[3])) || (screenNlMatch && screenNlMatch[1]) || '').trim().toLowerCase();
+    const normTarget = !rawT
+      ? 'mac'
+      : (/vm|虚拟|win11/.test(rawT) ? 'vm' : (/pc|台式|家里电脑/.test(rawT) ? 'pc' : (/all|全部|三端/.test(rawT) ? 'all' : 'mac')));
+    const targets = normTarget === 'all' ? ['mac', 'vm', 'pc'] : [normTarget];
+    const nowTag = new Date().toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    for (let i = 0; i < targets.length; i++) {
+      const t = targets[i];
+      const opts = i === targets.length - 1 ? { chatId, replyMarkup: buildScreenMarkup() } : { chatId };
+      const res = await captureScreenTarget(t);
+      if (res.ok && res.buffer) {
+        await notifier.sendTelegramPhoto(res.buffer, `${res.label}（${nowTag}）`, opts);
+      } else {
+        await notifier.sendTelegramMessage(`⚠️ 截屏失败（${t}）：${res.error || '未知错误'}`, opts);
+      }
+    }
+    return;
+  }
+
   // /pc（含 /pc_sleep /pc_shutdown）台式机远程电源控制面板（开机/休眠/关机）
   if (/^\/pc(?:_(sleep|shutdown|wol))?(@\w+)?(?:\s+(.+))?$/i.test(trimmed)) {
     const m = trimmed.match(/^\/pc(?:_(sleep|shutdown|wol))?(@\w+)?(?:\s+(.+))?$/i);
@@ -3652,6 +3797,12 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
         await notifier.sendTelegramMessage(r.ok ? r.text : `⚠️ ${r.error}`, { chatId });
         return;
       }
+    }
+    if (parts[1] === 'screen') {
+      const sTarget = String(parts[2] || 'mac').toLowerCase();
+      await notifier.answerCallbackQuery(callbackQueryId, `📸 正在截取 ${sTarget === 'all' ? '三端桌面' : sTarget.toUpperCase()}…`);
+      await handleTelegramCommand({ chatId, text: sTarget === 'all' ? '/screen_all' : `/screen_${sTarget}`, notifier });
+      return;
     }
     if (parts[1] === 'hair') {
       const hAct = parts[2] || 'start';
@@ -5826,6 +5977,14 @@ async function unlockTicket() {
 </script></body></html>`;
       };
 
+      if (u.pathname === '/api/screen/capture' && req.method === 'GET') {
+        const target = String(u.searchParams.get('target') || 'mac').toLowerCase();
+        const r = await captureScreenTarget(target);
+        if (!r.ok || !r.buffer) return send(502, { ok: false, error: r.error || 'capture-failed' });
+        res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': r.buffer.length, 'Cache-Control': 'no-store' });
+        res.end(r.buffer);
+        return;
+      }
       if (u.pathname === '/api/health/import-tickets' && req.method === 'GET') {
         const st = loadHealthTickets();
         const list = Object.values(st.tickets || {}).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 40);
@@ -6177,6 +6336,11 @@ function boot() {
     { command: 'pc', description: '台式机远程电源面板（一键开机/休眠/关机）' },
     { command: 'pc_sleep', description: '一键远程休眠家里 ASUS 台式机' },
     { command: 'pc_shutdown', description: '远程关闭家里 ASUS 台式机（附一键确认）' },
+    { command: 'screen', description: '远程截取当前桌面发图（附 Mac/虚拟机/台式机 切换钮）' },
+    { command: 'screen_mac', description: '远程截取 Mac mini 当前桌面发图' },
+    { command: 'screen_vm', description: '远程截取 Mac mini Win11 虚拟机桌面发图' },
+    { command: 'screen_pc', description: '远程截取 ASUS 台式机当前桌面发图' },
+    { command: 'screen_all', description: '三端连拍（Mac mini + 虚拟机 + 台式机）' },
     { command: 'home', description: '智能家居状态与开关（小米 Hub / HA）' },
     { command: 'ac', description: '调节老式空调（/ac 制热 24 或 /ac 关）' },
     { command: 'clean', description: '控制小米扫地机器人（/clean start|pause|dock|locate）' },
@@ -6279,7 +6443,7 @@ function boot() {
   mobileNotifier.helpTextBuilder = () => (
     '🍎 大肥鱼 Mac mini 永续家庭助手在线！\n'
     + '🧠 首席参谋与门禁：/agy [问题|new|mode|cwd|status|stop] 直连反重力；/consult 带实时情报会诊；/qa [/qa_pass /qa_reset] 四段式质量门禁；/chat 切回陪聊\n'
-    + '⚡ 台式机 & 剪贴板：/wol 唤醒台式机；/pc [/pc_sleep /pc_shutdown] 远程休眠与关机；/clip [文字] 读写跨端剪贴板；/sync_diff 立即比对 Mac↔台式机双端差异（每3h自动巡检，台式机离线静默pass）\n'
+    + '⚡ 台式机 & 截屏 & 剪贴板：/screen [/screen_mac /screen_vm /screen_pc /screen_all] 三端桌面截屏发图；/wol 唤醒台式机；/pc [/pc_sleep /pc_shutdown] 远程休眠与关机；/clip [文字] 读写跨端剪贴板；/sync_diff 立即比对 Mac↔台式机双端差异（每3h自动巡检，台式机离线静默pass）\n'
     + '🏠 智能家居与主机：/home 面板；/ac 调空调；/hair [/hair_done /hair_status] 吹头发40A护闸；/clean 扫地机；/xbox [/xbox_on /xbox_off]；/ns2 底座功耗；/print [/print_ink /print_clean] 远程打印与墨盒；/power 4路Tapo电费\n'
     + '🇯🇵 日本生活守护：/quake [/quake_test] 地震速报全屋避险；/train [/train_watch] 白井↔神保町通勤守门；/rain [分钟或HH:MM] 白井+神保町/水道桥双点雷达与抵达天气推算；/health [/health_test] 身体体征异常警告\n'
     + '📋 简报与信息：/brief 综合简报；/weather [城市]；/search 关键词\n'
