@@ -31,21 +31,22 @@ const BUILTIN_MODULES = [
     id: 'bilibili_guide',
     name: 'B站专属游戏攻略推荐',
     scope: ['group', 'owner_dm', 'fu_dm'],
-    match: ({ cleanText, imageUrls = [], visionContext = null }) => {
+    match: ({ cleanText, imageUrls = [] }) => {
       const t = String(cleanText || '').trim();
-      if (!/(?:攻略|配队|配将|养成|出装|遗器|圣遗物|声骸|手法|排轴|开荒|测评|强度|值不值得抽|抽不抽|需要抽|卡池建议|怎么打|怎么过|推荐视频|B站搜|b站搜|搜下视频)/i.test(t)) {
+      if (!t) return false;
+      // 1. Explicit request for Bilibili video / guide links ALWAYS matches
+      const explicitVideoReq = /(?:B站|b站|哔哩哔哩|推荐视频|找视频|搜视频|推攻略|推几个攻略|找攻略|搜攻略|攻略视频|看攻略)/i.test(t);
+      if (explicitVideoReq) return true;
+
+      // 2. Personalized BOX analysis / pull-decision / team-comp advice questions MUST go to
+      //    the Vision + Live-Meta-enriched AI brain (NEVER blindly dump raw Bilibili search links!)
+      const analyticalAdviceRe = /(?:我的|帮我|给我|角色库|组合|配队建议|需要抽|抽不抽|值不值得抽|值得抽|要不要抽|该不该抽|怎么配|配一?个?队|BOX|box|练度|吗[？?]?$|[？?]$)/i;
+      if (analyticalAdviceRe.test(t) || (Array.isArray(imageUrls) && imageUrls.length > 0)) {
         return false;
       }
-      // If user attached screenshots (e.g. character BOX / banner) asking for personalized
-      // team-comp or pull advice WITHOUT explicitly asking for Bilibili video links,
-      // hand off to the Vision-enriched main AI brain instead of dumping generic Bilibili search results!
-      const hasImages = Array.isArray(imageUrls) && imageUrls.length > 0;
-      const explicitVideoReq = /(?:B站|b站|视频|找攻略|搜攻略|推攻略|推荐攻略|推几个攻略)/i.test(t);
-      const personalBoxReq = /(?:我的|帮我|需要抽|抽不抽|值不值得抽|怎么配|配一?个?队|配队|BOX|box|练度|角色库)/i.test(t);
-      if (hasImages && personalBoxReq && !explicitVideoReq) {
-        return false;
-      }
-      return true;
+
+      // 3. Short direct guide lookup without question/personal advice framing (e.g. "鸣潮攻略", "妮夏养成攻略", "流萤配队攻略")
+      return t.length <= 28 && /(?:攻略|养成|出装|遗器|圣遗物|声骸|手法|排轴|开荒|测评)/i.test(t);
     },
     run: async ({ cleanText, visionContext = null }) => {
       let q = cleanText

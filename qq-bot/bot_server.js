@@ -41,6 +41,10 @@ const { createVisionBridge } = require('./modules/mod_vision_bridge');
 const { createQqUserSummaryDb } = require('./modules/context_db');
 const { createPetSyncRelay } = require('./modules/pet_sync_relay');
 const { sanitizeNow } = require('./memory_sanitizer');
+let webSearchLib = null;
+try { webSearchLib = require('./lib/web_search'); } catch {
+  try { webSearchLib = require('../app/web_search'); } catch {}
+}
 
 const STACK_DIR = process.env.QQ_STACK_DIR || path.join(process.env.HOME || '', 'qq-bot-stack');
 const BRAIN_DIR = path.join(STACK_DIR, 'brain');
@@ -774,6 +778,7 @@ const groupMsgsSinceChime = new Map(); // groupId -> number
 const groupConsecutiveChimes = new Map(); // groupId -> number
 const ambientChimeInFlight = new Set(); // groupId currently evaluating ambient chime
 const ambientChimeAborts = new Map(); // groupId -> AbortController (preempted instantly by ANY real task)
+const recentVisionByBucket = new Map(); // bucketKey -> { at, visionContext } (10-min visual memory for follow-ups!)
 
 // Task-First Preemption Gate: active user tasks ALWAYS preempt & suppress ambient listening
 let activePriorityTasks = 0;
@@ -2353,6 +2358,11 @@ async function onOneBotEvent(evt) {
           reviewReason = `Gemini 视觉检测到敏感/暴露画面（${visionContext.mediaLabel}）`;
           fullReviewText = `【Gemini 视觉画面解析 · ${visionContext.mediaLabel}】\n${visionContext.description}`;
           replyText = `关于「${visionContext.mediaLabel}」的画面解析结果涉及擦边/敏感内容，已提交管理员审核～`;
+        } else if (visionContext && visionContext.ok && visionContext.description) {
+          recentVisionByBucket.set(bucketKey, { at: Date.now(), visionContext });
+          if (isGroup) {
+            pushCtx(getGroupCtx(groupId), 'assistant', `[视觉记忆·${visionContext.detectedGame || visionContext.mediaLabel}] ${visionContext.description.slice(0, 260)}`);
+          }
         }
       }
 
@@ -2402,25 +2412,55 @@ async function onOneBotEvent(evt) {
         if (quotedText) quoteParts.push(`[回复引用消息：${quotedText.slice(0, 260)}]`);
         if (resolvedLinkSummary) quoteParts.push(`[已自动解析的链接内容：\n${resolvedLinkSummary.slice(0, 320)}]`);
 
-        if (visionContext && visionContext.ok && visionContext.description) {
-          const tagLine = visionContext.detectedGame
-            ? `（识别游戏：${visionContext.detectedGame}${visionContext.detectedKeywords ? ` · 关键词：${visionContext.detectedKeywords}` : ''}）`
-            : '';
-          quoteParts.push(`[Gemini 视觉画面解析 · ${visionContext.mediaLabel}${tagLine}：\n${visionContext.description}]`);
+        // Reuse current visionContext OR recent visual memory from <=10 min ago on follow-up questions!
+        const cachedVis = recentVisionByBucket.get(bucketKey);
+        const activeVision = (visionContext && visionContext.ok)
+          ? visionContext
+          : (cachedVis && (Date.now() - cachedVis.at) < 10 * 60 * 1000 ? cachedVis.visionContext : null);
 
-          // If user sent game BOX/banner screenshots asking about team-comp or pull advice,
-          // silently fetch exact Bilibili guides for THAT detected game+character as live meta reference!
-          if (visionContext.detectedGame && /(?:配队|抽不抽|需要抽|值不值得抽|强度|养成|怎么配|攻略)/.test(effectiveChatInput)) {
-            mainWatchdog.tick(`检索《${visionContext.detectedGame}》最新配队与抽取攻略中`);
-            const kw = String(visionContext.detectedKeywords || '').split(/[，,、]/).map((s) => s.trim()).filter(Boolean).slice(0, 2).join(' ');
-            const bq = `${visionContext.detectedGame} ${kw} 配队 抽取建议`.trim();
-            const bg = await tools.searchBilibiliGuides(bq).catch(() => null);
-            if (bg && bg.ok && bg.text) {
-              quoteParts.push(`[《${visionContext.detectedGame}》B站最新实时攻略参考（供结合用户截图 BOX 给出精准配队/抽取建议，可顺手附 1~2 条对应链接）：\n${bg.text.slice(0, 700)}]`);
-            }
-          }
+        if (activeVision && activeVision.ok && activeVision.description) {
+          const tagLine = activeVision.detectedGame
+            ? `（识别游戏：${activeVision.detectedGame}${activeVision.detectedKeywords ? ` · 关键词：${activeVision.detectedKeywords}` : ''}）`
+            : '';
+          const recencyTag = visionContext && visionContext.ok ? '本轮视觉画面解析' : '刚才发送的截图视觉记忆';
+          quoteParts.push(`[Gemini ${recencyTag} · ${activeVision.mediaLabel}${tagLine}：\n${activeVision.description}]`);
         } else if (visionContext && visionContext.attempted && visionContext.error) {
           quoteParts.push(`[视觉解析尝试失败：${visionContext.mediaLabel || '媒体文件'}（${visionContext.error}）]`);
+        }
+
+        // Dedicated Game BOX / Team-Comp / Pull-Advice Enrichment:
+        // Whenever user asks for pull advice or team comps (with current OR recent BOX screenshots, or game question),
+        // fetch live web + Bilibili meta references and force a concrete structured recommendation (NO casual deflection!)
+        const isGameAdviceQuery = /(?:配队|抽不抽|需要抽|值不值得抽|值得抽|要不要抽|该不该抽|抽取建议|角色库|组合|怎么配|强度|BOX|box)/i.test(effectiveChatInput);
+        if (isGameAdviceQuery) {
+          const gName = (activeVision && activeVision.detectedGame) || '';
+          const vKw = (activeVision && activeVision.detectedKeywords)
+            ? String(activeVision.detectedKeywords).split(/[，,、]/).map((s) => s.trim()).filter(Boolean).slice(0, 2).join(' ')
+            : '';
+          const qClean = effectiveChatInput.replace(/(?:我的|角色库|组合面上|组合|需要|吗|[？?！!])/g, ' ').replace(/\s+/g, ' ').trim();
+          const metaQuery = [gName, vKw || qClean, '抽取建议 配队 定位'].filter(Boolean).join(' ').trim();
+          mainWatchdog.tick(`检索《${gName || '游戏'}》最新抽取与配队情报中`);
+
+          const [bg, ws] = await Promise.all([
+            tools.searchBilibiliGuides(metaQuery).catch(() => null),
+            (webSearchLib && typeof webSearchLib.quickWebSearch === 'function')
+              ? webSearchLib.quickWebSearch(metaQuery, { maxResults: 4 }).catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          if (ws && ws.ok && Array.isArray(ws.results) && ws.results.length) {
+            const wsText = ws.results.slice(0, 4).map((r, i) => `${i + 1}. ${r.title}：${(r.snippet || '').slice(0, 120)}`).join('\n');
+            quoteParts.push(`[实时联网游戏情报参考（${metaQuery}）：\n${wsText}]`);
+          }
+          if (bg && bg.ok && bg.text) {
+            quoteParts.push(`[B站最新实时攻略标题参考（可结合分析，不必堆砌链接）：\n${bg.text.slice(0, 520)}]`);
+          }
+          quoteParts.push(
+            '[专项分析要求（最高优先，覆盖常规简短聊天字数限制）：用户正在认真咨询角色库配队与抽取建议！严禁用“你打算冲还是观望呀”这类反问糊弄过去！请严格结合上面的角色库截图信息与最新联网/B站攻略情报，直接给出干货结论：\n'
+            + '1. 抽取结论（明确说推荐抽 / 可跳过 / 看XP或看需求，并给出一句核心理由）；\n'
+            + '2. 结合其现有 BOX 练度的定位互补或重叠分析；\n'
+            + '3. 给出 1~2 套具体推荐配队方案（直接点名现有高练度角色，以及抽了新角色怎么塞进队里）。\n'
+            + '控制在 280~420 字内，清晰分点，口语自然。]'
+          );
         }
 
         mainWatchdog.tick('大脑思考整理回复中');
@@ -2441,7 +2481,7 @@ async function onOneBotEvent(evt) {
           const fuMem = fuAssistant.loadFuMemory();
           history = (fuMem.recentTurns || []).slice(-12).map((x) => ({ role: x.role, content: x.text }));
         }
-        const res = await llm.complete(sysPrompt, history.length ? history : [{ role: 'user', content: userLine }], { maxTokens: 520 });
+        const res = await llm.complete(sysPrompt, history.length ? history : [{ role: 'user', content: userLine }], { maxTokens: isGameAdviceQuery ? 760 : 520 });
         if (!res.ok) {
           replyText = '刚才脑子卡壳了一下，稍等再喊我试试～';
         } else {
