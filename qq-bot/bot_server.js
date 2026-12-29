@@ -89,6 +89,7 @@ const DEFAULT_CONFIG = {
   ambientChimeEnabled: true,
   ambientChimeCooldownMs: 120_000,
   activeConvWindowMs: 90_000,
+  icebreakerSilenceMs: 30 * 60 * 1000,
   delayMinMs: 1000,
   delayMaxMs: 2000,
   saucenaoApiKey: '',
@@ -221,7 +222,12 @@ async function sendQqGroup(groupId, text, { imageUrl = '', atUserId = '', conver
   if (imageUrl) msg.push({ type: 'image', data: { file: imageUrl } });
   const r = await callOneBot('send_group_msg', { group_id: Number(groupId), message: msg });
   const ok = Boolean(r && (r.status === 'ok' || r.retcode === 0));
-  if (ok && conversational) lastGroupBotReplyAt.set(String(groupId), Date.now());
+  if (ok) {
+    const gid = String(groupId);
+    lastGroupAnyBotSendAt.set(gid, Date.now());
+    groupHadHumanSinceBot.set(gid, false);
+    if (conversational) lastGroupBotReplyAt.set(gid, Date.now());
+  }
   return ok;
 }
 
@@ -772,6 +778,8 @@ const groupRateLog = new Map(); // groupId -> [timestamps]
 const groupFuseUntil = new Map(); // groupId -> epochMs
 const pendingGroupCancels = new Map(); // groupId -> Set<AbortController>
 const lastGroupBotReplyAt = new Map(); // groupId -> epochMs (conversational bot reply in group)
+const lastGroupAnyBotSendAt = new Map(); // groupId -> epochMs (ANY bot send in group, for quiet-room icebreaker)
+const groupHadHumanSinceBot = new Map(); // groupId -> boolean (false until first human speaks after bot)
 const lastAmbientChimeAt = new Map(); // groupId -> epochMs (ambient chime-in sent)
 const lastAmbientEvalAt = new Map(); // groupId -> epochMs (last ambient evaluation, including SKIP)
 const groupMsgsSinceChime = new Map(); // groupId -> number
@@ -1547,7 +1555,25 @@ function buildAmbientChimeSystemPrompt(inActiveWindow) {
   ].join('\n');
 }
 
-async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText, quotedText, isOwner }) {
+function buildIcebreakerSystemPrompt(silenceMinutes) {
+  const base = buildSystemPrompt('group');
+  return [
+    base,
+    '',
+    `【当前模式：冷场破冰暖场 · 哈基米上下文新旧话题强制核查】`,
+    `你在本群发出上一条消息后，群里已经安静冷场了约 ${silenceMinutes} 分钟，现在刚刚出现第一位开口的群友！`,
+    '请由「哈基米」深度思考上下文后，严格按以下两步决定回复：',
+    '1. 【第一步：判定新话题 vs 延续旧话题】',
+    '   - 仔细对比上下文里你上一条发言和这位群友刚发的这条消息：',
+    '   - 若属于【全新话题】（例如隔了很久重新聊起别的事、问候、聊游戏/吃啥/吐槽/分享日常）：彻底翻篇，【绝对不要】把半小时前的旧话题硬拉回来，而是顺着对方刚起的新话题轻松、温暖地附和暖场 1~2 句！',
+    '   - 若属于【延续旧话题】（对方明确在回应你上一条说的内容）：自然顺着旧话题温柔接上 1~2 句！',
+    '2. 【第二步：语气与克制】',
+    '   - 严格保持三位一体人格卡的温软自然、克制有教养（15~65 字，少用或不用 😂，绝不油腻、绝不狂野、绝不吐槽网名）。',
+    '   - 仅当对方只发了无意义乱码/单字误触/极私密单人点名私事时，才输出 [SKIP]；其余正常发言优先自然附和暖场！',
+  ].join('\n');
+}
+
+async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText, quotedText, isOwner, imageUrls = [] }) {
   if (config.ambientChimeEnabled === false) return false;
   if (isGroupMuted(groupId)) return false;
   if (ambientChimeInFlight.has(groupId)) return false;
@@ -1558,9 +1584,30 @@ async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText
     return false;
   }
 
+  // Detect Quiet-Room Icebreaker: bot spoke last, silence >= icebreakerSilenceMs (default 30 min),
+  // and this is the VERY FIRST human message since the bot spoke (survives hot restarts via persisted gctx!).
+  const gid = String(groupId);
+  const icebreakerMs = Math.max(5 * 60 * 1000, Number(config.icebreakerSilenceMs || 30 * 60 * 1000));
+  const gctxAll = getGroupCtx(groupId);
+  const prevTurn = gctxAll.length >= 2 ? gctxAll[gctxAll.length - 2] : null;
+  const memSilenceMs = (groupHadHumanSinceBot.get(gid) === false && lastGroupAnyBotSendAt.has(gid))
+    ? (now - lastGroupAnyBotSendAt.get(gid))
+    : 0;
+  const ctxSilenceMs = (prevTurn && prevTurn.role === 'assistant' && prevTurn.at)
+    ? (now - Number(prevTurn.at))
+    : 0;
+  const silenceMs = Math.max(memSilenceMs, ctxSilenceMs);
+  const isIcebreaker = Boolean(
+    silenceMs >= icebreakerMs
+    && (groupHadHumanSinceBot.get(gid) === false || (prevTurn && prevTurn.role === 'assistant'))
+  );
+  // Consume the first-human flag immediately so only the first speaker after silence triggers icebreaker
+  groupHadHumanSinceBot.set(gid, true);
+
   const t = String(cleanText || '').trim();
   const nonUrl = t.replace(/https?:\/\/\S+/gi, '').trim();
-  if (!nonUrl || nonUrl.length < 2 || AMBIENT_NOISE_ONLY_RE.test(nonUrl)) return false;
+  const hasImg = Array.isArray(imageUrls) && imageUrls.length > 0;
+  if (!hasImg && (!nonUrl || nonUrl.length < 2 || AMBIENT_NOISE_ONLY_RE.test(nonUrl))) return false;
 
   const lastBot = lastGroupBotReplyAt.get(groupId) || 0;
   const lastChime = lastAmbientChimeAt.get(groupId) || 0;
@@ -1575,9 +1622,11 @@ async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText
   const cooldownReady = (now - lastChime) >= cooldownMs;
   const hasCue = AMBIENT_TOPIC_CUE_RE.test(nonUrl);
 
-  if (!evalReady) return false;
-  if (!inActiveWindow && !(cooldownReady && (hasCue || msgsSince >= 2))) {
-    return false;
+  if (!isIcebreaker) {
+    if (!evalReady) return false;
+    if (!inActiveWindow && !(cooldownReady && (hasCue || msgsSince >= 2))) {
+      return false;
+    }
   }
   if (!isOwner && !checkRateLimit(groupId)) return false;
 
@@ -1586,27 +1635,32 @@ async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText
   ambientChimeAborts.set(groupId, ac);
   lastAmbientEvalAt.set(groupId, now);
   try {
-    const sysPrompt = buildAmbientChimeSystemPrompt(inActiveWindow);
-    const gctx = getGroupCtx(groupId).slice(-10);
+    const silenceMin = Math.max(1, Math.round(silenceMs / 60000));
+    const sysPrompt = isIcebreaker
+      ? buildIcebreakerSystemPrompt(silenceMin)
+      : buildAmbientChimeSystemPrompt(inActiveWindow);
+    const gctx = gctxAll.slice(-10);
     const latestLine = quotedText
-      ? `${senderName}（回复「${quotedText.slice(0, 120)}」）：${t}`
-      : `${senderName}：${t}`;
+      ? `${senderName}（回复「${quotedText.slice(0, 120)}」）：${t || '[图片]'}`
+      : `${senderName}：${t || '[图片]'}`;
     const history = gctx.length
       ? [...gctx.slice(0, -1), { role: 'user', content: latestLine }]
       : [{ role: 'user', content: latestLine }];
 
     // Low-priority call: abortable immediately when any task starts, never falls back to paid DeepSeek!
+    // Icebreaker FORCES Hakimi deep model (Gemini Carbon) to judge new-topic vs old-topic carefully.
     const res = await llm.complete(sysPrompt, history, {
-      maxTokens: 160,
-      timeoutMs: 20000,
+      maxTokens: 180,
+      timeoutMs: isIcebreaker ? 28000 : 20000,
       signal: ac.signal,
       noFallback: true,
+      modelName: isIcebreaker ? (config.geminiBackupModel || 'Gemini Carbon (Medium)') : undefined,
     });
     if (ac.signal.aborted || activePriorityTasks > 0) return false;
     if (!res.ok || !res.text) return false;
     const out = String(res.text || '').trim();
     if (!out || /^\[?SKIP\]?$/i.test(out) || out.includes('[SKIP]')) {
-      log(`ambient chime skipped group=${groupId} active=${inActiveWindow} msgs=${msgsSince}`);
+      log(`ambient ${isIcebreaker ? 'icebreaker' : 'chime'} skipped group=${groupId} silenceMin=${isIcebreaker ? silenceMin : 0} active=${inActiveWindow}`);
       return false;
     }
 
@@ -1627,8 +1681,8 @@ async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText
       pushCtx(getGroupCtx(groupId), 'assistant', out);
       lastAmbientChimeAt.set(groupId, Date.now());
       groupMsgsSinceChime.set(groupId, 0);
-      groupConsecutiveChimes.set(groupId, (groupConsecutiveChimes.get(groupId) || 0) + 1);
-      log(`ambient chime sent group=${groupId} active=${inActiveWindow} provider=${res.provider}`);
+      groupConsecutiveChimes.set(groupId, isIcebreaker ? 1 : (groupConsecutiveChimes.get(groupId) || 0) + 1);
+      log(`ambient ${isIcebreaker ? `icebreaker(silence=${silenceMin}m)` : 'chime'} sent group=${groupId} provider=${res.provider}`);
     }
     return sent;
   } catch (err) {
@@ -2099,6 +2153,7 @@ async function onOneBotEvent(evt) {
       cleanText: parsed.cleanText,
       quotedText,
       isOwner,
+      imageUrls,
     });
     return;
   }
