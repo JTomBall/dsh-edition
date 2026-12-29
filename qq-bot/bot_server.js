@@ -27,6 +27,8 @@ const tools = require('./public_tools');
 const { createModuleRegistry } = require('./modules/index');
 const { createFuAssistant } = require('./modules/mod_fu_assistant');
 const { createXMediaHandler } = require('./modules/mod_x_media');
+const { createXCardRenderer } = require('./modules/mod_x_card');
+const { createImgTranslateHandler } = require('./modules/mod_img_translate');
 const { sanitizeNow } = require('./memory_sanitizer');
 
 const STACK_DIR = process.env.QQ_STACK_DIR || path.join(process.env.HOME || '', 'qq-bot-stack');
@@ -77,6 +79,7 @@ const DEFAULT_CONFIG = {
   geminiBackupModel: 'Gemini Carbon (Medium)',
   allowGlmText: false,
   useAgyCli: true,
+  ownerWatermarkName: 'Atetrice',
   fuRelayToken: '',
   disabledModules: [],
 };
@@ -176,11 +179,16 @@ async function callOneBot(action, params = {}) {
   }
 }
 
-async function sendQqGroup(groupId, text, { imageUrl = '' } = {}) {
+async function sendQqGroup(groupId, text, { imageUrl = '', atUserId = '' } = {}) {
   const safeText = scrubOutboundPrivacy(text).slice(0, 1200);
   if (!safeText && !imageUrl) return false;
   const msg = [];
-  if (safeText) msg.push({ type: 'text', data: { text: safeText } });
+  if (atUserId) {
+    msg.push({ type: 'at', data: { qq: String(atUserId) } });
+    if (safeText) msg.push({ type: 'text', data: { text: ' ' + safeText } });
+  } else if (safeText) {
+    msg.push({ type: 'text', data: { text: safeText } });
+  }
   if (imageUrl) msg.push({ type: 'image', data: { file: imageUrl } });
   const r = await callOneBot('send_group_msg', { group_id: Number(groupId), message: msg });
   return Boolean(r && (r.status === 'ok' || r.retcode === 0));
@@ -225,6 +233,22 @@ const xMedia = createXMediaHandler({
   routeToTelegramReview,
   checkHardBlock,
   checkNsfwReview,
+  log,
+});
+const xCard = createXCardRenderer({
+  stackDir: STACK_DIR,
+  log,
+});
+const imgTranslate = createImgTranslateHandler({
+  stackDir: STACK_DIR,
+  llm,
+  callOneBot,
+  sendQqGroup,
+  sendQqPrivate,
+  routeToTelegramReview,
+  checkHardBlock,
+  checkNsfwReview,
+  getOwnerWatermarkName: () => config.ownerWatermarkName || 'Atetrice',
   log,
 });
 
@@ -682,6 +706,34 @@ function pickVariedAck(bucketKey, isFuDm) {
   return picked;
 }
 
+const pendingBranchPrompts = new Map(); // `${bucketKey}:${senderQq}` -> { kind, imageUrls, quotedText, createdAt }
+
+function detectAmbientGroupIntent({ cleanText, imageUrls, hasRecentTweet, hasQuotedMedia }) {
+  const t = String(cleanText || '').trim();
+  if (!t || t.length > 80) return { triggered: false };
+
+  // 1. Direct or fuzzy X media/GIF/MP4 command when tweet is in message, quoted, or recently seen in group
+  if (xMedia.isMediaCommand(t) && (hasRecentTweet || hasQuotedMedia || /x\.com|twitter\.com/i.test(t))) {
+    return { triggered: true, kind: 'x_media' };
+  }
+  // 2. Direct image translation / OCR typeset command (without needing @bot!)
+  if (imgTranslate.isTranslateImageCommand(t, imageUrls)) {
+    return { triggered: true, kind: 'img_translate' };
+  }
+  // 3. Fuzzy image command (e.g., quoting/sending an image and saying "看不懂 / 这写的啥 / 帮我看看这张图") -> @speaker ask branch!
+  if (imageUrls.length > 0 && /^(?:帮我)?(?:看看|看下)?(?:这张图)?(?:看不懂|这写的啥|啥意思|什么意思|这是什么|这啥|能翻吗|能搜吗|帮我处理一下)[？?！!～~]*$/i.test(t)) {
+    return { triggered: true, kind: 'fuzzy_image' };
+  }
+  // 4. Direct weather / reverse image search commands (clear action intent without @bot)
+  if (/^(?:帮我|查一下|查下|看看)?[\u4e00-\u9fa5A-Za-z]{2,10}(?:今天|明天|后天)?(?:的)?(?:天气|气温)[？?]?$/.test(t)) {
+    return { triggered: true, kind: 'module' };
+  }
+  if (imageUrls.length > 0 && /^(?:帮我)?(?:搜图|搜一下图|查出处|找原图|哪一集|什么番)[？?]?$/i.test(t)) {
+    return { triggered: true, kind: 'module' };
+  }
+  return { triggered: false };
+}
+
 // =========================================================================
 // Main Message Event Handler
 // =========================================================================
@@ -810,7 +862,7 @@ async function onOneBotEvent(evt) {
 
   const bucketKey = isGroup ? `g:${groupId}` : `u:${senderQq}`;
 
-  // 3.5 Handle pending X-to-GIF transparent-background follow-up choice WITHOUT requiring @bot!
+  // 3.5 Handle pending X-to-GIF / fuzzy branch follow-up choice WITHOUT requiring @bot!
   if (xMedia.hasPendingChoice(bucketKey, senderQq)) {
     const handledChoice = await xMedia.handlePendingChoice({
       bucketKey,
@@ -822,11 +874,46 @@ async function onOneBotEvent(evt) {
     if (handledChoice) return;
   }
 
-  // Pre-fetch quoted reply message whenever replyMsgId exists (supports quoting cards, images, links, and text!)
+  const branchKey = `${bucketKey}:${senderQq}`;
+  const pendingBranch = pendingBranchPrompts.get(branchKey);
+  if (pendingBranch) {
+    if (Date.now() - pendingBranch.createdAt > 5 * 60 * 1000) {
+      pendingBranchPrompts.delete(branchKey);
+    } else {
+      const ans = String(parsed.cleanText || '').trim();
+      if (pendingBranch.kind === 'fuzzy_image') {
+        const pickTranslate = /^(?:1|①|翻译|嵌字|汉化|中文|替换)/i.test(ans) || /翻译|嵌字|汉化/i.test(ans);
+        const pickSearch = /^(?:2|②|搜图|出处|画师|原图|搜番)/i.test(ans) || /搜图|出处|画师|原图/i.test(ans);
+        if (pickTranslate || pickSearch) {
+          pendingBranchPrompts.delete(branchKey);
+          await sendImmediateAck();
+          if (pickTranslate) {
+            await imgTranslate.handleTranslateImage({
+              isGroup,
+              groupId,
+              senderQq,
+              senderName,
+              cleanText: `嵌字翻译 ${ans}`,
+              imageUrls: pendingBranch.imageUrls,
+              quotedText: pendingBranch.quotedText,
+            });
+          } else {
+            const r = await tools.reverseImageSearch(pendingBranch.imageUrls[0], { saucenaoApiKey: config.saucenaoApiKey || '' });
+            const txt = r.ok ? (r.found ? r.safeTextOnly : r.text) : r.error;
+            if (isGroup) await sendQqGroup(groupId, txt, { atUserId: senderQq });
+            else await sendQqPrivate(senderQq, txt);
+          }
+          return;
+        }
+      }
+    }
+  }
+
+  // Pre-fetch quoted reply message whenever replyMsgId exists (supports quoting cards, images, links, and text — even without @bot!)
   let imageUrls = [...parsed.imageUrls];
   let quotedText = '';
   let quotedJsonCardText = '';
-  if (parsed.replyMsgId && (parsed.atBot || !isGroup)) {
+  if (parsed.replyMsgId) {
     const qm = await fetchQuotedMessageMedia(parsed.replyMsgId);
     if (qm.imageUrls.length) imageUrls.push(...qm.imageUrls);
     if (qm.text) quotedText = qm.senderName ? `${qm.senderName}：${qm.text}` : qm.text;
@@ -890,7 +977,7 @@ async function onOneBotEvent(evt) {
       }
     }
 
-    // 4b. X / Twitter link safe parser + translation (skip redundant tweet card if user is invoking X MP4/GIF download command!)
+    // 4b. X / Twitter full tweet card screenshot + native Grok translation (Original + Translated dual cards!)
     const xTarget = tools.extractXStatus(unescapedLinks);
     const isDirectMediaCmd = (parsed.atBot || !isGroup) && xMedia.isMediaCommand(parsed.cleanText);
     if (xTarget && !isDirectMediaCmd) {
@@ -898,26 +985,66 @@ async function onOneBotEvent(evt) {
       const tw = await tools.resolveXLink(unescapedLinks, groupId || senderQq, { skipDedup: Boolean(parsed.atBot) });
       if (tw && tw.ok && !tw.skippedDedup) {
         xMedia.rememberTweet(bucketKey, tw);
-        const hardTw = checkHardBlock(tw.rawText);
+        const combinedRaw = [tw.rawText, tw.quote && tw.quote.rawText].filter(Boolean).join('\n');
+        const hardTw = checkHardBlock(combinedRaw);
         if (hardTw.blocked) return;
-        let zhTrans = '';
-        if (tw.rawText && tw.lang && !/^zh/i.test(tw.lang)) {
-          const tr = await llm.complete(
-            '你是精准简洁的推文翻译官。只输出自然流畅的中文翻译，不加多余解释；若涉及敏感政治暴力违法，只回复 [BLOCK]。',
-            [{ role: 'user', content: tw.rawText.slice(0, 600) }],
-            { maxTokens: 240 },
-          );
-          if (tr.ok && !/\[BLOCK\]/i.test(tr.text)) zhTrans = tr.text;
+
+        // Translate foreign main text & quoted text: prefer X's native Grok translation from fxtwitter `/zh`, fallback to Gemini Ultra
+        let mainZh = '';
+        let quoteZh = '';
+        let translateProvider = '';
+        let usedLlmFallback = false;
+
+        const mainIsForeign = Boolean(tw.rawText && tw.lang && !/^zh/i.test(tw.lang) && !/^und|zxx|qme$/i.test(tw.lang));
+        if (mainIsForeign) {
+          if (tw.translation && tw.translation.text) {
+            mainZh = tw.translation.text;
+            translateProvider = tw.translation.provider || 'grok';
+          } else {
+            usedLlmFallback = true;
+            const tr = await llm.complete(
+              '你是精准简洁的推文翻译官。只输出自然流畅的中文翻译，不加多余解释；若涉及敏感政治暴力违法，只回复 [BLOCK]。',
+              [{ role: 'user', content: tw.rawText.slice(0, 700) }],
+              { maxTokens: 280 },
+            );
+            if (tr.ok && !/\[BLOCK\]/i.test(tr.text)) {
+              mainZh = tr.text;
+              translateProvider = 'gemini';
+            }
+          }
         }
+
+        const q = tw.quote || null;
+        const quoteIsForeign = Boolean(q && q.rawText && q.lang && !/^zh/i.test(q.lang) && !/^und|zxx|qme$/i.test(q.lang));
+        if (quoteIsForeign) {
+          if (q.translation && q.translation.text) {
+            quoteZh = q.translation.text;
+            if (!translateProvider) translateProvider = q.translation.provider || 'grok';
+          } else {
+            usedLlmFallback = true;
+            const qtr = await llm.complete(
+              '你是精准简洁的推文翻译官。只输出自然流畅的中文翻译，不加多余解释；若涉及敏感政治暴力违法，只回复 [BLOCK]。',
+              [{ role: 'user', content: q.rawText.slice(0, 700) }],
+              { maxTokens: 280 },
+            );
+            if (qtr.ok && !/\[BLOCK\]/i.test(qtr.text)) {
+              quoteZh = qtr.text;
+              if (!translateProvider) translateProvider = 'gemini';
+            }
+          }
+        }
+
         const summary = [
           `🐦 X 推文解析（@${tw.screenName} · ${tw.authorName}）`,
-          zhTrans ? `译文：${zhTrans}` : (tw.rawText ? `正文：${tw.rawText.slice(0, 260)}` : ''),
-          tw.rawText && zhTrans ? `原文：${tw.rawText.slice(0, 140)}` : '',
+          mainZh ? `译文(${translateProvider || 'Grok'})：${mainZh}` : (tw.rawText ? `正文：${tw.rawText.slice(0, 260)}` : ''),
+          q ? `↪ 引用 @${q.screenName}：${quoteZh || q.rawText.slice(0, 180)}` : '',
           `❤ ${tw.likes}｜🔁 ${tw.retweets}${tw.mediaCount ? `｜含 ${tw.mediaCount} 个媒体` : ''}`,
           tw.url,
         ].filter(Boolean).join('\n');
 
-        const nsfwTw = checkNsfwReview(tw.rawText + ' ' + zhTrans, { possiblySensitive: tw.possiblySensitive });
+        const nsfwTw = checkNsfwReview(`${combinedRaw} ${mainZh} ${quoteZh}`, {
+          possiblySensitive: Boolean(tw.possiblySensitive || (q && q.possiblySensitive)),
+        });
         if (isGroup && nsfwTw.needsReview) {
           await routeToTelegramReview({
             groupId,
@@ -933,22 +1060,50 @@ async function onOneBotEvent(evt) {
           await sendQqGroup(groupId, '这条 X 推文带敏感/擦边标记，我先发给老板审核一下，等放行再发群里哦～');
           return;
         }
-        if (isGroup) {
-          // If Gemini translation already ran, send immediately with 0 extra delay!
-          if (!zhTrans) {
-            const ac = new AbortController();
-            if (!pendingGroupCancels.has(groupId)) pendingGroupCancels.set(groupId, new Set());
-            pendingGroupCancels.get(groupId).add(ac);
-            const okWait = await sleepAbortable(isOwner ? 300 : humanDelayMs(), ac.signal);
-            pendingGroupCancels.get(groupId).delete(ac);
-            if (!okWait || isGroupMuted(groupId)) return;
-          }
-          if (isGroupMuted(groupId)) return;
-          await sendQqGroup(groupId, summary, { imageUrl: tw.mediaType === 'photo' ? tw.imageUrl : '' });
-          pushCtx(getGroupCtx(groupId), 'assistant', summary);
-        } else {
-          await sendQqPrivate(senderQq, summary, { imageUrl: tw.mediaType === 'photo' ? tw.imageUrl : '' });
+
+        // Render full X tweet screenshot(s): 1 original card + 1 Grok-translated card if foreign!
+        const rendered = await xCard.renderCards({ tw, mainZh, quoteZh, translateProvider });
+
+        if (isGroup && !usedLlmFallback && (!rendered.ok || !rendered.files.length)) {
+          const ac = new AbortController();
+          if (!pendingGroupCancels.has(groupId)) pendingGroupCancels.set(groupId, new Set());
+          pendingGroupCancels.get(groupId).add(ac);
+          const okWait = await sleepAbortable(isOwner ? 300 : humanDelayMs(), ac.signal);
+          pendingGroupCancels.get(groupId).delete(ac);
+          if (!okWait || isGroupMuted(groupId)) return;
         }
+        if (isGroup && isGroupMuted(groupId)) return;
+
+        if (rendered.ok && rendered.files.length) {
+          for (const card of rendered.files) {
+            const r1 = await callOneBot(isGroup ? 'send_group_msg' : 'send_private_msg', {
+              ...(isGroup ? { group_id: Number(groupId) } : { user_id: Number(senderQq) }),
+              message: [{ type: 'image', data: { file: card.containerUrl } }],
+            });
+            if (!r1 || r1.retcode !== 0) {
+              const b64 = fs.readFileSync(card.hostPath).toString('base64');
+              await callOneBot(isGroup ? 'send_group_msg' : 'send_private_msg', {
+                ...(isGroup ? { group_id: Number(groupId) } : { user_id: Number(senderQq) }),
+                message: [{ type: 'image', data: { file: `base64://${b64}` } }],
+              });
+            }
+          }
+          const foot = `🐦 @${tw.screenName}${rendered.files.length === 2 ? `（原图 + ${/grok/i.test(translateProvider) ? 'Grok' : 'Gemini'} 翻译图）` : '（原推截图）'}${q ? ' · 含引用原帖' : ''}\n${tw.url}`;
+          if (isGroup) {
+            await sendQqGroup(groupId, foot);
+            pushCtx(getGroupCtx(groupId), 'assistant', summary);
+          } else {
+            await sendQqPrivate(senderQq, foot);
+          }
+        } else {
+          if (isGroup) {
+            await sendQqGroup(groupId, summary, { imageUrl: tw.mediaType === 'photo' ? tw.imageUrl : '' });
+            pushCtx(getGroupCtx(groupId), 'assistant', summary);
+          } else {
+            await sendQqPrivate(senderQq, summary, { imageUrl: tw.mediaType === 'photo' ? tw.imageUrl : '' });
+          }
+        }
+
         resolvedLinkSummary = summary;
         const leftover = parsed.cleanText.replace(/https?:\/\/\S+/gi, '').trim();
         if (!parsed.atBot || !leftover) return;
@@ -956,8 +1111,31 @@ async function onOneBotEvent(evt) {
     }
   }
 
-  // 5. In groups, ONLY reply when @bot or called by nickname!
-  if (isGroup && !parsed.atBot) return;
+  // 5. In groups: respond when @bot/alias called OR ambient command/fuzzy intent detected!
+  const ambient = isGroup && !parsed.atBot
+    ? detectAmbientGroupIntent({
+        cleanText: parsed.cleanText,
+        imageUrls,
+        hasRecentTweet: Boolean(xMedia.getRecentTweet(bucketKey)),
+        hasQuotedMedia: Boolean(quotedText && /x\.com|twitter\.com|X 推文解析|GIF|VIDEO/i.test(quotedText)),
+      })
+    : { triggered: false };
+
+  if (isGroup && !parsed.atBot && !ambient.triggered) return;
+
+  // Handle fuzzy image branch prompt by @-mentioning the speaker!
+  if (ambient.kind === 'fuzzy_image' || (parsed.atBot && imageUrls.length > 0 && /^(?:看看|看下|看不懂|这写的啥|啥意思|处理一下|帮我弄一下)[？?！!～~]*$/i.test(parsed.cleanText))) {
+    pendingBranchPrompts.set(branchKey, {
+      kind: 'fuzzy_image',
+      imageUrls: [...imageUrls],
+      quotedText,
+      createdAt: Date.now(),
+    });
+    const ask = '瞅见这张图啦～你想走哪条分支？直接回序号或关键词（不用再 @ 我）：\n1️⃣ 识别外语嵌字翻译成中文（带原作者 & 翻译水印）\n2️⃣ 海外以图搜图 / 查原画师与出处';
+    if (isGroup) await sendQqGroup(groupId, ask, { atUserId: senderQq });
+    else await sendQqPrivate(senderQq, ask);
+    return;
+  }
 
   // Rate limit for non-owner group chat
   if (isGroup && !isOwner && !checkRateLimit(groupId)) return;
@@ -1009,6 +1187,20 @@ async function onOneBotEvent(evt) {
       quotedJsonCardText,
     });
     if (handledMedia) return;
+  }
+
+  // 7.6 Image Foreign-Text OCR Translation + Typesetting + Author/Translator Watermark
+  if (imgTranslate.isTranslateImageCommand(parsed.cleanText, imageUrls)) {
+    const handledImgTr = await imgTranslate.handleTranslateImage({
+      isGroup,
+      groupId,
+      senderQq,
+      senderName,
+      cleanText: parsed.cleanText,
+      imageUrls,
+      quotedText,
+    });
+    if (handledImgTr) return;
   }
 
   // Prepare abortable human-like delay for instant modules (Owner bypasses long delay)
@@ -1310,6 +1502,35 @@ const server = http.createServer(async (req, res) => {
     const body = await readBody(req);
     const out = await fuAssistant.maybeSendFriendIntro(config.fuQq, { force: Boolean(body.force) });
     return send(200, out);
+  }
+
+  // Broadcast new-feature release announcements to whitelisted QQ groups & Fu (with anti-spam guard for Fu!)
+  if (u.pathname === '/api/announce' && req.method === 'POST') {
+    const body = await readBody(req);
+    const sentGroups = [];
+    let fuSent = false;
+    let fuSkippedSpam = false;
+    const targets = Array.isArray(body.groups) && body.groups.length ? body.groups : (config.allowedGroups || []);
+    if (body.sendToGroups !== false && body.groupText) {
+      for (const gid of targets) {
+        const ok = await sendQqGroup(String(gid), String(body.groupText));
+        if (ok) sentGroups.push(String(gid));
+      }
+    }
+    if (body.sendToFu !== false && body.fuText && config.fuQq) {
+      const lastFuAt = Number(config.lastFuAnnounceAt || 0);
+      const minGapMs = 6 * 60 * 60 * 1000; // anti-spam: at most 1 consolidated summary per 6h for Fu unless forced
+      if (!body.forceFu && lastFuAt > 0 && (Date.now() - lastFuAt) < minGapMs) {
+        fuSkippedSpam = true;
+      } else {
+        fuSent = await sendQqPrivate(String(config.fuQq), String(body.fuText));
+        if (fuSent) {
+          config.lastFuAnnounceAt = Date.now();
+          saveConfig();
+        }
+      }
+    }
+    return send(200, { ok: sentGroups.length > 0 || fuSent, sentGroups, fuSent, fuSkippedSpam });
   }
 
   // Fu Desktop DSH Bridge Relay Ingestion Endpoint (requires Fu's dedicated relay token)

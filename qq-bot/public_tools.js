@@ -244,6 +244,62 @@ function extractXStatus(rawText) {
   return { user: m[1], id: m[2], url: `https://x.com/${m[1]}/status/${m[2]}` };
 }
 
+function mapTweetObject(tw, fallbackUser, fallbackId) {
+  const mediaAll = (tw.media && Array.isArray(tw.media.all)) ? tw.media.all : [];
+  const videosList = (tw.media && Array.isArray(tw.media.videos))
+    ? tw.media.videos
+    : mediaAll.filter((m) => m.type === 'video' || m.type === 'gif');
+  const firstVideo = videosList[0] || null;
+  let videoUrl = '';
+  if (firstVideo) {
+    const mp4Variants = (Array.isArray(firstVideo.variants) ? firstVideo.variants : [])
+      .filter((v) => v && v.url && /mp4/i.test(v.content_type || v.url))
+      .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+    videoUrl = (mp4Variants[0] && mp4Variants[0].url) || firstVideo.url || '';
+  }
+  const firstPhoto = mediaAll.find((m) => m.type === 'photo') || mediaAll[0] || null;
+  const imageUrl = firstPhoto ? (firstPhoto.thumbnail_url || firstPhoto.url || '') : '';
+  const mediaItems = mediaAll.map((m) => ({
+    type: m.type || 'photo',
+    thumbUrl: m.thumbnail_url || m.url || '',
+    url: m.url || '',
+  })).filter((m) => m.thumbUrl);
+
+  const screenName = (tw.author && tw.author.screen_name) || fallbackUser || '';
+  const tid = String(tw.id || fallbackId || '');
+  const tr = tw.translation && tw.translation.text ? {
+    text: String(tw.translation.text).trim(),
+    provider: String(tw.translation.provider || 'grok'),
+    sourceLang: String(tw.translation.source_lang || tw.lang || ''),
+  } : null;
+
+  return {
+    ok: true,
+    id: tid,
+    url: tw.url || (screenName && tid ? `https://x.com/${screenName}/status/${tid}` : ''),
+    authorName: (tw.author && tw.author.name) || screenName,
+    screenName,
+    avatarUrl: (tw.author && tw.author.avatar_url) || '',
+    createdAt: tw.created_at || '',
+    rawText: String(tw.text || '').trim(),
+    lang: tw.lang || '',
+    likes: tw.likes || 0,
+    retweets: tw.retweets || 0,
+    replies: tw.replies || 0,
+    views: tw.views || 0,
+    possiblySensitive: Boolean(tw.possibly_sensitive),
+    mediaCount: mediaAll.length,
+    mediaType: firstVideo ? firstVideo.type : (firstPhoto ? firstPhoto.type : ''),
+    imageUrl,
+    mediaItems,
+    videoUrl,
+    videoWidth: firstVideo ? Number(firstVideo.width || 0) : 0,
+    videoHeight: firstVideo ? Number(firstVideo.height || 0) : 0,
+    videoDuration: firstVideo ? Number(firstVideo.duration || 0) : 0,
+    translation: tr,
+  };
+}
+
 async function resolveXLink(rawText, groupId = '', { skipDedup = false } = {}) {
   const hit = extractXStatus(rawText);
   if (!hit) return null;
@@ -253,9 +309,10 @@ async function resolveXLink(rawText, groupId = '', { skipDedup = false } = {}) {
     return { ok: true, skippedDedup: true, id: hit.id };
   }
   try {
-    const res = await fetch(`https://api.fxtwitter.com/${encodeURIComponent(hit.user)}/status/${hit.id}`, {
+    // Request `/zh` endpoint so FxTwitter returns X's native Grok Chinese translation when available!
+    const res = await fetch(`https://api.fxtwitter.com/${encodeURIComponent(hit.user)}/status/${hit.id}/zh`, {
       headers: { 'User-Agent': UA },
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(12000),
     });
     if (!res.ok) return null;
     const j = await res.json();
@@ -263,37 +320,25 @@ async function resolveXLink(rawText, groupId = '', { skipDedup = false } = {}) {
     if (!tw) return null;
     xDedup.set(dedupKey, Date.now());
 
-    const mediaAll = (tw.media && Array.isArray(tw.media.all)) ? tw.media.all : [];
-    const videosList = (tw.media && Array.isArray(tw.media.videos)) ? tw.media.videos : mediaAll.filter((m) => m.type === 'video' || m.type === 'gif');
-    const firstVideo = videosList[0] || null;
-    let videoUrl = '';
-    if (firstVideo) {
-      const mp4Variants = (Array.isArray(firstVideo.variants) ? firstVideo.variants : [])
-        .filter((v) => v && v.url && /mp4/i.test(v.content_type || v.url))
-        .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
-      videoUrl = (mp4Variants[0] && mp4Variants[0].url) || firstVideo.url || '';
+    const mapped = mapTweetObject(tw, hit.user, hit.id);
+    if (tw.quote) {
+      let qMapped = mapTweetObject(tw.quote, '', '');
+      // If quoted tweet is also foreign and lacks translation, fetch its native Grok `/zh` translation too!
+      if (qMapped.rawText && qMapped.lang && !/^zh/i.test(qMapped.lang) && !qMapped.translation && qMapped.screenName && qMapped.id) {
+        try {
+          const qr = await fetch(`https://api.fxtwitter.com/${encodeURIComponent(qMapped.screenName)}/status/${qMapped.id}/zh`, {
+            headers: { 'User-Agent': UA },
+            signal: AbortSignal.timeout(8000),
+          });
+          if (qr.ok) {
+            const qj = await qr.json();
+            if (qj && qj.tweet) qMapped = mapTweetObject(qj.tweet, qMapped.screenName, qMapped.id);
+          }
+        } catch {}
+      }
+      mapped.quote = qMapped;
     }
-    const firstPhoto = mediaAll.find((m) => m.type === 'photo') || mediaAll[0] || null;
-    const imageUrl = firstPhoto ? (firstPhoto.thumbnail_url || firstPhoto.url || '') : '';
-    return {
-      ok: true,
-      id: hit.id,
-      url: hit.url,
-      authorName: (tw.author && tw.author.name) || hit.user,
-      screenName: (tw.author && tw.author.screen_name) || hit.user,
-      rawText: String(tw.text || '').trim(),
-      lang: tw.lang || '',
-      likes: tw.likes || 0,
-      retweets: tw.retweets || 0,
-      possiblySensitive: Boolean(tw.possibly_sensitive),
-      mediaCount: mediaAll.length,
-      mediaType: firstVideo ? firstVideo.type : (firstPhoto ? firstPhoto.type : ''),
-      imageUrl,
-      videoUrl,
-      videoWidth: firstVideo ? Number(firstVideo.width || 0) : 0,
-      videoHeight: firstVideo ? Number(firstVideo.height || 0) : 0,
-      videoDuration: firstVideo ? Number(firstVideo.duration || 0) : 0,
-    };
+    return mapped;
   } catch {
     return null;
   }

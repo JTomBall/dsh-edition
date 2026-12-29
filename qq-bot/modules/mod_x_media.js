@@ -76,21 +76,29 @@ function createXMediaHandler({
   }
 
   function isGifCommand(text) {
-    const t = String(text || '');
-    return /(?:做成|转成|转为|弄成|导出|变成|发个|来个|搞个|要|做|转|弄|传|提取|下载).{0,10}(?:gif|动图|表情包)/i.test(t)
-      || /(?:gif|动图).{0,10}(?:弄下来|下下来|下载|传到群|发群里|发出来|扣底|透明)/i.test(t);
+    const t = String(text || '').trim();
+    return /(?:做成|转成|转为|弄成|导出|变成|整成|搞成|发个|来个|搞个|给我|要|做|转|弄|传|提取|下载|保存|存个).{0,12}(?:gif|动图|表情包)/i.test(t)
+      || /(?:gif|动图|表情包).{0,12}(?:弄下来|下下来|下载|传到群|发群里|发出来|扣底|透明|给我|来一个|要这个)/i.test(t)
+      || /^(?:这个|刚才那个|那条|它的)?(?:的)?(?:gif|动图)(?:发一下|发我|来一个|要一下)?$/i.test(t);
   }
 
   function isMp4Command(text) {
-    const t = String(text || '');
+    const t = String(text || '').trim();
     if (isGifCommand(t)) return false;
-    return /(?:下载|下个|弄下来|扒下来|发群里|传群里|传到群|保存|提取).{0,10}(?:mp4|视频|原视频|录像)/i.test(t)
-      || /(?:mp4|视频|原视频).{0,10}(?:下载|下下来|弄下来|发群里|传到群|发出来)/i.test(t)
-      || /^(?:下|下载)\s*(?:mp4|视频)$/i.test(t.trim());
+    return /(?:下载|下个|弄下来|扒下来|发群里|传群里|传到群|保存|提取|给我|来个|要).{0,12}(?:mp4|视频|原视频|录像)/i.test(t)
+      || /(?:mp4|视频|原视频).{0,12}(?:下载|下下来|弄下来|发群里|传到群|发出来|给我|来一个)/i.test(t)
+      || /^(?:下|下载|要这个|保存)?\s*(?:mp4|原?视频)$/i.test(t);
+  }
+
+  // Fuzzy command when user wants the media from a recent/quoted X tweet without specifying GIF vs MP4
+  function isFuzzyMediaCommand(text) {
+    const t = String(text || '').trim();
+    if (isGifCommand(t) || isMp4Command(t)) return false;
+    return /^(?:帮我|给我|麻烦)?(?:把)?(?:这个|刚才那个|上面那个|这条)?(?:素材|媒体|它)?(?:弄下来|下下来|下载一下|下载|存下来|存一下|发群里|发出来|扒下来|要这个)(?:吧|呗|一下|呀|吗|？|\?)?$/i.test(t);
   }
 
   function isMediaCommand(text) {
-    return isGifCommand(text) || isMp4Command(text);
+    return isGifCommand(text) || isMp4Command(text) || isFuzzyMediaCommand(text);
   }
 
   function detectTransparentPreference(text) {
@@ -248,14 +256,64 @@ function createXMediaHandler({
     const key = `${bucketKey}:${senderQq}`;
     const job = pendingGifJobs.get(key);
     if (!job) return false;
-    const pref = detectTransparentPreference(cleanText);
+    const t = String(cleanText || '').trim();
+
+    // Branch A: Pending fuzzy format choice (1=GIF vs 2=MP4)
+    if (job.stage === 'format') {
+      const chooseGif = /^(?:1|①|gif|动图|转gif|做成gif|要gif|透明底|扣透明底|原底|不用扣)/i.test(t) || /gif|动图|透明|扣底/i.test(t);
+      const chooseMp4 = /^(?:2|②|mp4|视频|原视频|下mp4|要视频)/i.test(t) || /mp4|原视频|发视频/i.test(t);
+      if (!chooseGif && !chooseMp4) return false;
+      pendingGifJobs.delete(key);
+
+      if (chooseMp4) {
+        const sizeStr = job.mp4Bytes >= 1024 * 1024
+          ? `${(job.mp4Bytes / 1024 / 1024).toFixed(2)} MB`
+          : `${Math.round(job.mp4Bytes / 1024)} KB`;
+        const ok = await sendMediaToQq({
+          isGroup,
+          groupId,
+          senderQq,
+          type: 'mp4',
+          fileName: job.mp4Name,
+          caption: `🎬 X 原视频发出来啦（@${job.tw.screenName}｜${sizeStr}）`,
+        });
+        if (!ok) {
+          const failMsg = `MP4 已下载好（${sizeStr}），但 QQ 传视频失败了，稍后再试一次～`;
+          if (isGroup) await sendQqGroup(groupId, failMsg, { atUserId: senderQq });
+          else await sendQqPrivate(senderQq, failMsg);
+        }
+        return true;
+      }
+
+      // Chose GIF: check if they already picked transparent/keep in the same reply
+      const pref = detectTransparentPreference(t);
+      if (pref) {
+        const note = pref === 'transparent'
+          ? '好嘞，狐狸娘抠透明底压到 6MB 内，稍等几秒直接发 GIF！'
+          : '收到，保留原背景压到 6MB 内，马上发 GIF！';
+        if (isGroup) await sendQqGroup(groupId, note, { atUserId: senderQq });
+        else await sendQqPrivate(senderQq, note);
+        await finalizeGifJob(job, pref);
+        return true;
+      }
+      job.stage = 'transparent';
+      job.createdAt = Date.now();
+      pendingGifJobs.set(key, job);
+      const askTrans = '收到要做 GIF～那要不要顺手【扣透明底】呢？直接回「扣透明底」或「原底 / 不用扣」（不用再 @ 我）～';
+      if (isGroup) await sendQqGroup(groupId, askTrans, { atUserId: senderQq });
+      else await sendQqPrivate(senderQq, askTrans);
+      return true;
+    }
+
+    // Branch B: Pending transparent-vs-keep choice for GIF
+    const pref = detectTransparentPreference(t);
     if (!pref) return false; // Not answering our transparent/keep prompt, let normal flow handle
     pendingGifJobs.delete(key);
 
     const startNote = pref === 'transparent'
       ? '好嘞，狐狸娘上场抠透明底并压到 6MB 以内，稍等几秒直接发 GIF！'
       : '收到，保留原画质背景压到 6MB 以内，马上直接发 GIF！';
-    if (isGroup) await sendQqGroup(groupId, startNote);
+    if (isGroup) await sendQqGroup(groupId, startNote, { atUserId: senderQq });
     else await sendQqPrivate(senderQq, startNote);
 
     await finalizeGifJob(job, pref);
@@ -265,7 +323,8 @@ function createXMediaHandler({
   async function handleMediaRequest({ bucketKey, isGroup, groupId, senderQq, senderName, cleanText, rawText, quotedText, quotedJsonCardText }) {
     const wantGif = isGifCommand(cleanText);
     const wantMp4 = isMp4Command(cleanText);
-    if (!wantGif && !wantMp4) return false;
+    const wantFuzzy = isFuzzyMediaCommand(cleanText);
+    if (!wantGif && !wantMp4 && !wantFuzzy) return false;
 
     const searchBlob = `${rawText || ''} ${cleanText || ''} ${quotedText || ''} ${quotedJsonCardText || ''}`;
     let tw = null;
@@ -350,8 +409,33 @@ function createXMediaHandler({
       return true;
     }
 
-    // Flow 1: GIF workflow -> check if user already stated transparent vs keep, otherwise ask!
+    // Flow 0: Fuzzy media request -> download MP4 first, then @speaker to ask branch (GIF vs MP4)!
+    if (wantFuzzy) {
+      const job = {
+        stage: 'format',
+        mp4Path,
+        mp4Name,
+        mp4Bytes,
+        tw,
+        isGroup,
+        groupId,
+        senderQq,
+        senderName,
+        createdAt: Date.now(),
+      };
+      pendingGifJobs.set(`${bucketKey}:${senderQq}`, job);
+      const sizeStr = mp4Bytes >= 1024 * 1024
+        ? `${(mp4Bytes / 1024 / 1024).toFixed(2)} MB`
+        : `${Math.round(mp4Bytes / 1024)} KB`;
+      const askBranch = `原素材下好啦（${sizeStr}）！你要哪条分支呀？直接回序号或关键词（不用再 @ 我）：\n1️⃣ 转成 <6MB 纯 GIF（可选扣透明底）\n2️⃣ 直接把原视频 MP4 发到群里`;
+      if (isGroup) await sendQqGroup(groupId, askBranch, { atUserId: senderQq });
+      else await sendQqPrivate(senderQq, askBranch);
+      return true;
+    }
+
+    // Flow 1: GIF workflow -> check if user already stated transparent vs keep, otherwise @speaker and ask!
     const job = {
+      stage: 'transparent',
       mp4Path,
       mp4Name,
       mp4Bytes,
@@ -374,13 +458,14 @@ function createXMediaHandler({
       : `${Math.round(mp4Bytes / 1024)} KB`;
     const dimStr = tw.videoWidth && tw.videoHeight ? `，${tw.videoWidth}×${tw.videoHeight}` : '';
     const askMsg = `🎬 原 MP4 下好啦（${sizeStr}${dimStr}）！\n要不要顺手【扣透明底】再转成 6MB 以内的纯 GIF 发群里？\n直接回复「扣透明底」或「不用扣 / 原底」就行（不用再 @ 我）～`;
-    if (isGroup) await sendQqGroup(groupId, askMsg);
+    if (isGroup) await sendQqGroup(groupId, askMsg, { atUserId: senderQq });
     else await sendQqPrivate(senderQq, askMsg);
     return true;
   }
 
   return {
     rememberTweet,
+    getRecentTweet,
     isMediaCommand,
     hasPendingChoice,
     handlePendingChoice,
