@@ -165,8 +165,12 @@ async function searchBilibiliGuides(rawQuery, { limit = 4 } = {}) {
 }
 
 // 3. Bilibili Shortlink / BV / QQ Mini-App Card Resolver
+function normalizeEscapedUrls(rawText) {
+  return String(rawText || '').replace(/\\+\//g, '/').replace(/&amp;/g, '&');
+}
+
 function extractBiliTargets(rawText) {
-  const s = String(rawText || '');
+  const s = normalizeEscapedUrls(rawText);
   const b23 = s.match(/https?:\/\/(?:b23\.tv|bili2233\.cn)\/[A-Za-z0-9]+/i);
   const bv = s.match(/\b(BV1[0-9A-Za-z]{9})\b/);
   return {
@@ -175,7 +179,7 @@ function extractBiliTargets(rawText) {
   };
 }
 
-async function resolveBilibiliLink(rawText, groupId = '') {
+async function resolveBilibiliLink(rawText, groupId = '', { skipDedup = false } = {}) {
   const { shortUrl, bvid: directBv } = extractBiliTargets(rawText);
   let bvid = directBv;
   try {
@@ -194,7 +198,7 @@ async function resolveBilibiliLink(rawText, groupId = '') {
 
     const dedupKey = `${groupId || 'dm'}:${bvid}`;
     const lastAt = biliDedup.get(dedupKey) || 0;
-    if (Date.now() - lastAt < 5 * 60 * 1000) {
+    if (!skipDedup && Date.now() - lastAt < 5 * 60 * 1000) {
       return { ok: true, skippedDedup: true, bvid };
     }
 
@@ -234,18 +238,18 @@ async function resolveBilibiliLink(rawText, groupId = '') {
 
 // 4. X / Twitter Safe Link Parser (fxtwitter public API)
 function extractXStatus(rawText) {
-  const s = String(rawText || '');
+  const s = normalizeEscapedUrls(rawText);
   const m = s.match(/https?:\/\/(?:www\.|mobile\.)?(?:x\.com|twitter\.com)\/([A-Za-z0-9_]{1,30})\/status\/(\d{10,25})/i);
   if (!m) return null;
   return { user: m[1], id: m[2], url: `https://x.com/${m[1]}/status/${m[2]}` };
 }
 
-async function resolveXLink(rawText, groupId = '') {
+async function resolveXLink(rawText, groupId = '', { skipDedup = false } = {}) {
   const hit = extractXStatus(rawText);
   if (!hit) return null;
   const dedupKey = `${groupId || 'dm'}:${hit.id}`;
   const lastAt = xDedup.get(dedupKey) || 0;
-  if (Date.now() - lastAt < 5 * 60 * 1000) {
+  if (!skipDedup && Date.now() - lastAt < 5 * 60 * 1000) {
     return { ok: true, skippedDedup: true, id: hit.id };
   }
   try {

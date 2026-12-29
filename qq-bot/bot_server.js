@@ -323,11 +323,13 @@ function summarizeJsonCard(rawJson) {
     const title = String(detail.title || detail.desc || '').trim();
     const desc = String(detail.desc && detail.desc !== title ? detail.desc : '').trim();
     const appName = String(detail.title && meta.detail_1 && meta.detail_1.title ? meta.detail_1.title : '').trim();
+    const jumpUrl = String(detail.qqdocurl || detail.jumpUrl || '').replace(/\\+\//g, '/').trim();
     const parts = [];
     if (prompt) parts.push(prompt);
     if (appName && !prompt.includes(appName)) parts.push(appName);
     if (desc && !prompt.includes(desc) && desc !== appName) parts.push(desc);
-    const joined = parts.join(' - ').slice(0, 180);
+    if (jumpUrl) parts.push(`链接:${jumpUrl.split('?')[0]}`);
+    const joined = parts.join(' - ').slice(0, 240);
     return joined ? `[QQ卡片: ${joined}]` : '[QQ卡片]';
   } catch (_) {
     return '[QQ卡片]';
@@ -414,11 +416,17 @@ function parseMessagePayload(evt) {
 }
 
 async function fetchQuotedMessageMedia(replyMsgId) {
-  if (!replyMsgId) return { text: '', imageUrls: [] };
+  if (!replyMsgId) return { text: '', imageUrls: [], jsonCardText: '', senderName: '' };
   const r = await callOneBot('get_msg', { message_id: Number(replyMsgId) });
-  if (!r || !r.data) return { text: '', imageUrls: [] };
+  if (!r || !r.data) return { text: '', imageUrls: [], jsonCardText: '', senderName: '' };
   const parsed = parseMessagePayload({ message: r.data.message, raw_message: r.data.raw_message || '' });
-  return { text: parsed.ctxText || parsed.text, imageUrls: parsed.imageUrls };
+  const senderName = (r.data.sender && (r.data.sender.card || r.data.sender.nickname)) || '';
+  return {
+    text: parsed.ctxText || parsed.text,
+    imageUrls: parsed.imageUrls,
+    jsonCardText: parsed.jsonCardText || '',
+    senderName,
+  };
 }
 
 // =========================================================================
@@ -745,13 +753,26 @@ async function onOneBotEvent(evt) {
     return;
   }
 
+  // Pre-fetch quoted reply message whenever replyMsgId exists (supports quoting cards, images, links, and text!)
+  let imageUrls = [...parsed.imageUrls];
+  let quotedText = '';
+  let quotedJsonCardText = '';
+  if (parsed.replyMsgId && (parsed.atBot || !isGroup)) {
+    const qm = await fetchQuotedMessageMedia(parsed.replyMsgId);
+    if (qm.imageUrls.length) imageUrls.push(...qm.imageUrls);
+    if (qm.text) quotedText = qm.senderName ? `${qm.senderName}：${qm.text}` : qm.text;
+    if (qm.jsonCardText) quotedJsonCardText = qm.jsonCardText;
+  }
+
   // 4. Silent Auto-Parsers in allowed groups & DMs (Bilibili shortlink/card + X/Twitter safe parser)
-  const combinedForLinks = `${parsed.text} ${parsed.jsonCardText}`;
-  if (!parsed.atBot || /b23\.tv|BV1|x\.com|twitter\.com/i.test(combinedForLinks)) {
-    // 4a. Bilibili shortlink / card
-    const biliTarget = tools.extractBiliTargets(combinedForLinks);
+  const combinedForLinks = `${parsed.text} ${parsed.jsonCardText} ${parsed.atBot ? quotedText : ''} ${parsed.atBot ? quotedJsonCardText : ''}`;
+  const unescapedLinks = combinedForLinks.replace(/\\+\//g, '/');
+  let resolvedLinkSummary = '';
+  if (!parsed.atBot || /b23\.tv|bili2233\.cn|BV1|x\.com|twitter\.com/i.test(unescapedLinks)) {
+    // 4a. Bilibili shortlink / card (supports QQ Mini-App qqdocurl with escaped \/)
+    const biliTarget = tools.extractBiliTargets(unescapedLinks);
     if (biliTarget.shortUrl || biliTarget.bvid) {
-      const resolved = await tools.resolveBilibiliLink(combinedForLinks, groupId || senderQq);
+      const resolved = await tools.resolveBilibiliLink(unescapedLinks, groupId || senderQq, { skipDedup: Boolean(parsed.atBot) });
       if (resolved && resolved.ok && !resolved.skippedDedup) {
         const hardBili = checkHardBlock(resolved.text);
         if (!hardBili.blocked) {
@@ -774,22 +795,25 @@ async function onOneBotEvent(evt) {
             const ac = new AbortController();
             if (!pendingGroupCancels.has(groupId)) pendingGroupCancels.set(groupId, new Set());
             pendingGroupCancels.get(groupId).add(ac);
-            const okWait = await sleepAbortable(humanDelayMs(), ac.signal);
+            const okWait = await sleepAbortable(isOwner ? 300 : humanDelayMs(), ac.signal);
             pendingGroupCancels.get(groupId).delete(ac);
             if (!okWait || isGroupMuted(groupId)) return;
             await sendQqGroup(groupId, resolved.text);
+            pushCtx(getGroupCtx(groupId), 'assistant', resolved.text);
           } else {
             await sendQqPrivate(senderQq, resolved.text);
           }
-          if (!parsed.atBot) return;
+          resolvedLinkSummary = resolved.text;
+          const leftover = parsed.cleanText.replace(/https?:\/\/\S+/gi, '').trim();
+          if (!parsed.atBot || !leftover) return;
         }
       }
     }
 
     // 4b. X / Twitter link safe parser + translation
-    const xTarget = tools.extractXStatus(combinedForLinks);
+    const xTarget = tools.extractXStatus(unescapedLinks);
     if (xTarget) {
-      const tw = await tools.resolveXLink(combinedForLinks, groupId || senderQq);
+      const tw = await tools.resolveXLink(unescapedLinks, groupId || senderQq, { skipDedup: Boolean(parsed.atBot) });
       if (tw && tw.ok && !tw.skippedDedup) {
         const hardTw = checkHardBlock(tw.rawText);
         if (hardTw.blocked) return;
@@ -827,17 +851,24 @@ async function onOneBotEvent(evt) {
           return;
         }
         if (isGroup) {
-          const ac = new AbortController();
-          if (!pendingGroupCancels.has(groupId)) pendingGroupCancels.set(groupId, new Set());
-          pendingGroupCancels.get(groupId).add(ac);
-          const okWait = await sleepAbortable(humanDelayMs(), ac.signal);
-          pendingGroupCancels.get(groupId).delete(ac);
-          if (!okWait || isGroupMuted(groupId)) return;
+          // If Gemini translation already ran, send immediately with 0 extra delay!
+          if (!zhTrans) {
+            const ac = new AbortController();
+            if (!pendingGroupCancels.has(groupId)) pendingGroupCancels.set(groupId, new Set());
+            pendingGroupCancels.get(groupId).add(ac);
+            const okWait = await sleepAbortable(isOwner ? 300 : humanDelayMs(), ac.signal);
+            pendingGroupCancels.get(groupId).delete(ac);
+            if (!okWait || isGroupMuted(groupId)) return;
+          }
+          if (isGroupMuted(groupId)) return;
           await sendQqGroup(groupId, summary, { imageUrl: tw.mediaType === 'photo' ? tw.imageUrl : '' });
+          pushCtx(getGroupCtx(groupId), 'assistant', summary);
         } else {
           await sendQqPrivate(senderQq, summary, { imageUrl: tw.mediaType === 'photo' ? tw.imageUrl : '' });
         }
-        if (!parsed.atBot) return;
+        resolvedLinkSummary = summary;
+        const leftover = parsed.cleanText.replace(/https?:\/\/\S+/gi, '').trim();
+        if (!parsed.atBot || !leftover) return;
       }
     }
   }
@@ -847,15 +878,6 @@ async function onOneBotEvent(evt) {
 
   // Rate limit for non-owner group chat
   if (isGroup && !isOwner && !checkRateLimit(groupId)) return;
-
-  // Check if message quotes another message (e.g., quoting an image to reverse-search / translate)
-  let imageUrls = [...parsed.imageUrls];
-  let quotedText = '';
-  if (parsed.replyMsgId && !imageUrls.length) {
-    const qm = await fetchQuotedMessageMedia(parsed.replyMsgId);
-    if (qm.imageUrls.length) imageUrls.push(...qm.imageUrls);
-    if (qm.text) quotedText = qm.text;
-  }
 
   // 6. Fu Private DM Assistant Commands (reminders, parcels, mail digest, wishes -> Owner Telegram)
   const scope = isGroup ? 'group' : (isFu ? 'fu_dm' : 'owner_dm');
@@ -928,10 +950,19 @@ async function onOneBotEvent(evt) {
     } else {
       // 9. Fall through to 3-tier LLM router (Gemini -> DeepSeek -> Free GLM)
       const sysPrompt = buildSystemPrompt(scope);
-      const userLine = quotedText ? `[引用消息：${quotedText.slice(0, 120)}]\n${parsed.cleanText}` : parsed.cleanText;
+      const quoteParts = [];
+      if (quotedText) quoteParts.push(`[回复引用消息：${quotedText.slice(0, 260)}]`);
+      if (resolvedLinkSummary) quoteParts.push(`[已自动解析的链接内容：\n${resolvedLinkSummary.slice(0, 320)}]`);
+      const userLine = quoteParts.length ? `${quoteParts.join('\n')}\n${parsed.cleanText}` : parsed.cleanText;
       let history = [];
       if (scope === 'group') {
-        history = getGroupCtx(groupId).slice(-12);
+        const gctx = getGroupCtx(groupId).slice(-12);
+        if (quoteParts.length && gctx.length) {
+          // Replace the latest group line with the enriched quoted+link context so Gemini sees the exact quoted message!
+          history = [...gctx.slice(0, -1), { role: 'user', content: `${senderName}：${userLine}` }];
+        } else {
+          history = gctx;
+        }
       } else if (scope === 'owner_dm') {
         pushCtx(ownerDmContext, 'user', userLine, 20);
         history = ownerDmContext.slice(-12);
@@ -973,11 +1004,15 @@ async function onOneBotEvent(evt) {
       return;
     }
 
-    // Wait remaining human-like delay (abortable instantly on Owner mute!)
-    const remain = targetDelay - (Date.now() - delayStart);
-    if (remain > 0) {
-      const okWait = await sleepAbortable(remain, ac.signal);
-      if (!okWait || (isGroup && isGroupMuted(groupId))) return;
+    // Only apply short humanized delay to instant non-LLM modules; LLM (Gemini/DeepSeek) replies send IMMEDIATELY with 0 extra delay!
+    if (modRes && modRes.handled) {
+      const remain = targetDelay - (Date.now() - delayStart);
+      if (remain > 0) {
+        const okWait = await sleepAbortable(remain, ac.signal);
+        if (!okWait || (isGroup && isGroupMuted(groupId))) return;
+      }
+    } else if (isGroup && isGroupMuted(groupId)) {
+      return;
     }
 
     if (isGroup) {
@@ -1000,6 +1035,8 @@ async function onOneBotEvent(evt) {
 // =========================================================================
 // OneBot 11 WebSocket Connection Manager
 // =========================================================================
+let bootRestartReported = false;
+
 function connectOneBotWs() {
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
@@ -1022,16 +1059,26 @@ function connectOneBotWs() {
     obConnected = true;
     log('OneBot 11 WS connected -> ' + config.onebotWsUrl);
     // Fetch self info & check if Fu is already a friend for one-time intro
+    let botNick = config.botNickname;
     const info = await callOneBot('get_login_info');
     if (info && info.data && info.data.user_id) {
       botSelfId = String(info.data.user_id);
-      log(`logged in QQ: ${botSelfId} (${info.data.nickname || ''})`);
+      if (info.data.nickname) botNick = String(info.data.nickname);
+      log(`logged in QQ: ${botSelfId} (${botNick})`);
     }
     const friends = await callOneBot('get_friend_list');
     if (friends && Array.isArray(friends.data)) {
       const hasFu = friends.data.some((f) => String(f.user_id) === String(config.fuQq));
       if (hasFu) {
         fuAssistant.maybeSendFriendIntro(config.fuQq).catch(() => {});
+      }
+    }
+    if (!bootRestartReported) {
+      bootRestartReported = true;
+      const report = `🔄 【QQ机器人热重启就绪】${botNick}（${botSelfId || '3396782226'}）已重新上线并接通 OneBot，群白名单 ${(config.allowedGroups || []).length} 个，LLM 零额外延迟已生效！`;
+      sendOwnerTelegram(report).catch(() => {});
+      if (config.ownerQq) {
+        sendQqPrivate(config.ownerQq, report).catch(() => {});
       }
     }
   });
