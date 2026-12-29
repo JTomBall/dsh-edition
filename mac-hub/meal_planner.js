@@ -367,7 +367,10 @@ function createMealPlanner({ stateFile, getFoodLibrary = () => [], getTodayMeals
     };
   }
 
-  function generateDayPlan(dayKey = getJstDateParts().dayKey) {
+  function generateDayPlan(dayKey = getJstDateParts().dayKey, { forceRegen = false } = {}) {
+    if (!forceRegen && state.plansByDay && state.plansByDay[dayKey] && state.plansByDay[dayKey].customOverride) {
+      return state.plansByDay[dayKey];
+    }
     const info = classifyDay(dayKey);
     const cfg = state.config;
 
