@@ -680,7 +680,7 @@ const mealPlanner = createMealPlanner({
 });
 mealPlanner.refreshJpHolidays().catch(() => {});
 
-// 每日 08:30 JST 自动推送当日饮食规划（休假日全三餐 / 2027年6月起工作日早+初始晚餐）
+// 每日 08:30 JST 自动推送当日饮食规划 + 08:35 JST 自动巡检食材保质期临期提醒
 setInterval(() => {
   try {
     const due = mealPlanner.checkMorningPushDue();
@@ -694,6 +694,21 @@ setInterval(() => {
         skipPcBridge: true,
         barkCall: false,
       });
+    }
+    if (typeof healthFitness.listExpiringFoods === 'function') {
+      const expRep = healthFitness.listExpiringFoods({ withinDays: 7 });
+      const expDue = mealPlanner.checkExpiryAlertDue(expRep);
+      if (expDue && expDue.text) {
+        log(`pantry expiry alert fired expired=${expRep.expired.length} urgent=${expRep.urgent.length} soon=${expRep.soon.length}`);
+        pushNotify({
+          event: 'health',
+          title: '⏰ 食材库保质期提醒',
+          body: expDue.text,
+          priority: expRep.expired.length || expRep.urgent.length ? 'reminder' : 'normal',
+          skipPcBridge: true,
+          barkCall: false,
+        });
+      }
     }
   } catch (e) {
     log('meal-planner tick err: ' + ((e && e.message) || e));
@@ -3502,6 +3517,12 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     const m = trimmed.match(/(\d{4}-\d{2}-\d{2})/);
     const plan = mealPlanner.generateDayPlan(m ? m[1] : undefined);
     await notifier.sendTelegramMessage(mealPlanner.formatPlanMessage(plan), { chatId });
+    return;
+  }
+  if (/^\/pantry_?expiry(@\w+)?$/i.test(trimmed)) {
+    const rep = healthFitness.listExpiringFoods({ withinDays: 30 });
+    const txt = mealPlanner.formatExpiryAlert(rep) || `✅ 已登记保质期的 ${rep.totalTracked} 样食材目前均距到期 30 天以上，非常安全！`;
+    await notifier.sendTelegramMessage(txt, { chatId });
     return;
   }
 
@@ -7009,6 +7030,11 @@ async function unlockTicket() {
         });
         if (!r || !r.ok) return send(400, r || { ok: false, error: 'adjust-failed' });
         return send(200, { ...r, message: mealPlanner.formatPlanMessage(r.plan) });
+      }
+      if (u.pathname === '/api/health/pantry/expiring' && req.method === 'GET') {
+        const days = Number(u.searchParams.get('days')) || 14;
+        const rep = healthFitness.listExpiringFoods({ withinDays: days });
+        return send(200, { ...rep, message: mealPlanner.formatExpiryAlert(rep) });
       }
       if (u.pathname === '/api/health/meal-plan/holiday' && req.method === 'POST') {
         const body = await readJsonBody(req);

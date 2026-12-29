@@ -776,6 +776,12 @@ class HealthFitnessTracker {
       ? spec.tags.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 10)
       : String(spec.tags || '').split(/[,，、\s]+/).map((t) => t.trim()).filter(Boolean).slice(0, 10);
 
+    const rawExp = spec.expiryDate !== undefined ? String(spec.expiryDate || '').trim() : String((existing && existing.expiryDate) || '').trim();
+    const expiryDate = /^\d{4}-\d{2}-\d{2}$/.test(rawExp) ? rawExp : '';
+    const expiryType = spec.expiryType === 'use_by' || (spec.expiryType === undefined && existing && existing.expiryType === 'use_by')
+      ? 'use_by'
+      : 'best_before';
+
     const item = {
       id: existing ? existing.id : ('food_' + crypto.randomBytes(4).toString('hex')),
       name,
@@ -790,6 +796,8 @@ class HealthFitnessTracker {
       fatG: numOrNull(spec.fatG) ?? 0,
       sugarG: numOrNull(spec.sugarG),
       saltG: numOrNull(spec.saltG),
+      expiryDate,
+      expiryType,
       tags,
       notes: String(spec.notes || '').trim().slice(0, 260),
       source: String(spec.source || (existing && existing.source) || 'photo_label').slice(0, 30),
@@ -804,6 +812,32 @@ class HealthFitnessTracker {
     }
     this._save();
     return { ok: true, item, total: this.state.foodLibrary.length };
+  }
+
+  listExpiringFoods({ withinDays = 7, nowMs = Date.now() } = {}) {
+    const d = new Date(nowMs + 9 * 3600 * 1000);
+    const todayKey = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+    const todayMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    const tracked = [];
+    for (const f of (Array.isArray(this.state.foodLibrary) ? this.state.foodLibrary : [])) {
+      if (!f || !f.expiryDate || !/^\d{4}-\d{2}-\d{2}$/.test(f.expiryDate)) continue;
+      const [y, m, dd] = f.expiryDate.split('-').map(Number);
+      const expMs = Date.UTC(y, (m || 1) - 1, dd || 1);
+      const daysLeft = Math.round((expMs - todayMs) / 86400000);
+      tracked.push({
+        id: f.id,
+        name: f.name,
+        category: f.category || '',
+        expiryDate: f.expiryDate,
+        expiryType: f.expiryType || 'best_before',
+        daysLeft,
+      });
+    }
+    tracked.sort((a, b) => a.daysLeft - b.daysLeft);
+    const expired = tracked.filter((x) => x.daysLeft < 0);
+    const urgent = tracked.filter((x) => x.daysLeft >= 0 && x.daysLeft <= 3);
+    const soon = tracked.filter((x) => x.daysLeft > 3 && x.daysLeft <= Math.max(4, Number(withinDays) || 7));
+    return { ok: true, todayKey, expired, urgent, soon, totalTracked: tracked.length, allTracked: tracked };
   }
 
   searchFoodLibrary({ query = '', category = '' } = {}) {

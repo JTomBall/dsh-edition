@@ -209,6 +209,7 @@ function createMealPlanner({ stateFile, getFoodLibrary = () => [], getTodayMeals
   let state = {
     config: { ...DEFAULT_CONFIG, holidayRanges: [...DEFAULT_CONFIG.holidayRanges] },
     lastMorningPushDay: '',
+    lastExpiryPushDay: '',
     jpHolidays: { ...BUILTIN_JP_HOLIDAYS_2027 },
     jpHolidaysFetchedAt: 0,
     specialHolidays: {}, // dayKey -> label (e.g. "大原特别休校")
@@ -531,6 +532,48 @@ function createMealPlanner({ stateFile, getFoodLibrary = () => [], getTodayMeals
     return { plan, text: formatPlanMessage(plan) };
   }
 
+  function formatExpiryAlert(report) {
+    if (!report) return '';
+    const { expired = [], urgent = [], soon = [] } = report;
+    if (!expired.length && !urgent.length && !soon.length) return '';
+    const lines = [`⏰ 【食材库保质期巡检 · ${report.todayKey || getJstDateParts().dayKey}】`];
+    if (expired.length) {
+      lines.push('', '🔴 已过期（请检查或丢弃）：');
+      for (const x of expired) {
+        const typeLbl = x.expiryType === 'use_by' ? '消费期限' : '赏味期限';
+        lines.push(`• ${x.name}（${typeLbl} ${x.expiryDate}，已过 ${Math.abs(x.daysLeft)} 天）`);
+      }
+    }
+    if (urgent.length) {
+      lines.push('', '🟠 3 天内临期（建议优先排进今天/明天食谱消灭）：');
+      for (const x of urgent) {
+        const dStr = x.daysLeft === 0 ? '今天到期！' : `剩 ${x.daysLeft} 天`;
+        lines.push(`• ${x.name}（至 ${x.expiryDate} · ${dStr}）`);
+      }
+    }
+    if (soon.length) {
+      lines.push('', '🟡 7 天内即将到期（提前预警）：');
+      for (const x of soon) {
+        lines.push(`• ${x.name}（至 ${x.expiryDate} · 剩 ${x.daysLeft} 天）`);
+      }
+    }
+    lines.push('', '吃完或扔掉哪样直接回我一句，我顺手清库存～');
+    return lines.join('\n');
+  }
+
+  function checkExpiryAlertDue(report, nowMs = Date.now()) {
+    if (!state.config.enabled || !report) return null;
+    const p = getJstDateParts(nowMs);
+    if (state.lastExpiryPushDay === p.dayKey) return null;
+    const curMin = p.hr * 60 + p.min;
+    const targetMin = (Number(state.config.morningPushHour) || 8) * 60 + (Number(state.config.morningPushMinute) || 30) + 5;
+    if (curMin < targetMin || curMin > targetMin + 180) return null;
+    const text = formatExpiryAlert(report);
+    state.lastExpiryPushDay = p.dayKey;
+    saveState();
+    return text ? { text, report } : null;
+  }
+
   function getStatus() {
     const today = getJstDateParts().dayKey;
     return {
@@ -551,6 +594,8 @@ function createMealPlanner({ stateFile, getFoodLibrary = () => [], getTodayMeals
     replanDinnerAfterLunch,
     formatPlanMessage,
     checkMorningPushDue,
+    formatExpiryAlert,
+    checkExpiryAlertDue,
     getStatus,
   };
 }
