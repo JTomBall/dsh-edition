@@ -101,12 +101,25 @@ function createXMediaHandler({
     return isGifCommand(text) || isMp4Command(text) || isFuzzyMediaCommand(text);
   }
 
-  function detectTransparentPreference(text) {
+  // Used on initial GIF command: ONLY match explicit background instructions (never generic "要" in "我要这个的gif"!)
+  function detectExplicitTransparentInCommand(text) {
     const t = String(text || '');
-    if (/(?:不要透明|不用扣|不扣|不抠|保留原底|保留背景|原底|原背景|不用去背|不要扣|直接转|不透明|否|no)/i.test(t)) {
+    if (/(?:不要透明|不用扣|不扣|不抠|保留原底|保留背景|原底|原背景|不用去背|不要扣|不透明)/i.test(t)) {
       return 'keep';
     }
-    if (/(?:扣透明|抠透明|透明底|透明背景|去背景|去底|扣底|抠底|扣图|抠图|要透明|要扣|要抠|透明|需要|是的|好呀|要)/i.test(t)) {
+    if (/(?:扣透明|抠透明|透明底|透明背景|去背景|去底|扣底|抠底|扣图|抠图|要透明|要扣底|要抠底|做成透明|转透明)/i.test(t)) {
+      return 'transparent';
+    }
+    return '';
+  }
+
+  // Used ONLY when answering our follow-up question "要不要扣透明底？"
+  function detectTransparentFollowup(text) {
+    const t = String(text || '').trim();
+    if (/(?:不要|不用|不扣|不抠|保留原底|保留背景|原底|原背景|不用去背|直接转|不透明|不了|算了|否|no)/i.test(t)) {
+      return 'keep';
+    }
+    if (/(?:扣透明|抠透明|透明底|透明背景|去背景|去底|扣底|抠底|扣图|抠图|透明|需要|是的|好呀|好的|要的|要|扣|抠|yes|ok)/i.test(t)) {
       return 'transparent';
     }
     return '';
@@ -285,8 +298,8 @@ function createXMediaHandler({
         return true;
       }
 
-      // Chose GIF: check if they already picked transparent/keep in the same reply
-      const pref = detectTransparentPreference(t);
+      // Chose GIF: check if they explicitly specified transparent/keep in the same reply
+      const pref = detectExplicitTransparentInCommand(t);
       if (pref) {
         const note = pref === 'transparent'
           ? '好嘞，狐狸娘抠透明底压到 6MB 内，稍等几秒直接发 GIF！'
@@ -306,7 +319,7 @@ function createXMediaHandler({
     }
 
     // Branch B: Pending transparent-vs-keep choice for GIF
-    const pref = detectTransparentPreference(t);
+    const pref = detectTransparentFollowup(t);
     if (!pref) return false; // Not answering our transparent/keep prompt, let normal flow handle
     pendingGifJobs.delete(key);
 
@@ -446,7 +459,7 @@ function createXMediaHandler({
       senderName,
       createdAt: Date.now(),
     };
-    const pref = detectTransparentPreference(cleanText);
+    const pref = detectExplicitTransparentInCommand(cleanText);
     if (pref) {
       await finalizeGifJob(job, pref);
       return true;
