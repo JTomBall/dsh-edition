@@ -75,7 +75,7 @@ class KabuGatewayService {
       frozen: false, // 一键紧急熔断状态
       maxOrderJpy: 100000, // 单笔上限（默认 10 万日元）
       maxDailyJpy: 300000, // 单日累计上限（默认 30 万日元）
-      whitelist: ['1346', '1489', '1571', '1357', '632A'],
+      whitelist: ['1346', '1570', '1571', '1357', '1489', '632A'],
       dailyUsed: { day: localDayKey(), amountJpy: 0, orderCount: 0 },
       auditLog: [],
     };
@@ -636,7 +636,34 @@ class KabuGatewayService {
       if (proposal.holdId) {
         body.ClosePositions = [{ HoldID: proposal.holdId, Qty: proposal.qty }];
       } else {
-        body.ClosePositionOrder = 0; // 日付(古い順)・損益(高い順)
+        // 自动向 /positions?product=2 反查真实未平信用建玉 HoldID（FIFO），避免 kabu API 报「建玉が選択されていません」
+        let autoClose = [];
+        try {
+          const wantSide = act === 'margin_cover' ? '1' : '2'; // 平空查空仓(Side=1)，平多查多仓(Side=2)
+          const posRes = await this._reqJson(`${base}/positions?product=2&symbol=${encodeURIComponent(proposal.symbol)}&addinfo=false`, {
+            headers: { 'X-API-KEY': tok.token },
+            timeoutMs: 5000,
+          });
+          if (posRes.ok && Array.isArray(posRes.data)) {
+            let rem = Number(proposal.qty) || 0;
+            const matched = posRes.data
+              .filter((p) => p && String(p.Symbol) === String(proposal.symbol) && String(p.Side) === wantSide && Number(p.LeavesQty) > 0 && p.ExecutionID)
+              .sort((a, b) => Number(a.ExecutionDay || 0) - Number(b.ExecutionDay || 0));
+            for (const p of matched) {
+              if (rem <= 0) break;
+              const take = Math.min(rem, Number(p.LeavesQty));
+              if (take > 0) {
+                autoClose.push({ HoldID: String(p.ExecutionID), Qty: take });
+                rem -= take;
+              }
+            }
+          }
+        } catch {}
+        if (autoClose.length) {
+          body.ClosePositions = autoClose;
+        } else {
+          body.ClosePositionOrder = 0; // 兜底：日付(古い順)・損益(高い順)
+        }
       }
     }
 
