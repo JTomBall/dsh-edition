@@ -520,11 +520,46 @@ async function onOneBotEvent(evt) {
   if (!evt || typeof evt !== 'object') return;
   if (evt.self_id) botSelfId = String(evt.self_id);
 
+  // Auto-approve friend requests from Owner & Fu, and group invites from Owner ONLY
+  if (evt.post_type === 'request') {
+    if (evt.request_type === 'friend') {
+      const uid = String(evt.user_id || '');
+      if (uid === String(config.ownerQq) || uid === String(config.fuQq)) {
+        const r = await callOneBot('set_friend_add_request', { flag: evt.flag, approve: true });
+        log(`auto-approved friend request from ${uid}: ok=${Boolean(r && r.retcode === 0)}`);
+        sendOwnerTelegram(`🤝 QQ 小号已自动通过 ${uid === String(config.fuQq) ? 'fu' : '主人'}（${uid}）的好友申请！`).catch(() => {});
+        if (uid === String(config.fuQq)) {
+          setTimeout(() => { fuAssistant.maybeSendFriendIntro(uid).catch(() => {}); }, 3000);
+        }
+      } else {
+        log(`ignored stranger friend request from ${uid}`);
+      }
+      return;
+    }
+    if (evt.request_type === 'group' && evt.sub_type === 'invite') {
+      const inviter = String(evt.user_id || '');
+      const gid = String(evt.group_id || '');
+      if (inviter === String(config.ownerQq) && gid) {
+        const r = await callOneBot('set_group_add_request', { flag: evt.flag, sub_type: 'invite', approve: true });
+        if (!config.allowedGroups.includes(gid)) {
+          config.allowedGroups.push(gid);
+          saveConfig();
+        }
+        log(`auto-accepted owner group invite ${gid} & whitelisted: ok=${Boolean(r && r.retcode === 0)}`);
+        sendOwnerTelegram(`🎉 QQ 小号已自动接受主人邀请入群（群号 ${gid}）并自动加入白名单！现在群里可以直接 @${config.botNickname} 开聊啦～`).catch(() => {});
+      } else {
+        log(`ignored non-owner group invite group=${gid} inviter=${inviter}`);
+      }
+      return;
+    }
+    return;
+  }
+
   // Auto-intro when Fu is added as a QQ friend!
   if (evt.post_type === 'notice' && evt.notice_type === 'friend_add') {
     const uid = String(evt.user_id || '');
     if (uid && uid === String(config.fuQq)) {
-      await fuAssistant.maybeSendFriendIntro(uid);
+      setTimeout(() => { fuAssistant.maybeSendFriendIntro(uid).catch(() => {}); }, 2500);
     }
     return;
   }
