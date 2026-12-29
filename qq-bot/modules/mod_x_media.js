@@ -77,16 +77,16 @@ function createXMediaHandler({
 
   function isGifCommand(text) {
     const t = String(text || '').trim();
-    return /(?:做成|转成|转为|弄成|导出|变成|整成|搞成|发个|来个|搞个|给我|要|做|转|弄|传|提取|下载|保存|存个).{0,12}(?:gif|动图|表情包)/i.test(t)
-      || /(?:gif|动图|表情包).{0,12}(?:弄下来|下下来|下载|传到群|发群里|发出来|扣底|透明|给我|来一个|要这个)/i.test(t)
-      || /^(?:这个|刚才那个|那条|它的)?(?:的)?(?:gif|动图)(?:发一下|发我|来一个|要一下)?$/i.test(t);
+    return /(?:做成|转成|转为|弄成|导出|变成|整成|搞成|发个|来个|搞个|给我|要|做|转|弄|传|提取|下载|保存|存个|扒|全扒|全下|都要|全要).{0,16}(?:gif|动图|表情包)/i.test(t)
+      || /(?:gif|动图|表情包).{0,16}(?:弄下来|下下来|扒下来|扒出来|下载|传到群|发群里|发出来|扣底|透明|给我|来一个|要这个|都下|全下|都要|全要)/i.test(t)
+      || /^(?:https?:\/\/\S+\s*)?(?:这个|刚才那个|那条|它的|全部|全都|剩下(?:的)?|后[一二两三四五六七八九1-9]个|前[一二两三四五六七八九1-9]个|最后(?:一|1)?个|第?[一二两三四五六七八九1-9](?:[个张]?[-~～到至、,，和跟与\s]+第?[一二两三四五六七八九1-9])*[个张]?|[Pp][1-9](?:[-~\s]+[Pp]?[1-9])*)(?:的)?(?:gif|动图)(?:发一下|发我|来一个|要一下|弄下来|扒下来|都要)?$/i.test(t);
   }
 
   function isMp4Command(text) {
     const t = String(text || '').trim();
     if (isGifCommand(t)) return false;
-    return /(?:下载|下个|弄下来|扒下来|发群里|传群里|传到群|保存|提取|给我|来个|要).{0,12}(?:mp4|视频|原视频|录像)/i.test(t)
-      || /(?:mp4|视频|原视频).{0,12}(?:下载|下下来|弄下来|发群里|传到群|发出来|给我|来一个)/i.test(t)
+    return /(?:下载|下个|弄下来|扒下来|扒出来|发群里|传群里|传到群|保存|提取|给我|来个|要).{0,16}(?:mp4|视频|原视频|录像)/i.test(t)
+      || /(?:mp4|视频|原视频).{0,16}(?:下载|下下来|弄下来|扒下来|发群里|传到群|发出来|给我|来一个)/i.test(t)
       || /^(?:下|下载|要这个|保存)?\s*(?:mp4|原?视频)$/i.test(t);
   }
 
@@ -94,25 +94,129 @@ function createXMediaHandler({
   function isFuzzyMediaCommand(text) {
     const t = String(text || '').trim();
     if (isGifCommand(t) || isMp4Command(t)) return false;
-    return /^(?:帮我|给我|麻烦)?(?:把)?(?:这个|刚才那个|上面那个|这条)?(?:素材|媒体|它)?(?:弄下来|下下来|下载一下|下载|存下来|存一下|发群里|发出来|扒下来|要这个)(?:吧|呗|一下|呀|吗|？|\?)?$/i.test(t);
+    return /^(?:帮我|给我|麻烦)?(?:把)?(?:这个|刚才那个|上面那个|这条|全部|全都|后[一二两三四五六七八九1-9]个|前[一二两三四五六七八九1-9]个)?(?:素材|媒体|它)?(?:弄下来|下下来|下载一下|下载|存下来|存一下|发群里|发出来|扒下来|扒出来|要这个)(?:吧|呗|一下|呀|吗|？|\?)?$/i.test(t);
   }
 
   function isMediaCommand(text) {
     return isGifCommand(text) || isMp4Command(text) || isFuzzyMediaCommand(text);
   }
 
-  // Parse 1-based media index (e.g. "我要第一个图的gif", "不要P1 P2的动图", "第3张", "最后一个")
-  function parseRequestedMediaIndex(text) {
-    // Strip URLs and negated indices like "不要P1" / "除了第1个"
+  // Parse 1-based media indices — supports single ("第2个", "P3", "最后一个") AND multi/batch/range
+  // ("后三个", "前两个", "全部", "除了第1个", "2-4", "第2、3、4个", "P2 P3 P4")
+  function parseRequestedMediaIndices(text, total) {
+    const maxN = Math.max(1, Number(total) || 1);
+    const zhMap = { 一: 1, 二: 2, 两: 2, 俩: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+    const toNum = (v) => zhMap[String(v || '').trim()] || Number(v) || 0;
+
     let s = String(text || '')
       .replace(/https?:\/\/\S+/gi, ' ')
-      .replace(/(?:不要|别要|跳过|除了|去掉|不是)\s*(?:[Pp]\s*\d+|第\s*[一二三四五六七八九两1-9]\s*[个张幅段条图]?|图\s*[一二三四五六七八九两1-9])/gi, ' ');
-    if (/最后(?:一|1)?[个张幅段条图]?/.test(s)) return -1; // sentinel for last item
-    const zhMap = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
-    const m = s.match(/(?:第\s*([一二三四五六七八九两1-9])\s*(?:个|张|幅|段|条|图|份)?|[Pp]\s*([1-9])|(?:图|视频|动图)\s*([一二三四五六七八九两1-9]))/);
-    if (!m) return 0; // not explicitly specified
-    const raw = m[1] || m[2] || m[3] || '';
-    return zhMap[raw] || Number(raw) || 0;
+      .replace(/\d+(?:\.\d+)?\s*(?:mb|kb|gb|fps|px)/gi, ' ');
+
+    // Collect explicitly negated indices ("不要P1", "除了第1个", "去掉第一个")
+    const excluded = new Set();
+    const negRe = /(?:不要|别要|跳过|除了|去掉|不是)\s*(?:[Pp]\s*([1-9])|第\s*([一二两三四五六七八九1-9])\s*[个张幅段条图]?|图\s*([一二两三四五六七八九1-9])|([一二两三四五六七八九1-9])\s*[个张幅段条图])/gi;
+    let nm;
+    while ((nm = negRe.exec(s)) !== null) {
+      const idx = toNum(nm[1] || nm[2] || nm[3] || nm[4]);
+      if (idx >= 1 && idx <= maxN) excluded.add(idx);
+    }
+    const cleanPos = s.replace(negRe, ' ');
+
+    const picked = new Set();
+    let explicit = false;
+
+    // 1. "后三个" / "后面3个" / "最后两个" / "倒数3个"
+    const tailM = cleanPos.match(/(?:后面?|最后|倒数)\s*([一二两俩三四五六七八九1-9])\s*(?:个|张|幅|段|条|图|份)?/);
+    if (tailM) {
+      const count = toNum(tailM[1]);
+      if (count >= 1) {
+        explicit = true;
+        const start = Math.max(1, maxN - count + 1);
+        for (let i = start; i <= maxN; i++) picked.add(i);
+      }
+    } else if (/最后(?:一|1)?[个张幅段条图]?/.test(cleanPos)) {
+      explicit = true;
+      picked.add(maxN);
+    }
+
+    // 2. "前两个" / "前面3个" / "头两个"
+    const headM = cleanPos.match(/(?:前面?|头)\s*([一二两俩三四五六七八九1-9])\s*(?:个|张|幅|段|条|图|份)?/);
+    if (headM) {
+      const count = toNum(headM[1]);
+      if (count >= 1) {
+        explicit = true;
+        for (let i = 1; i <= Math.min(maxN, count); i++) picked.add(i);
+      }
+    }
+
+    // 3. "全部" / "全都" / "全要" / "都要" / "全下" / "所有" / "四个都"
+    if (/(?:全部|全都|全要|全下|全扒|都要|所有|全弄|全都弄|都弄|[一二两三四五六七八九1-9]\s*(?:个|张|条|段|图)\s*都)/i.test(cleanPos)) {
+      explicit = true;
+      for (let i = 1; i <= maxN; i++) picked.add(i);
+    }
+
+    // 4. Ranges: "2-4", "2~4", "第2到第4个", "P2-P4", "二到四"
+    const rangeRe = /(?:第|[Pp]|图)?\s*([一二两三四五六七八九1-9])\s*(?:个|张|幅|段|条|图)?\s*(?:-|~|～|到|至)\s*(?:第|[Pp]|图)?\s*([一二两三四五六七八九1-9])/g;
+    let rm;
+    while ((rm = rangeRe.exec(cleanPos)) !== null) {
+      const a = toNum(rm[1]);
+      const b = toNum(rm[2]);
+      if (a >= 1 && b >= 1) {
+        explicit = true;
+        const lo = Math.min(a, b);
+        const hi = Math.max(a, b);
+        for (let i = lo; i <= hi; i++) picked.add(i);
+      }
+    }
+
+    // 5. Explicit list like "第2、3、4个" or "P2 P3 P4" or "第1和第3个" or "2,3,4"
+    const listGroupRe = /(?:第|[Pp]|图)?\s*([一二两三四五六七八九1-9](?:\s*[、,，和跟与\s]\s*(?:第|[Pp]|图)?\s*[一二两三四五六七八九1-9])+)\s*(?:个|张|幅|段|条|图)?/g;
+    let lm;
+    while ((lm = listGroupRe.exec(cleanPos)) !== null) {
+      const nums = lm[1].match(/[一二两三四五六七八九1-9]/g) || [];
+      if (nums.length >= 2) {
+        explicit = true;
+        for (const n of nums) {
+          const v = toNum(n);
+          if (v >= 1) picked.add(v);
+        }
+      }
+    }
+
+    // 6. Individual explicit markers ("第2个", "P3", "图2", "视频3")
+    const singleRe = /(?:第\s*([一二两三四五六七八九1-9])\s*(?:个|张|幅|段|条|图|份)?|[Pp]\s*([1-9])|(?:图|视频|动图)\s*([一二两三四五六七八九1-9]))/g;
+    let sm;
+    while ((sm = singleRe.exec(cleanPos)) !== null) {
+      const v = toNum(sm[1] || sm[2] || sm[3]);
+      if (v >= 1) {
+        explicit = true;
+        picked.add(v);
+      }
+    }
+
+    // 7. Exclusion-only ("除了第1个" / "不要P1") or "剩下的" / "后面几个"
+    if (!explicit && excluded.size > 0) {
+      explicit = true;
+      for (let i = 1; i <= maxN; i++) {
+        if (!excluded.has(i)) picked.add(i);
+      }
+    } else if (!explicit && /(?:剩下|其余|后面几个|其他几个|另外几个)/.test(cleanPos) && maxN > 1) {
+      explicit = true;
+      for (let i = 2; i <= maxN; i++) picked.add(i);
+    }
+
+    if (!explicit) {
+      return { indices: [1], explicit: false, outOfRange: [] };
+    }
+
+    const valid = [];
+    const outOfRange = [];
+    for (const i of Array.from(picked).sort((a, b) => a - b)) {
+      if (excluded.has(i)) continue;
+      if (i >= 1 && i <= maxN) valid.push(i);
+      else outOfRange.push(i);
+    }
+    return { indices: valid, explicit: true, outOfRange };
   }
 
   // Used on initial GIF command: ONLY match explicit background instructions (never generic "要" in "我要这个的gif"!)
@@ -240,30 +344,39 @@ function createXMediaHandler({
     return false;
   }
 
-  async function finalizeGifJob(job, mode) {
-    const gifName = `x_${job.tw.id}_${mode}_${Date.now()}.gif`;
+  function formatItemsLabel(items, mediaTotal) {
+    if (!items || !items.length) return '';
+    if (items.length === 1) {
+      return mediaTotal > 1 ? `（第 ${items[0].mediaIndex}/${mediaTotal} 个）` : '';
+    }
+    const idxList = items.map((x) => x.mediaIndex).join('、');
+    return `（第 ${idxList} 个，共选 ${items.length}/${mediaTotal} 个）`;
+  }
+
+  async function finalizeSingleGifItem(job, item, mode) {
+    const gifName = `x_${job.tw.id}_p${item.mediaIndex}_${mode}_${Date.now()}.gif`;
     const gifPath = path.join(sharedHostDir, gifName);
     const modeLabel = mode === 'transparent' ? '透明底' : '原背景';
-    if (log) log(`converting gif (${modeLabel}) from ${job.mp4Name}...`);
+    if (log) log(`converting gif (${modeLabel}) [${item.mediaIndex}/${job.mediaTotal}] from ${item.mp4Name}...`);
 
-    const conv = await runGifWorker({ mp4Path: job.mp4Path, gifPath, mode });
+    const conv = await runGifWorker({ mp4Path: item.mp4Path, gifPath, mode });
     if (!conv || !conv.ok || !fs.existsSync(gifPath)) {
-      const errMsg = `唔，转${modeLabel} GIF 失败了：${(conv && conv.error) || '未知错误'}`;
+      const errMsg = `唔，第 ${item.mediaIndex} 个转${modeLabel} GIF 失败了：${(conv && conv.error) || '未知错误'}`;
       if (job.isGroup) await sendQqGroup(job.groupId, errMsg);
       else await sendQqPrivate(job.senderQq, errMsg);
-      return;
+      return false;
     }
 
     const finalBytes = fs.statSync(gifPath).size;
     if (finalBytes >= MAX_GIF_BYTES) {
       try { fs.unlinkSync(gifPath); } catch {}
-      const overMsg = `⚠️ 转换后体积为 ${(finalBytes / 1024 / 1024).toFixed(2)} MB，仍超过 6MB 限制，已按规矩拦截未${job.isGroup ? '发进群' : '发出'}～`;
+      const overMsg = `⚠️ 第 ${item.mediaIndex} 个转换后体积为 ${(finalBytes / 1024 / 1024).toFixed(2)} MB，仍超过 6MB 限制，已按规矩拦截未${job.isGroup ? '发进群' : '发出'}～`;
       if (job.isGroup) await sendQqGroup(job.groupId, overMsg);
       else await sendQqPrivate(job.senderQq, overMsg);
-      return;
+      return false;
     }
 
-    const idxTag = job.mediaTotal > 1 ? `（第 ${job.mediaIndex}/${job.mediaTotal} 个）` : '';
+    const idxTag = job.mediaTotal > 1 ? `（第 ${item.mediaIndex}/${job.mediaTotal} 个）` : '';
     const caption = `✨ ${modeLabel} GIF${idxTag} 做好直接发出来啦！${conv.width}×${conv.height}｜${conv.frames} 帧｜${conv.sizeMB} MB（< 6MB，纯 .gif 直传）`;
     const ok = await sendMediaToQq({
       isGroup: job.isGroup,
@@ -274,9 +387,64 @@ function createXMediaHandler({
       caption,
     });
     if (!ok) {
-      const failMsg = 'GIF 已经压好在 6MB 内了，但 QQ 发送接口刚才抽风没传出去，稍后再试一次～';
+      const failMsg = `第 ${item.mediaIndex} 个 GIF 已经压好在 6MB 内了，但 QQ 发送接口刚才抽风没传出去，稍后再试一次～`;
       if (job.isGroup) await sendQqGroup(job.groupId, failMsg);
       else await sendQqPrivate(job.senderQq, failMsg);
+      return false;
+    }
+    return true;
+  }
+
+  async function finalizeGifJob(job, mode) {
+    const list = Array.isArray(job.items) && job.items.length
+      ? job.items
+      : [{ mp4Path: job.mp4Path, mp4Name: job.mp4Name, mp4Bytes: job.mp4Bytes, mediaIndex: job.mediaIndex || 1 }];
+    let okCount = 0;
+    for (let i = 0; i < list.length; i++) {
+      const sent = await finalizeSingleGifItem(job, list[i], mode);
+      if (sent) okCount++;
+      if (i < list.length - 1) {
+        await new Promise((r) => setTimeout(r, 700));
+      }
+    }
+    if (list.length > 1) {
+      const doneMsg = `✅ 批量转换完成：已成功发出 ${okCount}/${list.length} 个 GIF${okCount < list.length ? '（失败项见上方提示）' : '，全部搞定！'}`;
+      if (job.isGroup) await sendQqGroup(job.groupId, doneMsg);
+      else await sendQqPrivate(job.senderQq, doneMsg);
+    }
+  }
+
+  async function sendMp4Job(job, multiTip = '') {
+    const list = Array.isArray(job.items) && job.items.length
+      ? job.items
+      : [{ mp4Path: job.mp4Path, mp4Name: job.mp4Name, mp4Bytes: job.mp4Bytes, mediaIndex: job.mediaIndex || 1 }];
+    let okCount = 0;
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      const sizeStr = item.mp4Bytes >= 1024 * 1024
+        ? `${(item.mp4Bytes / 1024 / 1024).toFixed(2)} MB`
+        : `${Math.round(item.mp4Bytes / 1024)} KB`;
+      const idxTag = job.mediaTotal > 1 ? `（第 ${item.mediaIndex}/${job.mediaTotal} 个）` : '';
+      const ok = await sendMediaToQq({
+        isGroup: job.isGroup,
+        groupId: job.groupId,
+        senderQq: job.senderQq,
+        type: 'mp4',
+        fileName: item.mp4Name,
+        caption: `🎬 X 原视频${idxTag}发出来啦（@${job.tw.screenName}｜${sizeStr}）${i === list.length - 1 && multiTip ? multiTip : ''}`,
+      });
+      if (ok) okCount++;
+      else {
+        const failMsg = `第 ${item.mediaIndex} 个 MP4 已下载好（${sizeStr}），但 QQ 传视频失败了，稍后再试一次～`;
+        if (job.isGroup) await sendQqGroup(job.groupId, failMsg, { atUserId: job.senderQq });
+        else await sendQqPrivate(job.senderQq, failMsg);
+      }
+      if (i < list.length - 1) await new Promise((r) => setTimeout(r, 700));
+    }
+    if (list.length > 1) {
+      const doneMsg = `✅ 批量原视频发送完毕：成功 ${okCount}/${list.length} 个～`;
+      if (job.isGroup) await sendQqGroup(job.groupId, doneMsg);
+      else await sendQqPrivate(job.senderQq, doneMsg);
     }
   }
 
@@ -285,6 +453,8 @@ function createXMediaHandler({
     const job = pendingGifJobs.get(key);
     if (!job) return false;
     const t = String(cleanText || '').trim();
+    const batchCount = Array.isArray(job.items) ? job.items.length : 1;
+    const batchWord = batchCount > 1 ? `这 ${batchCount} 个` : '';
 
     // Branch A: Pending fuzzy format choice (1=GIF vs 2=MP4)
     if (job.stage === 'format') {
@@ -294,22 +464,10 @@ function createXMediaHandler({
       pendingGifJobs.delete(key);
 
       if (chooseMp4) {
-        const sizeStr = job.mp4Bytes >= 1024 * 1024
-          ? `${(job.mp4Bytes / 1024 / 1024).toFixed(2)} MB`
-          : `${Math.round(job.mp4Bytes / 1024)} KB`;
-        const ok = await sendMediaToQq({
-          isGroup,
-          groupId,
-          senderQq,
-          type: 'mp4',
-          fileName: job.mp4Name,
-          caption: `🎬 X 原视频发出来啦（@${job.tw.screenName}｜${sizeStr}）`,
-        });
-        if (!ok) {
-          const failMsg = `MP4 已下载好（${sizeStr}），但 QQ 传视频失败了，稍后再试一次～`;
-          if (isGroup) await sendQqGroup(groupId, failMsg, { atUserId: senderQq });
-          else await sendQqPrivate(senderQq, failMsg);
-        }
+        const startMp4 = `收到，这就把${batchWord || '原'}视频依次发出来～`;
+        if (isGroup) await sendQqGroup(groupId, startMp4, { atUserId: senderQq });
+        else await sendQqPrivate(senderQq, startMp4);
+        await sendMp4Job(job);
         return true;
       }
 
@@ -317,8 +475,8 @@ function createXMediaHandler({
       const pref = detectExplicitTransparentInCommand(t);
       if (pref) {
         const note = pref === 'transparent'
-          ? '好嘞，狐狸娘抠透明底压到 6MB 内，稍等几秒直接发 GIF！'
-          : '收到，保留原背景压到 6MB 内，马上发 GIF！';
+          ? `好嘞，狐狸娘把${batchWord}抠透明底压到 6MB 内，稍等依次直接发 GIF！`
+          : `收到，保留原背景把${batchWord}压到 6MB 内，马上依次发 GIF！`;
         if (isGroup) await sendQqGroup(groupId, note, { atUserId: senderQq });
         else await sendQqPrivate(senderQq, note);
         await finalizeGifJob(job, pref);
@@ -327,7 +485,7 @@ function createXMediaHandler({
       job.stage = 'transparent';
       job.createdAt = Date.now();
       pendingGifJobs.set(key, job);
-      const askTrans = `收到要做 GIF～那要不要顺手【扣透明底】呢？直接回「扣透明底」或「原底 / 不用扣」${isGroup ? '（不用再 @ 我）' : ''}～`;
+      const askTrans = `收到要做${batchWord} GIF～那要不要顺手【扣透明底】呢？直接回「扣透明底」或「原底 / 不用扣」${isGroup ? '（不用再 @ 我）' : ''}～`;
       if (isGroup) await sendQqGroup(groupId, askTrans, { atUserId: senderQq });
       else await sendQqPrivate(senderQq, askTrans);
       return true;
@@ -339,8 +497,8 @@ function createXMediaHandler({
     pendingGifJobs.delete(key);
 
     const startNote = pref === 'transparent'
-      ? '好嘞，狐狸娘上场抠透明底并压到 6MB 以内，稍等几秒直接发 GIF！'
-      : '收到，保留原画质背景压到 6MB 以内，马上直接发 GIF！';
+      ? `好嘞，狐狸娘上场把${batchWord}抠透明底并压到 6MB 以内，稍等依次发 GIF！`
+      : `收到，保留原画质背景把${batchWord}压到 6MB 以内，马上依次发 GIF！`;
     if (isGroup) await sendQqGroup(groupId, startNote, { atUserId: senderQq });
     else await sendQqPrivate(senderQq, startNote);
 
@@ -408,91 +566,61 @@ function createXMediaHandler({
       return true;
     }
 
-    const reqIdx = parseRequestedMediaIndex(cleanText);
-    let chosenIdx = 1;
-    if (reqIdx === -1) {
-      chosenIdx = videoList.length;
-    } else if (reqIdx > 0) {
-      if (reqIdx > videoList.length) {
-        const msg = `这条推文里一共只有 ${videoList.length} 个可下载的动图/视频哦，没有第 ${reqIdx} 个～你可以说「第 1 个」到「第 ${videoList.length} 个」。`;
-        if (isGroup) await sendQqGroup(groupId, msg);
-        else await sendQqPrivate(senderQq, msg);
-        return true;
-      }
-      chosenIdx = reqIdx;
-    }
-    const chosenVideo = videoList[chosenIdx - 1];
     const mediaTotal = videoList.length;
-    const idxTag = mediaTotal > 1 ? `（第 ${chosenIdx}/${mediaTotal} 个）` : '';
-    const multiTip = mediaTotal > 1 && reqIdx === 0 ? `（推文共 ${mediaTotal} 个动图/视频，默认取第 1 个，想要其他直接说「第2个/P2」）` : '';
+    const sel = parseRequestedMediaIndices(cleanText, mediaTotal);
+    if (!sel.indices.length) {
+      const msg = `这条推文里一共只有 ${mediaTotal} 个可下载的动图/视频哦，没匹配到你指定的序号（${sel.outOfRange.join('、') || '超出范围'}）～可以说「第 1 个」到「第 ${mediaTotal} 个」，或「全部 / 后三个 / 2-4」。`;
+      if (isGroup) await sendQqGroup(groupId, msg);
+      else await sendQqPrivate(senderQq, msg);
+      return true;
+    }
 
-    const mp4Name = `x_${tw.id}_p${chosenIdx}_${Date.now()}.mp4`;
-    const mp4Path = path.join(sharedHostDir, mp4Name);
-    let mp4Bytes = 0;
-    try {
-      mp4Bytes = await downloadFile(chosenVideo.url, mp4Path);
-    } catch (e) {
-      const errMsg = `下载 X 原视频失败了：${(e && e.message) || '网络超时'}，稍后再试一次～`;
+    const multiTip = mediaTotal > 1 && !sel.explicit
+      ? `（推文共 ${mediaTotal} 个动图/视频，默认取第 1 个；要多个可直接说「全部 / 后三个 / P2-P4」）`
+      : '';
+
+    const downloadedItems = [];
+    const failedIndices = [];
+    for (const chosenIdx of sel.indices) {
+      const chosenVideo = videoList[chosenIdx - 1];
+      const mp4Name = `x_${tw.id}_p${chosenIdx}_${Date.now()}.mp4`;
+      const mp4Path = path.join(sharedHostDir, mp4Name);
+      try {
+        const mp4Bytes = await downloadFile(chosenVideo.url, mp4Path);
+        downloadedItems.push({
+          mp4Path,
+          mp4Name,
+          mp4Bytes,
+          mediaIndex: chosenIdx,
+          width: chosenVideo.width || 0,
+          height: chosenVideo.height || 0,
+        });
+      } catch (e) {
+        failedIndices.push(`${chosenIdx}(${(e && e.message) || '超时'})`);
+      }
+    }
+
+    if (!downloadedItems.length) {
+      const errMsg = `下载 X 原视频失败了：${failedIndices.join('、') || '网络超时'}，稍后再试一次～`;
       if (isGroup) await sendQqGroup(groupId, errMsg);
       else await sendQqPrivate(senderQq, errMsg);
       return true;
     }
 
-    // Flow 2: Direct MP4 upload to QQ group / DM
-    if (wantMp4) {
-      const sizeStr = mp4Bytes >= 1024 * 1024
-        ? `${(mp4Bytes / 1024 / 1024).toFixed(2)} MB`
-        : `${Math.round(mp4Bytes / 1024)} KB`;
-      const ok = await sendMediaToQq({
-        isGroup,
-        groupId,
-        senderQq,
-        type: 'mp4',
-        fileName: mp4Name,
-        caption: `🎬 X 原视频${idxTag}已下载${isGroup ? '发群里' : '发给你'}啦（@${tw.screenName}｜${sizeStr}）${multiTip}`,
-      });
-      if (!ok) {
-        const failMsg = `MP4 已下载好（${sizeStr}），但 QQ 传视频失败了，可能体积受限或接口波动～`;
-        if (isGroup) await sendQqGroup(groupId, failMsg);
-        else await sendQqPrivate(senderQq, failMsg);
-      }
-      return true;
-    }
+    const totalBytes = downloadedItems.reduce((acc, it) => acc + it.mp4Bytes, 0);
+    const totalSizeStr = totalBytes >= 1024 * 1024
+      ? `${(totalBytes / 1024 / 1024).toFixed(2)} MB`
+      : `${Math.round(totalBytes / 1024)} KB`;
+    const idxTag = formatItemsLabel(downloadedItems, mediaTotal);
+    const failNote = failedIndices.length ? `\n（注：第 ${failedIndices.join('、')} 个下载失败已跳过）` : '';
 
-    // Flow 0: Fuzzy media request -> download MP4 first, then ask branch (GIF vs MP4)!
-    if (wantFuzzy) {
-      const job = {
-        stage: 'format',
-        mp4Path,
-        mp4Name,
-        mp4Bytes,
-        tw,
-        mediaIndex: chosenIdx,
-        mediaTotal,
-        isGroup,
-        groupId,
-        senderQq,
-        senderName,
-        createdAt: Date.now(),
-      };
-      pendingGifJobs.set(`${bucketKey}:${senderQq}`, job);
-      const sizeStr = mp4Bytes >= 1024 * 1024
-        ? `${(mp4Bytes / 1024 / 1024).toFixed(2)} MB`
-        : `${Math.round(mp4Bytes / 1024)} KB`;
-      const askBranch = `原素材${idxTag}下好啦（${sizeStr}）！${multiTip ? `${multiTip}\n` : ''}你要哪条分支呀？直接回序号或关键词${isGroup ? '（不用再 @ 我）' : ''}：\n1️⃣ 转成 <6MB 纯 GIF（可选扣透明底）\n2️⃣ 直接把原视频 MP4 ${isGroup ? '发到群里' : '发给你'}`;
-      if (isGroup) await sendQqGroup(groupId, askBranch, { atUserId: senderQq });
-      else await sendQqPrivate(senderQq, askBranch);
-      return true;
-    }
-
-    // Flow 1: GIF workflow -> check if user already stated transparent vs keep, otherwise ask!
-    const job = {
-      stage: 'transparent',
-      mp4Path,
-      mp4Name,
-      mp4Bytes,
+    const baseJob = {
+      items: downloadedItems,
+      mp4Path: downloadedItems[0].mp4Path,
+      mp4Name: downloadedItems[0].mp4Name,
+      mp4Bytes: downloadedItems[0].mp4Bytes,
+      mediaIndex: downloadedItems[0].mediaIndex,
       tw,
-      mediaIndex: chosenIdx,
       mediaTotal,
       isGroup,
       groupId,
@@ -500,18 +628,41 @@ function createXMediaHandler({
       senderName,
       createdAt: Date.now(),
     };
+
+    // Flow 2: Direct MP4 upload to QQ group / DM
+    if (wantMp4) {
+      await sendMp4Job(baseJob, multiTip);
+      return true;
+    }
+
+    // Flow 0: Fuzzy media request -> download MP4(s) first, then ask branch (GIF vs MP4)!
+    if (wantFuzzy) {
+      const job = { ...baseJob, stage: 'format' };
+      pendingGifJobs.set(`${bucketKey}:${senderQq}`, job);
+      const askBranch = `原素材${idxTag}下好啦（共 ${totalSizeStr}）！${failNote}${multiTip ? `\n${multiTip}` : ''}\n你要哪条分支呀？直接回序号或关键词${isGroup ? '（不用再 @ 我）' : ''}：\n1️⃣ 转成 <6MB 纯 GIF（可选扣透明底）\n2️⃣ 直接把原视频 MP4 ${isGroup ? '发到群里' : '发给你'}`;
+      if (isGroup) await sendQqGroup(groupId, askBranch, { atUserId: senderQq });
+      else await sendQqPrivate(senderQq, askBranch);
+      return true;
+    }
+
+    // Flow 1: GIF workflow -> check if user already stated transparent vs keep, otherwise ask!
+    const job = { ...baseJob, stage: 'transparent' };
     const pref = detectExplicitTransparentInCommand(cleanText);
     if (pref) {
+      const startNote = pref === 'transparent'
+        ? `好嘞，${idxTag}下好啦，狐狸娘开始抠透明底并压到 6MB 内依次发 GIF！`
+        : `收到，${idxTag}下好啦，保留原背景压到 6MB 内马上依次发 GIF！`;
+      if (isGroup) await sendQqGroup(groupId, startNote, { atUserId: senderQq });
+      else await sendQqPrivate(senderQq, startNote);
       await finalizeGifJob(job, pref);
       return true;
     }
 
     pendingGifJobs.set(`${bucketKey}:${senderQq}`, job);
-    const sizeStr = mp4Bytes >= 1024 * 1024
-      ? `${(mp4Bytes / 1024 / 1024).toFixed(2)} MB`
-      : `${Math.round(mp4Bytes / 1024)} KB`;
-    const dimStr = chosenVideo.width && chosenVideo.height ? `，${chosenVideo.width}×${chosenVideo.height}` : '';
-    const askMsg = `🎬 原 MP4${idxTag} 下好啦（${sizeStr}${dimStr}）！${multiTip ? `\n${multiTip}` : ''}\n要不要顺手【扣透明底】再转成 6MB 以内的纯 GIF ${isGroup ? '发群里' : '发给你'}？\n直接回复「扣透明底」或「不用扣 / 原底」就行${isGroup ? '（不用再 @ 我）' : ''}～`;
+    const dimStr = downloadedItems.length === 1 && downloadedItems[0].width && downloadedItems[0].height
+      ? `，${downloadedItems[0].width}×${downloadedItems[0].height}`
+      : '';
+    const askMsg = `🎬 原 MP4${idxTag} 下好啦（${totalSizeStr}${dimStr}）！${failNote}${multiTip ? `\n${multiTip}` : ''}\n要不要顺手【扣透明底】再${downloadedItems.length > 1 ? '批量' : ''}转成 6MB 以内的纯 GIF ${isGroup ? '依次发群里' : '依次发给你'}？\n直接回复「扣透明底」或「不用扣 / 原底」就行${isGroup ? '（不用再 @ 我）' : ''}～`;
     if (isGroup) await sendQqGroup(groupId, askMsg, { atUserId: senderQq });
     else await sendQqPrivate(senderQq, askMsg);
     return true;
@@ -521,6 +672,7 @@ function createXMediaHandler({
     rememberTweet,
     getRecentTweet,
     isMediaCommand,
+    parseRequestedMediaIndices,
     hasPendingChoice,
     handlePendingChoice,
     handleMediaRequest,

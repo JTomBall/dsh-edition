@@ -1112,19 +1112,15 @@ async function onOneBotEvent(evt) {
   const bucketKey = isGroup ? `g:${groupId}` : `u:${senderQq}`;
 
   // 3.5 Handle pending X-to-GIF / fuzzy branch follow-up choice WITHOUT requiring @bot!
+  // Note: handlePendingChoice itself immediately replies with "收到..." when the message matches the pending choice.
   if (xMedia.hasPendingChoice(bucketKey, senderQq)) {
-    const handledChoice = await runPriorityTask('x-media-choice', async () => {
-      const ackLine = pickVariedAck(bucketKey, !isGroup && isFu);
-      if (isGroup) await sendQqGroup(groupId, ackLine);
-      else await sendQqPrivate(senderQq, ackLine);
-      return xMedia.handlePendingChoice({
-        bucketKey,
-        isGroup,
-        groupId,
-        senderQq,
-        cleanText: parsed.cleanText,
-      });
-    });
+    const handledChoice = await runPriorityTask('x-media-choice', () => xMedia.handlePendingChoice({
+      bucketKey,
+      isGroup,
+      groupId,
+      senderQq,
+      cleanText: parsed.cleanText,
+    }));
     if (handledChoice) return;
   }
 
