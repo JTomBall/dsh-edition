@@ -13428,6 +13428,7 @@ function applyPetNameUi(rawName) {
     const hfWeight = document.getElementById('tdHfWeight');
     const hfMealsPrev = document.getElementById('tdHfMealsPreview');
     const hfMpTitle = document.getElementById('tdHfMpTitle');
+    const hfMpTag = document.getElementById('tdHfMpTag');
     const hfMpBody = document.getElementById('tdHfMpBody');
     const hfMpToggleBtn = document.getElementById('tdHfMpToggleDayBtn');
     let hfMpDayKey = new Date().getHours() >= 20 ? 'tomorrow' : 'today';
@@ -13441,26 +13442,55 @@ function applyPetNameUi(rawName) {
     const hfWtIn = document.getElementById('tdHfWtIn');
     const hfWtSave = document.getElementById('tdHfWtSaveBtn');
 
+    const escHf = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[c]));
+
+    const fmtShortDate = (dayKey) => {
+      const m = String(dayKey || '').match(/^\d{4}-(\d{2})-(\d{2})$/);
+      return m ? `${Number(m[1])}/${Number(m[2])}` : String(dayKey || '');
+    };
+
     function renderDesktopMealPlan(bundle) {
       if (!hfMpTitle || !hfMpBody) return;
       const p = bundle && (bundle[hfMpDayKey] || bundle.tomorrow || bundle.today);
       if (!p) {
+        if (hfMpTag) hfMpTag.hidden = true;
+        hfMpBody.className = 'hf-mp-empty';
         hfMpBody.textContent = '暂未同步到饮食规划';
         return;
       }
       const dayTag = hfMpDayKey === 'tomorrow' ? '明日' : '今日';
-      hfMpTitle.textContent = `🍱 ${dayTag}规划（${p.dayKey} · ${p.reason || '减脂三餐'}）`;
+      hfMpTitle.textContent = `🍱 ${dayTag}规划`;
+      if (hfMpTag) {
+        const shortDay = fmtShortDate(p.dayKey);
+        const reason = String(p.reason || '减脂三餐').trim();
+        hfMpTag.textContent = shortDay ? `${shortDay} · ${reason}` : reason;
+        hfMpTag.title = `${p.dayKey || ''} · ${reason}`;
+        hfMpTag.hidden = false;
+      }
       if (hfMpToggleBtn) hfMpToggleBtn.textContent = hfMpDayKey === 'tomorrow' ? '看今日' : '看明日';
-      const b = p.breakfast || {};
-      const l = p.lunch || {};
-      const dn = p.dinner || {};
+      const rows = [
+        { cls: 'is-b', lab: '早', item: p.breakfast || {} },
+        { cls: 'is-l', lab: '中', item: p.lunch || {} },
+        { cls: 'is-d', lab: '晚', item: p.dinner || {} },
+      ];
       const tot = p.totals || {};
-      hfMpBody.innerHTML = [
-        `<div>🌅 <b>早</b>(${b.kcal || 0}kcal)：${String(b.title || '').slice(0, 44)}</div>`,
-        `<div>☀️ <b>中</b>(${l.kcal || 0}kcal)：${String(l.title || '').slice(0, 44)}</div>`,
-        `<div>🌙 <b>晚</b>(${dn.kcal || 0}kcal)：${String(dn.title || '').slice(0, 44)}</div>`,
-        `<div style="color:#047857;font-weight:700;margin-top:2px;">合计 ${tot.kcal || 0} kcal · 蛋白 ${tot.proteinG || 0}g · 脂肪 ${tot.fatG || 0}g</div>`,
-      ].join('');
+      hfMpBody.className = 'hf-mp-list';
+      hfMpBody.innerHTML = rows.map(({ cls, lab, item }) => {
+        const rawTitle = String(item.title || '待安排').trim();
+        const kcal = Math.round(Number(item.kcal || 0));
+        return `<div class="hf-mp-row">`
+          + `<span class="hf-mp-badge ${cls}">${lab}</span>`
+          + `<span class="hf-mp-dish" title="${escHf(rawTitle)}">${escHf(rawTitle)}</span>`
+          + `<span class="hf-mp-kcal">${kcal.toLocaleString()} kcal</span>`
+          + `</div>`;
+      }).join('')
+        + `<div class="hf-mp-foot">`
+        + `<span class="hf-mp-chip is-kcal">🔥 合计 ${Math.round(Number(tot.kcal || 0)).toLocaleString()} kcal</span>`
+        + `<span class="hf-mp-chip is-pro">💪 蛋白 ${Math.round(Number(tot.proteinG || 0))}g</span>`
+        + `<span class="hf-mp-chip is-fat">🥑 脂肪 ${Math.round(Number(tot.fatG || 0))}g</span>`
+        + `</div>`;
     }
     if (hfMpToggleBtn) {
       hfMpToggleBtn.addEventListener('click', (e) => {
@@ -13479,15 +13509,50 @@ function applyPetNameUi(rawName) {
       const ts = d.todaySummary || {};
       const ws = d.weightSummary || {};
       if (hfBadge) hfBadge.textContent = `今日 ${ts.mealCount || 0} 餐 · ${ts.exerciseMin || 0} 分钟`;
-      if (hfIntake) hfIntake.textContent = `${ts.intakeKcal || 0} kcal`;
-      if (hfBurn) hfBurn.textContent = `${ts.activeKcal || 0} kcal`;
-      if (hfSteps) hfSteps.textContent = `${Number(ts.steps || 0).toLocaleString()} 步`;
-      if (hfWeight) hfWeight.textContent = ws.latestKg != null ? `${ws.latestKg} kg` : '未录入';
+      if (hfIntake) hfIntake.innerHTML = `${Math.round(Number(ts.intakeKcal || 0)).toLocaleString()}<span class="hf-kpi-unit">kcal</span>`;
+      if (hfBurn) hfBurn.innerHTML = `${Math.round(Number(ts.activeKcal || 0)).toLocaleString()}<span class="hf-kpi-unit">kcal</span>`;
+      if (hfSteps) hfSteps.innerHTML = `${Math.round(Number(ts.steps || 0)).toLocaleString()}<span class="hf-kpi-unit">步</span>`;
+      if (hfWeight) {
+        hfWeight.innerHTML = ws.latestKg != null
+          ? `${escHf(ws.latestKg)}<span class="hf-kpi-unit">kg</span>`
+          : `<span class="hf-kpi-unit" style="margin-left:0">未录入</span>`;
+      }
       if (hfMealsPrev) {
         const meals = Array.isArray(d.todayMeals) ? d.todayMeals : [];
-        hfMealsPrev.textContent = meals.length
-          ? '今日已记：' + meals.slice(0, 3).map((m) => `${m.dishName}(${m.caloriesKcal}kcal)`).join(' · ')
-          : '暂无今日饮食（拍照发 Telegram 或点「＋记餐/体重」录入）';
+        if (!meals.length) {
+          hfMealsPrev.textContent = '暂无今日饮食（拍照发 Telegram 或点「＋记餐/体重」录入）';
+        } else {
+          const foodMeals = [];
+          let zeroDrinks = 0;
+          for (const m of meals) {
+            const kcal = Math.round(Number(m && m.caloriesKcal || 0));
+            const name = String(m && m.dishName || '').trim();
+            if (kcal <= 0) {
+              const mult = name.match(/[×xX]\s*(\d+)/);
+              zeroDrinks += mult ? Number(mult[1]) : 1;
+            } else {
+              foodMeals.push({ name, kcal });
+            }
+          }
+          const pills = [];
+          const showFoods = foodMeals.slice(0, 3);
+          for (const fm of showFoods) {
+            const cleanName = fm.name.replace(/（[^）]*）/g, '').replace(/\([^)]*\)/g, '').trim() || fm.name;
+            pills.push(
+              `<span class="hf-meal-pill" title="${escHf(fm.name)} (${fm.kcal}kcal)">`
+              + `<span class="hf-meal-pill-name">${escHf(cleanName)}</span>`
+              + `<span class="hf-meal-pill-kcal">${fm.kcal}kcal</span>`
+              + `</span>`
+            );
+          }
+          if (foodMeals.length > 3) {
+            pills.push(`<span class="hf-meal-pill">+${foodMeals.length - 3}项</span>`);
+          }
+          if (zeroDrinks > 0) {
+            pills.push(`<span class="hf-meal-pill is-water">💧 饮水/茶 ×${zeroDrinks}</span>`);
+          }
+          hfMealsPrev.innerHTML = `<span class="hf-meals-lbl">今日已记</span>` + pills.join('');
+        }
       }
       if (d.mealPlan) renderDesktopMealPlan(d.mealPlan);
     }

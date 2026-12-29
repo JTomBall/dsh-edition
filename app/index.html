@@ -4987,6 +4987,263 @@
   .status-card b{font-size:17px!important;font-weight:750!important;line-height:1.25!important}
   .today-card em{color:#5e7c8b!important;font-size:11px!important;line-height:1.45!important}
 
+  /* 今日健康与饮食 + 每日饮食规划精修 */
+  #tdHealthFitnessCard{gap:7px!important}
+  #tdHealthFitnessCard .mkt-head{gap:6px;flex-wrap:nowrap}
+  #tdHealthFitnessCard .mkt-head > span:first-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+  #tdHealthFitnessCard .mkt-head-acts{flex-shrink:0;display:inline-flex;align-items:center;gap:4px}
+  #tdHealthFitnessCard .mkt-head-acts .mkt-mini-btn{white-space:nowrap;flex-shrink:0}
+  #tdHealthFitnessCard .hf-kpi-grid{
+    display:grid;
+    grid-template-columns:repeat(4,minmax(0,1fr));
+    gap:6px;
+    margin-top:2px;
+  }
+  #tdHealthFitnessCard .hf-kpi-tile{
+    background:linear-gradient(180deg,rgba(255,255,255,.92),rgba(246,251,253,.82));
+    border:1px solid rgba(72,140,160,.14);
+    border-radius:10px;
+    padding:6px 6px 6px 7px;
+    box-shadow:0 2px 6px rgba(18,58,78,.04),inset 0 1px 0 #fff;
+    display:flex;
+    flex-direction:column;
+    gap:3px;
+    min-width:0;
+  }
+  #tdHealthFitnessCard .hf-kpi-lbl{
+    color:#5d7a8a!important;
+    font-size:10px!important;
+    font-weight:600!important;
+    line-height:1.2;
+    white-space:nowrap;
+    overflow:hidden;
+    text-overflow:ellipsis;
+  }
+  #tdHealthFitnessCard .hf-kpi-val{
+    color:#12354a!important;
+    font-size:14px!important;
+    font-weight:760!important;
+    line-height:1.15!important;
+    letter-spacing:-.01em!important;
+    font-variant-numeric:tabular-nums!important;
+    white-space:nowrap;
+    overflow:hidden;
+    text-overflow:ellipsis;
+  }
+  #tdHealthFitnessCard .hf-kpi-unit{
+    color:#648090!important;
+    font-size:9.5px!important;
+    font-weight:600!important;
+    margin-left:2px;
+    letter-spacing:0!important;
+  }
+  #tdHealthFitnessCard .hf-meals-strip{
+    display:flex;
+    flex-wrap:wrap;
+    align-items:center;
+    gap:4px;
+    font-size:10.5px;
+    color:#527284;
+    line-height:1.4;
+  }
+  #tdHealthFitnessCard .hf-meals-lbl{
+    font-size:10px!important;
+    font-weight:650!important;
+    color:#648090!important;
+    margin-right:1px;
+  }
+  #tdHealthFitnessCard .hf-meal-pill{
+    display:inline-flex;
+    align-items:center;
+    gap:3px;
+    max-width:100%;
+    padding:2px 7px;
+    border-radius:999px;
+    background:rgba(255,255,255,.82);
+    border:1px solid rgba(72,140,160,.14);
+    color:#234658!important;
+    font-size:10px!important;
+    line-height:1.35;
+  }
+  #tdHealthFitnessCard .hf-meal-pill-name{
+    overflow:hidden;
+    text-overflow:ellipsis;
+    white-space:nowrap;
+    max-width:140px;
+    color:inherit!important;
+    font-size:inherit!important;
+  }
+  #tdHealthFitnessCard .hf-meal-pill-kcal{
+    color:#0f766e!important;
+    font-weight:650!important;
+    font-variant-numeric:tabular-nums;
+    font-size:9.5px!important;
+    white-space:nowrap;
+  }
+  #tdHealthFitnessCard .hf-meal-pill.is-water{
+    background:rgba(14,165,233,.08);
+    border-color:rgba(14,165,233,.18);
+    color:#0369a1!important;
+  }
+  #tdHealthFitnessCard .hf-mp-box{
+    padding:9px 10px 8px;
+    border-radius:12px;
+    background:linear-gradient(155deg,rgba(244,251,252,.94) 0%,rgba(243,245,255,.88) 100%);
+    border:1px solid rgba(72,140,160,.18);
+    box-shadow:0 2px 8px rgba(18,58,78,.04),inset 0 1px 0 rgba(255,255,255,.96);
+    display:flex;
+    flex-direction:column;
+    gap:7px;
+  }
+  #tdHealthFitnessCard .hf-mp-head{
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    gap:8px;
+    min-width:0;
+  }
+  #tdHealthFitnessCard .hf-mp-title-wrap{
+    display:flex;
+    align-items:center;
+    gap:6px;
+    min-width:0;
+    flex:1;
+    overflow:hidden;
+  }
+  #tdHealthFitnessCard .hf-mp-title{
+    color:#144056!important;
+    font-size:12px!important;
+    font-weight:750!important;
+    line-height:1.25!important;
+    letter-spacing:.01em!important;
+    white-space:nowrap;
+    flex-shrink:0;
+  }
+  #tdHealthFitnessCard .hf-mp-tag{
+    display:inline-flex;
+    align-items:center;
+    padding:2px 7px;
+    border-radius:999px;
+    background:rgba(46,149,173,.11);
+    color:#19687d!important;
+    font-size:10px!important;
+    font-weight:650!important;
+    line-height:1.2;
+    white-space:nowrap;
+    overflow:hidden;
+    text-overflow:ellipsis;
+    min-width:0;
+  }
+  #tdHealthFitnessCard .hf-mp-tag[hidden]{display:none!important}
+  #tdHealthFitnessCard #tdHfMpToggleDayBtn{
+    white-space:nowrap!important;
+    flex-shrink:0!important;
+    font-size:10.5px!important;
+    padding:2px 9px!important;
+    line-height:1.4!important;
+  }
+  #tdHealthFitnessCard .hf-mp-list{
+    display:flex;
+    flex-direction:column;
+    gap:5px;
+  }
+  #tdHealthFitnessCard .hf-mp-row{
+    display:flex;
+    align-items:flex-start;
+    gap:7px;
+    padding:6px 8px;
+    border-radius:9px;
+    background:rgba(255,255,255,.78);
+    border:1px solid rgba(72,140,160,.11);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.92);
+  }
+  #tdHealthFitnessCard .hf-mp-badge{
+    flex-shrink:0;
+    width:22px;
+    height:20px;
+    border-radius:6px;
+    display:inline-flex;
+    align-items:center;
+    justify-content:center;
+    font-size:10.5px!important;
+    font-weight:750!important;
+    line-height:1!important;
+    margin-top:1px;
+  }
+  #tdHealthFitnessCard .hf-mp-badge.is-b{background:rgba(245,158,11,.15);color:#b45309!important}
+  #tdHealthFitnessCard .hf-mp-badge.is-l{background:rgba(14,165,233,.14);color:#0369a1!important}
+  #tdHealthFitnessCard .hf-mp-badge.is-d{background:rgba(139,92,246,.14);color:#6d28d9!important}
+  #tdHealthFitnessCard .hf-mp-dish{
+    flex:1;
+    min-width:0;
+    font-size:11px!important;
+    color:#243b4a!important;
+    line-height:1.45;
+    word-break:break-word;
+  }
+  #tdHealthFitnessCard .hf-mp-kcal{
+    flex-shrink:0;
+    font-size:10px!important;
+    font-weight:650!important;
+    font-variant-numeric:tabular-nums;
+    color:#527284!important;
+    background:rgba(82,114,132,.09);
+    padding:2px 6px;
+    border-radius:999px;
+    white-space:nowrap;
+    line-height:1.25;
+    margin-top:1px;
+  }
+  #tdHealthFitnessCard .hf-mp-foot{
+    display:flex;
+    flex-wrap:wrap;
+    align-items:center;
+    gap:5px;
+    padding-top:6px;
+    border-top:1px dashed rgba(72,140,160,.2);
+  }
+  #tdHealthFitnessCard .hf-mp-chip{
+    display:inline-flex;
+    align-items:center;
+    gap:3px;
+    padding:2px 8px;
+    border-radius:999px;
+    font-size:10px!important;
+    font-weight:680!important;
+    font-variant-numeric:tabular-nums;
+    line-height:1.3;
+    white-space:nowrap;
+  }
+  #tdHealthFitnessCard .hf-mp-chip.is-kcal{background:rgba(13,148,136,.12);color:#0f766e!important}
+  #tdHealthFitnessCard .hf-mp-chip.is-pro{background:rgba(59,130,246,.11);color:#1d4ed8!important}
+  #tdHealthFitnessCard .hf-mp-chip.is-fat{background:rgba(217,119,6,.11);color:#b45309!important}
+  #tdHealthFitnessCard .hf-mp-empty{
+    font-size:11px;
+    color:#648090;
+    padding:4px 2px;
+  }
+  #tdHealthFitnessCard .hf-quick-form{
+    display:none;
+    padding-top:6px;
+    border-top:1px dashed rgba(72,140,160,.22);
+    gap:5px;
+    flex-wrap:wrap;
+    align-items:center;
+  }
+  #tdHealthFitnessCard .hf-quick-form input{
+    padding:4px 8px;
+    border-radius:8px;
+    border:1px solid rgba(72,140,160,.26);
+    background:rgba(255,255,255,.92);
+    color:#12354a;
+    font-size:11px;
+    outline:none;
+  }
+  #tdHealthFitnessCard .hf-quick-form input:focus{
+    border-color:rgba(46,149,173,.6);
+    background:#fff;
+  }
+
   /* 硬件调速区与折叠配置卡 */
   .fan-block{
     margin-top:10px!important;
@@ -5489,31 +5746,34 @@
       </div>
       <div class="today-card wide" id="tdHealthFitnessCard">
         <div class="mkt-head">
-          <span>🩺 今日健康与饮食 <small id="tdHfBadge" style="font-weight:700;color:#059669;margin-left:3px;">同步中…</small></span>
+          <span>🩺 今日健康与饮食 <small id="tdHfBadge" style="font-weight:700;color:#0f766e;margin-left:3px;">同步中…</small></span>
           <span class="mkt-head-acts">
             <button id="tdHfLogToggleBtn" class="mkt-mini-btn" type="button" title="快捷记录饮食或体重">＋ 记餐/体重</button>
             <button id="tdHfOpenJarvisBtn" class="mkt-mini-btn" type="button" title="在 J.A.R.V.I.S. 打开完整健康管理分页">健康分页 ↗</button>
             <button id="tdHfRefreshBtn" class="mkt-mini-btn" type="button" title="刷新健康与运动数据">⟳</button>
           </span>
         </div>
-        <div id="tdHfStats" style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;margin-top:5px;font-size:11px;">
-          <div style="background:rgba(255,255,255,.72);border-radius:8px;padding:5px 6px;"><span style="color:#64748b;display:block;font-size:10px;">🍱 饮食摄入</span><b id="tdHfIntake">—</b></div>
-          <div style="background:rgba(255,255,255,.72);border-radius:8px;padding:5px 6px;"><span style="color:#64748b;display:block;font-size:10px;">🔥 活动消耗</span><b id="tdHfBurn">—</b></div>
-          <div style="background:rgba(255,255,255,.72);border-radius:8px;padding:5px 6px;"><span style="color:#64748b;display:block;font-size:10px;">👣 今日步数</span><b id="tdHfSteps">—</b></div>
-          <div style="background:rgba(255,255,255,.72);border-radius:8px;padding:5px 6px;"><span style="color:#64748b;display:block;font-size:10px;">⚖️ 最新体重</span><b id="tdHfWeight">—</b></div>
+        <div id="tdHfStats" class="hf-kpi-grid">
+          <div class="hf-kpi-tile"><span class="hf-kpi-lbl">🍱 饮食摄入</span><div class="hf-kpi-val" id="tdHfIntake">—</div></div>
+          <div class="hf-kpi-tile"><span class="hf-kpi-lbl">🔥 活动消耗</span><div class="hf-kpi-val" id="tdHfBurn">—</div></div>
+          <div class="hf-kpi-tile"><span class="hf-kpi-lbl">👣 今日步数</span><div class="hf-kpi-val" id="tdHfSteps">—</div></div>
+          <div class="hf-kpi-tile"><span class="hf-kpi-lbl">⚖️ 最新体重</span><div class="hf-kpi-val" id="tdHfWeight">—</div></div>
         </div>
-        <div id="tdHfMealsPreview" style="margin-top:5px;font-size:10.5px;color:#475569;">暂无今日饮食（拍照发 Telegram 或点上方记餐）</div>
-        <div id="tdHfMealPlanBox" style="margin-top:6px;padding:6px 7px;border-radius:8px;background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.22);font-size:10.5px;color:#1e293b;line-height:1.45;">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-bottom:3px;">
-            <b id="tdHfMpTitle" style="color:#047857;">🍱 每日饮食规划</b>
-            <button id="tdHfMpToggleDayBtn" class="mkt-mini-btn" type="button" style="font-size:10px;padding:1px 6px;">切换今天/明天</button>
+        <div id="tdHfMealsPreview" class="hf-meals-strip">暂无今日饮食（拍照发 Telegram 或点上方记餐）</div>
+        <div id="tdHfMealPlanBox" class="hf-mp-box">
+          <div class="hf-mp-head">
+            <div class="hf-mp-title-wrap">
+              <span id="tdHfMpTitle" class="hf-mp-title">🍱 每日饮食规划</span>
+              <span id="tdHfMpTag" class="hf-mp-tag" hidden></span>
+            </div>
+            <button id="tdHfMpToggleDayBtn" class="mkt-mini-btn" type="button">看今日</button>
           </div>
-          <div id="tdHfMpBody" style="color:#334155;">正在同步饮食规划…</div>
+          <div id="tdHfMpBody" class="hf-mp-empty">正在同步饮食规划…</div>
         </div>
-        <div id="tdHfQuickForm" style="display:none;margin-top:6px;padding-top:6px;border-top:1px dashed rgba(100,116,139,.25);gap:5px;flex-wrap:wrap;align-items:center;">
-          <input id="tdHfMealIn" type="text" placeholder="文字记餐如：鸡胸肉便当少油" style="flex:1;min-width:130px;padding:4px 6px;border-radius:7px;border:1px solid rgba(100,116,139,.3);font-size:11px;" />
+        <div id="tdHfQuickForm" class="hf-quick-form">
+          <input id="tdHfMealIn" type="text" placeholder="文字记餐如：鸡胸肉便当少油" style="flex:1;min-width:130px;" />
           <button id="tdHfMealSaveBtn" class="mkt-mini-btn" type="button">🍱 估热量</button>
-          <input id="tdHfWtIn" type="number" step="0.1" placeholder="体重kg" style="width:68px;padding:4px 6px;border-radius:7px;border:1px solid rgba(100,116,139,.3);font-size:11px;" />
+          <input id="tdHfWtIn" type="number" step="0.1" placeholder="体重kg" style="width:68px;" />
           <button id="tdHfWtSaveBtn" class="mkt-mini-btn" type="button">⚖️ 记体重</button>
         </div>
       </div>
