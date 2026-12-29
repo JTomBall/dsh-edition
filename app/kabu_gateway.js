@@ -615,14 +615,18 @@ class KabuGatewayService {
     const apiSide = (act === 'cash_buy' || act === 'margin_buy' || act === 'margin_cover') ? '2' : '1';
     const delivType = (act === 'cash_buy' || act === 'margin_cover') ? 2 : 0;
 
+    const fundType = isMarginNew || isMarginClose ? '11' : 'AA'; // AA=信用代用(现物), 11=信用
+    let orderExchange = 27; // 東証+（2025+ kabuステーション实盘现物/信用新规标准市场码；旧 1 会报 100378）
+
     const body = {
       Password: tradePass || 'sim_test_only',
       Symbol: proposal.symbol,
-      Exchange: 1, // 東証
+      Exchange: orderExchange,
       SecurityType: 1, // 株式/ETF
       Side: apiSide, // 1=売, 2=買
       CashMargin: cashMargin, // 1=現物, 2=信用新規, 3=信用返済
       DelivType: delivType, // 2=お預り金, 0=指定なし
+      FundType: fundType,
       AccountType: 4, // 特定口座
       Qty: proposal.qty,
       FrontOrderType: proposal.orderType === 'limit' ? 20 : 10, // 10=成行, 20=指値
@@ -654,6 +658,7 @@ class KabuGatewayService {
               const take = Math.min(rem, Number(p.LeavesQty));
               if (take > 0) {
                 autoClose.push({ HoldID: String(p.ExecutionID), Qty: take });
+                if (Number(p.Exchange) > 0) body.Exchange = Number(p.Exchange);
                 rem -= take;
               }
             }
