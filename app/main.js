@@ -49,6 +49,7 @@ const { createExpenseLedger, parseExpenseLedgerChatIntent } = require('./expense
 const { createPriceWatch, parsePriceWatchChatIntent } = require('./price_watch');
 const { createReminderCenter, parseReminderText, formatHm, formatReminderWhen, reminderQueryReply, matchReminderAckReply, buildRecentReminderContext } = require('./reminder_center');
 const { createGameCalendarService } = require('./game_calendar');
+const { createSlgTrackerService } = require('./slg_tracker');
 const { createGameDailyTracker } = require('./game_daily_tracker');
 const { createHealthFitnessTracker } = require('./health_fitness_tracker');
 const { createBackupVault } = require('./backup_vault');
@@ -4562,11 +4563,23 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
   }
 
     if (!forceNormalChat && !forcedIntent) {
-    // 0. 聊天快捷重启桌宠
+    // 0. 聊天快捷重启桌宠 & 三谋/率土独立区服管家指令
     if (RESTART_PET_PATTERN.test(trimmedText)) {
       emitChatTurn('好呀，我先眨个眼重启一下，马上回来～');
       setTimeout(() => restartPetApp('chat'), 1400);
       return localAck();
+    }
+    if (typeof slgTracker !== 'undefined' && slgTracker && /(?:三谋|三国[:：]?谋定天下|率土|我的区服|查区服|区服列表|解绑区服|切换区服|更新霸业|更新开服日)/.test(trimmedText)) {
+      (async () => {
+        try {
+          const slgReply = await slgTracker.tryHandleChatCommand(trimmedText);
+          if (slgReply) emitChatTurn(slgReply);
+        } catch {}
+      })();
+      if (/^(?:帮我|请)?(?:绑定|登记|添加|新增|录入|建档|切换|切到|解绑|删除|更新|修改|我的区服|查区服|区服列表|查三谋|查率土)|(?:查|看|刷新)?(?:三谋|率土)(?:官方)?(?:公告|维护|合服|更新)/.test(trimmedText)
+        || (/(?:三谋|率土)/.test(trimmedText) && /(?:提醒|打城|开关|攻城|洛阳|集合|新手期)/.test(trimmedText) && /(?:\d{1,2}\s*[:：]\s*\d{2}|\d{1,2}\s*点|\d+\s*(?:分钟|小时)后)/.test(trimmedText))) {
+        return localAck();
+      }
     }
     const renameIntent = parseRenamePetIntent(trimmedText);
     if (renameIntent) {
@@ -7867,6 +7880,29 @@ ipcMain.handle('pet:game-daily-bp', (_e, payload = {}) => {
   emitGameDailyUpdateToWin();
   return { ...r, ...getGameDailyPayload() };
 });
+
+// 三谋 / 率土独立区服管家（一服一档隔离，互不串台）
+const slgTracker = createSlgTrackerService({
+  userDataDir: app.getPath('userData'),
+  log: (line) => log('slg-tracker ' + line),
+  onChanged: (snap) => {
+    if (win && !win.isDestroyed()) {
+      try { win.webContents.send('pet:slg-update', snap); } catch {}
+    }
+  },
+  onReminderFired: (rem) => {
+    const line = `⚔️ ${rem.serverLabel} 排期提醒：${rem.label} — 到点准备上线集合啦！`;
+    try { emitChatTurn(line); } catch {}
+  },
+});
+ipcMain.handle('pet:slg-get', () => slgTracker.getSnapshot());
+ipcMain.handle('pet:slg-bind', (_e, payload) => slgTracker.bindServer(payload || {}));
+ipcMain.handle('pet:slg-unbind', (_e, serverId) => slgTracker.unbindServer(serverId));
+ipcMain.handle('pet:slg-switch', (_e, serverId) => slgTracker.switchServer(serverId));
+ipcMain.handle('pet:slg-update', (_e, payload = {}) => slgTracker.updateServer(payload.serverId, payload));
+ipcMain.handle('pet:slg-refresh-news', async () => slgTracker.refreshNews({ force: true }));
+ipcMain.handle('pet:slg-add-remind', (_e, payload) => slgTracker.addReminder(payload || {}));
+ipcMain.handle('pet:slg-del-remind', (_e, remId) => slgTracker.deleteReminder(remId));
 setTimeout(() => {
   try {
     const res = gameDailyTracker.evaluateTrigger('pc_boot');

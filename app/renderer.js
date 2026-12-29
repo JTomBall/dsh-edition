@@ -12513,6 +12513,107 @@ function applyPetNameUi(rawName) {
   });
   if (window.pet && typeof window.pet.onGameDailyUpdate === 'function') window.pet.onGameDailyUpdate(renderTodayGameDailyCard);
   if (window.pet && typeof window.pet.onGameCalendarUpdate === 'function') window.pet.onGameCalendarUpdate(refreshTodayGameDailyCard);
+
+  // 三谋 / 率土独立区服管家卡片
+  if (window.pet && typeof window.pet.getSlgTracker === 'function') {
+    const slgCountEl = document.getElementById('tdSlgCount');
+    const slgPillsEl = document.getElementById('tdSlgPills');
+    const slgDetailEl = document.getElementById('tdSlgDetail');
+    const slgToggleBtn = document.getElementById('tdSlgAddToggleBtn');
+    const slgNewsBtn = document.getElementById('tdSlgNewsRefBtn');
+    const slgForm = document.getElementById('tdSlgBindForm');
+    const slgGameSel = document.getElementById('tdSlgGameSel');
+    const slgServerIn = document.getElementById('tdSlgServerIn');
+    const slgSeasonIn = document.getElementById('tdSlgSeasonIn');
+    const slgOpenIn = document.getElementById('tdSlgOpenIn');
+    const slgSaveBtn = document.getElementById('tdSlgBindSaveBtn');
+    const escSlg = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+    function renderSlgCard(snap) {
+      if (!snap || !snap.ok) return;
+      const servers = Array.isArray(snap.servers) ? snap.servers : [];
+      if (slgCountEl) slgCountEl.textContent = `${servers.length}服`;
+      if (slgPillsEl) {
+        slgPillsEl.innerHTML = servers.map((sv) => {
+          const active = sv.id === snap.activeServerId;
+          return `<span class="slg-pill${active ? ' is-active' : ''}" data-slg-sw="${escSlg(sv.id)}">`
+            + `${escSlg(sv.gameShort)} · ${escSlg(sv.server)}`
+            + `<span class="slg-pill-del" data-slg-del="${escSlg(sv.id)}" title="解绑此区服">×</span>`
+            + `</span>`;
+        }).join('');
+        slgPillsEl.querySelectorAll('[data-slg-sw]').forEach((el) => {
+          el.addEventListener('click', async () => {
+            const id = el.getAttribute('data-slg-sw');
+            const r = await window.pet.switchSlgServer(id);
+            if (r && r.snapshot) renderSlgCard(r.snapshot);
+          });
+        });
+        slgPillsEl.querySelectorAll('[data-slg-del]').forEach((el) => {
+          el.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            const id = el.getAttribute('data-slg-del');
+            const r = await window.pet.unbindSlgServer(id);
+            if (r && r.snapshot) renderSlgCard(r.snapshot);
+          });
+        });
+      }
+      if (slgDetailEl) {
+        const sv = snap.activeServer;
+        if (!sv) {
+          const stzbN = (snap.news && snap.news.stzb && snap.news.stzb[0]) || null;
+          slgDetailEl.innerHTML = `<div class="slg-meta">点「＋ 绑区服」或聊天说「绑定三谋 888区 S3问鼎 开服12-20」，各区服独立建档互不串台～</div>`
+            + (stzbN ? `<div class="slg-news-list"><div class="slg-news-item" title="${escSlg(stzbN.title)}">📢 [率土] ${escSlg(stzbN.date)} ${escSlg(stzbN.title)}</div></div>` : '');
+          return;
+        }
+        const gNews = (sv.game === 'stzb' ? (snap.news && snap.news.stzb) : (snap.news && snap.news.sanmou)) || [];
+        const matchedSet = new Set((sv.matchedNotices || []).map((x) => x.url));
+        const srvRems = (snap.reminders || []).filter((r) => r.serverId === sv.id).slice(0, 2);
+        const remHtml = srvRems.length
+          ? `<div class="slg-meta">⏰ 排期：${srvRems.map((r) => `${new Date(r.dueAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })} ${escSlg(r.label)}`).join(' · ')}</div>`
+          : '';
+        const newsHtml = gNews.length
+          ? `<div class="slg-news-list">${gNews.slice(0, 3).map((n) => {
+              const hit = matchedSet.has(n.url);
+              return `<div class="slg-news-item${hit ? ' is-hit' : ''}" title="${escSlg(n.title)}">${hit ? '🔔 命中本服：' : '📢 '}${n.date ? `[${escSlg(n.date)}] ` : ''}${escSlg(n.title)}</div>`;
+            }).join('')}</div>`
+          : `<div class="slg-news-list"><div class="slg-news-item">📢 暂无缓存公告，点右上「⟳ 公告」刷新</div></div>`;
+        slgDetailEl.innerHTML = `<div class="slg-head-row">`
+          + `<span class="slg-title">【${escSlg(sv.gameShort)}】${escSlg(sv.server)}</span>`
+          + `<span class="slg-tag">${escSlg(sv.season || 'S1')}</span>`
+          + `</div>`
+          + `<div class="slg-meta">🗓️ ${escSlg((sv.timeline && sv.timeline.label) || '未设开服日')}${sv.hegemony ? ` · 霸业：${escSlg(sv.hegemony)}` : ''}</div>`
+          + remHtml
+          + newsHtml;
+      }
+    }
+
+    if (slgToggleBtn && slgForm) slgToggleBtn.addEventListener('click', () => slgForm.classList.toggle('open'));
+    if (slgNewsBtn) slgNewsBtn.addEventListener('click', async () => {
+      slgNewsBtn.disabled = true;
+      try {
+        const r = await window.pet.refreshSlgNews();
+        if (r && r.snapshot) renderSlgCard(r.snapshot);
+      } finally { slgNewsBtn.disabled = false; }
+    });
+    if (slgSaveBtn) slgSaveBtn.addEventListener('click', async () => {
+      const server = String(slgServerIn?.value || '').trim();
+      if (!server) return;
+      const r = await window.pet.bindSlgServer({
+        game: slgGameSel?.value || 'sanmou',
+        server,
+        season: String(slgSeasonIn?.value || '').trim() || 'S1',
+        openDate: String(slgOpenIn?.value || '').trim(),
+      });
+      if (r && r.snapshot) {
+        renderSlgCard(r.snapshot);
+        if (slgServerIn) slgServerIn.value = '';
+        if (slgSeasonIn) slgSeasonIn.value = '';
+        if (slgForm) slgForm.classList.remove('open');
+      }
+    });
+    window.pet.getSlgTracker().then(renderSlgCard).catch(() => {});
+    if (typeof window.pet.onSlgTrackerUpdate === 'function') window.pet.onSlgTrackerUpdate(renderSlgCard);
+  }
   refreshTodayGameDailyCard();
 
   // ── 今日分页：本机饮食算热量与体重记录卡片（走 DSH 额度）──

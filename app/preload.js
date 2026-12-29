@@ -250,4 +250,17 @@ contextBridge.exposeInMainWorld('pet', {
     ipcRenderer.on('pet:health-fitness-update', fn);
     return () => { ipcRenderer.removeListener('pet:health-fitness-update', fn); };
   },
+  getSlgTracker: () => ipcRenderer.invoke('pet:slg-get'),
+  bindSlgServer: (payload) => ipcRenderer.invoke('pet:slg-bind', payload),
+  unbindSlgServer: (serverId) => ipcRenderer.invoke('pet:slg-unbind', serverId),
+  switchSlgServer: (serverId) => ipcRenderer.invoke('pet:slg-switch', serverId),
+  updateSlgServer: (payload) => ipcRenderer.invoke('pet:slg-update', payload),
+  refreshSlgNews: () => ipcRenderer.invoke('pet:slg-refresh-news'),
+  addSlgReminder: (payload) => ipcRenderer.invoke('pet:slg-add-remind', payload),
+  delSlgReminder: (remId) => ipcRenderer.invoke('pet:slg-del-remind', remId),
+  onSlgTrackerUpdate: (cb) => {
+    const fn = (_e, payload) => { try { cb(payload); } catch {} };
+    ipcRenderer.on('pet:slg-update', fn);
+    return () => { ipcRenderer.removeListener('pet:slg-update', fn); };
+  },
 });

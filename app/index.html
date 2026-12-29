@@ -1293,6 +1293,24 @@
   .gd-pass-row{display:flex;align-items:center;justify-content:space-between;gap:5px}
   .gd-pass-form{display:none;margin-top:6px;padding-top:6px;border-top:1px dashed rgba(100,116,139,.25);gap:5px;flex-wrap:wrap;align-items:center}
   .gd-pass-form.open{display:flex}
+  /* 三谋 / 率土独立区服管家卡片 */
+  #tdSlgTrackerCard{gap:6px!important}
+  #tdSlgTrackerCard .slg-pills{display:flex;flex-wrap:wrap;gap:5px;margin-top:2px}
+  #tdSlgTrackerCard .slg-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:999px;font-size:10.5px!important;font-weight:600;background:rgba(255,255,255,.82);border:1px solid rgba(72,140,160,.18);color:#2c4f63!important;cursor:pointer;transition:all .15s ease}
+  #tdSlgTrackerCard .slg-pill.is-active{background:linear-gradient(135deg,#e0f2fe,#ede9fe);border-color:rgba(99,102,241,.42);color:#312e81!important;box-shadow:0 2px 6px rgba(99,102,241,.12)}
+  #tdSlgTrackerCard .slg-pill-del{margin-left:2px;opacity:.55;font-size:11px;line-height:1;padding:0 2px}
+  #tdSlgTrackerCard .slg-pill-del:hover{opacity:1;color:#dc2626}
+  #tdSlgTrackerCard .slg-detail{padding:8px 9px;border-radius:10px;background:linear-gradient(155deg,rgba(244,251,252,.94),rgba(243,245,255,.88));border:1px solid rgba(72,140,160,.18);display:flex;flex-direction:column;gap:5px}
+  #tdSlgTrackerCard .slg-head-row{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+  #tdSlgTrackerCard .slg-title{font-size:12px!important;font-weight:750!important;color:#144056!important}
+  #tdSlgTrackerCard .slg-tag{padding:1px 7px;border-radius:999px;background:rgba(46,149,173,.12);color:#19687d!important;font-size:10px!important;font-weight:650}
+  #tdSlgTrackerCard .slg-meta{font-size:10.5px!important;color:#476577!important;line-height:1.4}
+  #tdSlgTrackerCard .slg-news-list{display:flex;flex-direction:column;gap:3px;padding-top:5px;border-top:1px dashed rgba(72,140,160,.2)}
+  #tdSlgTrackerCard .slg-news-item{font-size:10.5px!important;color:#2c4a5c!important;line-height:1.38;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #tdSlgTrackerCard .slg-news-item.is-hit{color:#b45309!important;font-weight:700}
+  #tdSlgTrackerCard .slg-form{display:none;gap:5px;flex-wrap:wrap;align-items:center;padding-top:6px;border-top:1px dashed rgba(72,140,160,.22)}
+  #tdSlgTrackerCard .slg-form.open{display:flex}
+  #tdSlgTrackerCard .slg-form select,#tdSlgTrackerCard .slg-form input{padding:4px 6px;border-radius:7px;border:1px solid rgba(72,140,160,.28);background:rgba(255,255,255,.92);color:#12354a;font-size:10.5px}
   .gd-pass-form select,.gd-pass-form input{padding:3px 6px;border-radius:7px;border:1px solid rgba(100,116,139,.28);background:#fff;font-size:11px;color:#1e293b}
   .sw-buttons{display:flex;gap:6px;margin-top:5px}
   .sw-buttons button{
@@ -5279,6 +5297,29 @@
           </select>
           <input id="tdGdDaysIn" type="number" min="1" max="365" value="30" style="width:52px" title="剩余天数" />
           <button id="tdGdPassSaveBtn" class="mkt-mini-btn" type="button">保存</button>
+        </div>
+      </div>
+      <div class="today-card wide" id="tdSlgTrackerCard">
+        <div class="mkt-head">
+          <span>⚔️ 三谋 / 率土区服管家 <small id="tdSlgCount" style="font-weight:700;color:#4f46e5;margin-left:3px;">0服</small></span>
+          <span class="mkt-head-acts">
+            <button id="tdSlgAddToggleBtn" class="mkt-mini-btn" type="button" title="绑定独立区服">＋ 绑区服</button>
+            <button id="tdSlgNewsRefBtn" class="mkt-mini-btn" type="button" title="刷新三谋与率土官方公告">⟳ 公告</button>
+          </span>
+        </div>
+        <div id="tdSlgPills" class="slg-pills"></div>
+        <div id="tdSlgDetail" class="slg-detail">
+          <div class="slg-meta">点击「＋ 绑区服」或直接聊天说「绑定三谋 888区 S3问鼎 开服12-20」，各区服独立隔离互不串台～</div>
+        </div>
+        <div id="tdSlgBindForm" class="slg-form">
+          <select id="tdSlgGameSel" aria-label="SLG游戏">
+            <option value="sanmou">三谋</option>
+            <option value="stzb">率土</option>
+          </select>
+          <input id="tdSlgServerIn" type="text" placeholder="区服如 888区" style="width:82px" />
+          <input id="tdSlgSeasonIn" type="text" placeholder="赛季如 S3问鼎" style="width:90px" />
+          <input id="tdSlgOpenIn" type="date" title="开服日期（可选）" style="width:110px" />
+          <button id="tdSlgBindSaveBtn" class="mkt-mini-btn" type="button">保存</button>
         </div>
       </div>
       <div class="today-card wide" id="tdHealthFitnessCard">
