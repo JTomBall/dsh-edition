@@ -787,6 +787,7 @@ const groupConsecutiveChimes = new Map(); // groupId -> number
 const ambientChimeInFlight = new Set(); // groupId currently evaluating ambient chime
 const ambientChimeAborts = new Map(); // groupId -> AbortController (preempted instantly by ANY real task)
 const recentVisionByBucket = new Map(); // bucketKey -> { at, visionContext } (10-min visual memory for follow-ups!)
+const recentMediaByBucket = new Map(); // bucketKey -> { at, senderQq, imageUrls, videoSegments, fileSegments } (3-min auto-attach for unquoted media follow-ups!)
 
 // Task-First Preemption Gate: active user tasks ALWAYS preempt & suppress ambient listening
 let activePriorityTasks = 0;
@@ -1840,6 +1841,18 @@ async function onOneBotEvent(evt) {
 
   const bucketKey = isGroup ? `g:${groupId}` : `u:${senderQq}`;
 
+  // Record any media posted in this bucket (even without @bot) so an immediate unquoted
+  // follow-up like "@大肥鱼 你看看这是什么" automatically attaches the video/file/image just posted!
+  if (parsed.imageUrls.length || (parsed.videoSegments && parsed.videoSegments.length) || (parsed.fileSegments && parsed.fileSegments.length)) {
+    recentMediaByBucket.set(bucketKey, {
+      at: Date.now(),
+      senderQq,
+      imageUrls: [...parsed.imageUrls],
+      videoSegments: [...(parsed.videoSegments || [])],
+      fileSegments: [...(parsed.fileSegments || [])],
+    });
+  }
+
   // 3.5 Handle pending X-to-GIF / fuzzy branch follow-up choice WITHOUT requiring @bot!
   // Note: handlePendingChoice itself immediately replies with "收到..." when the message matches the pending choice.
   if (xMedia.hasPendingChoice(bucketKey, senderQq)) {
@@ -1908,6 +1921,17 @@ async function onOneBotEvent(evt) {
     if (qm.jsonCardText) quotedJsonCardText = qm.jsonCardText;
     if (botSelfId && qm.senderId && String(qm.senderId) === String(botSelfId)) {
       repliedToBot = true;
+    }
+  }
+  // Auto-inherit media posted right above (within 3 minutes) when user asks a visual question without clicking Quote/Reply!
+  const VISUAL_FOLLOWUP_RE = /(?:看看|看下|看一看|这是什么|这是啥|这啥|啥意思|什么意思|讲了啥|讲什么|演的啥|画的啥|谁画的|什么番|哪一集|翻译|识图|听一下|说的啥|什么歌|BGM|bgm|上面那个|刚才那个|这个视频|这视频|这张图|这图|那个文件|这个文件)/i;
+  if (!imageUrls.length && !videoSegments.length && !fileSegments.length && VISUAL_FOLLOWUP_RE.test(parsed.cleanText)) {
+    const recMedia = recentMediaByBucket.get(bucketKey);
+    if (recMedia && (Date.now() - recMedia.at) <= 3 * 60 * 1000) {
+      if (recMedia.imageUrls.length) imageUrls.push(...recMedia.imageUrls);
+      if (recMedia.videoSegments.length) videoSegments.push(...recMedia.videoSegments);
+      if (recMedia.fileSegments.length) fileSegments.push(...recMedia.fileSegments);
+      log(`auto-attached recent unquoted media from ${Math.round((Date.now() - recMedia.at) / 1000)}s ago (img=${imageUrls.length}, vid=${videoSegments.length}, file=${fileSegments.length})`);
     }
   }
   const directCall = Boolean(parsed.atBot || repliedToBot || disambigFallthroughToChatText);

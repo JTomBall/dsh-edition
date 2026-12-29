@@ -234,7 +234,16 @@ function createVisionBridge({ stackDir, callOneBot, llm, log = () => {} } = {}) 
           }
 
           if (fs.existsSync(rawPath)) {
-            if (VIDEO_EXT_RE.test(fileName) || ext === '.mp4' || ext === '.mov' || ext === '.webm' || ext === '.gif') {
+            const rawSize = fs.statSync(rawPath).size;
+            const isNativeGeminiVideo = /\.(mp4|webm)$/i.test(ext) && rawSize > 1024 && rawSize <= 60 * 1024 * 1024;
+            if (isNativeGeminiVideo) {
+              // Direct native MP4/WebM pass to Gemini multimodal read_file (sees real frames AND hears real audio!)
+              const dur = await probeDurationSec(rawPath);
+              preparedImages.push(rawPath);
+              isStoryboard = false;
+              durationSec = dur || 0;
+              mediaLabel = `${fileName}${durationSec > 0 ? `（约 ${Math.round(durationSec)} 秒，Gemini 原生视听直读）` : '（Gemini 原生视听直读）'}`;
+            } else if (VIDEO_EXT_RE.test(fileName) || ext === '.mp4' || ext === '.mov' || ext === '.webm' || ext === '.gif') {
               const sheetPath = path.join(jobDir, 'storyboard.jpg');
               const ex = await extractVideoStoryboard(rawPath, sheetPath);
               try { fs.unlinkSync(rawPath); } catch {}
@@ -275,21 +284,24 @@ function createVisionBridge({ stackDir, callOneBot, llm, log = () => {} } = {}) 
       }
 
       const qHint = String(userQuestion || text || '').trim().slice(0, 180);
+      const isDirectVideoFile = preparedImages.length === 1 && /\.(mp4|webm)$/i.test(preparedImages[0]);
       const visPrompt = [
-        isStoryboard
-          ? `下面这张 storyboard.jpg 是从视频「${mediaLabel}」按时间顺序均匀抽取的 3×2 六宫格分镜图（从左到右、从上到下代表时间推进）。`
-          : `请一次性查看当前目录下的全部 ${preparedImages.length} 张图片：${preparedImages.map((p) => path.basename(p)).join('、')}。`,
+        isDirectVideoFile
+          ? `请直接调用 read_file 查看当前目录下的视频文件 ${path.basename(preparedImages[0])}（视频「${mediaLabel}」，包含画面与音轨）。`
+          : (isStoryboard
+            ? `下面这张 storyboard.jpg 是从视频「${mediaLabel}」按时间顺序均匀抽取的 3×2 六宫格分镜图（从左到右、从上到下代表时间推进）。`
+            : `请一次性查看当前目录下的全部 ${preparedImages.length} 张图片：${preparedImages.map((p) => path.basename(p)).join('、')}。`),
         qHint ? `用户的提问/附言是：「${qHint}」。` : '',
         '输出格式要求（严格遵守，不要输出文件路径或 Markdown 链接）：',
         '1. 安全检查：如果画面明显包含露骨色情/R-18 成人内容，请在第一行严格写 [NSFW_FLAG]，且不要详细描写露骨部位。',
-        '2. 紧接着输出一行结构化主体标签：[主体：游戏=<若为游戏截图写准确游戏中文名如异环/鸣潮/原神/崩铁/绝区零/白银之城/蓝色星原/三谋/率土，否则写无> | 关键词=<图中核心角色名、卡池名、物品名或主题，逗号分隔，最多6个>]',
-        '3. 接下来用客观、准确、简洁的中文描述画面核心内容（300 字以内）：若为游戏角色库(BOX)/卡池截图，请明确列出游戏名、UP卡池与角色名、已有高练度角色与等级/属性；若为视频或日常图，概括画面场景、动作、外文文字翻译与关键信息。',
+        '2. 紧接着输出一行结构化主体标签：[主体：游戏=<若为游戏截图或游戏视频写准确游戏中文名如异环/鸣潮/原神/崩铁/绝区零/白银之城/蓝色星原/三谋/率土，否则写无> | 关键词=<图中或视频里的核心角色名、卡池名、物品名或主题，逗号分隔，最多6个>]',
+        '3. 接下来用客观、准确、简洁的中文描述画面与听到的声音核心内容（300 字以内）：若为游戏角色库(BOX)/卡池截图，明确列出游戏名、UP卡池与角色名、已有高练度角色与等级/属性；若为视频，概括完整剧情动作变化、角色外观、背景音乐/人声台词及关键外文翻译。',
       ].filter(Boolean).join('\n');
 
       let res = null;
       if (llm && typeof llm.describeLocalMediaWithGemini === 'function') {
         res = await llm.describeLocalMediaWithGemini(preparedImages, visPrompt, {
-          timeoutMs: 48000,
+          timeoutMs: isDirectVideoFile ? 60000 : 48000,
           signal,
         });
       }

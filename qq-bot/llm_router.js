@@ -265,7 +265,7 @@ function createLlmRouter(cfg = {}) {
       const workDir = path.dirname(list[0]);
       const pickedModel = modelName || geminiModel;
       const absList = list.map((p) => path.resolve(p)).join('、');
-      const fullPrompt = `你是一个沙盒视觉描述助手。请立刻调用 read_file 读取以下图片文件：${absList}\n禁止访问工作目录以外的任何文件，禁止运行终端命令。\n\n${promptText}`;
+      const fullPrompt = `你是一个沙盒多模态视觉解析助手。请立刻调用 read_file 读取以下图片或视频文件：${absList}\n禁止访问工作目录以外的任何文件，禁止运行终端命令。\n\n${promptText}`;
       let settled = false;
       let onAbort = null;
       const finish = (val) => {
