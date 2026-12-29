@@ -6521,6 +6521,17 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         }
         return send(200, { ok: true, sendVoice: Boolean(mobileNotifier && mobileNotifier.config && mobileNotifier.config.telegram && mobileNotifier.config.telegram.sendVoice !== false) });
       }
+      if (u.pathname === '/api/wuwa648' && req.method === 'GET') {
+        return send(200, { ok: true, state: loadWuwaDouble648Watch() });
+      }
+      if (u.pathname === '/api/wuwa648' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const act = String((body && body.action) || 'bought').toLowerCase();
+        const st = act === 'reset'
+          ? resetWuwaDouble648Watch()
+          : markWuwaDouble648Purchased(String((body && body.source) || 'pc-bridge'));
+        return send(200, { ok: true, state: st });
+      }
       if (u.pathname === '/api/jarvis/voices' && req.method === 'GET') {
         return send(200, { ok: true, ...getVoicePresetsState() });
       }

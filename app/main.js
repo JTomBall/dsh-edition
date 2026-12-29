@@ -10705,6 +10705,49 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
       return;
     }
   }
+  // 0.15 《鸣潮》周年庆 648 双倍提醒查询与一次性确认终止（联动 Mac mini 权威状态）
+  if (/^(?:\/wuwa648(?:_done|_reset)?(?:@\w+)?|(?:我)?(?:已经|已)?买(?:了|完)?鸣潮\s*648\s*双倍(?:了)?|鸣潮\s*648\s*双倍(?:已经|已)?买(?:了|完)?|鸣潮双倍(?:已经|已)?买(?:了|完)?|648\s*双倍(?:已经|已)?买(?:了|完)?|查鸣潮\s*648\s*(?:双倍)?提醒)[！!~～。.]*$/i.test(trimmed)) {
+    const hubBase = getMacHubBaseUrl();
+    try {
+      if (/^\/wuwa648_reset/i.test(trimmed)) {
+        const r = await fetch(`${hubBase}/api/wuwa648`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'reset', source: 'pc-telegram' }),
+          signal: AbortSignal.timeout(6000),
+        }).then((x) => x.json());
+        await notifier.sendTelegramMessage(`🔄 已重新开启《鸣潮》${(r && r.state && r.state.cycle) || '周年庆'} 648 双倍提醒（前瞻 + 实装前），确认买了即自动终止。`, { chatId });
+        return;
+      }
+      if (/^\/wuwa648(?:@\w+)?$|^查鸣潮/i.test(trimmed)) {
+        const r = await fetch(`${hubBase}/api/wuwa648`, { signal: AbortSignal.timeout(6000) }).then((x) => x.json());
+        const st = (r && r.state) || {};
+        const statusText = st.purchased
+          ? `✅ 《鸣潮》648 双倍提醒已终止（已于 ${new Date(st.purchasedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Tokyo' })} 确认购买）。`
+          : [
+              `💎 《鸣潮》周年庆 648 双倍提醒（守护中 · ${st.cycle || '2027-3rd-anniv'}）`,
+              `• 状态：未购买，持续监听《鸣潮》周年庆前瞻与实装公告`,
+              `• 兜底节点：前瞻期（${((st.fallbackDates && st.fallbackDates.livestream) || []).join(' / ')}）+ 实装前（${((st.fallbackDates && st.fallbackDates.preRelease) || []).join(' / ')}）`,
+              `• 买完点下方按钮或直接说「鸣潮648双倍买了」即永久终止本轮提醒～`,
+            ].join('\n');
+        const markup = st.purchased ? undefined : {
+          inline_keyboard: [[{ text: '✅ 我已买鸣潮648双倍（永久终止提醒）', callback_data: 'wuwa648:bought' }]],
+        };
+        await notifier.sendTelegramMessage(statusText, { chatId, replyMarkup: markup });
+        return;
+      }
+      await fetch(`${hubBase}/api/wuwa648`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'bought', source: 'pc-telegram-text' }),
+        signal: AbortSignal.timeout(6000),
+      });
+      await notifier.sendTelegramMessage('✅ 收到！已记录你买完《鸣潮》648 双倍（月相×6480），本周期周年庆前瞻与实装前提醒已全部永久终止～', { chatId });
+    } catch (e) {
+      await notifier.sendTelegramMessage(`⚠️ 同步 Mac mini 鸣潮648提醒状态失败：${(e && e.message) || e}`, { chatId });
+    }
+    return;
+  }
   // 0.2 /theater 双声线互动剧场（大肥鱼+哈基米保底递增抢麦引擎）
   {
     const thCmd = trimmed.match(/^\/theater(?:_(test|on|off|set|status))?(?:@\w+)?(?:\s+([\s\S]+))?$/i);
@@ -11924,6 +11967,23 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
   }
   if (parts[0] === 'uacr') {
     await notifier.answerCallbackQuery(callbackQueryId, '桌宠已完成重启并恢复运行 ✅');
+    return;
+  }
+  if (parts[0] === 'wuwa648') {
+    const hubBase = getMacHubBaseUrl();
+    try {
+      const r = await fetch(`${hubBase}/api/wuwa648`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'bought', source: 'pc-telegram-button' }),
+        signal: AbortSignal.timeout(6000),
+      }).then((x) => x.json());
+      await notifier.answerCallbackQuery(callbackQueryId, '已确认购买，提醒已永久终止 ✅');
+      const cycle = (r && r.state && r.state.cycle) || '2027-3rd-anniv';
+      await notifier.sendTelegramMessage(`✅ 已确认购买《鸣潮》648 双倍（${cycle}）！后续周年庆前瞻与实装前的所有提醒已全部永久终止～`, { chatId });
+    } catch (e) {
+      await notifier.answerCallbackQuery(callbackQueryId, 'Mac mini 暂不可达，请稍后再试');
+    }
     return;
   }
   if (parts[0] === 'tgvoice') {
