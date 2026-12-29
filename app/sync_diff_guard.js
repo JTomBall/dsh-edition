@@ -38,6 +38,7 @@ const CORE_JS_MODULES = Object.freeze([
   'kabu_gateway.js',
   'kabu_advisor.js',
   'health_fitness_tracker.js',
+  'telegram_bot_ext.js',
 ]);
 
 function scanRecentFatalLogErrors(dataDir) {
@@ -114,7 +115,7 @@ function validateJsSyntax(code, filename = 'module.js') {
   }
 }
 
-function pickMoreAdvanced(fn, macMeta, pcMeta) {
+function pickMoreAdvanced(fn, macMeta, pcMeta, { blueprintMode = 'mac-primary' } = {}) {
   const m = macMeta || { sha1: 'MISSING', size: 0, mtimeMs: 0, lines: 0 };
   const p = pcMeta || { sha1: 'MISSING', size: 0, mtimeMs: 0, lines: 0 };
   if (m.sha1 === p.sha1) return { winner: null, reason: 'identical' };
@@ -125,6 +126,17 @@ function pickMoreAdvanced(fn, macMeta, pcMeta) {
     return { winner: 'mac', direction: 'Mac→PC', reason: 'PC 缺失该模块' };
   }
   if (m.sha1 === 'ERR' || p.sha1 === 'ERR') return { winner: null, blocked: 'read-error' };
+
+  // Mac-Primary Blueprint Mode: Mac mini is the authoritative source; ASUS PC aligns to Mac
+  if (blueprintMode === 'mac-primary') {
+    if (p.size > 500 && m.size < p.size * 0.6) {
+      return {
+        winner: null,
+        blocked: `安全拦截：Mac 蓝本(${m.size}B)比 PC(${p.size}B)缩小超40%，请人工确认`,
+      };
+    }
+    return { winner: 'mac', direction: 'Mac→PC', reason: '以 Mac mini 主中枢蓝本为准同步 ASUS 端' };
+  }
 
   let winner = 'pc';
   let reason = '';

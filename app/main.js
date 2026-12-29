@@ -5077,6 +5077,30 @@ function startLanPowerBridge() {
         });
         return;
       }
+      if (req.url === '/api/pc/notify' && req.method === 'POST') {
+        const expected = deriveLanPowerToken();
+        const auth = String(req.headers.authorization || '');
+        if (!expected || auth !== 'Bearer ' + expected) {
+          return send(401, { ok: false, error: 'unauthorized' });
+        }
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            const title = String(body.title || '').trim();
+            const msgBody = String(body.body || '').trim();
+            const text = [title, msgBody].filter(Boolean).join('\n').trim();
+            if (!text) return send(400, { ok: false, error: 'empty-notify' });
+            emitChatTurn(text.slice(0, 420));
+            log(`mac-bridge notify ok event=${body.event || 'general'} len=${text.length}`);
+            return send(200, { ok: true, delivered: true });
+          } catch (err) {
+            return send(400, { ok: false, error: (err && err.message) || 'bad-json' });
+          }
+        });
+        return;
+      }
       if (req.url === '/api/pc/voice-switch' && req.method === 'POST') {
         const expected = deriveLanPowerToken();
         const auth = String(req.headers.authorization || '');
@@ -12927,12 +12951,150 @@ app.whenReady().then(async () => {
   startProactivePresenceHeartbeat();
   startIdleScreenWatch();
   setTimeout(startupGreeting, 2500);
-  marketWatch.start();
-  profitGuard.start();
-  marketRitual.start();
-  // 启动后后台预热 LHM：等状态分页被打开时传感器已就绪，避免首次 10 秒等待
-  // 按需传感：不再开机预热 LHM，平时保持 0 MB 传感开销
-  // 轻量无头传感桥无需开机常驻计划任务
+  // ---------------------------------------------------------------------------
+  // Mac mini 主中枢优先 + 台式机静默热备守护（Mac-Primary + PC Warm Failover）
+  // ---------------------------------------------------------------------------
+  // 正常情况下 Mac mini (192.168.1.11:18790) 24x7 主控全部后台模块（行情/哨兵/提醒/快递/
+  // 二游/盯梢/余额），台式机大肥鱼保持静默、仅接收 Mac 消息桥推送与本地桌面交互；
+  // 仅当 Mac mini 连续 3 次探测异常/离线时，台式机自动唤醒本地热备模块并强制报警提醒主人！
+  const macFailoverState = {
+    mode: 'init', // 'mac-primary' | 'pc-failover'
+    consecutiveFailures: 0,
+    consecutiveRecoveries: 0,
+    lastError: '',
+    failoverStartedAt: 0,
+    modulesRunning: false,
+  };
+
+  function startPcBackupModules() {
+    if (macFailoverState.modulesRunning) return;
+    macFailoverState.modulesRunning = true;
+    try { marketWatch.start(); } catch (e) { log('failover start marketWatch err: ' + e.message); }
+    try { profitGuard.start(); } catch (e) { log('failover start profitGuard err: ' + e.message); }
+    try { marketRitual.start(); } catch (e) { log('failover start marketRitual err: ' + e.message); }
+    try { reminderCenter.start(); } catch (e) { log('failover start reminderCenter err: ' + e.message); }
+    try { priceWatch.start(); } catch (e) { log('failover start priceWatch err: ' + e.message); }
+    try { mailParcel.start(); } catch (e) { log('failover start mailParcel err: ' + e.message); }
+    try { gameCalendar.start(); } catch (e) { log('failover start gameCalendar err: ' + e.message); }
+    try {
+      getDeepSeekBalance().startWatcher({
+        onLowAlert: async (ev) => {
+          try {
+            if (mobileNotifier && mobileNotifier.telegramReady()) {
+              await mobileNotifier.sendTelegramMessage(ev.text, { replyMarkup: ev.replyMarkup });
+            }
+          } catch (e) { log('deepseek low-balance telegram push err: ' + ((e && e.message) || e)); }
+          try {
+            if (mobileNotifier && mobileNotifier.barkConfigured()) {
+              await mobileNotifier.sendBark({
+                title: ev.title,
+                body: ev.summary,
+                priority: 'high',
+                url: ev.topUpUrl || mobileNotifier.barkTapUrl(),
+              });
+            }
+          } catch (e) { log('deepseek low-balance bark push err: ' + ((e && e.message) || e)); }
+        },
+      });
+    } catch (e) { log('failover start deepSeekBalance err: ' + e.message); }
+    log('mac-failover: PC backup modules STARTED (market/guard/ritual/reminder/price/parcel/game/deepseek)');
+  }
+
+  function stopPcBackupModules() {
+    if (!macFailoverState.modulesRunning) return;
+    macFailoverState.modulesRunning = false;
+    try { marketWatch.stop(); } catch {}
+    try { profitGuard.stop(); } catch {}
+    try { marketRitual.stop(); } catch {}
+    try { reminderCenter.stop(); } catch {}
+    try { priceWatch.stop(); } catch {}
+    try { mailParcel.stop(); } catch {}
+    try { gameCalendar.stop(); } catch {}
+    try { getDeepSeekBalance().stopWatcher(); } catch {}
+    log('mac-failover: PC backup modules SILENCED (Mac mini is primary)');
+  }
+
+  async function probeMacHubPrimaryHealth() {
+    try {
+      const resp = await fetch(`${MAC_HUB_BASE_URL}/api/health/metrics`, {
+        signal: AbortSignal.timeout(4000),
+      });
+      if (resp.ok) return { ok: true };
+      return { ok: false, error: `HTTP ${resp.status}` };
+    } catch (e) {
+      return { ok: false, error: (e && e.message) || 'unreachable' };
+    }
+  }
+
+  async function alertMacHubFailover(isRecovery, reason = '') {
+    const title = isRecovery
+      ? '✅ Mac mini 主中枢已恢复 · 台式机切回静默'
+      : '🚨 Mac mini 主中枢出错/离线 · 台式机已接管热备！';
+    const body = isRecovery
+      ? 'Mac mini 永续中枢已连续探测恢复正常！ASUS 台式机已自动静默全部后台热备模块，行情/哨兵/提醒/快递/日历已交还 Mac mini 24×7 主控。'
+      : `连续 3 次探测 Mac mini（192.168.1.11:18790）失败（原因：${reason || '超时/无响应'}）！\nASUS 台式机已自动唤醒本地全部热备模块（行情盯盘、锁盈哨兵、定时提醒、快递追踪、二游日历、商品盯梢）接管值守，请尽快检查 Mac mini 状态！`;
+    try { emitChatTurn(isRecovery ? 'Mac mini 主中枢恢复啦，我先切回静默模式省电待命～' : `主人注意！Mac mini 中枢连不上出错了（${reason || '无响应'}），我已经立刻在台式机拉起热备模块接管，快去看看 Mac mini 吧！`); } catch {}
+    try {
+      if (mobileNotifier && mobileNotifier.telegramReady()) {
+        await mobileNotifier.sendTelegramMessage(`${title}\n${body}`);
+      }
+    } catch (e) { log('mac-failover tg notify err: ' + ((e && e.message) || e)); }
+    try {
+      if (mobileNotifier && mobileNotifier.barkConfigured()) {
+        await mobileNotifier.sendBark({
+          title,
+          body,
+          priority: isRecovery ? 'normal' : 'high',
+          url: mobileNotifier.barkTapUrl(),
+        });
+      }
+    } catch (e) { log('mac-failover bark notify err: ' + ((e && e.message) || e)); }
+  }
+
+  async function tickMacHubFailover(isBoot = false) {
+    const res = await probeMacHubPrimaryHealth();
+    if (res.ok) {
+      macFailoverState.consecutiveFailures = 0;
+      macFailoverState.lastError = '';
+      if (isBoot || macFailoverState.mode === 'init') {
+        macFailoverState.mode = 'mac-primary';
+        stopPcBackupModules();
+        log('mac-failover: boot probe OK -> Mac mini is PRIMARY; ASUS PC background modules SILENCED');
+        return;
+      }
+      if (macFailoverState.mode === 'pc-failover') {
+        macFailoverState.consecutiveRecoveries += 1;
+        if (macFailoverState.consecutiveRecoveries >= 3) {
+          macFailoverState.mode = 'mac-primary';
+          macFailoverState.consecutiveRecoveries = 0;
+          stopPcBackupModules();
+          await alertMacHubFailover(true);
+        }
+      }
+      return;
+    }
+
+    // Probe failed
+    macFailoverState.consecutiveRecoveries = 0;
+    macFailoverState.consecutiveFailures += 1;
+    macFailoverState.lastError = res.error || 'unreachable';
+    log(`mac-failover: Mac mini probe failed #${macFailoverState.consecutiveFailures} (${macFailoverState.lastError})`);
+
+    if (isBoot && macFailoverState.mode === 'init') {
+      // On boot, wait for 2 more retries before declaring full failover unless already down
+      macFailoverState.mode = 'mac-primary';
+    }
+    if (macFailoverState.mode !== 'pc-failover' && macFailoverState.consecutiveFailures >= 3) {
+      macFailoverState.mode = 'pc-failover';
+      macFailoverState.failoverStartedAt = Date.now();
+      startPcBackupModules();
+      await alertMacHubFailover(false, macFailoverState.lastError);
+    }
+  }
+
+  await tickMacHubFailover(true);
+  setInterval(() => { tickMacHubFailover(false).catch(() => {}); }, 45 * 1000).unref();
+
   // 今日分页：先读磁盘缓存（开关即见），再后台静默刷新一次
   loadTodayCache();
   setTimeout(() => { refreshTodayCache(false); }, 4000);
@@ -12947,34 +13109,7 @@ app.whenReady().then(async () => {
   }, 10000);
   startDailyBriefWatch();
   startDismissWatch();
-  reminderCenter.start();
-  priceWatch.start();
-  mailParcel.start();
-  gameCalendar.start();
   getWatchIntercom().start();
-  getDeepSeekBalance().startWatcher({
-    onLowAlert: async (ev) => {
-      try {
-        if (mobileNotifier && mobileNotifier.telegramReady()) {
-          await mobileNotifier.sendTelegramMessage(ev.text, { replyMarkup: ev.replyMarkup });
-        }
-      } catch (e) {
-        log('deepseek low-balance telegram push err: ' + ((e && e.message) || e));
-      }
-      try {
-        if (mobileNotifier && mobileNotifier.barkConfigured()) {
-          await mobileNotifier.sendBark({
-            title: ev.title,
-            body: ev.summary,
-            priority: 'high',
-            url: ev.topUpUrl || mobileNotifier.barkTapUrl(),
-          });
-        }
-      } catch (e) {
-        log('deepseek low-balance bark push err: ' + ((e && e.message) || e));
-      }
-    },
-  });
   getAgyBridge().startUsageWatcher({
     onResetAlert: async (ev) => {
       const pctStr = ev.newPct != null ? `${ev.newPct.toFixed(ev.newPct % 1 === 0 ? 0 : 1)}%` : '100%';

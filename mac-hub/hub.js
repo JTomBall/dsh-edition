@@ -1795,9 +1795,32 @@ const megaBackup = createMegaBackupClient({
 });
 
 let mobileNotifier = null;
+let lastPcBridgeRelaySig = '';
+let lastPcBridgeRelayAt = 0;
 function pushNotify(payload) {
   if (!mobileNotifier) return;
   mobileNotifier.notify(payload).catch((e) => log('notify err: ' + ((e && e.message) || e)));
+  // Message bridge to Windows desktop pet (when PC is online & not sleeping/quiet)
+  try {
+    if (payload && payload.skipPcBridge !== true && payload.priority !== 'quiet') {
+      const sleeping = typeof phonePcGuard !== 'undefined' && phonePcGuard && phonePcGuard.isQuietSleeping();
+      if (!sleeping) {
+        const title = String(payload.title || '').trim();
+        const body = String(payload.body || '').trim();
+        const sig = `${title.slice(0, 40)}|${body.slice(0, 60)}`;
+        const now = Date.now();
+        if (sig && (sig !== lastPcBridgeRelaySig || now - lastPcBridgeRelayAt > 8000)) {
+          lastPcBridgeRelaySig = sig;
+          lastPcBridgeRelayAt = now;
+          proxyPcEndpoint('/api/pc/notify', 'POST', {
+            event: payload.event || 'general',
+            title,
+            body: body.slice(0, 320),
+          }, 2200).catch(() => {});
+        }
+      }
+    }
+  } catch {}
 }
 
 async function proxyPcEndpoint(pathname, method = 'GET', bodyObj = null, timeoutMs = 4500) {
