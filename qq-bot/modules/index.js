@@ -78,7 +78,8 @@ const BUILTIN_MODULES = [
 ];
 
 function createModuleRegistry(extraModules = []) {
-  const modules = [...BUILTIN_MODULES, ...extraModules];
+  // Extra feature modules take priority over generic builtin stubs (e.g. screenshot pass entry before generic image search)
+  const modules = [...extraModules, ...BUILTIN_MODULES];
 
   function list() {
     return modules.map((m) => ({ id: m.id, name: m.name, scope: m.scope }));

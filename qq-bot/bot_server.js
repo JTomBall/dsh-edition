@@ -29,6 +29,7 @@ const { createFuAssistant } = require('./modules/mod_fu_assistant');
 const { createXMediaHandler } = require('./modules/mod_x_media');
 const { createXCardRenderer } = require('./modules/mod_x_card');
 const { createImgTranslateHandler } = require('./modules/mod_img_translate');
+const { createGameCalendarModule } = require('./modules/mod_game_calendar');
 const { sanitizeNow } = require('./memory_sanitizer');
 
 const STACK_DIR = process.env.QQ_STACK_DIR || path.join(process.env.HOME || '', 'qq-bot-stack');
@@ -216,7 +217,15 @@ const llm = createLlmRouter({
   useAgyCli: config.useAgyCli,
 });
 const reviewStore = createReviewStore();
-const modules = createModuleRegistry();
+const gameCalMod = createGameCalendarModule({
+  stackDir: STACK_DIR,
+  llm,
+  sendQqPrivate,
+  log,
+});
+gameCalMod.start();
+gameCalMod.startFuDailyScheduler(config.fuQq);
+const modules = createModuleRegistry([gameCalMod.pluginModule]);
 const fuAssistant = createFuAssistant({
   dataDir: BRAIN_DIR,
   memoryFile: path.join(MEMORY_DIR, 'fu-memory.json'),
@@ -732,6 +741,10 @@ function detectAmbientGroupIntent({ cleanText, imageUrls, hasRecentTweet, hasQuo
   if (imageUrls.length > 0 && /^(?:帮我)?(?:搜图|搜一下图|查出处|找原图|哪一集|什么番)[？?]?$/i.test(t)) {
     return { triggered: true, kind: 'module' };
   }
+  // 5. Direct game calendar queries without needing @bot
+  if (/^(?:查一下?|看看)?(?:二游日历|游戏日历|查二游|最近二游更新|卡池日历)[？?]?$/i.test(t)) {
+    return { triggered: true, kind: 'module' };
+  }
   return { triggered: false };
 }
 
@@ -1226,6 +1239,7 @@ async function onOneBotEvent(evt) {
     // 8. Try pluggable public modules first (weather, Bilibili guide, image search, gacha info)
     const modRes = await modules.dispatch({
       scope,
+      senderQq,
       cleanText: parsed.cleanText,
       imageUrls,
       quotedText,
