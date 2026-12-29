@@ -1155,7 +1155,18 @@ function createTelegramBotExt(deps = {}) {
       return true;
     }
 
-    // 1.7 /kabu UFJ kabuステーション 安全交易网关
+    // 1.7 /kabu UFJ kabuステーション 安全交易网关（若本机处于 standby 则自动透明代理至 Mac mini 主节点）
+    const useMacKabuProxy = () => Boolean(kabuGateway && kabuGateway.config && kabuGateway.config.enabled === false);
+    const callMacKabuApi = async (pathname, method = 'GET', bodyObj = null, timeoutMs = 15000) => {
+      const opts = { method, headers: {}, signal: AbortSignal.timeout(timeoutMs) };
+      if (bodyObj !== null && method !== 'GET') {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(bodyObj);
+      }
+      const resp = await fetch(`http://192.168.1.11:18790${pathname}`, opts);
+      return await resp.json().catch(() => ({ ok: false, error: `Mac kabu HTTP ${resp.status}` }));
+    };
+
     if (kabuGateway && /^\/kabu(@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
       const m = trimmed.match(/^\/kabu(@\w+)?(?:\s+([\s\S]+))?$/i);
       const kArg = String((m && m[2]) || '').trim();
@@ -1168,6 +1179,14 @@ function createTelegramBotExt(deps = {}) {
       ]];
       try {
         if (!kArg || /^status|状态$/i.test(kArg)) {
+          if (useMacKabuProxy()) {
+            const d = await callMacKabuApi('/api/kabu/dashboard?env=live');
+            const msg = d && d.ok
+              ? `🟢 UFJ kabu 网关在线（Mac mini UTM 虚拟机主节点）\n• 现物+保证金总资产：¥${Math.round((d.overview && d.overview.totalEquityJpy) || 0).toLocaleString()}\n• 信用新建余力：¥${Math.round((d.overview && d.overview.marginBuyingPowerJpy) || 0).toLocaleString()}`
+              : `⚠️ Mac mini UFJ 网关状态异常：${(d && d.error) || '请检查虚拟机 kabuステーション'}`;
+            await notifier.sendTelegramMessage(msg, { chatId, replyMarkup: { inline_keyboard: kbRows } });
+            return true;
+          }
           await notifier.sendTelegramMessage(await kabuGateway.formatStatusText(), {
             chatId,
             replyMarkup: { inline_keyboard: kbRows },
@@ -1175,16 +1194,20 @@ function createTelegramBotExt(deps = {}) {
           return true;
         }
         if (/^sync|同步$/i.test(kArg)) {
-          const ov = await kabuGateway.fetchOverview('live');
-          await notifier.sendTelegramMessage(kabuGateway.formatOverviewText(ov), {
+          const ov = useMacKabuProxy()
+            ? ((await callMacKabuApi('/api/kabu/dashboard?env=live')) || {}).overview
+            : await kabuGateway.fetchOverview('live');
+          await notifier.sendTelegramMessage(kabuGateway.formatOverviewText(ov || { ok: false, error: 'Mac mini 同步失败' }), {
             chatId,
             replyMarkup: { inline_keyboard: kbRows },
           });
           return true;
         }
         if (/^sim|test|验证$/i.test(kArg)) {
-          const ov = await kabuGateway.fetchOverview('sim');
-          await notifier.sendTelegramMessage(kabuGateway.formatOverviewText(ov), {
+          const ov = useMacKabuProxy()
+            ? ((await callMacKabuApi('/api/kabu/dashboard?env=sim')) || {}).overview
+            : await kabuGateway.fetchOverview('sim');
+          await notifier.sendTelegramMessage(kabuGateway.formatOverviewText(ov || { ok: false, error: 'Mac mini 验证端口失败' }), {
             chatId,
             replyMarkup: { inline_keyboard: kbRows },
           });
@@ -1192,17 +1215,19 @@ function createTelegramBotExt(deps = {}) {
         }
         if (/^scan|advisor|策略|建议|体检$/i.test(kArg)) {
           if (!kabuAdvisor) {
-            await notifier.sendTelegramMessage('⚠️ 当前节点未挂载 kabu 策略顾问（请确认台式机桌面大肥鱼在线）。', { chatId });
+            await notifier.sendTelegramMessage('⚠️ 当前节点未挂载 kabu 策略顾问。', { chatId });
             return true;
           }
-          const r = await kabuAdvisor.runScan({ env: 'live', manual: true, includeDrill: true });
+          const r = useMacKabuProxy()
+            ? await callMacKabuApi('/api/kabu/advisor/scan', 'POST', { env: 'live', includeDrill: true }, 18000)
+            : await kabuAdvisor.runScan({ env: 'live', manual: true, includeDrill: true });
           if (!r || !r.ok) {
             await notifier.sendTelegramMessage(`⚠️ 策略体检失败：${(r && r.error) || '未知错误'}`, { chatId });
             return true;
           }
           const cards = (r.newCards && r.newCards.length) ? r.newCards : (r.state && r.state.adviceCards || []).slice(0, 2);
           if (!cards.length) {
-            await notifier.sendTelegramMessage(`✅ 策略扫描完成（${r.session.label}），当前无触发信号。\n• 信用新建余力：¥${Math.round(r.marginSummary.marginBuyingPowerJpy || 0).toLocaleString()}`, { chatId });
+            await notifier.sendTelegramMessage(`✅ 策略扫描完成（${(r.session && r.session.label) || '盘中'}），当前无触发信号。\n• 信用新建余力：¥${Math.round((r.marginSummary && r.marginSummary.marginBuyingPowerJpy) || 0).toLocaleString()}`, { chatId });
             return true;
           }
           for (const c of cards.slice(0, 2)) {
@@ -1228,9 +1253,11 @@ function createTelegramBotExt(deps = {}) {
           }
           const qty = Math.max(1, Number(shortM[3]) || 1);
           const env = (shortM[4] || 'sim').toLowerCase() === 'live' ? 'live' : 'sim';
-          const bRes = await kabuGateway.fetchBoard(sym, 'live').catch(() => null);
+          const bRes = useMacKabuProxy()
+            ? await callMacKabuApi(`/api/kabu/board?symbol=${encodeURIComponent(sym)}&env=live`).catch(() => null)
+            : await kabuGateway.fetchBoard(sym, 'live').catch(() => null);
           const refPx = (bRes && bRes.ok && bRes.board && bRes.board.currentPrice) || 0;
-          const prop = kabuGateway.createOrderProposal({
+          const propBody = {
             env,
             symbol: sym,
             tradeAction: isCover ? 'margin_cover' : 'margin_short',
@@ -1239,7 +1266,10 @@ function createTelegramBotExt(deps = {}) {
             orderType: refPx > 0 ? 'limit' : 'market',
             marginTradeType: 3,
             reason: isCover ? 'tg-manual-cover' : 'tg-manual-short',
-          });
+          };
+          const prop = useMacKabuProxy()
+            ? await callMacKabuApi('/api/kabu/proposal', 'POST', propBody)
+            : kabuGateway.createOrderProposal(propBody);
           if (!prop.ok) {
             await notifier.sendTelegramMessage(prop.error, { chatId });
             return true;
@@ -2379,19 +2409,41 @@ function createTelegramBotExt(deps = {}) {
       return false;
     }
 
-    // H. UFJ kabuステーション 网关回调
+    // H. UFJ kabuステーション 网关回调（本机 standby 时自动透明代理至 Mac mini 主节点）
+    const useMacKabuProxyCb = () => Boolean(kabuGateway && kabuGateway.config && kabuGateway.config.enabled === false);
+    const callMacKabuCbApi = async (pathname, method = 'GET', bodyObj = null, timeoutMs = 15000) => {
+      const opts = { method, headers: {}, signal: AbortSignal.timeout(timeoutMs) };
+      if (bodyObj !== null && method !== 'GET') {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(bodyObj);
+      }
+      const resp = await fetch(`http://192.168.1.11:18790${pathname}`, opts);
+      return await resp.json().catch(() => ({ ok: false, error: `Mac kabu HTTP ${resp.status}` }));
+    };
+
     if (parts[0] === 'kabu' && kabuGateway) {
       const kAct = parts[1];
       const kArg = parts.slice(2).join(':');
       if (kAct === 'status') {
         await notifier.answerCallbackQuery(callbackQueryId, '正在探测 UFJ 端口状态…');
+        if (useMacKabuProxyCb()) {
+          const d = await callMacKabuCbApi('/api/kabu/dashboard?env=live');
+          const msg = d && d.ok
+            ? `🟢 UFJ kabu 网关在线（Mac mini UTM 虚拟机主节点）\n• 总资产：¥${Math.round((d.overview && d.overview.totalEquityJpy) || 0).toLocaleString()} ｜ 信用新建余力：¥${Math.round((d.overview && d.overview.marginBuyingPowerJpy) || 0).toLocaleString()}`
+            : `⚠️ Mac mini UFJ 状态异常：${(d && d.error) || '请检查虚拟机'}`;
+          await notifier.sendTelegramMessage(msg, { chatId });
+          return true;
+        }
         await notifier.sendTelegramMessage(await kabuGateway.formatStatusText(), { chatId });
         return true;
       }
       if (kAct === 'sync' || kAct === 'sim') {
         await notifier.answerCallbackQuery(callbackQueryId, kAct === 'sim' ? '正在联调验证端口…' : '正在同步 UFJ 实盘账户…');
-        const ov = await kabuGateway.fetchOverview(kAct === 'sim' ? 'sim' : 'live');
-        await notifier.sendTelegramMessage(kabuGateway.formatOverviewText(ov), { chatId });
+        const env = kAct === 'sim' ? 'sim' : 'live';
+        const ov = useMacKabuProxyCb()
+          ? ((await callMacKabuCbApi(`/api/kabu/dashboard?env=${env}`)) || {}).overview
+          : await kabuGateway.fetchOverview(env);
+        await notifier.sendTelegramMessage(kabuGateway.formatOverviewText(ov || { ok: false, error: 'Mac mini 同步失败' }), { chatId });
         return true;
       }
       if (kAct === 'stop') {
@@ -2410,7 +2462,7 @@ function createTelegramBotExt(deps = {}) {
         const qty = (pos && pos.qty > 0) ? pos.qty : (rule.fixedQty || 1);
         const refPrice = rule.lastPrice || (pos && pos.livePrice) || 0;
         const env = kabuGateway.config.allowRealOrder ? 'live' : 'sim';
-        const prop = kabuGateway.createOrderProposal({
+        const propBody = {
           symbol: rule.symbol,
           side: 'sell',
           qty,
@@ -2418,7 +2470,10 @@ function createTelegramBotExt(deps = {}) {
           orderType: 'market',
           env,
           reason: `锁盈哨兵 ${rule.id} 触发抛售`,
-        });
+        };
+        const prop = useMacKabuProxyCb()
+          ? await callMacKabuCbApi('/api/kabu/proposal', 'POST', propBody)
+          : kabuGateway.createOrderProposal(propBody);
         if (!prop.ok) {
           await notifier.answerCallbackQuery(callbackQueryId, '风控拦截');
           await notifier.sendTelegramMessage(`⚠️ 无法生成 UFJ 抛售单：${prop.error}`, { chatId });
@@ -2446,16 +2501,22 @@ function createTelegramBotExt(deps = {}) {
       }
       if (kAct === 'confirm' && kArg) {
         await notifier.answerCallbackQuery(callbackQueryId, '正在向 UFJ 提交订单…');
-        const res = await kabuGateway.confirmAndSendOrder(kArg);
-        const note = res.ok
+        const res = useMacKabuProxyCb()
+          ? await callMacKabuCbApi('/api/kabu/confirm', 'POST', { token: kArg }, 18000)
+          : await kabuGateway.confirmAndSendOrder(kArg);
+        const note = res && res.ok
           ? `✅ UFJ 下单已受理！OrderId: ${res.orderId}`
-          : `❌ ${res.error}`;
+          : `❌ ${(res && res.error) || '下单失败'}`;
         if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || 'UFJ 确认单') + '\n\n' + note);
         else await notifier.sendTelegramMessage(note, { chatId });
         return true;
       }
       if (kAct === 'cancel' && kArg) {
-        kabuGateway.pendingProposals.delete(kArg);
+        if (useMacKabuProxyCb()) {
+          await callMacKabuCbApi('/api/kabu/cancel', 'POST', { token: kArg }).catch(() => {});
+        } else {
+          kabuGateway.pendingProposals.delete(kArg);
+        }
         await notifier.answerCallbackQuery(callbackQueryId, '已取消该笔交易单');
         if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || 'UFJ 确认单') + '\n\n❌ 已取消放弃');
         return true;
@@ -2468,7 +2529,9 @@ function createTelegramBotExt(deps = {}) {
       const act = parts[1] || '';
       if (act === 'scan') {
         await notifier.answerCallbackQuery(callbackQueryId, '正在执行策略体检…');
-        const r = await kabuAdvisor.runScan({ env: 'live', manual: true, includeDrill: true });
+        const r = useMacKabuProxyCb()
+          ? await callMacKabuCbApi('/api/kabu/advisor/scan', 'POST', { env: 'live', includeDrill: true }, 18000)
+          : await kabuAdvisor.runScan({ env: 'live', manual: true, includeDrill: true });
         const c = r && r.ok && ((r.newCards && r.newCards[0]) || (r.state && r.state.adviceCards && r.state.adviceCards[0]));
         if (c) {
           await notifier.sendTelegramMessage(kabuAdvisor.formatAdviceTelegramText(c), {
@@ -2481,13 +2544,20 @@ function createTelegramBotExt(deps = {}) {
         return true;
       }
       if (act === 'mute') {
-        kabuAdvisor.dismissAdvice({ id: parts[2] || '', muteSymbol: parts[3] || '' });
+        if (useMacKabuProxyCb()) {
+          await callMacKabuCbApi('/api/kabu/advisor/dismiss', 'POST', { id: parts[2] || '', muteSymbol: parts[3] || '' }).catch(() => {});
+        } else {
+          kabuAdvisor.dismissAdvice({ id: parts[2] || '', muteSymbol: parts[3] || '' });
+        }
         await notifier.answerCallbackQuery(callbackQueryId, '今日已静默该标的策略建议');
         if (messageId) await notifier.editTelegramMessageText(chatId, messageId, (text || '策略建议') + '\n\n🔕 今日已忽略此标的');
         return true;
       }
       if (act === 'draft') {
-        const res = kabuAdvisor.createDraftFromAdvice({ adviceId: parts[2] || '', routeKey: parts[3] || 'A', env: parts[4] || 'sim' });
+        const draftBody = { adviceId: parts[2] || '', routeKey: parts[3] || 'A', env: parts[4] || 'sim' };
+        const res = useMacKabuProxyCb()
+          ? await callMacKabuCbApi('/api/kabu/advisor/draft', 'POST', draftBody)
+          : kabuAdvisor.createDraftFromAdvice(draftBody);
         if (!res.ok) {
           await notifier.answerCallbackQuery(callbackQueryId, '生成草案被拦截');
           await notifier.sendTelegramMessage(res.error || '生成草案失败', { chatId });
