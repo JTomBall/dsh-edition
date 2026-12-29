@@ -176,12 +176,15 @@ async function callOneBot(action, params = {}) {
   const token = loadOneBotToken();
   const headers = { 'Content-Type': 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;
+  const isMediaUpload = /^(?:send_group_msg|send_private_msg|upload_group_file|upload_private_file)$/i.test(String(action || ''))
+    && JSON.stringify(params || '').match(/"type":"(?:image|video|record|file)"|base64:\/\//);
+  const timeoutMs = isMediaUpload ? 45000 : 15000;
   try {
     const res = await fetch(`${config.onebotHttpUrl.replace(/\/+$/, '')}/${action}`, {
       method: 'POST',
       headers,
       body: JSON.stringify(params),
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const j = await res.json();
     return j;
@@ -191,7 +194,7 @@ async function callOneBot(action, params = {}) {
   }
 }
 
-async function sendQqGroup(groupId, text, { imageUrl = '', atUserId = '' } = {}) {
+async function sendQqGroup(groupId, text, { imageUrl = '', atUserId = '', conversational = false } = {}) {
   const safeText = scrubOutboundPrivacy(text).slice(0, 1200);
   if (!safeText && !imageUrl) return false;
   const msg = [];
@@ -204,7 +207,7 @@ async function sendQqGroup(groupId, text, { imageUrl = '', atUserId = '' } = {})
   if (imageUrl) msg.push({ type: 'image', data: { file: imageUrl } });
   const r = await callOneBot('send_group_msg', { group_id: Number(groupId), message: msg });
   const ok = Boolean(r && (r.status === 'ok' || r.retcode === 0));
-  if (ok) lastGroupBotReplyAt.set(String(groupId), Date.now());
+  if (ok && conversational) lastGroupBotReplyAt.set(String(groupId), Date.now());
   return ok;
 }
 
@@ -280,11 +283,41 @@ const ownerDmContext = [];
 const groupRateLog = new Map(); // groupId -> [timestamps]
 const groupFuseUntil = new Map(); // groupId -> epochMs
 const pendingGroupCancels = new Map(); // groupId -> Set<AbortController>
-const lastGroupBotReplyAt = new Map(); // groupId -> epochMs (any bot reply in group)
-const lastAmbientChimeAt = new Map(); // groupId -> epochMs (ambient chime-in)
+const lastGroupBotReplyAt = new Map(); // groupId -> epochMs (conversational bot reply in group)
+const lastAmbientChimeAt = new Map(); // groupId -> epochMs (ambient chime-in sent)
+const lastAmbientEvalAt = new Map(); // groupId -> epochMs (last ambient evaluation, including SKIP)
 const groupMsgsSinceChime = new Map(); // groupId -> number
 const groupConsecutiveChimes = new Map(); // groupId -> number
 const ambientChimeInFlight = new Set(); // groupId currently evaluating ambient chime
+const ambientChimeAborts = new Map(); // groupId -> AbortController (preempted instantly by ANY real task)
+
+// Task-First Preemption Gate: active user tasks ALWAYS preempt & suppress ambient listening
+let activePriorityTasks = 0;
+let lastPriorityTaskEndAt = 0;
+const POST_TASK_AMBIENT_QUIET_MS = 18_000;
+const AMBIENT_EVAL_MIN_GAP_MS = 45_000;
+
+function abortAllAmbientChimes(reason = 'priority-task') {
+  let count = 0;
+  for (const [gid, ac] of ambientChimeAborts.entries()) {
+    try { ac.abort(reason); } catch {}
+    ambientChimeAborts.delete(gid);
+    count++;
+  }
+  if (count > 0) log(`preempted ${count} ambient chime(s) for ${reason}`);
+  return count;
+}
+
+async function runPriorityTask(label, fn) {
+  activePriorityTasks++;
+  abortAllAmbientChimes(label);
+  try {
+    return await fn();
+  } finally {
+    activePriorityTasks = Math.max(0, activePriorityTasks - 1);
+    lastPriorityTaskEndAt = Date.now();
+  }
+}
 
 function pushCtx(arr, role, content, maxLen = 18) {
   arr.push({ role, content: String(content || '').slice(0, 500) });
@@ -807,28 +840,39 @@ async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText
   if (isGroupMuted(groupId)) return false;
   if (ambientChimeInFlight.has(groupId)) return false;
 
+  // Hard Task-First Rule: NEVER run ambient chime while ANY real task is active or just finished!
+  const now = Date.now();
+  if (activePriorityTasks > 0 || (now - lastPriorityTaskEndAt) < POST_TASK_AMBIENT_QUIET_MS) {
+    return false;
+  }
+
   const t = String(cleanText || '').trim();
   const nonUrl = t.replace(/https?:\/\/\S+/gi, '').trim();
   if (!nonUrl || nonUrl.length < 2 || AMBIENT_NOISE_ONLY_RE.test(nonUrl)) return false;
 
-  const now = Date.now();
   const lastBot = lastGroupBotReplyAt.get(groupId) || 0;
   const lastChime = lastAmbientChimeAt.get(groupId) || 0;
+  const lastEval = lastAmbientEvalAt.get(groupId) || 0;
   const msgsSince = (groupMsgsSinceChime.get(groupId) || 0) + 1;
   groupMsgsSinceChime.set(groupId, msgsSince);
 
   const activeWinMs = Number(config.activeConvWindowMs || 120_000);
   const cooldownMs = Number(config.ambientChimeCooldownMs || 60_000);
   const inActiveWindow = (now - lastBot) <= activeWinMs && (groupConsecutiveChimes.get(groupId) || 0) < 3;
+  const evalReady = (now - lastEval) >= (inActiveWindow ? 15_000 : AMBIENT_EVAL_MIN_GAP_MS);
   const cooldownReady = (now - lastChime) >= cooldownMs;
   const hasCue = AMBIENT_TOPIC_CUE_RE.test(nonUrl);
 
+  if (!evalReady) return false;
   if (!inActiveWindow && !(cooldownReady && (hasCue || msgsSince >= 2))) {
     return false;
   }
   if (!isOwner && !checkRateLimit(groupId)) return false;
 
+  const ac = new AbortController();
   ambientChimeInFlight.add(groupId);
+  ambientChimeAborts.set(groupId, ac);
+  lastAmbientEvalAt.set(groupId, now);
   try {
     const sysPrompt = buildAmbientChimeSystemPrompt(inActiveWindow);
     const gctx = getGroupCtx(groupId).slice(-10);
@@ -839,7 +883,14 @@ async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText
       ? [...gctx.slice(0, -1), { role: 'user', content: latestLine }]
       : [{ role: 'user', content: latestLine }];
 
-    const res = await llm.complete(sysPrompt, history, { maxTokens: 180 });
+    // Low-priority call: abortable immediately when any task starts, never falls back to paid DeepSeek!
+    const res = await llm.complete(sysPrompt, history, {
+      maxTokens: 160,
+      timeoutMs: 20000,
+      signal: ac.signal,
+      noFallback: true,
+    });
+    if (ac.signal.aborted || activePriorityTasks > 0) return false;
     if (!res.ok || !res.text) return false;
     const out = String(res.text || '').trim();
     if (!out || /^\[?SKIP\]?$/i.test(out) || out.includes('[SKIP]')) {
@@ -852,15 +903,14 @@ async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText
     const nsfwOut = checkNsfwReview(out);
     if (nsfwOut.needsReview) return false;
 
-    const ac = new AbortController();
     if (!pendingGroupCancels.has(groupId)) pendingGroupCancels.set(groupId, new Set());
     pendingGroupCancels.get(groupId).add(ac);
     const pauseMs = 900 + Math.floor(Math.random() * 900);
     const okWait = await sleepAbortable(pauseMs, ac.signal);
     pendingGroupCancels.get(groupId).delete(ac);
-    if (!okWait || isGroupMuted(groupId)) return false;
+    if (!okWait || ac.signal.aborted || activePriorityTasks > 0 || isGroupMuted(groupId)) return false;
 
-    const sent = await sendQqGroup(groupId, out);
+    const sent = await sendQqGroup(groupId, out, { conversational: true });
     if (sent) {
       pushCtx(getGroupCtx(groupId), 'assistant', out);
       lastAmbientChimeAt.set(groupId, Date.now());
@@ -870,10 +920,11 @@ async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText
     }
     return sent;
   } catch (err) {
-    log('ambient chime err: ' + ((err && err.message) || err));
+    if (!ac.signal.aborted) log('ambient chime err: ' + ((err && err.message) || err));
     return false;
   } finally {
     ambientChimeInFlight.delete(groupId);
+    if (ambientChimeAborts.get(groupId) === ac) ambientChimeAborts.delete(groupId);
   }
 }
 
@@ -1014,13 +1065,13 @@ async function onOneBotEvent(evt) {
 
   // 3.5 Handle pending X-to-GIF / fuzzy branch follow-up choice WITHOUT requiring @bot!
   if (xMedia.hasPendingChoice(bucketKey, senderQq)) {
-    const handledChoice = await xMedia.handlePendingChoice({
+    const handledChoice = await runPriorityTask('x-media-choice', () => xMedia.handlePendingChoice({
       bucketKey,
       isGroup,
       groupId,
       senderQq,
       cleanText: parsed.cleanText,
-    });
+    }));
     if (handledChoice) return;
   }
 
@@ -1036,23 +1087,25 @@ async function onOneBotEvent(evt) {
         const pickSearch = /^(?:2|②|搜图|出处|画师|原图|搜番)/i.test(ans) || /搜图|出处|画师|原图/i.test(ans);
         if (pickTranslate || pickSearch) {
           pendingBranchPrompts.delete(branchKey);
-          await sendImmediateAck();
-          if (pickTranslate) {
-            await imgTranslate.handleTranslateImage({
-              isGroup,
-              groupId,
-              senderQq,
-              senderName,
-              cleanText: `嵌字翻译 ${ans}`,
-              imageUrls: pendingBranch.imageUrls,
-              quotedText: pendingBranch.quotedText,
-            });
-          } else {
-            const r = await tools.reverseImageSearch(pendingBranch.imageUrls[0], { saucenaoApiKey: config.saucenaoApiKey || '' });
-            const txt = r.ok ? (r.found ? r.safeTextOnly : r.text) : r.error;
-            if (isGroup) await sendQqGroup(groupId, txt, { atUserId: senderQq });
-            else await sendQqPrivate(senderQq, txt);
-          }
+          await runPriorityTask('branch-followup', async () => {
+            await sendImmediateAck();
+            if (pickTranslate) {
+              await imgTranslate.handleTranslateImage({
+                isGroup,
+                groupId,
+                senderQq,
+                senderName,
+                cleanText: `嵌字翻译 ${ans}`,
+                imageUrls: pendingBranch.imageUrls,
+                quotedText: pendingBranch.quotedText,
+              });
+            } else {
+              const r = await tools.reverseImageSearch(pendingBranch.imageUrls[0], { saucenaoApiKey: config.saucenaoApiKey || '' });
+              const txt = r.ok ? (r.found ? r.safeTextOnly : r.text) : r.error;
+              if (isGroup) await sendQqGroup(groupId, txt, { atUserId: senderQq });
+              else await sendQqPrivate(senderQq, txt);
+            }
+          });
           return;
         }
       }
@@ -1098,6 +1151,9 @@ async function onOneBotEvent(evt) {
     // 4a. Bilibili shortlink / card (supports QQ Mini-App qqdocurl with escaped \/)
     const biliTarget = tools.extractBiliTargets(unescapedLinks);
     if (biliTarget.shortUrl || biliTarget.bvid) {
+      activePriorityTasks++;
+      abortAllAmbientChimes('bili-link');
+      try {
       if (parsed.atBot || !isGroup) await sendImmediateAck();
       const resolved = await tools.resolveBilibiliLink(unescapedLinks, groupId || senderQq, { skipDedup: Boolean(parsed.atBot) });
       if (resolved && resolved.ok && !resolved.skippedDedup) {
@@ -1135,12 +1191,19 @@ async function onOneBotEvent(evt) {
           if (!parsed.atBot || !leftover) return;
         }
       }
+      } finally {
+        activePriorityTasks = Math.max(0, activePriorityTasks - 1);
+        lastPriorityTaskEndAt = Date.now();
+      }
     }
 
     // 4b. X / Twitter full tweet card screenshot + native Grok translation (Original + Translated dual cards!)
     const xTarget = tools.extractXStatus(unescapedLinks);
     const isDirectMediaCmd = xMedia.isMediaCommand(parsed.cleanText);
     if (xTarget && !isDirectMediaCmd) {
+      activePriorityTasks++;
+      abortAllAmbientChimes('x-link');
+      try {
       if (parsed.atBot || !isGroup) await sendImmediateAck();
       const tw = await tools.resolveXLink(unescapedLinks, groupId || senderQq, { skipDedup: Boolean(parsed.atBot) });
       if (tw && tw.ok && !tw.skippedDedup) {
@@ -1268,6 +1331,10 @@ async function onOneBotEvent(evt) {
         const leftover = parsed.cleanText.replace(/https?:\/\/\S+/gi, '').trim();
         if (!parsed.atBot || !leftover) return;
       }
+      } finally {
+        activePriorityTasks = Math.max(0, activePriorityTasks - 1);
+        lastPriorityTaskEndAt = Date.now();
+      }
     }
   }
 
@@ -1310,9 +1377,11 @@ async function onOneBotEvent(evt) {
 
   // Rate limit for non-owner group chat
   if (isGroup && !isOwner && !checkRateLimit(groupId)) return;
-
-  // 6. Fu Private DM Assistant Commands (reminders, parcels, mail digest, wishes -> Owner Telegram)
   const scope = isGroup ? 'group' : (isFu ? 'fu_dm' : 'owner_dm');
+
+  // 6. All active tasks below ALWAYS preempt ambient listening!
+  await runPriorityTask(`${scope}:${ambient.kind || (directCall ? 'direct' : 'dm')}`, async () => {
+  // Fu Private DM Assistant Commands (reminders, parcels, mail digest, wishes -> Owner Telegram)
   if (scope === 'fu_dm') {
     const fuDirect = await fuAssistant.handleFuMessage({ fuQq: senderQq, text: parsed.cleanText });
     if (fuDirect) {
@@ -1482,7 +1551,7 @@ async function onOneBotEvent(evt) {
     }
 
     if (isGroup) {
-      await sendQqGroup(groupId, replyText);
+      await sendQqGroup(groupId, replyText, { conversational: !(modRes && modRes.handled) });
       pushCtx(getGroupCtx(groupId), 'assistant', replyText);
     } else if (scope === 'owner_dm') {
       await sendQqPrivate(senderQq, replyText);
@@ -1496,6 +1565,7 @@ async function onOneBotEvent(evt) {
       pendingGroupCancels.get(groupId).delete(ac);
     }
   }
+  }); // end runPriorityTask
 }
 
 // =========================================================================
@@ -1700,6 +1770,8 @@ const server = http.createServer(async (req, res) => {
       triggerAliases: config.triggerAliases,
       ambientChimeEnabled: config.ambientChimeEnabled !== false,
       ambientChimeCooldownMs: Number(config.ambientChimeCooldownMs || 60_000),
+      taskPriorityFirst: true,
+      activePriorityTasks,
       delayRangeMs: [config.delayMinMs, config.delayMaxMs],
       llm: llm.status(),
       modules: modules.list(),

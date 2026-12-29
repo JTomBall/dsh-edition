@@ -63,8 +63,16 @@ function createLlmRouter(cfg = {}) {
   let geminiCooldownUntil = 0;
   let deepseekCooldownUntil = 0;
 
-  async function callGeminiRest(systemPrompt, messages, { maxTokens = 450, timeoutMs = 15000 } = {}) {
+  function combineSignal(timeoutMs, extSignal) {
+    const tSig = AbortSignal.timeout(timeoutMs);
+    if (!extSignal) return tSig;
+    if (typeof AbortSignal.any === 'function') return AbortSignal.any([tSig, extSignal]);
+    return extSignal.aborted ? extSignal : tSig;
+  }
+
+  async function callGeminiRest(systemPrompt, messages, { maxTokens = 450, timeoutMs = 15000, signal = null } = {}) {
     if (!geminiApiKey) return { ok: false, error: 'no-gemini-key' };
+    if (signal && signal.aborted) return { ok: false, error: 'aborted' };
     const contents = messages.map((m) => ({
       role: m.role === 'assistant' ? 'model' : 'user',
       parts: [{ text: String(m.content || '') }],
@@ -78,7 +86,7 @@ function createLlmRouter(cfg = {}) {
         contents,
         generationConfig: { maxOutputTokens: maxTokens, temperature: 0.7 },
       }),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: combineSignal(timeoutMs, signal),
     });
     if (!res.ok) throw new Error(`gemini-rest-http-${res.status}`);
     const j = await res.json();
@@ -89,9 +97,10 @@ function createLlmRouter(cfg = {}) {
     return { ok: true, provider: 'gemini-rest', text };
   }
 
-  function callGeminiAgyCli(systemPrompt, messages, { timeoutMs = 35000, modelName = '' } = {}) {
+  function callGeminiAgyCli(systemPrompt, messages, { timeoutMs = 35000, modelName = '', signal = null } = {}) {
     return new Promise((resolve) => {
       if (!useAgyCli) return resolve({ ok: false, error: 'no-agy-cli' });
+      if (signal && signal.aborted) return resolve({ ok: false, error: 'aborted' });
       try { fs.mkdirSync(emptyCwd, { recursive: true }); } catch {}
       const pickedModel = modelName || geminiModel;
       const historyBlock = messages
@@ -99,7 +108,17 @@ function createLlmRouter(cfg = {}) {
         .map((m) => `${m.role === 'assistant' ? '大肥鱼' : '用户'}：${String(m.content || '').slice(0, 600)}`)
         .join('\n');
       const fullPrompt = `${systemPrompt}\n\n【重要：纯对话模式，禁止调用任何本地工具、命令或文件，直接输出给 QQ 聊天的最终自然口语回复】\n\n${historyBlock}\n\n请直接给出「大肥鱼」的回复：`;
-      execFile(
+      let settled = false;
+      let onAbort = null;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        if (signal && onAbort) {
+          try { signal.removeEventListener('abort', onAbort); } catch {}
+        }
+        resolve(val);
+      };
+      const child = execFile(
         agyBin,
         [
           '--sandbox',
@@ -118,23 +137,35 @@ function createLlmRouter(cfg = {}) {
           },
         },
         (err, stdout, stderr) => {
+          if (signal && signal.aborted) {
+            return finish({ ok: false, error: 'aborted-by-task-priority' });
+          }
           if (err) {
-            return resolve({ ok: false, error: `agy-err(${pickedModel}): ${(err.message || stderr || '').slice(0, 120)}` });
+            return finish({ ok: false, error: `agy-err(${pickedModel}): ${(err.message || stderr || '').slice(0, 120)}` });
           }
           const lines = String(stdout || '')
             .split(/\r?\n/)
             .filter((l) => !/^warning:/i.test(l.trim()))
             .join('\n')
             .trim();
-          if (!lines) return resolve({ ok: false, error: `agy-empty(${pickedModel})` });
-          resolve({ ok: true, provider: `gemini-ultra(${pickedModel})`, text: lines });
+          if (!lines) return finish({ ok: false, error: `agy-empty(${pickedModel})` });
+          finish({ ok: true, provider: `gemini-ultra(${pickedModel})`, text: lines });
         },
       );
+      if (signal) {
+        onAbort = () => {
+          try { child.kill('SIGTERM'); } catch {}
+          setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 800);
+          finish({ ok: false, error: 'aborted-by-task-priority' });
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
     });
   }
 
-  async function callOpenAiCompat(endpoint, apiKey, model, systemPrompt, messages, { maxTokens = 450, timeoutMs = 15000 } = {}) {
+  async function callOpenAiCompat(endpoint, apiKey, model, systemPrompt, messages, { maxTokens = 450, timeoutMs = 15000, signal = null } = {}) {
     if (!apiKey) return { ok: false, error: `no-key-${model}` };
+    if (signal && signal.aborted) return { ok: false, error: 'aborted' };
     const payload = {
       model,
       messages: [
@@ -151,7 +182,7 @@ function createLlmRouter(cfg = {}) {
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: combineSignal(timeoutMs, signal),
     });
     if (!res.ok) throw new Error(`${model}-http-${res.status}`);
     const j = await res.json();
@@ -164,6 +195,8 @@ function createLlmRouter(cfg = {}) {
 
   async function complete(systemPrompt, messages, opts = {}) {
     const now = Date.now();
+    const sig = opts && opts.signal ? opts.signal : null;
+    if (sig && sig.aborted) return { ok: false, provider: 'none', text: '', error: 'aborted' };
     // 1. Gemini Ultra FIRST (Primary + Secondary Gemini Ultra model before ever touching paid DeepSeek!)
     if (now >= geminiCooldownUntil) {
       if (geminiApiKey) {
@@ -171,17 +204,24 @@ function createLlmRouter(cfg = {}) {
           const r = await callGeminiRest(systemPrompt, messages, opts);
           if (r.ok) return r;
         } catch {}
+        if (sig && sig.aborted) return { ok: false, provider: 'none', text: '', error: 'aborted' };
       }
       if (useAgyCli) {
         const r1 = await callGeminiAgyCli(systemPrompt, messages, { ...opts, modelName: geminiModel });
         if (r1.ok) return r1;
+        if (sig && sig.aborted) return { ok: false, provider: 'none', text: '', error: 'aborted' };
         // Fallback within Google AI Ultra quota first (zero paid API spend)
-        if (geminiBackupModel && geminiBackupModel !== geminiModel) {
+        if (!opts.noFallback && geminiBackupModel && geminiBackupModel !== geminiModel) {
           const r2 = await callGeminiAgyCli(systemPrompt, messages, { ...opts, modelName: geminiBackupModel });
           if (r2.ok) return r2;
         }
-        geminiCooldownUntil = Date.now() + 20_000;
+        if (sig && sig.aborted) return { ok: false, provider: 'none', text: '', error: 'aborted' };
+        if (!opts.noFallback) geminiCooldownUntil = Date.now() + 20_000;
       }
+    }
+
+    if (opts.noFallback || (sig && sig.aborted)) {
+      return { ok: false, provider: 'none', text: '', error: (sig && sig.aborted) ? 'aborted' : 'primary-unavailable' };
     }
 
     // 2. DeepSeek ONLY as last-resort backup when Gemini Ultra is unreachable
