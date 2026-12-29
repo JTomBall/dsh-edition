@@ -5435,8 +5435,8 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
       }
       if (u.pathname === '/api/kabu/vm-proxy.ps1' && req.method === 'GET') {
         const psCandidates = [
-          path.join(os.homedir(), 'Downloads', 'utm-setup', 'kabu-vm-proxy.ps1'),
-          path.join(ROOT_DIR, 'scripts', 'kabu-vm-proxy.ps1'),
+          path.join(path.dirname(APP_DIR), 'scripts', 'kabu-vm-proxy.ps1'),
+          path.join(DATA_DIR, 'kabu-vm-proxy.ps1'),
         ];
         const found = psCandidates.find((p) => fs.existsSync(p));
         if (!found) return send(404, { ok: false, error: 'proxy-script-not-found' });
