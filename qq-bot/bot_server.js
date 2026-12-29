@@ -258,8 +258,8 @@ const fuAssistant = createFuAssistant({
   log,
 });
 fuAssistant.startScheduler(config.fuQq);
-const TASK_WATCHDOG_INTERVAL_MS = 25_000;
-const TASK_WATCHDOG_MAX_STRIKES = 5;
+const TASK_WATCHDOG_LADDER_MS = [30_000, 45_000, 60_000, 90_000, 120_000];
+const TASK_WATCHDOG_MAX_STRIKES = TASK_WATCHDOG_LADDER_MS.length;
 
 function createTaskWatchdog({
   taskName = 'QQ 任务',
@@ -268,9 +268,12 @@ function createTaskWatchdog({
   senderQq = '',
   senderName = '',
   initialStage = '初始化中',
-  intervalMs = TASK_WATCHDOG_INTERVAL_MS,
-  maxStrikes = TASK_WATCHDOG_MAX_STRIKES,
+  ladderMs = TASK_WATCHDOG_LADDER_MS,
 } = {}) {
+  const steps = Array.isArray(ladderMs) && ladderMs.length ? ladderMs : TASK_WATCHDOG_LADDER_MS;
+  const maxStrikes = steps.length;
+  const ladderLabel = steps.map((ms) => `${Math.round(ms / 1000)}s`).join('→');
+  const totalLadderSec = Math.round(steps.reduce((a, b) => a + b, 0) / 1000);
   const startedAt = Date.now();
   let stage = String(initialStage || '处理中');
   let strikes = 0;
@@ -304,23 +307,24 @@ function createTaskWatchdog({
   const scheduleNext = () => {
     if (stopped) return;
     if (timer) clearTimeout(timer);
+    const waitMs = steps[Math.min(strikes, steps.length - 1)] || 30_000;
     timer = setTimeout(async () => {
       if (stopped) return;
       strikes += 1;
       const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
       if (strikes < maxStrikes) {
-        await notifyChat(`🛠️ 正在工程中（第 ${strikes}/${maxStrikes} 次保活 · 当前步骤：${stage} · 已耗时 ${elapsedSec}s），还没卡死，继续推进中～`);
+        await notifyChat(`🛠️ 正在工程中（第 ${strikes}/${maxStrikes} 次阶梯保活 · 当前步骤：${stage} · 已耗时 ${elapsedSec}s），还没卡死，继续推进中～`);
         scheduleNext();
       } else {
         stopped = true;
         timer = null;
         await notifyChat(`⚠️ 正在工程中（第 ${maxStrikes}/${maxStrikes} 次仍无新循环 · 已卡住 ${elapsedSec}s · 卡点：${stage}），疑似超时卡死，已自动向主号报错排查！`);
         await reportToOwner(
-          `连续 ${maxStrikes} 次（${Math.round((intervalMs * maxStrikes) / 1000)}s）无新循环推进`,
-          `每 ${Math.round(intervalMs / 1000)}s 保活一次，连续 ${maxStrikes} 次未见下一循环`,
+          `阶梯保活满 ${maxStrikes} 次（${ladderLabel}，共 ${totalLadderSec}s）无新循环推进`,
+          `阶梯间隔 ${ladderLabel}，连续 ${maxStrikes} 次未见下一循环`,
         );
       }
-    }, intervalMs);
+    }, waitMs);
     timer.unref?.();
   };
 
@@ -585,7 +589,7 @@ async function executeDisambigAction({
       `🤖 QQ 机器人实时状态\n`
       + `• 在线状态：OneBot WS ${obConnected ? '已连接 ✅' : '断线 ⚠️'} · 当前任务数：${activePriorityTasks}\n`
       + `• 本群监听：无 @ 接茬 ${config.ambientChimeEnabled !== false ? '开启' : '关闭'} · 静音：${muted ? '已静音' : '正常'}\n`
-      + `• 看门狗：每 ${Math.round(TASK_WATCHDOG_INTERVAL_MS / 1000)}s 无新循环发保活，连卡 ${TASK_WATCHDOG_MAX_STRIKES} 次自动私聊主号 + TG 报错`,
+      + `• 看门狗：阶梯保活（${TASK_WATCHDOG_LADDER_MS.map((x) => `${Math.round(x / 1000)}s`).join('→')}），连满 ${TASK_WATCHDOG_MAX_STRIKES} 次无新循环自动私聊主号 + TG 报错`,
     );
     return;
   }
