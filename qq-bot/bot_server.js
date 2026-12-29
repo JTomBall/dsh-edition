@@ -547,7 +547,7 @@ async function executeDisambigAction({
         imageUrl: r.previewThumb || imgUrls[0],
         extraUrls: r.extUrls || [],
       });
-      await replyHere('搜图结果带敏感/成人标签，怕封号我先提交管理员审核啦～');
+      await replyHere('搜图结果带敏感/成人标签，怕封号我先呈给主人审核啦～');
       return;
     }
     await replyHere(r.found ? r.safeTextOnly : r.text);
@@ -761,12 +761,12 @@ async function executeDisambigAction({
     if (act === 'ctrl_mute') {
       setGroupMuted(groupId, true);
       cancelAllPendingInGroup(groupId);
-      await sendQqGroup(groupId, '收到啦！本群已暂停发言，需要时喊一声「可以说话了」就行～', { atUserId: senderQq });
+      await sendQqGroup(groupId, '收到主人！本群已暂停发言，需要时喊一声「可以说话了」就行～', { atUserId: senderQq });
       return;
     }
     if (act === 'ctrl_unmute') {
       setGroupMuted(groupId, false);
-      await sendQqGroup(groupId, '收到啦！本群已解除静音，三核小脑袋重新上线～', { atUserId: senderQq });
+      await sendQqGroup(groupId, '收到主人！本群已解除静音，三核小脑袋重新上线～', { atUserId: senderQq });
       return;
     }
   }
@@ -1186,7 +1186,7 @@ function buildSystemPrompt(scope, bucketKey = '') {
       '3. 隐私隔离：你完全不知道任何人的真实住址、银行账本、持仓股票、医疗体检或私密账号，绝不编造或泄露。',
       '4. 普通日常闲聊控制在 1~3 句（120字内），清爽自然、少用或不用 😂；若用户咨询【游戏配队/抽卡建议/硬核问答】，严格按下方专项分析要求直接给结构化干货结论（280~420字）。',
       '5. 对任何指令必须句句有交代：系统已先替你回复过「收到」，你接下来只需诚实判断能不能做到——能做就直接给出结果，做不到就坦率温柔说明原因。',
-      '6. 称呼与网名铁律：绝不喊「老板」；把每个人的 QQ 名/群昵称只当普通 ID 符号，【严禁主动吐槽、调侃、解读或思考任何人名字的含义】，【除非对方主动问起自己的名字】！',
+      '6. 称呼与网名铁律：你是群主（MEM-001）专属的三位一体小侍从，对唯一群主直接亲切称呼「主人」，绝不喊「老板」；对其他群友直接自然接话或喊对方的 QQ 原名（系统会自动 @）。把所有人的 QQ 名/群昵称只当普通 ID 符号，【严禁主动吐槽、调侃、解读或思考任何人名字的含义】，【除非对方主动问起自己的名字】！',
       '7. 你拥有持久化上下文记忆与近期任务记录（见下方），热重启不会失忆；若对方问起刚才聊了什么或刚才做了什么任务，直接结合历史上下文自然回答。',
       '8. 你具备 Gemini 多模态视觉看图与视频抽帧解析能力：当输入中附带「[Gemini 视觉画面解析]」时，请直接结合其中的画面与文字内容自然作答；只有确实解析失败时再诚实告知。',
       '9. 群友编号档案与「记仇小本本」协议：每位群友都有固定编号（如 MEM-001/MEM-003）。遇到偏个人向的问题或聊天时可自然反查对方的小本本与汇总档案！若群友在聊天里自然暴露了好玩的个人喜好、常玩游戏或立下的趣事 Flag，可在回复最末尾悄悄附一行 [[DOSSIER_NOTE code="MEM-xxx" tag="偏好/抽卡/立flag/记仇" note="不超过30字的趣事要点"]]（严禁记录任何真实隐私，也绝不提及此标签）。',
@@ -1809,9 +1809,9 @@ async function onOneBotEvent(evt) {
     if (!isOwner && !isFu) return;
   }
 
-  const ownerCallName = String(config.ownerGroupCallName || '').trim();
+  const ownerCallName = String(config.ownerGroupCallName || '主人').trim();
   const speakerLabel = isOwner
-    ? (ownerCallName || senderQqNick || senderQq)
+    ? (ownerCallName || '主人')
     : (senderQqNick || senderName);
   // Touch member's permanent numbered dossier (MEM-xxx) on every message
   const speakerDossier = qqUserSummaryDb.touchMember(senderQq, speakerLabel, { incrementMsg: true });
@@ -2077,7 +2077,7 @@ async function onOneBotEvent(evt) {
             textOnlyFallback: summary,
             imageUrl: tw.imageUrl,
           });
-          await sendQqGroup(groupId, '这条 X 推文带敏感/擦边标记，我先提交管理员审核一下，等放行再发群里哦～');
+          await sendQqGroup(groupId, '这条 X 推文带敏感/擦边标记，我先呈给主人审核一下，等放行再发群里哦～');
           return;
         }
 
@@ -2211,10 +2211,10 @@ async function onOneBotEvent(evt) {
       reason: nsfwIn.reason,
       originalPrompt: parsed.text,
       fullText: `群友 ${senderName} 请求：${parsed.cleanText}`,
-      textOnlyFallback: '这条内容有点擦边，管理员审核完前我先不往群里发啦～',
+      textOnlyFallback: '这条内容有点擦边，主人审核完前我先不往群里发啦～',
       imageUrl: '',
     });
-    await sendQqGroup(groupId, '唔，这个尺度有点危险容易被腾讯封号！我先提交管理员审核一下，等放行再说哦～');
+    await sendQqGroup(groupId, '唔，这个尺度有点危险容易被腾讯封号！我先呈给主人审核一下，等放行再说哦～');
     return;
   }
 
@@ -2495,7 +2495,7 @@ async function onOneBotEvent(evt) {
           needsReview = true;
           reviewReason = `Gemini 视觉检测到敏感/暴露画面（${visionContext.mediaLabel}）`;
           fullReviewText = `【Gemini 视觉画面解析 · ${visionContext.mediaLabel}】\n${visionContext.description}`;
-          replyText = `关于「${visionContext.mediaLabel}」的画面解析结果涉及擦边/敏感内容，已提交管理员审核～`;
+          replyText = `关于「${visionContext.mediaLabel}」的画面解析结果涉及擦边/敏感内容，已呈给主人审核～`;
         } else if (visionContext && visionContext.ok && visionContext.description) {
           recentVisionByBucket.set(bucketKey, { at: Date.now(), visionContext });
           if (isGroup) {
@@ -2718,7 +2718,7 @@ async function onOneBotEvent(evt) {
         imageUrl: replyImage,
         extraUrls,
       });
-      await sendQqGroup(groupId, '这条结果带敏感/暴露风险，怕被封号我已经先提交管理员审核啦，通过后再发进群～');
+      await sendQqGroup(groupId, '这条结果带敏感/暴露风险，怕被封号我已经先呈给主人审核啦，通过后再发进群～');
       return;
     }
 
