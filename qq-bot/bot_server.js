@@ -26,6 +26,7 @@ const { createLlmRouter } = require('./llm_router');
 const tools = require('./public_tools');
 const { createModuleRegistry } = require('./modules/index');
 const { createFuAssistant } = require('./modules/mod_fu_assistant');
+const { createXMediaHandler } = require('./modules/mod_x_media');
 const { sanitizeNow } = require('./memory_sanitizer');
 
 const STACK_DIR = process.env.QQ_STACK_DIR || path.join(process.env.HOME || '', 'qq-bot-stack');
@@ -216,6 +217,16 @@ const fuAssistant = createFuAssistant({
   log,
 });
 fuAssistant.startScheduler(config.fuQq);
+const xMedia = createXMediaHandler({
+  stackDir: STACK_DIR,
+  callOneBot,
+  sendQqGroup,
+  sendQqPrivate,
+  routeToTelegramReview,
+  checkHardBlock,
+  checkNsfwReview,
+  log,
+});
 
 // Per-group short-term contexts (strictly isolated per group) & owner DM context
 const groupContexts = new Map(); // groupId -> [{ role, content }]
@@ -797,6 +808,20 @@ async function onOneBotEvent(evt) {
     return;
   }
 
+  const bucketKey = isGroup ? `g:${groupId}` : `u:${senderQq}`;
+
+  // 3.5 Handle pending X-to-GIF transparent-background follow-up choice WITHOUT requiring @bot!
+  if (xMedia.hasPendingChoice(bucketKey, senderQq)) {
+    const handledChoice = await xMedia.handlePendingChoice({
+      bucketKey,
+      isGroup,
+      groupId,
+      senderQq,
+      cleanText: parsed.cleanText,
+    });
+    if (handledChoice) return;
+  }
+
   // Pre-fetch quoted reply message whenever replyMsgId exists (supports quoting cards, images, links, and text!)
   let imageUrls = [...parsed.imageUrls];
   let quotedText = '';
@@ -865,12 +890,14 @@ async function onOneBotEvent(evt) {
       }
     }
 
-    // 4b. X / Twitter link safe parser + translation
+    // 4b. X / Twitter link safe parser + translation (skip redundant tweet card if user is invoking X MP4/GIF download command!)
     const xTarget = tools.extractXStatus(unescapedLinks);
-    if (xTarget) {
+    const isDirectMediaCmd = (parsed.atBot || !isGroup) && xMedia.isMediaCommand(parsed.cleanText);
+    if (xTarget && !isDirectMediaCmd) {
       if (parsed.atBot || !isGroup) await sendImmediateAck();
       const tw = await tools.resolveXLink(unescapedLinks, groupId || senderQq, { skipDedup: Boolean(parsed.atBot) });
       if (tw && tw.ok && !tw.skippedDedup) {
+        xMedia.rememberTweet(bucketKey, tw);
         const hardTw = checkHardBlock(tw.rawText);
         if (hardTw.blocked) return;
         let zhTrans = '';
@@ -967,6 +994,22 @@ async function onOneBotEvent(evt) {
 
   // Immediately acknowledge active instructions before slow module/Gemini processing
   await sendImmediateAck();
+
+  // 7.5 X/Twitter Media Studio: MP4 download & <6MB GIF workflow (with transparent-bg prompt)
+  if (xMedia.isMediaCommand(parsed.cleanText)) {
+    const handledMedia = await xMedia.handleMediaRequest({
+      bucketKey,
+      isGroup,
+      groupId,
+      senderQq,
+      senderName,
+      cleanText: parsed.cleanText,
+      rawText: parsed.text,
+      quotedText,
+      quotedJsonCardText,
+    });
+    if (handledMedia) return;
+  }
 
   // Prepare abortable human-like delay for instant modules (Owner bypasses long delay)
   const ac = new AbortController();

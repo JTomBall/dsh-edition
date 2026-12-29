@@ -264,6 +264,15 @@ async function resolveXLink(rawText, groupId = '', { skipDedup = false } = {}) {
     xDedup.set(dedupKey, Date.now());
 
     const mediaAll = (tw.media && Array.isArray(tw.media.all)) ? tw.media.all : [];
+    const videosList = (tw.media && Array.isArray(tw.media.videos)) ? tw.media.videos : mediaAll.filter((m) => m.type === 'video' || m.type === 'gif');
+    const firstVideo = videosList[0] || null;
+    let videoUrl = '';
+    if (firstVideo) {
+      const mp4Variants = (Array.isArray(firstVideo.variants) ? firstVideo.variants : [])
+        .filter((v) => v && v.url && /mp4/i.test(v.content_type || v.url))
+        .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+      videoUrl = (mp4Variants[0] && mp4Variants[0].url) || firstVideo.url || '';
+    }
     const firstPhoto = mediaAll.find((m) => m.type === 'photo') || mediaAll[0] || null;
     const imageUrl = firstPhoto ? (firstPhoto.thumbnail_url || firstPhoto.url || '') : '';
     return {
@@ -278,8 +287,12 @@ async function resolveXLink(rawText, groupId = '', { skipDedup = false } = {}) {
       retweets: tw.retweets || 0,
       possiblySensitive: Boolean(tw.possibly_sensitive),
       mediaCount: mediaAll.length,
-      mediaType: firstPhoto ? firstPhoto.type : '',
+      mediaType: firstVideo ? firstVideo.type : (firstPhoto ? firstPhoto.type : ''),
       imageUrl,
+      videoUrl,
+      videoWidth: firstVideo ? Number(firstVideo.width || 0) : 0,
+      videoHeight: firstVideo ? Number(firstVideo.height || 0) : 0,
+      videoDuration: firstVideo ? Number(firstVideo.duration || 0) : 0,
     };
   } catch {
     return null;

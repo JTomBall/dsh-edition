@@ -1,0 +1,391 @@
+'use strict';
+
+/**
+ * X / Twitter Media Downloader & <6MB GIF Studio Module for Sandboxed QQ Bot
+ * --------------------------------------------------------------------------
+ * Flow 1 (GIF):  Command -> Download MP4 -> Ask transparent vs original bg -> Convert <6MB GIF -> Send raw .gif directly to QQ
+ * Flow 2 (MP4):  Command -> Download MP4 -> Send MP4 video directly to QQ (fallback to group file upload if needed)
+ *
+ * Writes media into `~/qq-bot-stack/llbot_config/shared_media/` which is mounted inside
+ * `qq-llbot` Docker container at `/app/llbot/data/shared_media/` for zero-overhead transfer.
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
+const tools = require('../public_tools');
+
+const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const MAX_DOWNLOAD_BYTES = 45 * 1024 * 1024; // 45 MB safety cap
+const MAX_GIF_BYTES = 6 * 1024 * 1024;       // strict < 6 MB rule
+const PENDING_TTL_MS = 5 * 60 * 1000;
+const TWEET_CACHE_TTL_MS = 15 * 60 * 1000;
+
+function createXMediaHandler({
+  stackDir,
+  callOneBot,
+  sendQqGroup,
+  sendQqPrivate,
+  routeToTelegramReview,
+  checkHardBlock,
+  checkNsfwReview,
+  log,
+}) {
+  const sharedHostDir = path.join(stackDir, 'llbot_config', 'shared_media');
+  const sharedContainerDir = '/app/llbot/data/shared_media';
+  const pythonBin = path.join(stackDir, 'media-venv', 'bin', 'python3');
+  const ffmpegBin = '/Users/jtomball/.local/bin/ffmpeg';
+  const workerScript = path.join(__dirname, 'gif_worker.py');
+
+  try { fs.mkdirSync(sharedHostDir, { recursive: true }); } catch {}
+
+  const lastTweetByBucket = new Map(); // bucketKey -> { tw, at }
+  const pendingGifJobs = new Map();    // `${bucketKey}:${userQq}` -> { mp4Path, mp4Name, mp4Bytes, tw, isGroup, groupId, senderQq, senderName, createdAt }
+
+  function cleanupOldSharedFiles() {
+    try {
+      const now = Date.now();
+      for (const name of fs.readdirSync(sharedHostDir)) {
+        const fp = path.join(sharedHostDir, name);
+        try {
+          const st = fs.statSync(fp);
+          if (now - st.mtimeMs > 20 * 60 * 1000) fs.unlinkSync(fp);
+        } catch {}
+      }
+      for (const [k, job] of pendingGifJobs.entries()) {
+        if (now - job.createdAt > PENDING_TTL_MS) pendingGifJobs.delete(k);
+      }
+    } catch {}
+  }
+  const cleanupTimer = setInterval(cleanupOldSharedFiles, 5 * 60 * 1000);
+  if (cleanupTimer && typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
+
+  function rememberTweet(bucketKey, tw) {
+    if (!bucketKey || !tw || !tw.url) return;
+    lastTweetByBucket.set(bucketKey, { tw, at: Date.now() });
+  }
+
+  function getRecentTweet(bucketKey) {
+    const rec = lastTweetByBucket.get(bucketKey);
+    if (!rec) return null;
+    if (Date.now() - rec.at > TWEET_CACHE_TTL_MS) {
+      lastTweetByBucket.delete(bucketKey);
+      return null;
+    }
+    return rec.tw;
+  }
+
+  function isGifCommand(text) {
+    const t = String(text || '');
+    return /(?:做成|转成|转为|弄成|导出|变成|发个|来个|搞个|要|做|转|弄|传|提取|下载).{0,10}(?:gif|动图|表情包)/i.test(t)
+      || /(?:gif|动图).{0,10}(?:弄下来|下下来|下载|传到群|发群里|发出来|扣底|透明)/i.test(t);
+  }
+
+  function isMp4Command(text) {
+    const t = String(text || '');
+    if (isGifCommand(t)) return false;
+    return /(?:下载|下个|弄下来|扒下来|发群里|传群里|传到群|保存|提取).{0,10}(?:mp4|视频|原视频|录像)/i.test(t)
+      || /(?:mp4|视频|原视频).{0,10}(?:下载|下下来|弄下来|发群里|传到群|发出来)/i.test(t)
+      || /^(?:下|下载)\s*(?:mp4|视频)$/i.test(t.trim());
+  }
+
+  function isMediaCommand(text) {
+    return isGifCommand(text) || isMp4Command(text);
+  }
+
+  function detectTransparentPreference(text) {
+    const t = String(text || '');
+    if (/(?:不要透明|不用扣|不扣|不抠|保留原底|保留背景|原底|原背景|不用去背|不要扣|直接转|不透明|否|no)/i.test(t)) {
+      return 'keep';
+    }
+    if (/(?:扣透明|抠透明|透明底|透明背景|去背景|去底|扣底|抠底|扣图|抠图|要透明|要扣|要抠|透明|需要|是的|好呀|要)/i.test(t)) {
+      return 'transparent';
+    }
+    return '';
+  }
+
+  function hasPendingChoice(bucketKey, userQq) {
+    const key = `${bucketKey}:${userQq}`;
+    const job = pendingGifJobs.get(key);
+    if (!job) return false;
+    if (Date.now() - job.createdAt > PENDING_TTL_MS) {
+      pendingGifJobs.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  async function downloadFile(url, destPath) {
+    const res = await fetch(url, {
+      headers: { 'User-Agent': UA, Referer: 'https://x.com/' },
+      signal: AbortSignal.timeout(30000),
+    });
+    if (!res.ok) throw new Error(`download-http-${res.status}`);
+    const cl = Number(res.headers.get('content-length') || 0);
+    if (cl > MAX_DOWNLOAD_BYTES) throw new Error(`视频太大（${(cl / 1024 / 1024).toFixed(1)}MB），超过 45MB 上限`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > MAX_DOWNLOAD_BYTES) throw new Error(`视频太大（${(buf.length / 1024 / 1024).toFixed(1)}MB），超过 45MB 上限`);
+    fs.writeFileSync(destPath, buf);
+    return buf.length;
+  }
+
+  function runGifWorker({ mp4Path, gifPath, mode }) {
+    return new Promise((resolve) => {
+      execFile(
+        pythonBin,
+        [workerScript, '--input', mp4Path, '--output', gifPath, '--mode', mode, '--max-mb', '5.85', '--ffmpeg', ffmpegBin],
+        { timeout: 120000, maxBuffer: 2 * 1024 * 1024 },
+        (err, stdout, stderr) => {
+          const line = String(stdout || '').trim().split(/\r?\n/).pop() || '';
+          try {
+            const parsed = JSON.parse(line);
+            return resolve(parsed);
+          } catch {}
+          resolve({
+            ok: false,
+            error: (err && err.message) || String(stderr || '').slice(0, 160) || 'GIF 转换异常',
+          });
+        },
+      );
+    });
+  }
+
+  async function sendMediaToQq({ isGroup, groupId, senderQq, type, fileName, caption }) {
+    const containerFile = `file://${sharedContainerDir}/${fileName}`;
+    const hostFile = path.join(sharedHostDir, fileName);
+    let sent = false;
+
+    if (type === 'gif') {
+      // Primary: container shared file path (zero base64 overhead); Fallback: base64://
+      const r1 = await callOneBot(isGroup ? 'send_group_msg' : 'send_private_msg', {
+        ...(isGroup ? { group_id: Number(groupId) } : { user_id: Number(senderQq) }),
+        message: [{ type: 'image', data: { file: containerFile } }],
+      });
+      if (r1 && r1.retcode === 0) {
+        sent = true;
+      } else if (fs.existsSync(hostFile)) {
+        const b64 = fs.readFileSync(hostFile).toString('base64');
+        const r2 = await callOneBot(isGroup ? 'send_group_msg' : 'send_private_msg', {
+          ...(isGroup ? { group_id: Number(groupId) } : { user_id: Number(senderQq) }),
+          message: [{ type: 'image', data: { file: `base64://${b64}` } }],
+        });
+        sent = Boolean(r2 && r2.retcode === 0);
+      }
+      if (sent && caption) {
+        if (isGroup) await sendQqGroup(groupId, caption);
+        else await sendQqPrivate(senderQq, caption);
+      }
+      return sent;
+    }
+
+    if (type === 'mp4') {
+      // Try native QQ video message first
+      const r1 = await callOneBot(isGroup ? 'send_group_msg' : 'send_private_msg', {
+        ...(isGroup ? { group_id: Number(groupId) } : { user_id: Number(senderQq) }),
+        message: [{ type: 'video', data: { file: containerFile } }],
+      });
+      if (r1 && r1.retcode === 0) {
+        sent = true;
+      } else {
+        // Fallback: upload as group/private file so user always gets the MP4
+        const r2 = await callOneBot(isGroup ? 'upload_group_file' : 'upload_private_file', {
+          ...(isGroup ? { group_id: Number(groupId) } : { user_id: Number(senderQq) }),
+          file: `${sharedContainerDir}/${fileName}`,
+          name: fileName,
+        });
+        sent = Boolean(r2 && r2.retcode === 0);
+      }
+      if (sent && caption) {
+        if (isGroup) await sendQqGroup(groupId, caption);
+        else await sendQqPrivate(senderQq, caption);
+      }
+      return sent;
+    }
+
+    return false;
+  }
+
+  async function finalizeGifJob(job, mode) {
+    const gifName = `x_${job.tw.id}_${mode}_${Date.now()}.gif`;
+    const gifPath = path.join(sharedHostDir, gifName);
+    const modeLabel = mode === 'transparent' ? '透明底' : '原背景';
+    if (log) log(`converting gif (${modeLabel}) from ${job.mp4Name}...`);
+
+    const conv = await runGifWorker({ mp4Path: job.mp4Path, gifPath, mode });
+    if (!conv || !conv.ok || !fs.existsSync(gifPath)) {
+      const errMsg = `唔，转${modeLabel} GIF 失败了：${(conv && conv.error) || '未知错误'}`;
+      if (job.isGroup) await sendQqGroup(job.groupId, errMsg);
+      else await sendQqPrivate(job.senderQq, errMsg);
+      return;
+    }
+
+    const finalBytes = fs.statSync(gifPath).size;
+    if (finalBytes >= MAX_GIF_BYTES) {
+      try { fs.unlinkSync(gifPath); } catch {}
+      const overMsg = `⚠️ 转换后体积为 ${(finalBytes / 1024 / 1024).toFixed(2)} MB，仍超过 6MB 限制，已按规矩拦截未发进群～`;
+      if (job.isGroup) await sendQqGroup(job.groupId, overMsg);
+      else await sendQqPrivate(job.senderQq, overMsg);
+      return;
+    }
+
+    const caption = `✨ ${modeLabel} GIF 做好直接发出来啦！${conv.width}×${conv.height}｜${conv.frames} 帧｜${conv.sizeMB} MB（< 6MB，纯 .gif 直传）`;
+    const ok = await sendMediaToQq({
+      isGroup: job.isGroup,
+      groupId: job.groupId,
+      senderQq: job.senderQq,
+      type: 'gif',
+      fileName: gifName,
+      caption,
+    });
+    if (!ok) {
+      const failMsg = 'GIF 已经压好在 6MB 内了，但 QQ 发送接口刚才抽风没传出去，稍后再试一次～';
+      if (job.isGroup) await sendQqGroup(job.groupId, failMsg);
+      else await sendQqPrivate(job.senderQq, failMsg);
+    }
+  }
+
+  async function handlePendingChoice({ bucketKey, isGroup, groupId, senderQq, cleanText }) {
+    const key = `${bucketKey}:${senderQq}`;
+    const job = pendingGifJobs.get(key);
+    if (!job) return false;
+    const pref = detectTransparentPreference(cleanText);
+    if (!pref) return false; // Not answering our transparent/keep prompt, let normal flow handle
+    pendingGifJobs.delete(key);
+
+    const startNote = pref === 'transparent'
+      ? '好嘞，狐狸娘上场抠透明底并压到 6MB 以内，稍等几秒直接发 GIF！'
+      : '收到，保留原画质背景压到 6MB 以内，马上直接发 GIF！';
+    if (isGroup) await sendQqGroup(groupId, startNote);
+    else await sendQqPrivate(senderQq, startNote);
+
+    await finalizeGifJob(job, pref);
+    return true;
+  }
+
+  async function handleMediaRequest({ bucketKey, isGroup, groupId, senderQq, senderName, cleanText, rawText, quotedText, quotedJsonCardText }) {
+    const wantGif = isGifCommand(cleanText);
+    const wantMp4 = isMp4Command(cleanText);
+    if (!wantGif && !wantMp4) return false;
+
+    const searchBlob = `${rawText || ''} ${cleanText || ''} ${quotedText || ''} ${quotedJsonCardText || ''}`;
+    let tw = null;
+    const xHit = tools.extractXStatus(searchBlob);
+    if (xHit) {
+      tw = await tools.resolveXLink(searchBlob, groupId || senderQq, { skipDedup: true });
+    } else {
+      tw = getRecentTweet(bucketKey);
+    }
+
+    if (!tw || !tw.ok) {
+      const msg = '没找到要下载的 X(Twitter) 链接呀～请带上 X 推文链接，或者直接「引用」那条推文消息再喊我！';
+      if (isGroup) await sendQqGroup(groupId, msg);
+      else await sendQqPrivate(senderQq, msg);
+      return true;
+    }
+
+    rememberTweet(bucketKey, tw);
+
+    // Hard safety & NSFW gate before downloading/posting media to QQ group!
+    const hard = checkHardBlock(tw.rawText || '');
+    if (hard.blocked) {
+      const msg = '这条推文触发安全红线，咱们不往群里搬运哈～';
+      if (isGroup) await sendQqGroup(groupId, msg);
+      else await sendQqPrivate(senderQq, msg);
+      return true;
+    }
+    const nsfw = checkNsfwReview(tw.rawText || '', { possiblySensitive: tw.possiblySensitive });
+    if (isGroup && nsfw.needsReview) {
+      await routeToTelegramReview({
+        groupId,
+        requesterQq: senderQq,
+        requesterName: senderName,
+        sourceType: wantGif ? 'x_gif_request' : 'x_mp4_request',
+        reason: nsfw.reason,
+        originalPrompt: cleanText,
+        fullText: `请求下载 X 媒体（@${tw.screenName}）：${tw.url}\n${tw.rawText || ''}`,
+        textOnlyFallback: `该 X 媒体带敏感标记，已交老板审核：${tw.url}`,
+        imageUrl: tw.imageUrl || '',
+      });
+      await sendQqGroup(groupId, '这条 X 媒体带敏感/擦边标记，怕封号我先发给老板 Telegram 审核啦～');
+      return true;
+    }
+
+    if (!tw.videoUrl) {
+      const msg = '这条 X 推文里没找到可下载的视频或动图（可能是纯文字或静态图哦）～';
+      if (isGroup) await sendQqGroup(groupId, msg);
+      else await sendQqPrivate(senderQq, msg);
+      return true;
+    }
+
+    const mp4Name = `x_${tw.id}_${Date.now()}.mp4`;
+    const mp4Path = path.join(sharedHostDir, mp4Name);
+    let mp4Bytes = 0;
+    try {
+      mp4Bytes = await downloadFile(tw.videoUrl, mp4Path);
+    } catch (e) {
+      const errMsg = `下载 X 原视频失败了：${(e && e.message) || '网络超时'}，稍后再试一次～`;
+      if (isGroup) await sendQqGroup(groupId, errMsg);
+      else await sendQqPrivate(senderQq, errMsg);
+      return true;
+    }
+
+    // Flow 2: Direct MP4 upload to QQ group / DM
+    if (wantMp4) {
+      const sizeStr = mp4Bytes >= 1024 * 1024
+        ? `${(mp4Bytes / 1024 / 1024).toFixed(2)} MB`
+        : `${Math.round(mp4Bytes / 1024)} KB`;
+      const ok = await sendMediaToQq({
+        isGroup,
+        groupId,
+        senderQq,
+        type: 'mp4',
+        fileName: mp4Name,
+        caption: `🎬 X 原视频已下载发群里啦（@${tw.screenName}｜${sizeStr}）`,
+      });
+      if (!ok) {
+        const failMsg = `MP4 已下载好（${sizeStr}），但 QQ 传视频失败了，可能体积受限或接口波动～`;
+        if (isGroup) await sendQqGroup(groupId, failMsg);
+        else await sendQqPrivate(senderQq, failMsg);
+      }
+      return true;
+    }
+
+    // Flow 1: GIF workflow -> check if user already stated transparent vs keep, otherwise ask!
+    const job = {
+      mp4Path,
+      mp4Name,
+      mp4Bytes,
+      tw,
+      isGroup,
+      groupId,
+      senderQq,
+      senderName,
+      createdAt: Date.now(),
+    };
+    const pref = detectTransparentPreference(cleanText);
+    if (pref) {
+      await finalizeGifJob(job, pref);
+      return true;
+    }
+
+    pendingGifJobs.set(`${bucketKey}:${senderQq}`, job);
+    const sizeStr = mp4Bytes >= 1024 * 1024
+      ? `${(mp4Bytes / 1024 / 1024).toFixed(2)} MB`
+      : `${Math.round(mp4Bytes / 1024)} KB`;
+    const dimStr = tw.videoWidth && tw.videoHeight ? `，${tw.videoWidth}×${tw.videoHeight}` : '';
+    const askMsg = `🎬 原 MP4 下好啦（${sizeStr}${dimStr}）！\n要不要顺手【扣透明底】再转成 6MB 以内的纯 GIF 发群里？\n直接回复「扣透明底」或「不用扣 / 原底」就行（不用再 @ 我）～`;
+    if (isGroup) await sendQqGroup(groupId, askMsg);
+    else await sendQqPrivate(senderQq, askMsg);
+    return true;
+  }
+
+  return {
+    rememberTweet,
+    isMediaCommand,
+    hasPendingChoice,
+    handlePendingChoice,
+    handleMediaRequest,
+  };
+}
+
+module.exports = { createXMediaHandler };
