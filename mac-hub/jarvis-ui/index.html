@@ -2967,7 +2967,7 @@ function renderHealthDashboard(d) {
   setT('hfKpiMoveSub', `锻炼 ${ts.exerciseMin || 0} 分钟 · ${Number(ts.distanceKm || 0).toFixed(2)} km`);
   setT('hfKpiWeight', ws.latestKg != null ? `${ws.latestKg} kg` : '未录入');
   const d7 = ws.delta7dKg != null ? `${ws.delta7dKg > 0 ? '+' : ''}${ws.delta7dKg}kg` : '—';
-  setT('hfKpiWeightSub', `7日 ${d7}${ws.bodyFatPct != null ? ' · 体脂 ' + ws.bodyFatPct + '%' : ''}${ws.bmi != null ? ' · BMI ' + ws.bmi : ''}`);
+  setT('hfKpiWeightSub', `7日 ${d7}${ws.bodyFatPct != null ? ' · 体脂 ' + ws.bodyFatPct + '%' : ''}${ws.leanBodyMassKg != null ? ' · 瘦体重 ' + ws.leanBodyMassKg + 'kg' : ''}${ws.bmi != null ? ' · BMI ' + ws.bmi : ''}`);
 
   const mealBox = document.getElementById('hfMealList');
   const meals = Array.isArray(d.todayMeals) && d.todayMeals.length ? d.todayMeals : (Array.isArray(d.recentMeals) ? d.recentMeals.slice(0, 6) : []);

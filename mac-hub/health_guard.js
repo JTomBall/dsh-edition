@@ -63,18 +63,50 @@ function normalizeMetricKey(rawName) {
   if (/(bodytemperature|bodytemp|temperature|wristtemperature|tempc)/.test(s)) return 'bodyTemp';
   if (/(sleepanalysis|sleephours|sleepsession|sleepduration|sleep)/.test(s)) return 'sleepHours';
   if (/(stepcount|stepsrecord|steps)/.test(s)) return 'steps';
+  if (/(bodyfatpercentage|bodyfatpct|bodyfat)/.test(s)) return 'bodyFatPct';
+  if (/(bodymassindex|^bmi$)/.test(s)) return 'bmi';
+  if (/(leanbodymass|leanmass|leanbodymasskg)/.test(s)) return 'leanBodyMassKg';
   if (/(weight|bodymass|weightkg)/.test(s)) return 'weightKg';
   if (/(respiratoryrate|respiration)/.test(s)) return 'respiratoryRate';
+  if (/(activeenergy|activeenergyburned|activeenergykcal)/.test(s)) return 'activeEnergyKcal';
+  if (/(basalenergy|basalenergyburned|basalenergykcal)/.test(s)) return 'basalEnergyKcal';
+  if (/(appleexercisetime|exercisetime|exercisemin)/.test(s)) return 'exerciseMin';
+  if (/(walkingrunningdistance|distancekm)/.test(s)) return 'distanceKm';
+  if (/(vo2max)/.test(s)) return 'vo2Max';
   return '';
+}
+
+function normalizeUnitValue(n, metricKey, unit = '') {
+  if (n === null || n === undefined) return null;
+  const u = String(unit || '').toLowerCase();
+  if (metricKey === 'spo2') return normalizeSpo2(n);
+  if (metricKey === 'bodyTemp') return normalizeBodyTempC(n, u);
+  if (metricKey === 'bodyFatPct') return Number((n <= 1.0 ? n * 100 : n).toFixed(1));
+  if (metricKey === 'bmi') return Number(n.toFixed(1));
+  if (metricKey === 'weightKg' || metricKey === 'leanBodyMassKg') {
+    if (u === 'lb' || u === 'lbs') return Number((n / 2.20462).toFixed(2));
+    if (u === 'st') return Number((n * 6.35029).toFixed(2));
+    return Number(n.toFixed(2));
+  }
+  if (metricKey === 'activeEnergyKcal' || metricKey === 'basalEnergyKcal') {
+    if (u.includes('kj')) return Math.round(n / 4.184);
+    return Math.round(n);
+  }
+  if (metricKey === 'distanceKm') {
+    if (u === 'mi' || u === 'mile' || u === 'miles') return Number((n * 1.60934).toFixed(2));
+    if (u === 'm') return Number((n / 1000).toFixed(2));
+    return Number(n.toFixed(2));
+  }
+  if (metricKey === 'exerciseMin') return Math.round(n);
+  if (metricKey === 'vo2Max') return Number(n.toFixed(1));
+  return n;
 }
 
 function extractSampleValue(sample, metricKey, unit = '') {
   if (sample === null || sample === undefined) return null;
   if (typeof sample === 'number' || typeof sample === 'string') {
     const n = numOrNull(sample);
-    if (metricKey === 'spo2') return normalizeSpo2(n);
-    if (metricKey === 'bodyTemp') return normalizeBodyTempC(n, unit);
-    return n;
+    return normalizeUnitValue(n, metricKey, unit);
   }
   if (typeof sample !== 'object') return null;
 
@@ -91,19 +123,25 @@ function extractSampleValue(sample, metricKey, unit = '') {
 
   // Health Auto Export heart_rate uses { Avg, Min, Max } or { qty }
   const raw = sample.qty ?? sample.Avg ?? sample.avg ?? sample.value ?? sample.bpm ?? sample.percentage ?? sample.celsius ?? sample.inKilograms ?? sample.count ?? sample.Max;
-  if (metricKey === 'spo2') return normalizeSpo2(raw);
-  if (metricKey === 'bodyTemp') return normalizeBodyTempC(raw, unit || sample.unit || '');
-  return numOrNull(raw);
+  return normalizeUnitValue(numOrNull(raw), metricKey, unit || sample.unit || '');
 }
 
 /**
  * 统一解析 Route B (Health Auto Export) & Route C (Google Health Connect / HA / 扁平 JSON)
- * 返回归一化对象：{ source, observedAt, metrics: { heartRate, restingHeartRate, spo2, hrv, bodyTemp, sleepHours, steps, weightKg, respiratoryRate } }
  */
 function parseHealthPayload(payload = {}) {
   const out = {};
+  const metricObservedAt = (payload && payload.metricObservedAt && typeof payload.metricObservedAt === 'object')
+    ? { ...payload.metricObservedAt }
+    : {};
   let source = String(payload.source || payload.platform || '').trim();
   let observedAt = String(payload.observedAt || payload.timestamp || payload.date || '').trim();
+  const sumKeys = new Set(['steps', 'activeEnergyKcal', 'basalEnergyKcal', 'exerciseMin', 'distanceKm']);
+  const parseDateIso = (d) => {
+    if (!d) return '';
+    const ms = Date.parse(String(d).replace(/\s+\+/, '+'));
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : String(d);
+  };
 
   // 1) Route B: Health Auto Export format { data: { metrics: [ { name, units, data: [...] } ] } }
   const haeMetrics = (payload.data && Array.isArray(payload.data.metrics) && payload.data.metrics)
@@ -117,16 +155,28 @@ function parseHealthPayload(payload = {}) {
       const unit = String(m.units || m.unit || '');
       const list = Array.isArray(m.data) ? m.data : (Array.isArray(m.samples) ? m.samples : null);
       if (list && list.length) {
-        // Steps accumulate across intraday buckets; other vitals take the latest valid reading
-        if (key === 'steps') {
-          const sum = list.reduce((acc, s) => acc + (Number(extractSampleValue(s, key, unit)) || 0), 0);
-          if (sum > 0) out.steps = Math.round(sum);
+        if (sumKeys.has(key)) {
+          // For intraday cumulative metrics, sum only today's (latest calendar day) buckets
+          const lastDateStr = String((list[list.length - 1] && list[list.length - 1].date) || '').slice(0, 10);
+          const dayItems = lastDateStr
+            ? list.filter((s) => String((s && s.date) || '').slice(0, 10) === lastDateStr)
+            : list;
+          const sum = dayItems.reduce((acc, s) => acc + (Number(extractSampleValue(s, key, unit)) || 0), 0);
+          if (sum > 0) {
+            out[key] = key === 'distanceKm' ? Number(sum.toFixed(2)) : Math.round(sum);
+            const lastItem = dayItems[dayItems.length - 1];
+            if (lastItem && lastItem.date) metricObservedAt[key] = parseDateIso(lastItem.date);
+          }
         } else {
           for (let i = list.length - 1; i >= 0; i--) {
             const val = extractSampleValue(list[i], key, unit);
             if (val !== null && val > 0) {
               out[key] = val;
-              if (!observedAt && list[i] && list[i].date) observedAt = String(list[i].date);
+              if (list[i] && list[i].date) {
+                const iso = parseDateIso(list[i].date);
+                metricObservedAt[key] = iso;
+                if (key === 'heartRate' || !observedAt) observedAt = iso;
+              }
               break;
             }
           }
@@ -170,7 +220,7 @@ function parseHealthPayload(payload = {}) {
   if (!source) source = 'HealthSync';
   if (!observedAt) observedAt = new Date().toISOString();
 
-  return { source, observedAt, metrics: out };
+  return { source, observedAt, metricObservedAt, metrics: out };
 }
 
 function createHealthGuard(options = {}) {
@@ -357,9 +407,10 @@ function createHealthGuard(options = {}) {
       return { ok: false, error: 'no-recognized-health-metrics', parsed };
     }
 
-    const metricObsMap = (payload && payload.metricObservedAt && typeof payload.metricObservedAt === 'object')
-      ? payload.metricObservedAt
-      : {};
+    const metricObsMap = {
+      ...(parsed.metricObservedAt || {}),
+      ...((payload && payload.metricObservedAt && typeof payload.metricObservedAt === 'object') ? payload.metricObservedAt : {}),
+    };
     const nowTs = Date.now();
     let anyChanged = false;
     const changedKeys = [];
@@ -453,7 +504,12 @@ function createHealthGuard(options = {}) {
     add('bodyTemp', '🌡️', '腕温/体温', '°C');
     add('sleepHours', '😴', '最近睡眠', 'h');
     add('steps', '🚶', '今日步数', '步');
+    add('activeEnergyKcal', '🔥', '活动消耗', 'kcal');
+    add('basalEnergyKcal', '🔋', '基础代谢', 'kcal');
     add('weightKg', '⚖️', '体重', 'kg');
+    add('bodyFatPct', '🧬', '体脂率', '%');
+    add('leanBodyMassKg', '💪', '瘦体重(去脂)', 'kg');
+    add('bmi', '📐', 'BMI', '');
 
     if (!rows.length) {
       return [

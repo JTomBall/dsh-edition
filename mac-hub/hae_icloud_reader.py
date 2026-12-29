@@ -177,11 +177,31 @@ def summarize_day(base: str, day: str):
     if vals:
         v = vals[-1]
         rec["bodyFatPct"] = round(v * 100.0 if v <= 1.0 else v, 1)
+        obs_map["bodyFatPct"] = _latest_ts_iso(its)
+
+    its = decode_hae_items(os.path.join(base, "body_mass_index", day + ".hae"))
+    vals = [float(x.get("qty")) for x in its if x.get("qty") is not None]
+    if vals:
+        rec["bmi"] = round(vals[-1], 1)
+        obs_map["bmi"] = _latest_ts_iso(its)
+
+    its = decode_hae_items(os.path.join(base, "lean_body_mass", day + ".hae"))
+    if its:
+        kg_vals = [float(x.get("qty")) for x in its if x.get("qty") is not None and str(x.get("unit") or "").lower() == "kg"]
+        if kg_vals:
+            rec["leanBodyMassKg"] = round(kg_vals[-1], 2)
+            obs_map["leanBodyMassKg"] = _latest_ts_iso(its)
+        else:
+            lb_vals = [float(x.get("qty")) / 2.20462 for x in its if x.get("qty") is not None and str(x.get("unit") or "").lower() in ("lb", "lbs")]
+            if lb_vals:
+                rec["leanBodyMassKg"] = round(lb_vals[-1], 2)
+                obs_map["leanBodyMassKg"] = _latest_ts_iso(its)
 
     its = decode_hae_items(os.path.join(base, "vo2_max", day + ".hae"))
     vals = [float(x.get("qty")) for x in its if x.get("qty") is not None]
     if vals:
         rec["vo2Max"] = round(vals[-1], 1)
+        obs_map["vo2Max"] = _latest_ts_iso(its)
 
     # Active Energy & Basal Energy (HAE writes BOTH kJ and kcal per sample -> filter strictly to kcal, fallback kJ)
     for folder, key in [("active_energy", "activeEnergyKcal"), ("basal_energy_burned", "basalEnergyKcal"), ("dietary_energy", "dietaryEnergyKcal")]:
@@ -299,6 +319,14 @@ def main():
                 if bf_vals:
                     bf = bf_vals[-1]
                     entry["bodyFatPct"] = round(bf * 100.0 if bf <= 1.0 else bf, 1)
+                bmi_its = decode_hae_items(os.path.join(base, "body_mass_index", wd + ".hae"))
+                bmi_vals = [float(x.get("qty")) for x in bmi_its if x.get("qty") is not None]
+                if bmi_vals:
+                    entry["bmi"] = round(bmi_vals[-1], 1)
+                lbm_its = decode_hae_items(os.path.join(base, "lean_body_mass", wd + ".hae"))
+                lbm_kg = [float(x.get("qty")) for x in lbm_its if x.get("qty") is not None and str(x.get("unit") or "").lower() == "kg"]
+                if lbm_kg:
+                    entry["leanBodyMassKg"] = round(lbm_kg[-1], 2)
                 weight_history.append(entry)
 
     # Height (latest known)
@@ -319,7 +347,7 @@ def main():
     observed_at = ""
     for rec in daily:
         omap = rec.pop("_obsMap", {}) or {}
-        for k in ["heartRate", "restingHeartRate", "hrv", "spo2", "respiratoryRate", "bodyTemp", "weightKg", "bodyFatPct", "vo2Max", "steps", "activeEnergyKcal", "basalEnergyKcal", "exerciseMin", "distanceKm", "sleepHours"]:
+        for k in ["heartRate", "restingHeartRate", "hrv", "spo2", "respiratoryRate", "bodyTemp", "weightKg", "bodyFatPct", "bmi", "leanBodyMassKg", "vo2Max", "steps", "activeEnergyKcal", "basalEnergyKcal", "exerciseMin", "distanceKm", "sleepHours"]:
             if rec.get(k) is not None:
                 if k != "sleepHours":
                     latest[k] = rec[k]

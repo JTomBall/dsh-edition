@@ -529,21 +529,50 @@ class HealthFitnessTracker {
       icDayMap.set(dk, { ...d, day: dk });
     }
 
-    // 1. 体重合并曲线（Apple Health 90天 + 手动记录）
+    // 1. 体重与体成分合并曲线（Apple Health 90天 + 实时 REST 推送 + 手动记录）
+    const hm = healthMetrics || {};
     const weightByDay = new Map();
     for (const w of (Array.isArray(icloudData && icloudData.weightHistory) ? icloudData.weightHistory : [])) {
       if (w && w.day && Number(w.kg) > 0) {
-        weightByDay.set(normalizeDayKey(w.day), { day: normalizeDayKey(w.day), kg: Number(w.kg), bodyFatPct: w.bodyFatPct ?? null, source: 'AppleHealth' });
+        weightByDay.set(normalizeDayKey(w.day), {
+          day: normalizeDayKey(w.day),
+          kg: Number(w.kg),
+          bodyFatPct: w.bodyFatPct ?? null,
+          bmi: w.bmi ?? null,
+          leanBodyMassKg: w.leanBodyMassKg ?? null,
+          source: 'AppleHealth',
+        });
       }
     }
     for (const d of icDayMap.values()) {
       if (Number(d.weightKg) > 0 && !weightByDay.has(d.day)) {
-        weightByDay.set(d.day, { day: d.day, kg: Number(d.weightKg), bodyFatPct: d.bodyFatPct ?? null, source: 'AppleHealth' });
+        weightByDay.set(d.day, {
+          day: d.day,
+          kg: Number(d.weightKg),
+          bodyFatPct: d.bodyFatPct ?? null,
+          bmi: d.bmi ?? null,
+          leanBodyMassKg: d.leanBodyMassKg ?? null,
+          source: 'AppleHealth',
+        });
       }
+    }
+    if (hm.weightKg && Number(hm.weightKg.value) > 0) {
+      const wDay = hm.weightKg.observedAt ? getJstDayKey(Date.parse(hm.weightKg.observedAt) || nowMs) : today;
+      const prev = weightByDay.get(wDay) || { day: wDay };
+      weightByDay.set(wDay, {
+        ...prev,
+        day: wDay,
+        kg: Number(hm.weightKg.value),
+        bodyFatPct: (hm.bodyFatPct && Number(hm.bodyFatPct.value) > 0) ? Number(hm.bodyFatPct.value) : (prev.bodyFatPct ?? null),
+        bmi: (hm.bmi && Number(hm.bmi.value) > 0) ? Number(hm.bmi.value) : (prev.bmi ?? null),
+        leanBodyMassKg: (hm.leanBodyMassKg && Number(hm.leanBodyMassKg.value) > 0) ? Number(hm.leanBodyMassKg.value) : (prev.leanBodyMassKg ?? null),
+        source: hm.weightKg.source || 'AppleHealth',
+      });
     }
     for (const w of (this.state.weights || [])) {
       if (w && w.day && Number(w.kg) > 0) {
-        weightByDay.set(w.day, { day: w.day, kg: Number(w.kg), bodyFatPct: w.bodyFatPct ?? null, note: w.note || '', source: 'manual' });
+        const prev = weightByDay.get(w.day) || {};
+        weightByDay.set(w.day, { ...prev, day: w.day, kg: Number(w.kg), bodyFatPct: w.bodyFatPct ?? prev.bodyFatPct ?? null, note: w.note || '', source: 'manual' });
       }
     }
     const weightSeries = Array.from(weightByDay.values()).sort((a, b) => a.day.localeCompare(b.day)).slice(-30);
@@ -555,8 +584,18 @@ class HealthFitnessTracker {
       ? Number((latestWeight.kg - prev7Weight.kg).toFixed(2))
       : null;
 
-    const heightCm = Number(this.state.profile.heightCm) || Number(icloudData && icloudData.heightCm) || Number(healthMetrics && healthMetrics.heightCm && healthMetrics.heightCm.value) || 0;
-    const bmi = (latestWeight && heightCm > 100) ? Number((latestWeight.kg / Math.pow(heightCm / 100, 2)).toFixed(1)) : null;
+    const heightCm = Number(this.state.profile.heightCm) || Number(icloudData && icloudData.heightCm) || Number(hm.heightCm && hm.heightCm.value) || 0;
+    const bmi = (latestWeight && latestWeight.bmi != null)
+      ? Number(latestWeight.bmi)
+      : ((hm.bmi && Number(hm.bmi.value) > 0)
+        ? Number(hm.bmi.value)
+        : ((latestWeight && heightCm > 100) ? Number((latestWeight.kg / Math.pow(heightCm / 100, 2)).toFixed(1)) : null));
+    const leanBodyMassKg = (latestWeight && latestWeight.leanBodyMassKg != null)
+      ? Number(latestWeight.leanBodyMassKg)
+      : ((hm.leanBodyMassKg && Number(hm.leanBodyMassKg.value) > 0) ? Number(hm.leanBodyMassKg.value) : null);
+    const fatMassKg = (latestWeight && leanBodyMassKg != null)
+      ? Number((latestWeight.kg - leanBodyMassKg).toFixed(2))
+      : ((latestWeight && latestWeight.bodyFatPct != null) ? Number((latestWeight.kg * latestWeight.bodyFatPct / 100).toFixed(2)) : null);
 
     // 2. 今日饮食与热量收支
     const todayMeals = (this.state.meals || []).filter((m) => m && m.day === today).sort((a, b) => b.at - a.at);
@@ -618,11 +657,17 @@ class HealthFitnessTracker {
     const manualWorkoutKcal = todayWorkouts.reduce((a, w) => a + (Number(w.caloriesKcal) || 0), 0);
     const manualWorkoutMin = todayWorkouts.reduce((a, w) => a + (Number(w.minutes) || 0), 0);
 
-    const activeKcal = Number(todayIc.activeEnergyKcal || 0);
-    const basalKcal = Number(todayIc.basalEnergyKcal || 0);
-    const steps = Number(todayIc.steps || (healthMetrics && healthMetrics.steps && healthMetrics.steps.value) || 0);
-    const exerciseMin = Math.max(Number(todayIc.exerciseMin || 0), manualWorkoutMin);
-    const distanceKm = Number(todayIc.distanceKm || 0);
+    const hmTodayVal = (k) => {
+      const m = hm[k];
+      if (!m || !Number.isFinite(Number(m.value))) return 0;
+      const obsDay = m.observedAt ? getJstDayKey(Date.parse(m.observedAt) || 0) : '';
+      return (!obsDay || obsDay === today) ? Number(m.value) : 0;
+    };
+    const activeKcal = Math.max(Number(todayIc.activeEnergyKcal || 0), hmTodayVal('activeEnergyKcal'));
+    const basalKcal = Math.max(Number(todayIc.basalEnergyKcal || 0), hmTodayVal('basalEnergyKcal'));
+    const steps = Math.max(Number(todayIc.steps || 0), hmTodayVal('steps'));
+    const exerciseMin = Math.max(Number(todayIc.exerciseMin || 0), hmTodayVal('exerciseMin'), manualWorkoutMin);
+    const distanceKm = Math.max(Number(todayIc.distanceKm || 0), hmTodayVal('distanceKm'));
     const totalBurnKcal = Math.round(basalKcal + Math.max(activeKcal, manualWorkoutKcal));
     const netKcal = totalBurnKcal > 0 ? Math.round(intakeKcal - totalBurnKcal) : null;
 
@@ -646,16 +691,15 @@ class HealthFitnessTracker {
       });
     }
 
-    // 4. 最新体征摘要（用于健康分页顶部状态条）
-    const hm = healthMetrics || {};
+    // 4. 最新体征摘要（优先实时 REST 推送时间戳与体征）
     const vitals = {
       heartRate: hm.heartRate ? hm.heartRate.value : (todayIc.heartRate ?? null),
       restingHeartRate: hm.restingHeartRate ? hm.restingHeartRate.value : (todayIc.restingHeartRate ?? null),
       hrv: hm.hrv ? hm.hrv.value : (todayIc.hrv ?? null),
       spo2: hm.spo2 ? hm.spo2.value : (todayIc.spo2 ?? null),
       sleepHours: hm.sleepHours ? hm.sleepHours.value : (todayIc.sleepHours ?? null),
-      vo2Max: todayIc.vo2Max ?? (hm.vo2Max ? hm.vo2Max.value : null),
-      observedAt: (icloudData && icloudData.observedAt) || (hm.heartRate && hm.heartRate.observedAt) || '',
+      vo2Max: (hm.vo2Max ? hm.vo2Max.value : null) ?? (todayIc.vo2Max ?? null),
+      observedAt: (hm.heartRate && hm.heartRate.observedAt) || (icloudData && icloudData.observedAt) || '',
     };
 
     return {
@@ -685,6 +729,8 @@ class HealthFitnessTracker {
         latestKg: latestWeight ? latestWeight.kg : null,
         latestDay: latestWeight ? latestWeight.day : '',
         bodyFatPct: latestWeight ? latestWeight.bodyFatPct : null,
+        leanBodyMassKg,
+        fatMassKg,
         delta7dKg,
         bmi,
         heightCm,
