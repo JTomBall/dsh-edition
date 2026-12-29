@@ -1299,7 +1299,10 @@
           <div class="card-title">📚 常吃食物 &amp; 调料营养数据库 <span class="tag tag-green" id="hfFoodLibCount">0 条已建档</span></div>
           <div class="card-meta">拍照发给哈基米自动归类建档 · 支持按菜名/品牌/调料/低脂/高钠实时检索，点一下即可按份数记入今日饮食</div>
         </div>
-        <button class="btn-ghost" onclick="toggleHfFoodAddForm()">＋ 手动入库</button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn-ghost" onclick="hfSyncWaterAppleHealth()">💧 饮水→Apple健康</button>
+          <button class="btn-ghost" onclick="toggleHfFoodAddForm()">＋ 手动入库</button>
+        </div>
       </div>
       <div class="input-row" style="margin-bottom:8px;">
         <input id="hfFoodSearchIn" placeholder="🔍 检索食物、品牌、调料或备注（如：饺子 / 香醋 / 火鸡酱 / 零脂 / 高钠）…" oninput="renderFoodLibrary()" />
@@ -3040,6 +3043,14 @@ async function refreshHealthTab(toastOnOk) {
 function toggleHfFoodAddForm() {
   const b = document.getElementById('hfFoodAddBox');
   if (b) b.style.display = b.style.display === 'none' ? 'block' : 'none';
+}
+
+function hfSyncWaterAppleHealth() {
+  const raw = prompt('要同步写入 Apple 健康（水分）的毫升数（mL）：', '580');
+  if (raw == null) return;
+  const ml = Math.round(Number(String(raw).trim()));
+  if (!Number.isFinite(ml) || ml <= 0 || ml > 5000) return showToast('请输入 1~5000 之间的毫升数');
+  window.location.href = `shortcuts://run-shortcut?name=LogWater&input=text&text=${encodeURIComponent(String(ml))}`;
 }
 
 function renderFoodLibrary() {

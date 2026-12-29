@@ -5665,6 +5665,13 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         }
         return send(r && r.ok ? 200 : 400, r);
       }
+      if (u.pathname === '/go/water' && req.method === 'GET') {
+        const ml = Math.max(1, Math.min(5000, Math.round(Number(u.searchParams.get('ml') || 250))));
+        const target = `shortcuts://run-shortcut?name=LogWater&input=text&text=${encodeURIComponent(String(ml))}`;
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>写入 Apple 健康 · ${ml} mL</title><meta http-equiv="refresh" content="0;url=${target}"></head><body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;font-family:-apple-system,sans-serif;text-align:center;padding:24px;"><div><div style="font-size:44px;margin-bottom:10px;">💧</div><h2 style="margin:0 0 8px;">正在写入 Apple 健康：${ml} mL</h2><p style="color:#94a3b8;font-size:14px;margin:0 0 18px;">如未自动拉起「快捷指令」，点下方按钮即可写入</p><a href="${target}" style="display:inline-block;padding:12px 24px;border-radius:12px;background:#0ea5e9;color:#fff;font-weight:700;text-decoration:none;">💧 立即写入 ${ml} mL</a><script>setTimeout(function(){location.href=${JSON.stringify(target)};},120);</script></div></body></html>`);
+        return;
+      }
       if (u.pathname === '/api/health/fitness/dashboard' && req.method === 'GET') {
         const icloudData = readJsonSafe(path.join(USER_ACCOUNTS_DIR, 'health-icloud-days.json'), null);
         const hmLatest = (healthGuard && healthGuard.state && healthGuard.state.latest) || {};
