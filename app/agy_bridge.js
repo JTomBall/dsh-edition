@@ -293,6 +293,7 @@ function createAgyBridge(options = {}) {
     lastActiveAt: Number(persisted.lastActiveAt) || 0,
     history: Array.isArray(persisted.history) ? persisted.history.slice(0, 8) : [],
     deferredInterjections: Array.isArray(persisted.deferredInterjections) ? persisted.deferredInterjections.slice(-10) : [],
+    activeTurn: (persisted.activeTurn && typeof persisted.activeTurn === 'object' && persisted.activeTurn.prompt) ? persisted.activeTurn : null,
     usageWatch: {
       enabled: persistedWatch.enabled !== false, // 默认开启额度重置提醒（Telegram + Bark）
       pendingResets: persistedWatch.pendingResets && typeof persistedWatch.pendingResets === 'object' ? persistedWatch.pendingResets : {},
@@ -1780,38 +1781,60 @@ function createAgyBridge(options = {}) {
   }
 
   function resumeDeferredInterjections({ notifier } = {}) {
-    if (!notifier || !Array.isArray(state.deferredInterjections) || !state.deferredInterjections.length) {
-      return false;
-    }
+    if (!notifier) return false;
     const now = Date.now();
-    const fresh = state.deferredInterjections.filter((it) => it && it.prompt && it.chatId && (now - (Number(it.queuedAt) || 0) < 30 * 60 * 1000));
+    const interrupted = (state.activeTurn && state.activeTurn.prompt && state.activeTurn.chatId
+      && (now - (Number(state.activeTurn.startedAt) || 0) < 60 * 60 * 1000))
+      ? { ...state.activeTurn }
+      : null;
+    const rawDeferred = Array.isArray(state.deferredInterjections) ? state.deferredInterjections : [];
+    const fresh = rawDeferred.filter((it) => it && it.prompt && it.chatId && (now - (Number(it.queuedAt) || 0) < 30 * 60 * 1000));
+    state.activeTurn = null;
     state.deferredInterjections = [];
     saveState();
-    if (!fresh.length) return false;
-    const last = fresh[fresh.length - 1];
-    const mergedPrompt = fresh.length === 1
-      ? `[大肥鱼刚刚热重启完成，继续处理重启前主人的插话]\n${fresh[0].prompt}`
-      : `[大肥鱼刚刚热重启完成，继续处理重启前主人的 ${fresh.length} 条插话]\n`
-        + fresh.map((it, idx) => `${idx + 1}. ${it.prompt}`).join('\n');
-    const includeContext = fresh.some((it) => it.includeContext);
+    if (!interrupted && !fresh.length) return false;
+
+    const targetChatId = (fresh.length ? fresh[fresh.length - 1].chatId : interrupted.chatId);
+    const isLocked = fresh.length ? (fresh[fresh.length - 1].isLocked !== false) : (interrupted.isLocked !== false);
+    const includeContext = Boolean((interrupted && interrupted.includeContext) || fresh.some((it) => it.includeContext));
     const forceNew = fresh.some((it) => it.forceNew);
+
+    const blocks = [];
+    if (interrupted) {
+      blocks.push(
+        `[大肥鱼刚刚热重启完成 —— 检测到上一轮任务在回复送达前被中断，严禁停工！请立刻先对比最近日志、git status/diff 与上下文，查明上一轮工程是否已完成或半截中断，自动补全所有未完成工程并向主人汇报]\n`
+        + `• 被中断的原任务：${interrupted.prompt}`
+      );
+    }
+    if (fresh.length === 1) {
+      blocks.push(`[热重启前主人插话补充（同时顺手核对日志与上下文确认无未完成工程）]\n${fresh[0].prompt}`);
+    } else if (fresh.length > 1) {
+      blocks.push(
+        `[热重启前主人连续插话补充了 ${fresh.length} 条消息（同时顺手核对日志与上下文确认无未完成工程）]\n`
+        + fresh.map((it, idx) => `${idx + 1}. ${it.prompt}`).join('\n')
+      );
+    }
+    const mergedPrompt = blocks.join('\n\n');
+
     setImmediate(async () => {
       try {
         if (typeof notifier.sendTelegramMessage === 'function') {
-          await notifier.sendTelegramMessage(
-            fresh.length > 1
-              ? `🔄 热重启完成，正在自动续接重启前的 ${fresh.length} 条插话…`
-              : `🔄 热重启完成，正在自动续接你的插话：「${summarizeInterjectionPreview(fresh[0].prompt)}」…`,
-            { chatId: last.chatId, silent: true }
-          ).catch(() => {});
+          const notice = interrupted && fresh.length
+            ? `🔄 热重启恢复：检测到上轮任务被中断 + ${fresh.length} 条插话，正在自动比对日志/上下文并无缝续做…`
+            : (interrupted
+              ? `🔄 热重启恢复：检测到上轮任务「${summarizeInterjectionPreview(interrupted.prompt)}」在回复前被中断，正在自动比对日志/上下文继续完成未竟工程…`
+              : (fresh.length > 1
+                ? `🔄 热重启完成，正在自动续接重启前的 ${fresh.length} 条插话并核对未完成工程…`
+                : `🔄 热重启完成，正在自动续接你的插话：「${summarizeInterjectionPreview(fresh[0].prompt)}」…`));
+          await notifier.sendTelegramMessage(notice, { chatId: targetChatId, silent: true }).catch(() => {});
         }
         await runAndDeliver({
-          chatId: last.chatId,
+          chatId: targetChatId,
           prompt: mergedPrompt,
           notifier,
           forceNew,
           includeContext,
-          isLocked: last.isLocked !== false,
+          isLocked,
         });
       } catch (e) {
         log('agy_bridge resumeDeferredInterjections err: ' + ((e && e.message) || e));
@@ -1909,6 +1932,15 @@ function createAgyBridge(options = {}) {
 
     let typingTimer = null;
     setBusyFlag(true);
+    state.activeTurn = {
+      chatId: String(chatId || ''),
+      prompt: cleanPrompt.slice(0, 2000),
+      preview: summarizeInterjectionPreview(cleanPrompt),
+      startedAt: Date.now(),
+      isLocked: Boolean(isLocked),
+      includeContext: Boolean(includeContext),
+    };
+    saveState();
     const pulseTyping = () => {
       if (notifier && typeof notifier.sendChatAction === 'function') {
         notifier.sendChatAction('typing', chatId).catch(() => {});
@@ -1953,6 +1985,8 @@ function createAgyBridge(options = {}) {
     }
 
     if (!res.ok) {
+      state.activeTurn = null;
+      saveState();
       setBusyFlag(false);
       // 若是用户点击「⚡ 立即打断并切到这条」触发的中断，直接无缝切入排队插话，不发多余报错
       if (res.aborted && interruptRequestedForQueue && pendingInterjections.length > 0) {
@@ -2035,6 +2069,8 @@ function createAgyBridge(options = {}) {
       chatId,
       replyMarkup: buildReplyMarkup(isLocked),
     });
+    state.activeTurn = null;
+    saveState();
     setBusyFlag(false);
     res.directiveResults = directiveResults;
     if (onTurnComplete) {
