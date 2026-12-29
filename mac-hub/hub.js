@@ -7322,6 +7322,25 @@ async function unlockTicket() {
         const r = healthFitness.recordGymCheckin(body || {});
         return send(r && r.ok ? 200 : 400, r);
       }
+      if (u.pathname === '/api/qq/tts-egg' && req.method === 'POST') {
+        const remote = String((req.socket && req.socket.remoteAddress) || '');
+        if (!/^(?:127\.0\.0\.1|::1|::ffff:127\.0\.0\.1)$/.test(remote)) {
+          return send(403, { ok: false, error: 'localhost-only' });
+        }
+        const body = await readJsonBody(req);
+        const line = String(body.text || '').trim().slice(0, 80);
+        if (!line) return send(400, { ok: false, error: 'empty-text' });
+        const voiceRes = await synthesizeExternalVoice(line, { role: 'pet' });
+        if (!voiceRes || !voiceRes.audio) {
+          return send(503, { ok: false, error: 'tts-unavailable' });
+        }
+        res.writeHead(200, {
+          'Content-Type': voiceRes.mime || 'audio/mpeg',
+          'Content-Length': voiceRes.audio.length,
+        });
+        res.end(voiceRes.audio);
+        return;
+      }
       if (u.pathname === '/api/qq/restart' && req.method === 'POST') {
         try {
           const uid = typeof process.getuid === 'function' ? process.getuid() : 501;

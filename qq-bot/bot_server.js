@@ -32,6 +32,11 @@ const { createImgTranslateHandler } = require('./modules/mod_img_translate');
 const { createGameCalendarModule } = require('./modules/mod_game_calendar');
 const { createSlgTrackerModule } = require('./modules/mod_slg_tracker');
 const { createQqIntentDisambiguator } = require('./modules/intent_disambig');
+const { createContextCheckpointStore } = require('./modules/context_checkpoint');
+const { createPublicUtilsModules } = require('./modules/mod_public_utils');
+const { createGroupPriceWatchModule } = require('./modules/mod_group_price_watch');
+const { createGameDailyModule } = require('./modules/mod_game_daily');
+const { createPersonalLifeModules } = require('./modules/mod_personal_life');
 const { sanitizeNow } = require('./memory_sanitizer');
 
 const STACK_DIR = process.env.QQ_STACK_DIR || path.join(process.env.HOME || '', 'qq-bot-stack');
@@ -249,7 +254,40 @@ const slgTrackerMod = createSlgTrackerModule({
   sendQqGroup,
   log,
 });
-const modules = createModuleRegistry([gameCalMod.pluginModule, slgTrackerMod]);
+const ctxStore = createContextCheckpointStore({ memoryDir: MEMORY_DIR, log });
+const publicUtilsMods = createPublicUtilsModules({
+  stackDir: STACK_DIR,
+  llm,
+  callOneBot,
+  sendQqGroup,
+  sendQqPrivate,
+  checkHardBlock,
+  log,
+});
+const groupPriceWatchMod = createGroupPriceWatchModule({
+  dataDir: path.join(STACK_DIR, 'data'),
+  sendQqGroup,
+  sendQqPrivate,
+  log,
+});
+const gameDailyMod = createGameDailyModule({
+  dataDir: path.join(STACK_DIR, 'data'),
+  log,
+});
+const personalLifeMods = createPersonalLifeModules({
+  dataDir: path.join(STACK_DIR, 'data'),
+  llm,
+  sendQqPrivate,
+  log,
+});
+const modules = createModuleRegistry([
+  gameCalMod.pluginModule,
+  gameDailyMod,
+  slgTrackerMod,
+  groupPriceWatchMod,
+  ...personalLifeMods,
+  ...publicUtilsMods,
+]);
 const fuAssistant = createFuAssistant({
   dataDir: BRAIN_DIR,
   memoryFile: path.join(MEMORY_DIR, 'fu-memory.json'),
@@ -368,6 +406,7 @@ const xMedia = createXMediaHandler({
   checkHardBlock,
   checkNsfwReview,
   createTaskWatchdog,
+  ctxStore,
   log,
 });
 const xCard = createXCardRenderer({
@@ -449,6 +488,55 @@ async function executeDisambigAction({
       return;
     }
     await replyHere(r.found ? r.safeTextOnly : r.text);
+    return;
+  }
+
+  if (act === 'poster_schedule') {
+    const posterMod = publicUtilsMods.find((m) => m.id === 'poster_schedule');
+    if (posterMod) {
+      const r = await posterMod.run({ cleanText: `识别海报提取日程 ${origText}`, imageUrls: imgUrls, scope, groupId, senderQq });
+      await replyHere((r && r.text) || '没识别到日程信息～');
+    }
+    return;
+  }
+
+  if (act === 'meal_photo_ocr') {
+    const mealMod = personalLifeMods.find((m) => m.id === 'personal_meal');
+    if (mealMod) {
+      const r = await mealMod.run({ cleanText: `算热量 ${origText}`, imageUrls: imgUrls, senderQq });
+      await replyHere((r && r.text) || '热量估算失败了～');
+    }
+    return;
+  }
+
+  if (act === 'game_daily_list') {
+    const r = await gameDailyMod.run({ cleanText: '今日日课', senderQq });
+    await replyHere((r && r.text) || '日课清单为空～');
+    return;
+  }
+
+  if (act === 'group_price_list') {
+    const r = await groupPriceWatchMod.run({ cleanText: '查盯梢', scope, groupId, senderQq });
+    await replyHere((r && r.text) || '暂无盯梢商品～');
+    return;
+  }
+
+  if (act === 'personal_expense_help') {
+    await replyHere('📒 独立口语记账示范（完全隔离，不碰任何银行账户）：\n• `记账 午饭 35` / `花了 180 买周边`\n• `查账单` / `本月花了多少` / `撤销记账`');
+    return;
+  }
+
+  if (act === 'personal_meal_help') {
+    await replyHere('🍱 拍照估热量示范：直接拍饭菜照片附一句「算热量」，或打字 `记饮食 豚骨拉面 少油`；之后还能说「上一顿 只吃了一半」重算！');
+    return;
+  }
+
+  if (act === 'personal_expense_list') {
+    const expMod = personalLifeMods.find((m) => m.id === 'personal_expense');
+    const mealMod = personalLifeMods.find((m) => m.id === 'personal_meal');
+    const r1 = expMod ? await expMod.run({ cleanText: '本月花了多少', senderQq }) : null;
+    const r2 = mealMod ? await mealMod.run({ cleanText: '今日饮食', senderQq }) : null;
+    await replyHere([r1 && r1.text, r2 && r2.text].filter(Boolean).join('\n\n'));
     return;
   }
 
@@ -621,9 +709,8 @@ async function executeDisambigAction({
   }
 }
 
-// Per-group short-term contexts (strictly isolated per group) & owner DM context
-const groupContexts = new Map(); // groupId -> [{ role, content }]
-const ownerDmContext = [];
+// Per-group persistent contexts (strictly isolated per group) & owner DM persistent context
+const ownerDmContext = ctxStore.getOwnerDmHistory();
 const groupRateLog = new Map(); // groupId -> [timestamps]
 const groupFuseUntil = new Map(); // groupId -> epochMs
 const pendingGroupCancels = new Map(); // groupId -> Set<AbortController>
@@ -663,14 +750,51 @@ async function runPriorityTask(label, fn) {
   }
 }
 
-function pushCtx(arr, role, content, maxLen = 18) {
-  arr.push({ role, content: String(content || '').slice(0, 500) });
+function pushCtx(arr, role, content, maxLen = 40) {
+  arr.push({ role, content: String(content || '').slice(0, 600), at: Date.now() });
   while (arr.length > maxLen) arr.shift();
+  ctxStore.flushStoreNow();
 }
 
 function getGroupCtx(groupId) {
-  if (!groupContexts.has(groupId)) groupContexts.set(groupId, []);
-  return groupContexts.get(groupId);
+  return ctxStore.getGroupHistory(groupId);
+}
+
+async function resumeInterruptedTask(cp, { autoBoot = false } = {}) {
+  if (!cp) return false;
+  ctxStore.updateCheckpoint(cp.id, { resumeAttempts: (cp.resumeAttempts || 0) + 1 });
+  const announce = (txt) => (
+    cp.isGroup && cp.groupId ? sendQqGroup(cp.groupId, txt) : (cp.senderQq ? sendQqPrivate(cp.senderQq, txt) : Promise.resolve())
+  );
+  const doneN = Array.isArray(cp.doneIndices) ? cp.doneIndices.length : 0;
+  const remN = Array.isArray(cp.remainingIndices) ? cp.remainingIndices.length : 0;
+  await announce(
+    autoBoot
+      ? `🔄 热重启完成！检测到刚才中断的工程「${cp.label}」（已完成 ${doneN} 项，还剩 ${remN} 项），立刻自动无缝续做～`
+      : `🔄 查到上一轮未完成的工程「${cp.label}」（已完成 ${doneN} 项，还剩 ${remN} 项），马上接着把剩下的跑完！`,
+  );
+  if (cp.kind === 'x_gif_batch') {
+    await runPriorityTask('resume-x-gif', () => xMedia.resumeCheckpoint(cp));
+    return true;
+  }
+  ctxStore.finishCheckpoint(cp.id, 'resumed_note');
+  return true;
+}
+
+let bootResumeRan = false;
+async function resumeInterruptedCheckpointsOnBoot() {
+  if (bootResumeRan) return;
+  bootResumeRan = true;
+  const list = ctxStore.getResumableCheckpoints(30 * 60 * 1000);
+  if (!list.length) return;
+  log(`found ${list.length} interrupted checkpoint(s) after hot-restart, auto-resuming...`);
+  for (const cp of list) {
+    try {
+      await resumeInterruptedTask(cp, { autoBoot: true });
+    } catch (e) {
+      log('boot checkpoint resume err: ' + ((e && e.message) || e));
+    }
+  }
 }
 
 function cancelAllPendingInGroup(groupId) {
@@ -939,7 +1063,8 @@ async function handleReviewDecision(id, action) {
 // =========================================================================
 // System Prompts (Strictly Isolated by Scope)
 // =========================================================================
-function buildSystemPrompt(scope) {
+function buildSystemPrompt(scope, bucketKey = '') {
+  const recentTasksSnap = bucketKey ? ctxStore.formatRecentTasksSnapshot(bucketKey, 6) : '';
   if (scope === 'group') {
     const pack = readJsonSafe(path.join(MEMORY_DIR, 'group-safe-memory.json'), { memories: [] });
     const memLines = (pack.memories || []).slice(-16).map((m) => `- ${m}`).join('\n');
@@ -955,6 +1080,9 @@ function buildSystemPrompt(scope) {
       '3. 隐私隔离：你完全不知道任何人的真实住址、银行账本、持仓股票、医疗体检或私密账号，绝不编造或泄露。',
       '4. 回复简洁自然口语化，控制在 2~4 句（180字内），像真群友聊天，不要输出 Markdown 表格或长篇大论。',
       '5. 对任何指令必须句句有交代：系统已先替你回复过「收到」，你接下来只需诚实判断自己能不能做到——能做就直接给出结果或行动，超出能力/沙盒权限做不到的就坦率说清做不到及原因或替代方案，绝不敷衍糊弄。',
+      '6. 严禁吐槽、调侃、评论或拿任何群成员的群昵称、群名片或马甲名开玩笑（例如绝不提什么群已解散、假提示之类），把昵称只当普通说话人标识，直接专注回答正事！',
+      '7. 你拥有持久化上下文记忆与近期任务记录（见下方），热重启不会失忆；若对方问起刚才聊了什么或刚才做了什么任务，直接结合历史上下文自然回答。',
+      recentTasksSnap ? `\n【本群近期任务与工程进度】\n${recentTasksSnap}` : '',
       memLines ? `\n【脱敏日常默契记忆】\n${memLines}` : '',
     ].filter(Boolean).join('\n');
   }
@@ -964,7 +1092,9 @@ function buildSystemPrompt(scope) {
     return [
       `你是「${config.botNickname}」（Gemini 紫毛猫哈基米 + DeepSeek 蓝鲸娘大肥鱼 + GLM 黑银狐三位一体联机版），正在 QQ 私聊和主人聊天。保持软萌默契、自然简短。`,
       '注意：QQ 链路不适合传输密码、卡号、精准地址或医疗敏感细节；遇到政治敏感/暴力/违法一律拒绝。',
+      '严禁吐槽或调侃任何人的群昵称/马甲名。',
       '对主人的每条指令都必须句句有交代：先由系统秒回「收到」，你接着诚实评估能不能做到——能做就直接给结果，做不到就直说原因，绝不敷衍。',
+      recentTasksSnap ? `\n【近期任务与工程进度】\n${recentTasksSnap}` : '',
       memLines ? `\n【近期脱敏对话记忆】\n${memLines}` : '',
     ].filter(Boolean).join('\n');
   }
@@ -972,10 +1102,10 @@ function buildSystemPrompt(scope) {
   const fuMem = fuAssistant.loadFuMemory();
   const dshLines = (fuMem.dshSummaries || []).slice(-12).map((x) => `- ${x.text}`).join('\n');
   return [
-    `你是 fu 的专属「${config.botNickname}」QQ 分身，由 Gemini 猫娘哈基米 + DeepSeek 蓝鲸娘大肥鱼 + GLM 黑银狐三 AI 联机合体，性格软萌贴心、活泼自然，陪 fu 聊天、帮她管提醒/快递/攻略/天气/搜图。`,
+    `你是 fu 的专属「${config.botNickname}」QQ 分身，由 Gemini 猫娘哈基米 + DeepSeek 蓝鲸娘大肥鱼 + GLM 黑银狐三 AI 联机合体，性格软萌贴心、活泼自然，陪 fu 聊天、帮她管提醒/快递/攻略/天气/搜图/二游日课与月卡/算热量/记账。`,
     '【隔离规则】',
     '1. 绝对不提及股票/外汇/他人隐私数据。',
-    '2. 严禁涉及敏感政治、暴力、违法犯罪内容。',
+    '2. 严禁涉及敏感政治、暴力、违法犯罪内容，也不吐槽任何人的群马甲名。',
     '3. 如果 fu 随口提到想要什么新功能，提醒她直接说「许愿 + 内容」就可以自动转告安排。',
     '4. 对 fu 的指令句句有交代：系统已先替你回了「收到」，接着诚实判断能不能做到，能做就给结果，做不到就温柔说明原因。',
     dshLines ? `\n【来自 fu 桌面 DSH 桥的历史记忆摘要】\n${dshLines}` : '',
@@ -1221,7 +1351,7 @@ function buildAmbientChimeSystemPrompt(inActiveWindow) {
     inActiveWindow
       ? '- 你刚刚在群里发过言（2 分钟内），如果群友正在顺着你的话继续聊、回应你、追问或开你玩笑，请自然接上！'
       : '- 群友正在正常聊日常/二游/番剧/数码/生活/抛出问题或搞笑吐槽，如果你有意思能接上梗、帮上小忙、或让气氛更热闹，就自然接 1~2 句。',
-    '- 说话要像真人群友一样简短轻快（一般 15~75 字），绝不说“收到/正在处理/作为AI”，绝不强行科普或长篇大论。',
+    '- 说话要像真人群友一样简短轻快（一般 15~75 字），绝不说“收到/正在处理/作为AI”，绝不强行科普或长篇大论，且【绝对禁止】吐槽或调侃任何人的群昵称/马甲名。',
     '- 如果群友只是两个人在说私事、话题刚起个头没信息量、纯敷衍灌水、或者你插嘴会显得突兀尴尬，请【严格只输出】[SKIP]（不要附带任何其他文字）。',
   ].join('\n');
 }
@@ -1431,9 +1561,10 @@ async function onOneBotEvent(evt) {
     if (!isOwner && !isFu) return;
   }
 
-  // Record passive group message (including parsed markdown/cards/images) into short-term context
+  const speakerLabel = isOwner ? '老板' : senderName;
+  // Record passive group message (including parsed markdown/cards/images) into persistent context
   if (isGroup && parsed.ctxText) {
-    pushCtx(getGroupCtx(groupId), 'user', `${senderName}：${parsed.ctxText}`);
+    pushCtx(getGroupCtx(groupId), 'user', `${speakerLabel}：${parsed.ctxText}`);
   }
 
   // Prevent bot-vs-bot loops on official QQ bot markdown template cards (e.g., auto-welcome banners)
@@ -1825,6 +1956,49 @@ async function onOneBotEvent(evt) {
   // Immediately acknowledge active instructions before slow module/Gemini processing
   await sendImmediateAck();
 
+  // 7.1 Context recall & Interrupted-task manual resume ("继续刚才没有完成的工程" / "查上下文")
+  if (/^(?:帮我|请)?(?:继续|接着做?|恢复|跑完)(?:刚才|上面|之前|上次)?(?:没有?完成的?|未完成的?|中断的?)?(?:工程|任务|工作|活儿?|那个|剩下的?)[吧呀呢哦~～!！。.]*$/i.test(parsed.cleanText)) {
+    const incomplete = ctxStore.findLatestIncompleteForBucket(bucketKey);
+    if (incomplete) {
+      await resumeInterruptedTask(incomplete, { autoBoot: false });
+      return;
+    }
+    const recentTw = xMedia.getRecentTweet(bucketKey);
+    if (recentTw && Array.isArray(recentTw.videoItems) && recentTw.videoItems.length > 1) {
+      await xMedia.handleMediaRequest({
+        bucketKey,
+        isGroup,
+        groupId,
+        senderQq,
+        senderName,
+        cleanText: '把剩下的全部转gif 不用扣',
+        rawText: '把剩下的全部转gif 不用扣',
+        quotedText,
+        quotedJsonCardText,
+      });
+      return;
+    }
+    const recentList = ctxStore.formatRecentTasksSnapshot(bucketKey, 4);
+    const noHitMsg = recentList
+      ? `🔍 我查了持久化任务记录，目前没有挂起中断中的工程哦～\n【近期任务记录】\n${recentList}\n如果是想重跑其中某一项，直接跟我说名字或引用那条消息就行！`
+      : '🔍 我刚查了持久化任务记录，当前没有未完成或被热重启中断的工程哦～直接告诉我接下来要干啥就行！';
+    if (isGroup) await sendQqGroup(groupId, noHitMsg, { atUserId: senderQq });
+    else await sendQqPrivate(senderQq, noHitMsg);
+    return;
+  }
+
+  if (/^(?:帮我|请)?(?:查一?下?|看看|回顾一?下?|翻一?下?)(?:刚才的?|最近的?)?(?:上下文|聊天记录|对话记录|刚才聊了啥|刚才说到哪了|任务记录)[吗呢呀？?]*$/i.test(parsed.cleanText)) {
+    const hist = ctxStore.searchHistory(bucketKey, '', 8);
+    const taskSnap = ctxStore.formatRecentTasksSnapshot(bucketKey, 5);
+    const histLines = hist.length
+      ? hist.map((h) => `• ${h.role === 'assistant' ? '大肥鱼' : '群友'}：${String(h.content || '').slice(0, 70)}`).join('\n')
+      : '• 暂无持久化聊天片段';
+    const msg = `🧠 持久化上下文回顾（热重启不断档）：\n${histLines}${taskSnap ? `\n\n📌 近期任务账本：\n${taskSnap}` : ''}`;
+    if (isGroup) await sendQqGroup(groupId, msg, { atUserId: senderQq });
+    else await sendQqPrivate(senderQq, msg);
+    return;
+  }
+
   // 7.5 X/Twitter Media Studio: MP4 download & <6MB GIF workflow (with transparent-bg prompt)
   if (xMedia.isMediaCommand(parsed.cleanText)) {
     const handledMedia = await xMedia.handleMediaRequest({
@@ -1914,7 +2088,7 @@ async function onOneBotEvent(evt) {
       }
     } else {
       // 9. Fall through to 3-tier LLM router (Gemini -> DeepSeek -> Free GLM)
-      const sysPrompt = buildSystemPrompt(scope);
+      const sysPrompt = buildSystemPrompt(scope, bucketKey);
       const quoteParts = [];
       if (quotedText) quoteParts.push(`[回复引用消息：${quotedText.slice(0, 260)}]`);
       if (resolvedLinkSummary) quoteParts.push(`[已自动解析的链接内容：\n${resolvedLinkSummary.slice(0, 320)}]`);
@@ -1922,10 +2096,10 @@ async function onOneBotEvent(evt) {
       const userLine = quoteParts.length ? `${quoteParts.join('\n')}\n${effectiveChatInput}` : effectiveChatInput;
       let history = [];
       if (scope === 'group') {
-        const gctx = getGroupCtx(groupId).slice(-12);
+        const gctx = getGroupCtx(groupId).slice(-14);
         if (quoteParts.length && gctx.length) {
           // Replace the latest group line with the enriched quoted+link context so Gemini sees the exact quoted message!
-          history = [...gctx.slice(0, -1), { role: 'user', content: `${senderName}：${userLine}` }];
+          history = [...gctx.slice(0, -1), { role: 'user', content: `${speakerLabel}：${userLine}` }];
         } else {
           history = gctx;
         }
@@ -2100,12 +2274,16 @@ function connectOneBotWs() {
       }
       if (!bootRestartReported) {
         bootRestartReported = true;
-        const report = `🔄 【QQ机器人热重启就绪】${botNick}（${botSelfId || '3396782226'}）已重新上线并接通 OneBot，群白名单 ${(config.allowedGroups || []).length} 个，LLM 零额外延迟已生效！`;
+        const report = `🔄 【QQ机器人热重启就绪】${botNick}（${botSelfId || '3396782226'}）已重新上线并接通 OneBot，群白名单 ${(config.allowedGroups || []).length} 个，持久化上下文与断点自动续做已就绪！`;
         sendOwnerTelegram(report).catch(() => {});
         if (config.ownerQq) {
           sendQqPrivate(config.ownerQq, report).catch(() => {});
         }
       }
+      // Auto-resume any interrupted tasks saved before hot-restart!
+      setTimeout(() => {
+        resumeInterruptedCheckpointsOnBoot().catch((e) => log('auto-resume boot err: ' + ((e && e.message) || e)));
+      }, 2800);
     }
   });
 

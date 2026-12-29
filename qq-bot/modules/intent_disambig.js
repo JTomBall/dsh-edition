@@ -178,9 +178,19 @@ function createQqIntentDisambiguator({ ttlMs = DEFAULT_TTL_MS } = {}) {
             matchRe: /(?:搜图|出处|画师|搜番|原图|识图)/i,
           },
           {
+            action: 'poster_schedule',
+            label: '识别活动海报 / 课表提取日程并生成 .ics 文件',
+            matchRe: /(?:海报|课表|日程|排期|ics|时间)/i,
+          },
+          {
+            action: 'meal_photo_ocr',
+            label: '估算图中食物热量与三大营养素（记入今日饮食）',
+            matchRe: /(?:热量|卡路里|饮食|食物|吃)/i,
+          },
+          {
             action: 'game_pass_ocr',
             label: '识别二游小月卡 / 大月卡截图并自动记账',
-            matchRe: /(?:月卡|大月卡|战令|记账|通行证)/i,
+            matchRe: /(?:月卡|大月卡|战令|通行证)/i,
           },
           {
             action: 'slg_box_ocr',
@@ -332,10 +342,15 @@ function createQqIntentDisambiguator({ ttlMs = DEFAULT_TTL_MS } = {}) {
     // 9. Vague "记一下 / 帮我记个东西" without content
     if (AMBIG_RECORD_VAGUE_RE.test(s)) {
       const opts = [];
+      if (scope === 'fu_dm' || scope === 'owner_dm') {
+        opts.push({ action: 'personal_expense_help', label: '记一笔消费账（如「记账 午饭 35」）', matchRe: /(?:记账|消费|花了|花钱|账单)/i });
+        opts.push({ action: 'personal_meal_help', label: '记一顿饮食热量（拍照或打字估卡路里）', matchRe: /(?:饮食|热量|吃饭|卡路里)/i });
+      }
       if (scope === 'fu_dm') {
         opts.push({ action: 'fu_remind_help', label: '新建定时提醒（如「明天10点提醒我抢票」）', matchRe: /(?:提醒|闹钟|定时)/i });
-        opts.push({ action: 'fu_parcel_help', label: '记一笔在途快递单号', matchRe: /(?:快递|包裹|单号)/i });
+        opts.push({ action: 'fu_parcel_help', label: '记一笔在途快递并追踪实时物流', matchRe: /(?:快递|包裹|物流|单号)/i });
       }
+      opts.push({ action: 'game_daily_list', label: '查看 / 打卡今日二游日课清单', matchRe: /(?:日课|清体力|打卡)/i });
       opts.push({ action: 'game_pass_help', label: '登记二游小月卡 / 大月卡倒计时', matchRe: /(?:月卡|大月卡|战令|二游)/i });
       opts.push({ action: 'slg_help', label: '绑定三谋 / 率土区服或设攻城提醒', matchRe: /(?:三谋|率土|区服|攻城|打城)/i });
       return openChoice(bucketKey, senderQq, {
@@ -350,9 +365,14 @@ function createQqIntentDisambiguator({ ttlMs = DEFAULT_TTL_MS } = {}) {
     // 10. Vague "看看清单 / 查状态 / 有啥待办"
     if (AMBIG_STATUS_LIST_RE.test(s)) {
       const opts = [
-        { action: 'game_pass_list', label: '查看我的二游月卡与日历订阅', matchRe: /(?:二游|月卡|日历|订阅)/i },
+        { action: 'game_daily_list', label: '查看今日二游日课打卡清单', matchRe: /(?:日课|清体力|打卡)/i },
+        { action: 'game_pass_list', label: '查看我的二游月卡与日历订阅', matchRe: /(?:月卡|日历|订阅)/i },
         { action: 'slg_overview', label: '查看我的三谋 / 率土区服与攻城排期', matchRe: /(?:三谋|率土|区服|攻城)/i },
+        { action: 'group_price_list', label: '查看当前公共商品补货/降价盯梢清单', matchRe: /(?:盯梢|补货|商品)/i },
       ];
+      if (scope === 'fu_dm' || scope === 'owner_dm') {
+        opts.unshift({ action: 'personal_expense_list', label: '查看我的独立本月账单与今日饮食热量', matchRe: /(?:账单|开销|饮食|热量)/i });
+      }
       if (scope === 'fu_dm') {
         opts.unshift({ action: 'fu_list_all', label: '查看我的定时提醒、在途快递与邮件摘要', matchRe: /(?:提醒|快递|邮件|待办)/i });
       }

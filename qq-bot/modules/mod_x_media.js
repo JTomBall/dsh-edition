@@ -30,6 +30,7 @@ function createXMediaHandler({
   checkHardBlock,
   checkNsfwReview,
   createTaskWatchdog = null,
+  ctxStore = null,
   log,
 }) {
   const sharedHostDir = path.join(stackDir, 'llbot_config', 'shared_media');
@@ -421,10 +422,40 @@ function createXMediaHandler({
     return true;
   }
 
-  async function finalizeGifJob(job, mode) {
+  async function finalizeGifJob(job, mode, { existingCpId = '', preDoneIndices = [] } = {}) {
     const list = Array.isArray(job.items) && job.items.length
       ? job.items
       : [{ mp4Path: job.mp4Path, mp4Name: job.mp4Name, mp4Bytes: job.mp4Bytes, mediaIndex: job.mediaIndex || 1 }];
+    const bucketKey = job.isGroup ? `g:${job.groupId}` : `u:${job.senderQq}`;
+    const doneSet = new Set(preDoneIndices);
+    const allIndices = list.map((x) => x.mediaIndex);
+    const cp = ctxStore && typeof ctxStore.startCheckpoint === 'function'
+      ? ctxStore.startCheckpoint({
+          id: existingCpId || undefined,
+          kind: 'x_gif_batch',
+          bucketKey,
+          isGroup: job.isGroup,
+          groupId: job.groupId,
+          senderQq: job.senderQq,
+          senderName: job.senderName,
+          label: `X 动图批量转 GIF（@${(job.tw && job.tw.screenName) || 'x'}，共 ${list.length} 个）`,
+          payload: {
+            mode,
+            mediaTotal: job.mediaTotal || list.length,
+            tw: job.tw ? { id: job.tw.id, screenName: job.tw.screenName, url: job.tw.url } : {},
+            items: list.map((it) => ({
+              mp4Path: it.mp4Path,
+              mp4Name: it.mp4Name,
+              mp4Bytes: it.mp4Bytes,
+              mediaIndex: it.mediaIndex,
+              sourceUrl: it.sourceUrl || '',
+            })),
+          },
+          doneIndices: [...doneSet],
+          remainingIndices: allIndices.filter((idx) => !doneSet.has(idx)),
+        })
+      : null;
+
     const watchdog = typeof createTaskWatchdog === 'function'
       ? createTaskWatchdog({
           taskName: `X 动图批量转 GIF（共 ${list.length} 个）`,
@@ -435,14 +466,39 @@ function createXMediaHandler({
           initialStage: `准备处理第 1/${list.length} 个`,
         })
       : null;
-    let okCount = 0;
+    let okCount = doneSet.size;
     try {
       for (let i = 0; i < list.length; i++) {
-        const sent = await finalizeSingleGifItem(job, list[i], mode, watchdog);
-        if (sent) okCount++;
+        const it = list[i];
+        if (doneSet.has(it.mediaIndex)) continue;
+        // Re-download MP4 if temp file was cleaned up before resume
+        if ((!it.mp4Path || !fs.existsSync(it.mp4Path)) && it.sourceUrl) {
+          const mp4Name = it.mp4Name || `x_${(job.tw && job.tw.id) || 'resume'}_p${it.mediaIndex}_${Date.now()}.mp4`;
+          it.mp4Path = path.join(sharedHostDir, mp4Name);
+          it.mp4Name = mp4Name;
+          it.mp4Bytes = await downloadFile(it.sourceUrl, it.mp4Path);
+        }
+        const sent = await finalizeSingleGifItem(job, it, mode, watchdog);
+        if (sent) {
+          okCount++;
+          doneSet.add(it.mediaIndex);
+          if (cp && ctxStore) {
+            ctxStore.updateCheckpoint(cp.id, {
+              doneIndices: [...doneSet],
+              remainingIndices: allIndices.filter((idx) => !doneSet.has(idx)),
+            });
+          }
+        }
         if (i < list.length - 1) {
           await new Promise((r) => setTimeout(r, 700));
         }
+      }
+      if (cp && ctxStore) {
+        const rem = allIndices.filter((idx) => !doneSet.has(idx));
+        ctxStore.finishCheckpoint(cp.id, rem.length ? 'partial' : 'done', {
+          doneIndices: [...doneSet],
+          remainingIndices: rem,
+        });
       }
       if (list.length > 1) {
         const doneMsg = `✅ 批量转换完成：已成功发出 ${okCount}/${list.length} 个 GIF${okCount < list.length ? '（失败项见上方提示）' : '，全部搞定！'}`;
@@ -455,6 +511,24 @@ function createXMediaHandler({
     } finally {
       if (watchdog) watchdog.stop();
     }
+  }
+
+  async function resumeCheckpoint(cp) {
+    if (!cp || cp.kind !== 'x_gif_batch' || !cp.payload || !Array.isArray(cp.payload.items)) return false;
+    const job = {
+      items: cp.payload.items,
+      tw: cp.payload.tw || { id: 'resume', screenName: 'x', url: '' },
+      mediaTotal: cp.payload.mediaTotal || cp.payload.items.length,
+      isGroup: Boolean(cp.isGroup),
+      groupId: cp.groupId || '',
+      senderQq: cp.senderQq || '',
+      senderName: cp.senderName || '',
+    };
+    await finalizeGifJob(job, cp.payload.mode || 'keep', {
+      existingCpId: cp.id,
+      preDoneIndices: Array.isArray(cp.doneIndices) ? cp.doneIndices : [],
+    });
+    return true;
   }
 
   async function sendMp4Job(job, multiTip = '') {
@@ -669,6 +743,7 @@ function createXMediaHandler({
             mp4Name,
             mp4Bytes,
             mediaIndex: chosenIdx,
+            sourceUrl: chosenVideo.url,
             width: chosenVideo.width || 0,
             height: chosenVideo.height || 0,
           });
@@ -756,6 +831,7 @@ function createXMediaHandler({
     hasPendingChoice,
     handlePendingChoice,
     handleMediaRequest,
+    resumeCheckpoint,
   };
 }
 
