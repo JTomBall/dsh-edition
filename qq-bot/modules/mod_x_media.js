@@ -687,10 +687,10 @@ function createXMediaHandler({
         reason: nsfw.reason,
         originalPrompt: cleanText,
         fullText: `请求下载 X 媒体（@${tw.screenName}）：${tw.url}\n${tw.rawText || ''}`,
-        textOnlyFallback: `该 X 媒体带敏感标记，已交老板审核：${tw.url}`,
+        textOnlyFallback: `该 X 媒体带敏感标记，已提交管理员审核：${tw.url}`,
         imageUrl: tw.imageUrl || '',
       });
-      await sendQqGroup(groupId, '这条 X 媒体带敏感/擦边标记，怕封号我先发给老板 Telegram 审核啦～');
+      await sendQqGroup(groupId, '这条 X 媒体带敏感/擦边标记，怕封号我先提交管理员审核啦～');
       return true;
     }
 

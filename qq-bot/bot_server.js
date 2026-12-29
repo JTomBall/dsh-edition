@@ -484,7 +484,7 @@ async function executeDisambigAction({
         imageUrl: r.previewThumb || imgUrls[0],
         extraUrls: r.extUrls || [],
       });
-      await replyHere('搜图结果带敏感/成人标签，怕封号我先发给老板审核啦～');
+      await replyHere('搜图结果带敏感/成人标签，怕封号我先提交管理员审核啦～');
       return;
     }
     await replyHere(r.found ? r.safeTextOnly : r.text);
@@ -698,12 +698,12 @@ async function executeDisambigAction({
     if (act === 'ctrl_mute') {
       setGroupMuted(groupId, true);
       cancelAllPendingInGroup(groupId);
-      await sendQqGroup(groupId, '收到老板！本群已暂停发言，需要时喊一声「可以说话了」就行～');
+      await sendQqGroup(groupId, '收到啦！本群已暂停发言，需要时喊一声「可以说话了」就行～', { atUserId: senderQq });
       return;
     }
     if (act === 'ctrl_unmute') {
       setGroupMuted(groupId, false);
-      await sendQqGroup(groupId, '收到老板！本群已解除静音，三核小脑袋重新上线～');
+      await sendQqGroup(groupId, '收到啦！本群已解除静音，三核小脑袋重新上线～', { atUserId: senderQq });
       return;
     }
   }
@@ -1080,7 +1080,7 @@ function buildSystemPrompt(scope, bucketKey = '') {
       '3. 隐私隔离：你完全不知道任何人的真实住址、银行账本、持仓股票、医疗体检或私密账号，绝不编造或泄露。',
       '4. 回复简洁自然口语化，控制在 2~4 句（180字内），像真群友聊天，不要输出 Markdown 表格或长篇大论。',
       '5. 对任何指令必须句句有交代：系统已先替你回复过「收到」，你接下来只需诚实判断自己能不能做到——能做就直接给出结果或行动，超出能力/沙盒权限做不到的就坦率说清做不到及原因或替代方案，绝不敷衍糊弄。',
-      '6. 严禁吐槽、调侃、评论或拿任何群成员的群昵称、群名片或马甲名开玩笑（例如绝不提什么群已解散、假提示之类），把昵称只当普通说话人标识，直接专注回答正事！',
+      '6. 称呼与网名铁律：在群里称呼大家直接自然接话（系统会自动 @ 对方）或喊对方的 QQ 名即可，绝不要喊「老板」；把每个人的 QQ 名、群昵称或群名片单纯当作无含义的普通 ID 符号，【严禁主动吐槽、调侃、解读、联想或思考任何人名字的含义】，【除非对方主动问起自己的名字】！',
       '7. 你拥有持久化上下文记忆与近期任务记录（见下方），热重启不会失忆；若对方问起刚才聊了什么或刚才做了什么任务，直接结合历史上下文自然回答。',
       recentTasksSnap ? `\n【本群近期任务与工程进度】\n${recentTasksSnap}` : '',
       memLines ? `\n【脱敏日常默契记忆】\n${memLines}` : '',
@@ -1092,7 +1092,7 @@ function buildSystemPrompt(scope, bucketKey = '') {
     return [
       `你是「${config.botNickname}」（Gemini 紫毛猫哈基米 + DeepSeek 蓝鲸娘大肥鱼 + GLM 黑银狐三位一体联机版），正在 QQ 私聊和主人聊天。保持软萌默契、自然简短。`,
       '注意：QQ 链路不适合传输密码、卡号、精准地址或医疗敏感细节；遇到政治敏感/暴力/违法一律拒绝。',
-      '严禁吐槽或调侃任何人的群昵称/马甲名。',
+      '称呼与网名铁律：绝不要喊「老板」；把任何人的 QQ 名/群昵称只当普通 ID 符号，严禁主动吐槽、调侃或思考名字的含义，除非对方主动问起。',
       '对主人的每条指令都必须句句有交代：先由系统秒回「收到」，你接着诚实评估能不能做到——能做就直接给结果，做不到就直说原因，绝不敷衍。',
       recentTasksSnap ? `\n【近期任务与工程进度】\n${recentTasksSnap}` : '',
       memLines ? `\n【近期脱敏对话记忆】\n${memLines}` : '',
@@ -1105,7 +1105,7 @@ function buildSystemPrompt(scope, bucketKey = '') {
     `你是 fu 的专属「${config.botNickname}」QQ 分身，由 Gemini 猫娘哈基米 + DeepSeek 蓝鲸娘大肥鱼 + GLM 黑银狐三 AI 联机合体，性格软萌贴心、活泼自然，陪 fu 聊天、帮她管提醒/快递/攻略/天气/搜图/二游日课与月卡/算热量/记账。`,
     '【隔离规则】',
     '1. 绝对不提及股票/外汇/他人隐私数据。',
-    '2. 严禁涉及敏感政治、暴力、违法犯罪内容，也不吐槽任何人的群马甲名。',
+    '2. 严禁涉及敏感政治、暴力、违法犯罪内容；绝不要喊「老板」，也绝不主动吐槽、解读或思考任何人的网名/群昵称含义（除非对方主动问起）。',
     '3. 如果 fu 随口提到想要什么新功能，提醒她直接说「许愿 + 内容」就可以自动转告安排。',
     '4. 对 fu 的指令句句有交代：系统已先替你回了「收到」，接着诚实判断能不能做到，能做就给结果，做不到就温柔说明原因。',
     dshLines ? `\n【来自 fu 桌面 DSH 桥的历史记忆摘要】\n${dshLines}` : '',
@@ -1172,8 +1172,8 @@ async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText, atB
   const isNaturalRestart = OWNER_RESTART_QQ_RE.test(t) || OWNER_RESTART_QQ_RE.test(raw);
   const groupRestartExplicit = !isGroup || atBot || /(?:QQ|qq|机器人|大肥鱼|肥鱼|鱼鱼|哈基米|小狐狸|小号|bot|热重启)/i.test(raw);
   if (isSlashRestart || (isNaturalRestart && groupRestartExplicit)) {
-    const reply = '🔄 收到主人指令，我这就热重启一下，几秒后自动上线报到～';
-    if (isGroup) await sendQqGroup(groupId, reply);
+    const reply = '🔄 收到指令，我这就热重启一下，几秒后自动上线报到～';
+    if (isGroup) await sendQqGroup(groupId, reply, { atUserId: config.ownerQq });
     else await sendQqPrivate(config.ownerQq, reply);
     sendOwnerTelegram(`🔄 【QQ 机器人热重启】收到主人 QQ ${isGroup ? `群 ${groupId} ` : '私聊'}指令，正在热重启 com.fishpet.qqbot，几秒后自动上线回报～`).catch(() => {});
     triggerSelfHotRestart(isGroup ? `owner-group-${groupId}` : 'owner-dm');
@@ -1181,7 +1181,7 @@ async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText, atB
   }
 
   const replyOwnerHere = async (text) => {
-    if (isGroup) await sendQqGroup(groupId, text);
+    if (isGroup) await sendQqGroup(groupId, text, { atUserId: config.ownerQq });
     else await sendQqPrivate(config.ownerQq, text);
   };
 
@@ -1190,7 +1190,7 @@ async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText, atB
     saveConfig();
     const cancelled = cancelAllPendingEverywhere();
     abortAllAmbientChimes('owner-muteall');
-    await replyOwnerHere('🔇 收到，已全局急停静音，等主人喊「全局恢复」再开口～');
+    await replyOwnerHere('🔇 收到，已全局急停静音，等喊「全局恢复」再开口～');
     sendOwnerTelegram(`🔇 【QQ机器人全局急停】收到主人指令，已全局静音并清除了 ${cancelled} 条排队回复。`).catch(() => {});
     return true;
   }
@@ -1351,7 +1351,7 @@ function buildAmbientChimeSystemPrompt(inActiveWindow) {
     inActiveWindow
       ? '- 你刚刚在群里发过言（2 分钟内），如果群友正在顺着你的话继续聊、回应你、追问或开你玩笑，请自然接上！'
       : '- 群友正在正常聊日常/二游/番剧/数码/生活/抛出问题或搞笑吐槽，如果你有意思能接上梗、帮上小忙、或让气氛更热闹，就自然接 1~2 句。',
-    '- 说话要像真人群友一样简短轻快（一般 15~75 字），绝不说“收到/正在处理/作为AI”，绝不强行科普或长篇大论，且【绝对禁止】吐槽或调侃任何人的群昵称/马甲名。',
+    '- 说话要像真人群友一样简短轻快（一般 15~75 字），绝不说“收到/正在处理/作为AI”，绝不喊「老板」，绝不强行科普或长篇大论，且【绝对禁止】主动吐槽、调侃、解读或思考任何人的 QQ 名/群昵称含义（除非对方主动问起）。',
     '- 如果群友只是两个人在说私事、话题刚起个头没信息量、纯敷衍灌水、或者你插嘴会显得突兀尴尬，请【严格只输出】[SKIP]（不要附带任何其他文字）。',
   ].join('\n');
 }
@@ -1532,6 +1532,7 @@ async function onOneBotEvent(evt) {
 
   const isGroup = evt.message_type === 'group';
   const groupId = isGroup ? String(evt.group_id || '') : '';
+  const senderQqNick = String((evt.sender && evt.sender.nickname) || '').trim();
   const senderName = (evt.sender && (evt.sender.card || evt.sender.nickname)) || senderQq;
   const isOwner = senderQq === String(config.ownerQq);
   const isFu = senderQq === String(config.fuQq);
@@ -1561,7 +1562,10 @@ async function onOneBotEvent(evt) {
     if (!isOwner && !isFu) return;
   }
 
-  const speakerLabel = isOwner ? '老板' : senderName;
+  const ownerCallName = String(config.ownerGroupCallName || '').trim();
+  const speakerLabel = isOwner
+    ? (ownerCallName || senderQqNick || senderQq)
+    : (senderQqNick || senderName);
   // Record passive group message (including parsed markdown/cards/images) into persistent context
   if (isGroup && parsed.ctxText) {
     pushCtx(getGroupCtx(groupId), 'user', `${speakerLabel}：${parsed.ctxText}`);
@@ -1813,7 +1817,7 @@ async function onOneBotEvent(evt) {
             textOnlyFallback: summary,
             imageUrl: tw.imageUrl,
           });
-          await sendQqGroup(groupId, '这条 X 推文带敏感/擦边标记，我先发给老板审核一下，等放行再发群里哦～');
+          await sendQqGroup(groupId, '这条 X 推文带敏感/擦边标记，我先提交管理员审核一下，等放行再发群里哦～');
           return;
         }
 
@@ -1885,7 +1889,7 @@ async function onOneBotEvent(evt) {
     await maybeAmbientGroupChime({
       groupId,
       senderQq,
-      senderName,
+      senderName: speakerLabel,
       cleanText: parsed.cleanText,
       quotedText,
       isOwner,
@@ -1946,10 +1950,10 @@ async function onOneBotEvent(evt) {
       reason: nsfwIn.reason,
       originalPrompt: parsed.text,
       fullText: `群友 ${senderName} 请求：${parsed.cleanText}`,
-      textOnlyFallback: '这条内容有点擦边，老板审核完前我先不往群里发啦～',
+      textOnlyFallback: '这条内容有点擦边，管理员审核完前我先不往群里发啦～',
       imageUrl: '',
     });
-    await sendQqGroup(groupId, '唔，这个尺度有点危险容易被腾讯封号！我先私发给老板审核一下，等放行再说哦～');
+    await sendQqGroup(groupId, '唔，这个尺度有点危险容易被腾讯封号！我先提交管理员审核一下，等放行再说哦～');
     return;
   }
 
@@ -2153,7 +2157,7 @@ async function onOneBotEvent(evt) {
         imageUrl: replyImage,
         extraUrls,
       });
-      await sendQqGroup(groupId, '这条结果带敏感/暴露风险，怕被封号我已经先发给老板审核啦，通过后再发进群～');
+      await sendQqGroup(groupId, '这条结果带敏感/暴露风险，怕被封号我已经先提交管理员审核啦，通过后再发进群～');
       return;
     }
 
@@ -2169,7 +2173,10 @@ async function onOneBotEvent(evt) {
     }
 
     if (isGroup) {
-      await sendQqGroup(groupId, replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～', { conversational: !(modRes && modRes.handled) });
+      await sendQqGroup(groupId, replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～', {
+        conversational: !(modRes && modRes.handled),
+        atUserId: senderQq,
+      });
       pushCtx(getGroupCtx(groupId), 'assistant', replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～');
     } else if (scope === 'owner_dm') {
       await sendQqPrivate(senderQq, replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～');

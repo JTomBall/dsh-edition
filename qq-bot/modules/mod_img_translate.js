@@ -185,7 +185,7 @@ function createImgTranslateHandler({
           textOnlyFallback: mergedBlocks.map((b) => `• ${b.zh}`).join('\n'),
           imageUrl: imgUrl,
         });
-        await sendQqGroup(groupId, '这张嵌字图带擦边/敏感文字，怕封号我先发给老板 Telegram 审核啦～');
+        await sendQqGroup(groupId, '这张嵌字图带擦边/敏感文字，怕封号我先提交管理员审核啦～');
         return true;
       }
 

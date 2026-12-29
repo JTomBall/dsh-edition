@@ -249,7 +249,7 @@ function createQqIntentDisambiguator({ ttlMs = DEFAULT_TTL_MS } = {}) {
         isGroup,
         zeroLabel: '先不改，保持现状',
         zeroMode: 'cancel',
-        question: '老板，你想调整本群哪一项发言/监听开关？',
+        question: '你想调整本群哪一项发言/监听开关？',
         options: [
           { action: 'ctrl_chime_on', label: '开启本群无 @ 自然接茬监听', matchRe: /(?:开.*接茬|开.*监听|允许接茬)/i },
           { action: 'ctrl_chime_off', label: '关闭本群无 @ 自然接茬（仅 @ 才回）', matchRe: /(?:关.*接茬|关.*监听|停止接茬)/i },
