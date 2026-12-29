@@ -52,6 +52,32 @@ const EXTRA_ALIASES = [
   { id: 'nikke', re: /nikke|妮姬|胜利女神/i },
 ];
 
+// Official launch / anniversary MM-DD anchors for annual first-charge double-bonus reset reminders
+const GAME_ANNIV_MMDD = {
+  wuwa: '05-23',
+  genshin: '09-28',
+  starrail: '04-26',
+  zzz: '07-04',
+  hi3: '09-28',
+  reverse1999: '05-31',
+  arknights: '05-01',
+  endfield: '01-22',
+  gf2: '12-21',
+  bluearchive: '08-03',
+  nikke: '11-04',
+  azurpromilia: '06-01',
+  silverpalace: '11-01',
+};
+
+function computeNextAnnivDate(mmdd, todayYmd) {
+  const m = String(mmdd || '').match(/^(\d{2})-(\d{2})$/);
+  if (!m) return '';
+  const year = Number(String(todayYmd).slice(0, 4));
+  const candThisYear = `${year}-${m[1]}-${m[2]}`;
+  if (candThisYear >= todayYmd) return candThisYear;
+  return `${year + 1}-${m[1]}-${m[2]}`;
+}
+
 const CN_NUM_MAP = {
   '零': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5,
   '六': 6, '七': 7, '八': 8, '九': 9, '十': 10,
@@ -122,6 +148,7 @@ function createGameCalendarModule({
   stackDir,
   llm,
   sendQqPrivate,
+  sendQqGroup,
   log = () => {},
 } = {}) {
   const dataDir = path.join(stackDir, 'data', 'game-calendar');
@@ -159,6 +186,7 @@ function createGameCalendarModule({
       subscribedGames: [],
       monthlyPasses: {},
       battlePasses: {},
+      doubleTopups: {},
       mpNeverBuy: [],
       bpNeverBuy: [],
       lastDailyRemindDate: '',
@@ -172,6 +200,7 @@ function createGameCalendarModule({
       subscribedGames: Array.isArray(saved.subscribedGames) ? saved.subscribedGames : [],
       monthlyPasses: saved.monthlyPasses && typeof saved.monthlyPasses === 'object' ? saved.monthlyPasses : {},
       battlePasses: saved.battlePasses && typeof saved.battlePasses === 'object' ? saved.battlePasses : {},
+      doubleTopups: saved.doubleTopups && typeof saved.doubleTopups === 'object' ? saved.doubleTopups : {},
       mpNeverBuy: Array.isArray(saved.mpNeverBuy) ? saved.mpNeverBuy : [],
       bpNeverBuy: Array.isArray(saved.bpNeverBuy) ? saved.bpNeverBuy : [],
     };
@@ -422,6 +451,153 @@ function createGameCalendarModule({
     return null;
   }
 
+  // Universal Anniversary First-Charge Double-Bonus ("648双倍 / 首充双倍") Reminder Intent
+  function isDoubleTopupIntent(cleanText) {
+    const t = String(cleanText || '').trim();
+    if (!t || t.length > 100) return null;
+    const hasDoubleKw = /(?:首充双倍|648\s*双倍|328\s*双倍|198\s*双倍|双倍重置|双倍提醒|买.*双倍|双倍.*买|双倍.*已买|双倍.*买了)/i.test(t);
+    if (!hasDoubleKw) return null;
+
+    const gids = matchGamesInText(t);
+    // 1. Query list
+    if (/^(?:帮我|请)?(?:查一?下?|看看|查看|我的)?(?:首充|648)?双倍(?:提醒|订阅|列表|状态)?[吗呢呀？?]*$/i.test(t)) {
+      return { kind: 'list_double' };
+    }
+    // 2. Confirm purchased OR cancel -> permanently terminate this cycle's reminders!
+    if (/(?:已经|已)?买(?:了|完|好|过)|(?:已购|买了|买完了|买好了)|(?:取消|关闭|停掉|别提醒|不用提醒|终止)/.test(t)
+      && !/提醒我.*买|实装前.*买|前瞻.*买/.test(t)) {
+      return { kind: 'done_double', gids };
+    }
+    // 3. Subscribe / add watch
+    if (gids.length) {
+      const tierMatch = t.match(/(648|328|198|98|30|6|全档|全套|首充)\s*双倍/);
+      const tierLabel = tierMatch ? `${tierMatch[1]}双倍` : '648/首充双倍';
+      return { kind: 'add_double', gids, tierLabel };
+    }
+    return { kind: 'help_double' };
+  }
+
+  function formatDoubleTopupList(qq) {
+    const prof = loadUserProfile(qq);
+    const items = Object.values(prof.doubleTopups || {});
+    if (!items.length) {
+      return [
+        '💎 你还没有开启任何「二游周年庆首充双倍」防错过提醒哦～',
+        '直接说一句就能设好（全群成员独立隔离）：',
+        '• `提醒我鸣潮周年庆前买648双倍`',
+        '• `订阅原神首充双倍提醒` / `提醒我崩铁周年庆买双倍`',
+        '👉 周年庆前瞻与版本实装前会自动提醒你；确认说一句「鸣潮648双倍买了」即永久终止！',
+      ].join('\n');
+    }
+    const lines = ['💎 你的二游周年庆首充双倍防错过提醒：'];
+    for (const it of items) {
+      const st = it.purchased
+        ? '✅ 已确认购买（本周期提醒已永久终止）'
+        : `🔔 守护中（目标周年节点约 ${it.nextAnnivDate || '待定'} · 前瞻 + 实装前提醒）`;
+      lines.push(`• ${it.gameName}【${it.tierLabel || '648双倍'}】：${st}`);
+    }
+    lines.push('\n💡 买完后直接回一句「XX双倍买了」就会永久终止该游戏本轮提醒～');
+    return lines.join('\n');
+  }
+
+  function startDoubleTopupScheduler() {
+    const tick = async () => {
+      try {
+        const now = Date.now();
+        const jst = new Date(now + 9 * 3600 * 1000);
+        const hr = jst.getUTCHours();
+        if (hr < 10 || hr > 21) return;
+        const today = getJstTodayYmd(now);
+        const snap = calService.getSnapshot();
+        const allEvs = Array.isArray(snap && snap.events) ? snap.events : [];
+
+        const files = fs.readdirSync(dataDir).filter((f) => /^user-.+\.json$/.test(f));
+        for (const fn of files) {
+          const qq = fn.replace(/^user-/, '').replace(/\.json$/, '');
+          const prof = loadUserProfile(qq);
+          const watches = prof.doubleTopups || {};
+          let dirty = false;
+
+          for (const gid of Object.keys(watches)) {
+            const w = watches[gid];
+            if (!w || !w.active || w.purchased) continue;
+            if (!w.triggered || typeof w.triggered !== 'object') w.triggered = {};
+
+            const due = [];
+            // Layer 1: Dynamic gameCalendar anniversary livestream / version events
+            const annivTarget = w.nextAnnivDate || computeNextAnnivDate(GAME_ANNIV_MMDD[gid], today);
+            const windowStart = annivTarget ? addDaysYmd(annivTarget, -45) : '';
+            const windowEnd = annivTarget ? addDaysYmd(annivTarget, 20) : '';
+            const gameEvs = allEvs.filter((e) => {
+              if (!e || e.gameId !== gid || !e.date) return false;
+              const title = String(e.title || '');
+              const inSeason = windowStart && windowEnd && e.date >= windowStart && e.date <= windowEnd;
+              return inSeason || /周年|anniversary|首充|双倍/i.test(title);
+            });
+            for (const ev of gameEvs) {
+              const title = String(ev.title || '');
+              const isLive = ev.category === 'preview' || ev.category === 'livestream' || /前瞻|直播|特别节目/i.test(title);
+              const isVer = ev.category === 'version' || /版本|更新|上线|实装|周年/i.test(title);
+              if (isLive) {
+                for (const off of [-1, 0]) {
+                  if (addDaysYmd(ev.date, off) === today) {
+                    due.push({ key: `dyn:live:${ev.date}:${off}`, stage: off === 0 ? '周年庆前瞻当天' : '周年庆前瞻前1天', detail: `「${title}」（${ev.date}）` });
+                  }
+                }
+              } else if (isVer) {
+                for (const off of [-3, -1, 0]) {
+                  if (addDaysYmd(ev.date, off) === today) {
+                    due.push({ key: `dyn:ver:${ev.date}:${off}`, stage: off === 0 ? '周年庆版本实装当天（最后机会！）' : `周年庆版本实装前 ${Math.abs(off)} 天`, detail: `「${title}」（${ev.date}）` });
+                  }
+                }
+              }
+            }
+
+            // Layer 2: Fallback dates relative to official anniversary date
+            if (!due.length && annivTarget) {
+              const fbOffsets = [
+                { off: -28, tag: '前瞻窗口预告' },
+                { off: -18, tag: '周年庆前瞻期提醒' },
+                { off: -8, tag: '实装前1周提醒' },
+                { off: -3, tag: '实装前3天提醒' },
+                { off: -1, tag: '实装前最后1天冲刺' },
+              ];
+              for (const fb of fbOffsets) {
+                if (addDaysYmd(annivTarget, fb.off) === today) {
+                  due.push({ key: `fb:${annivTarget}:${fb.off}`, stage: fb.tag, detail: `预计周年节点 ${annivTarget}` });
+                }
+              }
+            }
+
+            const fresh = due.find((x) => !w.triggered[x.key]);
+            if (!fresh) continue;
+
+            w.triggered[fresh.key] = now;
+            dirty = true;
+            const msg = [
+              `💎 【${w.gameName} ${w.tierLabel || '648双倍'} 防错过提醒 · ${fresh.stage}】`,
+              `周年庆节点临近（${fresh.detail}），首充双倍即将重置！记得赶在版本实装前把「${w.tierLabel || '648双倍'}」买掉哦～`,
+              `👉 买完后直接回我一句「${w.gameName}双倍买了」，本周期提醒就会立刻永久终止，绝不重复打扰！`,
+            ].join('\n');
+
+            if (w.isGroup && w.groupId && typeof sendQqGroup === 'function') {
+              await sendQqGroup(String(w.groupId), msg, { atUserId: qq }).catch(() => {});
+            } else if (typeof sendQqPrivate === 'function') {
+              await sendQqPrivate(String(qq), msg).catch(() => {});
+            }
+            log(`double-topup reminder sent qq=${qq} game=${gid} key=${fresh.key}`);
+          }
+
+          if (dirty) saveUserProfile(qq, prof);
+        }
+      } catch (e) {
+        log('double-topup scheduler err: ' + ((e && e.message) || e));
+      }
+    };
+    const t = setInterval(tick, 30 * 60 * 1000);
+    if (t.unref) t.unref();
+  }
+
   function isCalendarQueryIntent(cleanText) {
     const t = String(cleanText || '').trim();
     if (!t || t.length > 56) return false;
@@ -501,20 +677,100 @@ function createGameCalendarModule({
 
   function start() {
     try { calService.start(); } catch (e) { log('calService start err: ' + ((e && e.message) || e)); }
+    startDoubleTopupScheduler();
   }
 
   const pluginModule = {
     id: 'game_calendar_pass',
-    name: '二游日历与月卡战令管家',
+    name: '二游日历、月卡战令与周年双倍管家',
     scope: ['group', 'owner_dm', 'fu_dm'],
     match: ({ cleanText, imageUrls = [], scope }) => {
+      if (isDoubleTopupIntent(cleanText)) return true;
       if (isPassRecordIntent(cleanText, imageUrls, scope)) return true;
       if (isSubscriptionIntent(cleanText)) return true;
       if (isCalendarQueryIntent(cleanText)) return true;
       return false;
     },
-    run: async ({ cleanText, imageUrls = [], scope, senderQq }) => {
+    run: async ({ cleanText, imageUrls = [], scope, senderQq, groupId }) => {
       const uid = String(senderQq || 'anon');
+      // 0) Universal Anniversary First-Charge Double-Bonus ("648双倍 / 首充双倍") Watch
+      const dtIntent = isDoubleTopupIntent(cleanText);
+      if (dtIntent) {
+        if (dtIntent.kind === 'list_double') {
+          return { text: formatDoubleTopupList(uid) };
+        }
+        if (dtIntent.kind === 'help_double') {
+          return {
+            text: [
+              '💎 「二游周年庆首充双倍」防错过提醒用法（支持全主流二游）：',
+              '• 开启提醒：`提醒我鸣潮周年庆前买648双倍` / `订阅原神首充双倍提醒`',
+              '• 确认终止：`鸣潮648双倍买了`（确认一次立刻永久终止本轮全部提醒）',
+              '• 查看状态：`查双倍提醒`',
+            ].join('\n'),
+          };
+        }
+        const prof = loadUserProfile(uid);
+        const today = getJstTodayYmd();
+        if (dtIntent.kind === 'done_double') {
+          const targetGids = dtIntent.gids.length
+            ? dtIntent.gids
+            : Object.keys(prof.doubleTopups || {}).filter((k) => prof.doubleTopups[k] && !prof.doubleTopups[k].purchased);
+          if (!targetGids.length) {
+            return { text: '💎 你当前没有进行中的首充双倍提醒哦～' };
+          }
+          const closedNames = [];
+          for (const gid of targetGids) {
+            if (!prof.doubleTopups[gid]) {
+              prof.doubleTopups[gid] = {
+                gameId: gid,
+                gameName: getGameName(gid),
+                tierLabel: '648/首充双倍',
+                nextAnnivDate: computeNextAnnivDate(GAME_ANNIV_MMDD[gid], today),
+                active: false,
+                purchased: true,
+                purchasedAt: Date.now(),
+                triggered: {},
+              };
+            } else {
+              prof.doubleTopups[gid].active = false;
+              prof.doubleTopups[gid].purchased = true;
+              prof.doubleTopups[gid].purchasedAt = Date.now();
+            }
+            closedNames.push(getGameName(gid));
+          }
+          saveUserProfile(uid, prof);
+          return {
+            text: `✅ 收到！已确认你买完【${closedNames.join('、')}】首充双倍，本周期周年庆前瞻与实装前提醒已全部永久终止，绝不再打扰～`,
+          };
+        }
+        if (dtIntent.kind === 'add_double') {
+          const lines = [];
+          for (const gid of dtIntent.gids) {
+            const gName = getGameName(gid);
+            const nextAnniv = computeNextAnnivDate(GAME_ANNIV_MMDD[gid], today);
+            ensureSubscribed(prof, gid);
+            prof.doubleTopups[gid] = {
+              gameId: gid,
+              gameName: gName,
+              tierLabel: dtIntent.tierLabel || '648双倍',
+              nextAnnivDate: nextAnniv,
+              isGroup: scope === 'group',
+              groupId: scope === 'group' ? String(groupId || '') : '',
+              active: true,
+              purchased: false,
+              purchasedAt: 0,
+              createdAt: Date.now(),
+              triggered: {},
+            };
+            lines.push(`• ${gName}【${dtIntent.tierLabel || '648双倍'}】：已绑定周年庆前瞻 + 实装前双层提醒（预计周年节点 ${nextAnniv || '随官方动态追踪'}）`);
+          }
+          saveUserProfile(uid, prof);
+          return {
+            text: `💎 已帮你开启周年庆首充双倍防错过提醒：\n${lines.join('\n')}\n\n👉 以后只要买完回我一句「${getGameName(dtIntent.gids[0])}双倍买了」，我就立刻永久终止本轮提醒～`,
+          };
+        }
+      }
+
       // 1) Pass logging or querying (isolated per QQ user)
       const passIntent = isPassRecordIntent(cleanText, imageUrls, scope);
       if (passIntent) {

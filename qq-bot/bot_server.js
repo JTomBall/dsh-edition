@@ -278,6 +278,7 @@ const gameCalMod = createGameCalendarModule({
   stackDir: STACK_DIR,
   llm,
   sendQqPrivate,
+  sendQqGroup,
   log,
 });
 gameCalMod.start();
