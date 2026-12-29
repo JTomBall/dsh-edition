@@ -228,6 +228,39 @@ async function sendQqPrivate(userId, text, { imageUrl = '' } = {}) {
   return Boolean(r && (r.status === 'ok' || r.retcode === 0));
 }
 
+async function sendQqGroupNotice(groupId, content, {
+  image = '',
+  pinned = false,
+  confirmRequired = false,
+  tipWindow = false,
+  sendNewMember = false,
+} = {}) {
+  const gid = Number(groupId);
+  const safeContent = scrubOutboundPrivacy(String(content || '').trim()).slice(0, 2000);
+  if (!gid || !safeContent) return { ok: false, error: 'missing groupId or content' };
+  const payload = {
+    group_id: gid,
+    content: safeContent,
+    pinned: Boolean(pinned),
+    confirm_required: Boolean(confirmRequired),
+    tip_window: Boolean(tipWindow),
+    send_new_member: Boolean(sendNewMember),
+  };
+  if (image) payload.image = String(image).trim();
+  const r = await callOneBot('_send_group_notice', payload);
+  const ok = Boolean(r && (r.status === 'ok' || r.retcode === 0));
+  log(`group notice send group=${gid} pinned=${payload.pinned} ok=${ok} msg=${(r && r.message) || ''}`);
+  return { ok, retcode: r && r.retcode, message: (r && (r.wording || r.message)) || '', data: r && r.data };
+}
+
+async function getQqGroupNotices(groupId) {
+  const gid = Number(groupId);
+  if (!gid) return { ok: false, notices: [] };
+  const r = await callOneBot('_get_group_notice', { group_id: gid });
+  const ok = Boolean(r && (r.status === 'ok' || r.retcode === 0) && Array.isArray(r.data));
+  return { ok, notices: ok ? r.data : [], message: (r && (r.wording || r.message)) || '' };
+}
+
 // =========================================================================
 // Subsystems: LLM Router, Review Store, Modules, Fu Assistant, Rate Limit
 // =========================================================================
@@ -1163,7 +1196,7 @@ function triggerSelfHotRestart(reason = 'manual') {
   return true;
 }
 
-async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText, atBot = false }) {
+async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText, atBot = false, imageUrls = [], replyMsgId = '' }) {
   const t = String(cleanText || rawText || '').trim();
   const raw = String(rawText || t).trim();
   if (!t) return false;
@@ -1256,6 +1289,65 @@ async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText, atB
     const msg = '🤫 【QQ群智能接茬已关闭】现在仅响应 @点名、回复我、以及明确工具/链接指令。';
     sendOwnerTelegram(msg).catch(() => {});
     await replyOwnerHere('🤫 收到～我先乖乖潜水听着，有事直接喊我就好！');
+    return true;
+  }
+  // Owner-only Group Admin Powers: publish group notice, list notices, set essence message
+  const noticeMatch = t.match(/^(?:\/notice|(?:帮我)?(?:发|发布|发一条|发个)(置顶)?(?:群)?公告(?:（(置顶|弹窗|需确认)）)?)\s*[：:\s]*([\s\S]+)$/i);
+  if (noticeMatch) {
+    const targetGid = isGroup ? groupId : ((config.allowedGroups || [])[0] || '');
+    if (!targetGid) {
+      await replyOwnerHere('还没绑定目标白名单群号，请在群里喊我或先加入白名单哦～');
+      return true;
+    }
+    const pinned = Boolean(noticeMatch[1] || (noticeMatch[2] && /置顶/.test(noticeMatch[2])));
+    const tipWindow = Boolean(noticeMatch[2] && /弹窗/.test(noticeMatch[2]));
+    const confirmRequired = Boolean(noticeMatch[2] && /确认/.test(noticeMatch[2]));
+    const bodyText = String(noticeMatch[3] || '').trim();
+    if (!bodyText) {
+      await replyOwnerHere('公告正文是空的哦，在「发群公告」后面直接写上内容就行～');
+      return true;
+    }
+    let img = Array.isArray(imageUrls) && imageUrls.length ? imageUrls[0] : '';
+    if (!img && replyMsgId) {
+      const q = await fetchQuotedMessageMedia(replyMsgId).catch(() => null);
+      if (q && q.imageUrls && q.imageUrls.length) img = q.imageUrls[0];
+    }
+    await replyOwnerHere(`📢 收到，正在发布${pinned ? '置顶' : ''}群公告…`);
+    const res = await sendQqGroupNotice(targetGid, bodyText, { image: img, pinned, confirmRequired, tipWindow });
+    if (res.ok) {
+      await replyOwnerHere(`✅ ${pinned ? '置顶' : ''}群公告已发布到群 ${targetGid}${img ? '（含配图）' : ''}！`);
+    } else {
+      await replyOwnerHere(`⚠️ 群公告发布失败：${res.message || `retcode=${res.retcode}`}`);
+    }
+    return true;
+  }
+  if (/^(?:\/notices|查群公告|看看群公告|最近群公告|群公告列表)$/i.test(t)) {
+    const targetGid = isGroup ? groupId : ((config.allowedGroups || [])[0] || '');
+    if (!targetGid) {
+      await replyOwnerHere('还没找到目标群号哦～');
+      return true;
+    }
+    const res = await getQqGroupNotices(targetGid);
+    if (!res.ok) {
+      await replyOwnerHere(`⚠️ 读取群公告失败：${res.message || '接口异常'}`);
+      return true;
+    }
+    const top = res.notices.slice(0, 3).map((n, i) => {
+      const rawTxt = String((n.message && n.message.text) || '')
+        .replace(/&nbsp;/g, ' ')
+        .replace(/&#10;/g, ' / ')
+        .replace(/<[^>]+>/g, '')
+        .trim();
+      const pinTag = n.settings && n.settings.pinned ? '[置顶] ' : '';
+      return `${i + 1}. ${pinTag}${rawTxt.slice(0, 90)}${rawTxt.length > 90 ? '…' : ''}`;
+    });
+    await replyOwnerHere(top.length ? `📢 群 ${targetGid} 最新群公告（共 ${res.notices.length} 条）：\n${top.join('\n')}` : `📢 群 ${targetGid} 暂无群公告。`);
+    return true;
+  }
+  if (isGroup && replyMsgId && /^(?:设精华|设为精华|加精|设个精华)$/i.test(t)) {
+    const r = await callOneBot('set_essence_msg', { message_id: Number(replyMsgId) });
+    const ok = Boolean(r && (r.status === 'ok' || r.retcode === 0));
+    await sendQqGroup(groupId, ok ? '⭐ 收到，已把这条消息设为群精华啦！' : `⚠️ 设精华失败：${(r && (r.wording || r.message)) || '未知原因'}`, { atUserId: config.ownerQq });
     return true;
   }
   return false;
@@ -1547,6 +1639,8 @@ async function onOneBotEvent(evt) {
       cleanText: parsed.cleanText,
       rawText: parsed.text,
       atBot: parsed.atBot,
+      imageUrls: parsed.imageUrls,
+      replyMsgId: parsed.replyMsgId,
     });
     if (handledCtrl) return;
   }
@@ -2424,6 +2518,26 @@ const server = http.createServer(async (req, res) => {
     const reason = String((body && body.reason) || 'api').slice(0, 60);
     const ok = triggerSelfHotRestart(reason);
     return send(200, { ok, restarting: true, reason });
+  }
+
+  if (u.pathname === '/api/group-notice' && req.method === 'GET') {
+    const gid = String(u.searchParams.get('groupId') || (config.allowedGroups || [])[0] || '').trim();
+    const r = await getQqGroupNotices(gid);
+    return send(r.ok ? 200 : 500, r);
+  }
+
+  if (u.pathname === '/api/group-notice' && req.method === 'POST') {
+    const body = await readBody(req);
+    const gid = String((body && body.groupId) || (config.allowedGroups || [])[0] || '').trim();
+    const content = String((body && body.content) || '').trim();
+    const r = await sendQqGroupNotice(gid, content, {
+      image: body && body.image,
+      pinned: Boolean(body && body.pinned),
+      confirmRequired: Boolean(body && body.confirmRequired),
+      tipWindow: Boolean(body && body.tipWindow),
+      sendNewMember: Boolean(body && body.sendNewMember),
+    });
+    return send(r.ok ? 200 : 500, r);
   }
 
   if (u.pathname === '/api/mute' && req.method === 'POST') {
