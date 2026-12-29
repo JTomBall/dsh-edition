@@ -241,6 +241,7 @@ function createUnifiedContextDb({
       return cachedSnapshot;
     }
     const today = jstTodayYmd(now);
+    const qqSynced = readJsonSafe(path.join(uaDir, 'qq-synced-summary.json'), null);
     const snap = {
       schemaVersion: 1,
       edition,
@@ -252,6 +253,7 @@ function createUnifiedContextDb({
       games: buildGames(today),
       finance: buildFinance(today),
       priceWatch: buildPriceWatch(),
+      qqSynced: qqSynced && qqSynced.data ? { memberCode: qqSynced.memberCode, pulledAt: qqSynced.pulledAt, ...qqSynced.data } : null,
     };
     cachedSnapshot = snap;
     lastBuildAt = now;
@@ -349,6 +351,21 @@ function createUnifiedContextDb({
     const wantPrice = /(?:盯梢|降价|补货|煤炉|mercari|ebay|商品监控)/i.test(q);
     if (wantPrice && snap.priceWatch && snap.priceWatch.brief) {
       sections.push('【商品盯梢数据】\n' + snap.priceWatch.brief);
+    }
+
+    // Merge user's own opt-in QQ-side bidirectional synced summary (when bound!)
+    if (snap.qqSynced) {
+      const qs = snap.qqSynced;
+      const qLines = [];
+      if (qs.dailyList && qs.dailyList.length) qLines.push(`• QQ端二游日课：${qs.dailyList.join(' ')}`);
+      if (qs.passes && qs.passes.length) qLines.push(`• QQ端月卡：${qs.passes.join('、')}`);
+      if (qs.doubleWatches && qs.doubleWatches.length) qLines.push(`• QQ端周年双倍提醒：${qs.doubleWatches.join('、')}`);
+      if (qs.slgServers && qs.slgServers.length) qLines.push(`• QQ端三谋/率土区服：${qs.slgServers.join('；')}`);
+      if (qs.fuReminders && qs.fuReminders.length) qLines.push(`• QQ端提醒：${qs.fuReminders.join('、')}`);
+      if (qs.activeParcels && qs.activeParcels.length) qLines.push(`• QQ端快递：${qs.activeParcels.join('、')}`);
+      if (qLines.length) {
+        sections.push(`【QQ 同步回流数据（${qs.memberCode || '已绑定'}）】\n` + qLines.join('\n'));
+      }
     }
 
     const full = sections.join('\n\n');

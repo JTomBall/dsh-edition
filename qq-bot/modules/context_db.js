@@ -258,6 +258,36 @@ function createQqUserSummaryDb({ stackDir, ownerQq = '', fuQq = '', log = () => 
     return { cleaned, applied };
   }
 
+  function updatePetSummary(qq, payload) {
+    const uid = String(qq || '').trim();
+    if (!uid || !payload) return false;
+    touchMember(uid, '', { incrementMsg: false });
+    const store = loadDossiers();
+    const rec = store.byQq[uid];
+    if (!rec) return false;
+    rec.petSummary = {
+      tags: Array.isArray(payload.tags) ? payload.tags.slice(0, 10) : [],
+      games: Array.isArray(payload.games) ? payload.games.slice(0, 12) : [],
+      summary: String(payload.summary || '').slice(0, 240),
+      mood: String(payload.mood || '').slice(0, 24),
+      shareInGroup: Boolean(payload.shareInGroup),
+      updatedAt: Number(payload.updatedAt || Date.now()),
+    };
+    saveDossiers(store);
+    return true;
+  }
+
+  function clearPetSummary(qq) {
+    const uid = String(qq || '').trim();
+    if (!uid) return false;
+    const store = loadDossiers();
+    if (store.byQq[uid]) {
+      delete store.byQq[uid].petSummary;
+      saveDossiers(store);
+    }
+    return true;
+  }
+
   function collectForUser(senderQq, { groupId = '', qqNick = '' } = {}) {
     const uid = String(senderQq || '').trim();
     if (!uid) return null;
@@ -344,6 +374,7 @@ function createQqUserSummaryDb({ stackDir, ownerQq = '', fuQq = '', log = () => 
       priceWatchTitles: pwItems.slice(0, 5).map((x) => x.title || x.url),
       fuReminders,
       notebook: dossier && Array.isArray(dossier.notebook) ? dossier.notebook : [],
+      petSummary: dossier && dossier.petSummary ? dossier.petSummary : null,
     };
 
     // Keep dossier's 1-line summary fresh
@@ -398,11 +429,19 @@ function createQqUserSummaryDb({ stackDir, ownerQq = '', fuQq = '', log = () => 
     return out.slice(0, 3);
   }
 
-  function formatSingleDossierLines(s, { includeNotebook = true } = {}) {
+  function formatSingleDossierLines(s, { includeNotebook = true, isGroupContext = false } = {}) {
     if (!s) return [];
     const lines = [];
     if (includeNotebook && Array.isArray(s.notebook) && s.notebook.length) {
       lines.push(`• 📒 记仇/偏好小本本（${s.notebook.length}条）：` + s.notebook.slice(-8).map((n) => `[${n.day || ''}·${n.tag}]${n.text}`).join('；'));
+    }
+    if (s.petSummary && (!isGroupContext || s.petSummary.shareInGroup)) {
+      const ps = s.petSummary;
+      const bits = [];
+      if (ps.games && ps.games.length) bits.push(`常玩:${ps.games.slice(0, 6).join('/')}`);
+      if (ps.tags && ps.tags.length) bits.push(`标签:${ps.tags.slice(0, 6).join('/')}`);
+      if (ps.summary) bits.push(ps.summary);
+      if (bits.length) lines.push(`• 🐾 桌宠自愿同步印象：${bits.join(' ｜ ')}`);
     }
     if (s.dailyList.length) lines.push(`• 今日二游日课：${s.dailyList.join(' ')}`);
     if (s.passes.length) lines.push(`• 月卡倒计时：${s.passes.join('、')}`);
@@ -444,7 +483,10 @@ function createQqUserSummaryDb({ stackDir, ownerQq = '', fuQq = '', log = () => 
     }
 
     // 2. Speaker's own dossier + module summary (always concise; expanded with full notebook when personal query or has notes)
-    const selfLines = formatSingleDossierLines(self, { includeNotebook: isPersonalQuery || (self.notebook && self.notebook.length > 0) });
+    const selfLines = formatSingleDossierLines(self, {
+      includeNotebook: isPersonalQuery || (self.notebook && self.notebook.length > 0),
+      isGroupContext: Boolean(groupId),
+    });
     if (selfLines.length || isPersonalQuery) {
       sections.push(
         `【当前说话人专属档案：${self.memberCode}（${self.qqNick}）${isPersonalQuery ? ' · 已触发个人向反查' : ''}】\n`
@@ -456,7 +498,7 @@ function createQqUserSummaryDb({ stackDir, ownerQq = '', fuQq = '', log = () => 
     for (const refQq of referencedQqs) {
       const target = collectForUser(refQq, { groupId });
       if (!target) continue;
-      const tLines = formatSingleDossierLines(target, { includeNotebook: true });
+      const tLines = formatSingleDossierLines(target, { includeNotebook: true, isGroupContext: Boolean(groupId) });
       sections.push(
         `【反查被提及群友档案：${target.memberCode}（${target.qqNick}）】\n`
         + (tLines.length ? tLines.join('\n') : '• 他的小本本里暂时还是空白哦～')
@@ -509,6 +551,8 @@ function createQqUserSummaryDb({ stackDir, ownerQq = '', fuQq = '', log = () => 
     touchMember,
     addNotebookNote,
     deleteNotebookNote,
+    updatePetSummary,
+    clearPetSummary,
     extractAndApplyDossierTags,
     collectForUser,
     findReferencedQqs,

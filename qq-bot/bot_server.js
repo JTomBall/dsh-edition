@@ -39,6 +39,7 @@ const { createGameDailyModule } = require('./modules/mod_game_daily');
 const { createPersonalLifeModules } = require('./modules/mod_personal_life');
 const { createVisionBridge } = require('./modules/mod_vision_bridge');
 const { createQqUserSummaryDb } = require('./modules/context_db');
+const { createPetSyncRelay } = require('./modules/pet_sync_relay');
 const { sanitizeNow } = require('./memory_sanitizer');
 
 const STACK_DIR = process.env.QQ_STACK_DIR || path.join(process.env.HOME || '', 'qq-bot-stack');
@@ -339,6 +340,15 @@ const fuAssistant = createFuAssistant({
   log,
 });
 fuAssistant.startScheduler(config.fuQq);
+const petSyncRelay = createPetSyncRelay({
+  stackDir: STACK_DIR,
+  port: Number(config.petSyncRelayPort || 18799),
+  fuQq: config.fuQq,
+  qqUserSummaryDb,
+  fuAssistant,
+  log,
+});
+petSyncRelay.start();
 const TASK_WATCHDOG_LADDER_MS = [30_000, 45_000, 60_000, 90_000, 120_000];
 const TASK_WATCHDOG_MAX_STRIKES = TASK_WATCHDOG_LADDER_MS.length;
 
@@ -1223,6 +1233,7 @@ function triggerSelfHotRestart(reason = 'manual') {
   try { saveConfig(); } catch {}
   setTimeout(() => {
     try { if (obWs) obWs.close(); } catch {}
+    try { petSyncRelay.close(); } catch {}
     try { server.close(); } catch {}
     process.exit(0);
   }, 650);
@@ -2137,9 +2148,48 @@ async function onOneBotEvent(evt) {
     return;
   }
 
-  // 7.15 群友编号档案 & 记仇小本本快捷指令（记小本本 / 记仇 / 翻小本本 / 群友编号表 / 删小本本）
+  // 7.15 群友编号档案 & 记仇小本本 + 桌宠自愿联动绑定码（生成桌宠绑定码 / 查桌宠同步 / 解绑桌宠同步）
   {
     const ct = String(parsed.cleanText || '').trim();
+    if (/^(?:帮我|请)?(?:生成|获取|来一个|要一个)?桌宠(?:记忆)?(?:联动|同步)?绑定码$|^绑定桌宠$/i.test(ct)) {
+      const r = petSyncRelay.generateBindCode({ qq: senderQq, qqNick: speakerLabel });
+      const msg = r.ok
+        ? [
+            `🔗 【桌宠脱敏联动 · 一次性绑定码】`,
+            `• 你的专属编号：${r.memberCode}（${r.isFu ? 'Fu 专属私密隔离池，默认绝不进公开群' : '群友自愿脱敏印象模式'}）`,
+            `• 6 位绑定码：${r.bindCode}（${r.expiresMinutes} 分钟内有效，用完即废）`,
+            `• 中继地址：${r.publicUrl}`,
+            `💡 在桌面大肥鱼「设置 → QQ 记忆联动」里粘贴绑定码开启即可（绝不上传原始聊天记录，只同步脱敏兴趣与游戏标签，随时可「解绑桌宠同步」一键清空）！`,
+          ].join('\n')
+        : `⚠️ 生成绑定码失败：${r.error}`;
+      if (isGroup) await sendQqGroup(groupId, msg, { atUserId: senderQq });
+      else await sendQqPrivate(senderQq, msg);
+      return;
+    }
+    if (/^(?:帮我|请)?(?:解绑|解除|取消|关闭)桌宠(?:记忆)?(?:联动|同步|绑定)?$/i.test(ct)) {
+      const r = petSyncRelay.unbindByQq(senderQq);
+      const msg = r.hadBinding
+        ? '🔓 已彻底解绑你的桌宠同步令牌，并立刻清空云端所有脱敏同步印象～'
+        : '🔓 你当前没有绑定桌宠同步哦～';
+      if (isGroup) await sendQqGroup(groupId, msg, { atUserId: senderQq });
+      else await sendQqPrivate(senderQq, msg);
+      return;
+    }
+    if (/^(?:帮我|请)?(?:查一?下?|查看|看看)?(?:我的)?桌宠(?:记忆)?(?:联动|同步)(?:状态)?$/i.test(ct)) {
+      const st = petSyncRelay.getBindingStatusForQq(senderQq);
+      const msg = st.bound
+        ? [
+            `🔗 你的桌宠联动状态（${st.memberCode} · 已绑定 ✅）`,
+            `• 隔离模式：${st.scope === 'fu_private' ? 'Fu 专属私密池（仅私聊可见）' : (st.shareInGroup ? '群聊脱敏印象可见' : '仅本人私聊可见')}`,
+            `• 绑定设备：${st.deviceName}`,
+            `• 最近同步：${st.lastSyncAt ? new Date(st.lastSyncAt).toLocaleString('zh-CN', { timeZone: 'Asia/Tokyo' }) : '尚未推送过摘要'}`,
+            `• 随时发「解绑桌宠同步」可一键撤销并清空。`,
+          ].join('\n')
+        : '🔗 你尚未绑定桌宠同步哦（默认关闭）～想开启直接发「生成桌宠绑定码」即可！';
+      if (isGroup) await sendQqGroup(groupId, msg, { atUserId: senderQq });
+      else await sendQqPrivate(senderQq, msg);
+      return;
+    }
     if (/^(?:帮我|请)?(?:看看|查一?下|查看)?(?:群友编号表|群友档案目录|小本本目录|所有小本本)[吗呢呀？?]*$/i.test(ct)) {
       const txt = qqUserSummaryDb.formatAllDossiersListText();
       if (isGroup) await sendQqGroup(groupId, txt, { atUserId: senderQq });
