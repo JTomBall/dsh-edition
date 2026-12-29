@@ -646,7 +646,7 @@ function createPhonePcGuard({
       sleepSession: { ...state.sleepSession },
       lastCheckedAt: state.lastCheckedAt,
       lastSensorUpdatedAt: state.lastSensorUpdatedAt || 0,
-      sensorStaleMin: state.lastSensorUpdatedAt ? Math.max(0, Math.round((now - state.lastSensorUpdatedAt) / 60000)) : null,
+      sensorStaleMin: state.lastSensorUpdatedAt ? Math.max(0, Math.round((Date.now() - state.lastSensorUpdatedAt) / 60000)) : null,
     };
   }
 
