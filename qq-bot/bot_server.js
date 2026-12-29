@@ -1341,25 +1341,57 @@ async function onOneBotEvent(evt) {
 // =========================================================================
 let bootRestartReported = false;
 
+let connectWatchdogTimer = null;
+
+function scheduleOneBotReconnect(delayMs = 5000) {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectOneBotWs();
+  }, delayMs);
+}
+
 function connectOneBotWs() {
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
+  }
+  if (connectWatchdogTimer) {
+    clearTimeout(connectWatchdogTimer);
+    connectWatchdogTimer = null;
+  }
+  if (obWs) {
+    try { obWs.close(); } catch {}
+    obWs = null;
   }
   const token = loadOneBotToken();
   const wsUrl = token
     ? `${config.onebotWsUrl}${config.onebotWsUrl.includes('?') ? '&' : '?'}access_token=${encodeURIComponent(token)}`
     : config.onebotWsUrl;
 
+  let ws;
   try {
-    obWs = new WebSocket(wsUrl);
+    ws = new WebSocket(wsUrl);
+    obWs = ws;
   } catch (e) {
     log('ws create err: ' + ((e && e.message) || e));
-    reconnectTimer = setTimeout(connectOneBotWs, 5000);
+    scheduleOneBotReconnect(5000);
     return;
   }
 
-  obWs.addEventListener('open', async () => {
+  // Guard against OrbStack/Docker half-open TCP hangs where WS stays CONNECTING forever
+  connectWatchdogTimer = setTimeout(() => {
+    if (obWs === ws && ws.readyState === WebSocket.CONNECTING) {
+      log('OneBot 11 WS connect timeout (15s), forcing reconnect...');
+      try { ws.close(); } catch {}
+      obConnected = false;
+      scheduleOneBotReconnect(3000);
+    }
+  }, 15_000);
+
+  ws.addEventListener('open', async () => {
+    if (obWs !== ws) return;
+    if (connectWatchdogTimer) { clearTimeout(connectWatchdogTimer); connectWatchdogTimer = null; }
     obConnected = true;
     log('OneBot 11 WS connected -> ' + config.onebotWsUrl);
     // Fetch self info & check if Fu is already a friend for one-time intro
@@ -1392,23 +1424,40 @@ function connectOneBotWs() {
     }
   });
 
-  obWs.addEventListener('message', (ev) => {
+  ws.addEventListener('message', (ev) => {
+    if (obWs !== ws) return;
     try {
       const data = JSON.parse(String(ev.data || '{}'));
       onOneBotEvent(data).catch((e) => log('event err: ' + ((e && e.message) || e)));
     } catch {}
   });
 
-  obWs.addEventListener('close', () => {
+  ws.addEventListener('close', () => {
+    if (obWs !== ws) return;
+    if (connectWatchdogTimer) { clearTimeout(connectWatchdogTimer); connectWatchdogTimer = null; }
     if (obConnected) log('OneBot 11 WS closed, retrying in 5s...');
     obConnected = false;
-    reconnectTimer = setTimeout(connectOneBotWs, 5000);
+    scheduleOneBotReconnect(5000);
   });
 
-  obWs.addEventListener('error', () => {
+  ws.addEventListener('error', () => {
+    if (obWs !== ws) return;
+    if (connectWatchdogTimer) { clearTimeout(connectWatchdogTimer); connectWatchdogTimer = null; }
     obConnected = false;
+    scheduleOneBotReconnect(5000);
   });
 }
+
+// Self-healing WS watchdog: never allow silent permanent disconnect after llbot QR re-login
+setInterval(() => {
+  const isOpen = obWs && obWs.readyState === WebSocket.OPEN;
+  if (!obConnected || !isOpen) {
+    if (!reconnectTimer && (!obWs || obWs.readyState !== WebSocket.CONNECTING)) {
+      log('OneBot 11 WS watchdog triggering reconnect...');
+      connectOneBotWs();
+    }
+  }
+}, 20_000);
 
 let qqOnline = null; // null = unknown, true = logged in, false = kicked/logged out
 let lastOfflineAlertAt = 0;
