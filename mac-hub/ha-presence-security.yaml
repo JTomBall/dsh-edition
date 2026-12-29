@@ -83,14 +83,13 @@ automation:
             state: "off"
             for:
               minutes: 10
-          # 条件 2：iPhone 已离开家庭 Wi-Fi（变为蜂窝数据 Cellular 或不在家）
-          - condition: or
-            conditions:
-              - condition: template
-                value_template: "{{ states('sensor.yin_jie_noiphone_connection_type') not in ['Wi-Fi', 'wifi'] }}"
-              - condition: state
-                entity_id: person.yj
-                state: "not_home"
+          # 条件 2：iPhone 确实已断开全部家庭 Wi-Fi（以家庭 SSID 为准，免疫室内 GPS 飘移；仅在非家庭 Wi-Fi 时才判定外出）
+          - condition: template
+            value_template: >-
+              {% set ssid = states('sensor.yin_jie_noiphone_ssid') | string %}
+              {% set conn = states('sensor.yin_jie_noiphone_connection_type') | string %}
+              {% set on_home_wifi = (conn in ['Wi-Fi', 'wifi']) and (ssid.startswith('xg100n-133971') or ssid.startswith('TP-Link_CF00')) %}
+              {{ not on_home_wifi }}
       - service: input_select.select_option
         target:
           entity_id: input_select.home_presence_mode
@@ -117,10 +116,11 @@ automation:
         state: "away"
     action:
       - wait_template: >-
-          {{
-            is_state('person.yj', 'home')
-            and states('sensor.yin_jie_noiphone_connection_type') in ['Wi-Fi', 'wifi']
-          }}
+          {% set ssid = states('sensor.yin_jie_noiphone_ssid') | string %}
+          {% set bssid = states('sensor.yin_jie_noiphone_bssid') | string | lower %}
+          {% set conn = states('sensor.yin_jie_noiphone_connection_type') | string %}
+          {% set on_home_wifi = (conn in ['Wi-Fi', 'wifi']) and (ssid.startswith('xg100n-133971') or ssid.startswith('TP-Link_CF00') or bssid == '1c:7c:98:13:39:72') %}
+          {{ on_home_wifi or (is_state('person.yj', 'home') and conn in ['Wi-Fi', 'wifi']) }}
         timeout: "00:00:30"
         continue_on_timeout: true
       - choose:
