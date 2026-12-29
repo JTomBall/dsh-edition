@@ -5760,6 +5760,87 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
         }
         return send(200, { ok: true, sleepInfo, airflow, lectureSnap, briefText });
       }
+      if (u.pathname === '/api/jarvis/wakeup-audio.mp3' && req.method === 'GET') {
+        try {
+          const role = u.searchParams.get('role') === 'advisor' ? 'advisor' : 'pet';
+          const customText = String(u.searchParams.get('text') || '').trim();
+          const st = getVoicePresetsState();
+          const voiceId = role === 'advisor' ? st.advisorVoiceId : st.petVoiceId;
+          const speed = role === 'advisor' ? (Number(st.advisorSpeed) || 1.05) : (Number(st.petSpeed) || 1.05);
+
+          let spokenText = customText;
+          if (!spokenText) {
+            const jstHour = Number(new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Tokyo', hour: '2-digit', hour12: false }).format(new Date()));
+            const greet = jstHour < 11 ? '主人早上好呀' : (jstHour < 17 ? '主人午休睡醒啦' : '主人睡醒啦');
+            const pStatus = phonePcGuard.getStatus();
+            const ss = pStatus && pStatus.sleepSession;
+            let sleptPhrase = '';
+            if (ss && ss.active && ss.startedAt) {
+              const mins = Math.max(1, Math.round((Date.now() - ss.startedAt) / 60000));
+              const h = Math.floor(mins / 60);
+              const m = mins % 60;
+              sleptPhrase = h > 0 ? `这次一共睡了${h}小时${m}分钟。` : `这次小憩了${m}分钟。`;
+            }
+            const [haStates, wxRes] = await Promise.all([
+              fetchAllHaStatesQuick().catch(() => []),
+              weather && typeof weather.fetchWeather === 'function'
+                ? Promise.race([weather.fetchWeather('白井市').catch(() => null), new Promise((r) => setTimeout(() => r(null), 2500))])
+                : Promise.resolve(null),
+            ]);
+            const airflow = homeScenarios.computeAirflowAdvice(haStates);
+            let roomPhrase = '';
+            if (airflow && Number.isFinite(airflow.indoorTemp)) {
+              roomPhrase = `房间里现在${Math.round(airflow.indoorTemp)}度${Number.isFinite(airflow.indoorHum) ? `，湿度百分之${Math.round(airflow.indoorHum)}` : ''}。`;
+            }
+            let wxPhrase = '';
+            if (wxRes && wxRes.ok && wxRes.summary) {
+              wxPhrase = `外面天气${String(wxRes.summary).replace(/\s+/g, ' ').slice(0, 36)}。`;
+            }
+            const parcelRaw = readJsonSafe(path.join(USER_ACCOUNTS_DIR, 'mail-parcel.json'), { parcels: [] });
+            const activeParcels = ((parcelRaw && parcelRaw.parcels) || []).filter((p) => !p.done).length;
+            const parcelPhrase = activeParcels > 0 ? `目前还有${activeParcels}个快递在路上。` : '';
+
+            const rawFacts = `${greet}！${sleptPhrase}${roomPhrase}${wxPhrase}${parcelPhrase}伸个懒腰，慢慢起床喝口水哦！`;
+            spokenText = rawFacts;
+            // Polish naturally in Big Fat Fish / Hakimi voice with fast 4s timeout fallback
+            if (aiService && typeof aiService.askText === 'function') {
+              try {
+                const persona = role === 'advisor'
+                  ? '你是紫毛猫参谋哈基米，自然利落带温度地把下面事实改写成40到65字的床头叫醒语音台词，不要用标点符号堆砌、不要数字粘连。'
+                  : '你是软萌贴心的桌宠大肥鱼，用自然可爱口语把下面事实改写成40到65字的床头叫醒语音台词，保留真实温度、时长与快递数字，不要表情符号。';
+                const polished = await Promise.race([
+                  aiService.askText(`${persona}\n事实：${rawFacts}`, { maxTokens: 140 }),
+                  new Promise((r) => setTimeout(() => r(''), 4000)),
+                ]);
+                if (polished && String(polished).trim().length >= 12) {
+                  spokenText = String(polished).replace(/[\r\n*#`~]+/g, ' ').trim().slice(0, 140);
+                }
+              } catch {}
+            }
+          }
+
+          const synth = await voiceTts.synthesize(spokenText, {
+            enabled: true,
+            voiceIdOverride: voiceId,
+            speedOverride: speed,
+          });
+          if (!synth || !synth.ok || !synth.audio) {
+            return send(502, { ok: false, error: (synth && synth.error) || 'tts-failed' });
+          }
+          const audioBuf = Buffer.from(synth.audio);
+          res.writeHead(200, {
+            'Content-Type': 'audio/mpeg',
+            'Content-Length': audioBuf.length,
+            'Cache-Control': 'no-store',
+            'Content-Disposition': 'inline; filename="wakeup.mp3"',
+          });
+          res.end(audioBuf);
+          log(`wakeup-audio.mp3 served role=${role} bytes=${audioBuf.length}`);
+          return;
+        } catch (e) {
+          return send(500, { ok: false, error: (e && e.message) || 'wakeup-audio-err' });
+        }
+      }
       if (u.pathname === '/api/jarvis/pc-display-off' && req.method === 'POST') {
         const r = await controlWindowsPc('display_off');
         return send(r && r.ok ? 200 : 400, r || { ok: false });
