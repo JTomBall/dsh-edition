@@ -12,7 +12,7 @@
  *   - 'owner'   : Full Mac mini J.A.R.V.I.S. / ASUS self-use data (pantry, health,
  *                 meds, reminders, parcels, games, finance/kabu, priceWatch, slg)
  *   - 'fu'      : Fu's exclusive branch (strictly NO stock/FX/kabu, NO owner data)
- *   - 'unified' : Public Unified edition (strictly NO overseas price-watch, NO owner data)
+ *   - 'unified' : Public Unified edition (strictly NO private watch, NO owner data)
  */
 
 const fs = require('node:fs');
@@ -283,8 +283,12 @@ function createUnifiedContextDb({
     }
     sections.push(`【统一汇总数据库总览（${snap.today} · ${edition === 'owner' ? 'J.A.R.V.I.S. 实时权威库' : '本地汇总库'}）】\n${overviewParts.join(' ｜ ')}`);
 
-    // 2. Query-aware detailed expansion (also auto-expand pantry if query is general food/home/pantry!)
-    const wantPantry = /(?:食料|食材|冰箱|柜子|家里有啥|家里有什么|吃啥|吃什么|能吃|晚餐|午餐|早餐|加餐|夜宵|热量|卡路里|减脂|蛋白|保质期|临期|过期|菜单|食谱|做饭|配餐|零食|药|体重|步数|饮食|喝水|抽烟|健康)/i.test(q);
+    // 2. Query-aware detailed expansion (also auto-expand pantry on ANY food/meal/ingredient mention!)
+    const pantryNameHit = Array.isArray(hp.pantryItems) && hp.pantryItems.some((item) => {
+      const n = String((item && item.name) || '').trim();
+      return n.length >= 2 && q.includes(n.slice(0, Math.min(4, n.length)));
+    });
+    const wantPantry = pantryNameHit || /(?:食料|食物|食材|冰箱|柜子|家里有啥|家里有什么|吃啥|吃什么|吃了|刚吃|打算吃|能吃|晚餐|午餐|早餐|早饭|午饭|晚饭|加餐|夜宵|热量|卡路里|大卡|kcal|减脂|蛋白|脂肪|碳水|钠|保质期|临期|过期|菜单|食谱|做饭|配餐|零食|药|体重|步数|饮食|喝水|抽烟|健康|鸡蛋|全蛋|鸡爪|鸡胸|牛肉|猪肉|鱼|虾|牛奶|酸奶|豆浆|豆腐|米饭|面|面包|燕麦|蔬菜|水果|香肠|沙拉|咖啡|外卖|火锅|烧烤)/i.test(q);
     if (wantPantry) {
       const lines = [];
       if (hp.todayMeals && hp.todayMeals.length) {
@@ -348,7 +352,7 @@ function createUnifiedContextDb({
       sections.push('【账本与行情数据】\n' + fLines.join('\n'));
     }
 
-    const wantPrice = /(?:盯梢|降价|补货|煤炉|mercari|ebay|商品监控)/i.test(q);
+    const wantPrice = /(?:盯梢|降价|补货|pricewatch_disabled|商品监控)/i.test(q);
     if (wantPrice && snap.priceWatch && snap.priceWatch.brief) {
       sections.push('【商品盯梢数据】\n' + snap.priceWatch.brief);
     }

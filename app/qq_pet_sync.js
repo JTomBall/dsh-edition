@@ -88,9 +88,92 @@ function createQqPetSyncClient({
     writeJsonAtomic(cfgFile, cfg);
   }
 
-  // Distill a strictly sanitized, non-PII summary from local unified-context-db.json (NEVER raw chat logs!)
+  // Distill high-level, strictly non-PII interest tags from local chat archives (NEVER uploads raw transcripts!)
+  function distillArchiveProfileTags() {
+    const archiveRoot = path.join(userAccountsDir, 'chat-archives');
+    const dirsToScan = [path.join(archiveRoot, '.cache'), archiveRoot];
+    const files = [];
+    for (const d of dirsToScan) {
+      try {
+        if (!fs.existsSync(d)) continue;
+        for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+          if (!ent.isFile() || !/\.txt$/i.test(ent.name)) continue;
+          const fp = path.join(d, ent.name);
+          const st = fs.statSync(fp);
+          files.push({ fp, mtimeMs: st.mtimeMs });
+        }
+      } catch {}
+    }
+    if (!files.length) return { tags: [], games: [], turnHintCount: 0 };
+    files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    let corpus = '';
+    for (const f of files.slice(0, 6)) {
+      try {
+        const raw = fs.readFileSync(f.fp, 'utf8');
+        // Extract only user-spoken lines and strip PII immediately before keyword counting
+        const userLines = raw
+          .split(/\r?\n/)
+          .filter((l) => /\]\s*(?:主人|用户)[：:]/.test(l))
+          .slice(-80)
+          .map((l) => scrub(l.replace(/^\[[^\]]+\]\s*(?:主人|用户)[：:]/, ''), 120))
+          .join('\n');
+        corpus += '\n' + userLines;
+      } catch {}
+      if (corpus.length > 24000) break;
+    }
+    if (!corpus.trim()) return { tags: [], games: [], turnHintCount: 0 };
+
+    const GAME_RULES = [
+      ['原神', /原神|genshin/gi],
+      ['崩铁', /崩铁|星铁|崩坏星穹铁道/gi],
+      ['绝区零', /绝区零|zzz/gi],
+      ['鸣潮', /鸣潮|wuwa/gi],
+      ['明日方舟', /明日方舟|方舟|终末地/gi],
+      ['重返未来1999', /重返未来|1999/gi],
+      ['蓝色星原', /蓝色星原/gi],
+      ['白银之城', /白银之城/gi],
+      ['异环', /异环|nte/gi],
+      ['三国谋定天下', /三谋|三国谋定天下/gi],
+      ['率土之滨', /率土之滨|率土/gi],
+      ['碧蓝档案', /碧蓝档案|蔚蓝档案/gi],
+      ['NIKKE', /nikke|妮姬/gi],
+      ['少前2', /少前2|追放/gi],
+    ];
+    const INTEREST_RULES = [
+      ['二次元抽卡党', /抽卡|卡池|保底|配队|圣遗物|声骸|专武|月卡|大月卡/gi],
+      ['装机硬件控', /显卡|cpu|主板|内存|散热|装机|显示器|帧率|超频/gi],
+      ['动漫追番党', /新番|动漫|漫画|番剧|剧场版|声优|二次元/gi],
+      ['美食干饭人', /拉面|烧烤|火锅|寿司|夜宵|外卖|探店|奶茶|咖啡/gi],
+      ['健身自律派', /健身|撸铁|跑步|减脂|蛋白|热量|体脂|训练/gi],
+      ['数码极客', /iphone|mac|nas|router|路由器|代码|脚本|插件|ai|模型/gi],
+      ['学习备考中', /考试|复习|网课|作业|论文|笔记|刷题|备考/gi],
+    ];
+
+    const detectedGames = [];
+    for (const [name, re] of GAME_RULES) {
+      const m = corpus.match(re);
+      if (m && m.length >= 2) detectedGames.push({ name, count: m.length });
+    }
+    detectedGames.sort((a, b) => b.count - a.count);
+
+    const detectedTags = [];
+    for (const [tag, re] of INTEREST_RULES) {
+      const m = corpus.match(re);
+      if (m && m.length >= 3) detectedTags.push({ tag, count: m.length });
+    }
+    detectedTags.sort((a, b) => b.count - a.count);
+
+    return {
+      games: detectedGames.slice(0, 6).map((x) => x.name),
+      tags: detectedTags.slice(0, 4).map((x) => x.tag),
+      turnHintCount: corpus.split('\n').filter(Boolean).length,
+    };
+  }
+
+  // Distill a strictly sanitized, non-PII summary from local unified-context-db.json & chat archive topics (NEVER raw chat logs!)
   function buildSanitizedPayload(cfg = loadConfig()) {
     const db = readJsonSafe(unifiedDbFile, null) || {};
+    const archiveProfile = distillArchiveProfileTags();
     const games = [];
     if (cfg.shareGames && db.games) {
       for (const d of (Array.isArray(db.games.daily) ? db.games.daily : [])) {
@@ -100,11 +183,18 @@ function createQqPetSyncClient({
         if (p && p.name && !games.includes(p.name)) games.push(scrub(p.name, 20));
       }
     }
+    if (cfg.shareGames && archiveProfile.games.length) {
+      for (const g of archiveProfile.games) {
+        if (g && !games.includes(g)) games.push(g);
+      }
+    }
 
-    const tags = (cfg.customTags || []).map((t) => scrub(t, 24)).filter(Boolean).slice(0, 8);
+    const customClean = (cfg.customTags || []).map((t) => scrub(t, 24)).filter(Boolean);
+    const mergedTags = [...new Set([...customClean, ...(cfg.shareSummary ? archiveProfile.tags : [])])].slice(0, 8);
     const summaryParts = [];
     if (cfg.shareSummary) {
       if (games.length) summaryParts.push(`桌宠端在玩：${games.slice(0, 6).join('、')}`);
+      if (archiveProfile.tags.length) summaryParts.push(`本地兴趣侧写：${archiveProfile.tags.join(' / ')}`);
       if (db.games && Array.isArray(db.games.slgServers) && db.games.slgServers.length) {
         const s0 = db.games.slgServers[0];
         if (s0 && s0.serverName) summaryParts.push(`SLG区服：${scrub(s0.serverName, 24)}`);
@@ -115,7 +205,7 @@ function createQqPetSyncClient({
     }
 
     return {
-      tags,
+      tags: mergedTags,
       games: games.slice(0, 12),
       summary: scrub(summaryParts.join('；'), 220),
       mood: '',
