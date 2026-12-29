@@ -666,14 +666,14 @@ const BUILTIN_SCRIPTS = [
   },
   {
     id: 'mystery_guest_radio_host',
-    title: '神秘声线「浅夏余音」深夜电台串台彩蛋',
+    title: '神秘声线「浅夏余音」时段电台串台彩蛋',
     category: '时段与神秘客串',
     weight: 14,
     tags: ['general', 'mystery', 'radio'],
     beats: [
       {
         speaker: 'mystery_soft',
-        template: '你好，这里是四零一室午后电台，替你轻声转达一句：{{text}}',
+        template: '你好，这里是四零一室{{radioSlot}}电台，替你轻声转达一句：{{text}}',
         bubblePrefix: '📻 神秘电台串台：',
         emotion: 'surprised',
         lipSync: false,
@@ -681,7 +681,7 @@ const BUILTIN_SCRIPTS = [
       },
       {
         speaker: 'fish',
-        template: '诶？！什么午后电台呀！主人咱家音箱是不是串台了？这位温柔姐姐声音也太好听了吧，快把麦克风还给我呀！',
+        template: '诶？！什么{{radioSlot}}电台呀！主人咱家音箱是不是串台了？这位温柔姐姐声音也太好听了吧，快把麦克风还给我呀！',
         bubblePrefix: '',
         emotion: 'surprised',
         lipSync: true,

@@ -262,7 +262,20 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
     return '最近状态有点累，恢复指数偏低';
   }
 
-  function materializeScript(script, baseText, healthContext = null) {
+  function getRadioTimeSlot(nowDate = new Date()) {
+    let hr = nowDate.getHours();
+    try {
+      const formatted = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Tokyo', hour: '2-digit', hourCycle: 'h23' }).format(nowDate);
+      const parsed = Number(formatted);
+      if (Number.isFinite(parsed)) hr = parsed % 24;
+    } catch {}
+    if (hr >= 5 && hr < 9) return '早间';
+    if (hr >= 9 && hr < 12) return '晨间';
+    if (hr >= 12 && hr < 18) return '午后';
+    return '深夜';
+  }
+
+  function materializeScript(script, baseText, healthContext = null, nowDate = new Date()) {
     const cleanBase = String(baseText || '').trim();
     const h = healthContext && typeof healthContext === 'object' ? healthContext : {};
     const sharedVars = {
@@ -274,6 +287,7 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
       heartRate: h.heartRate != null ? String(Math.round(Number(h.heartRate))) : '平稳',
       spo2: h.spo2 != null ? String(h.spo2) : '98',
       fatigueNote: buildFatigueNote(h),
+      radioSlot: getRadioTimeSlot(nowDate),
     };
     const beats = (script.beats || []).map((b) => {
       const sp = resolveSpeaker(b.speaker, b.voiceId || '');
@@ -305,10 +319,10 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
     };
   }
 
-  function rollAndPlan({ text = '', force = false, forceEventId = '', rng = Math.random, healthContext = null } = {}) {
+  function rollAndPlan({ text = '', force = false, forceEventId = '', rng = Math.random, healthContext = null, nowMs = null } = {}) {
     const cleanText = String(text || '').trim();
     const cfg = state.config;
-    const now = Date.now();
+    const now = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Number(nowMs) : Date.now();
 
     if (!force) {
       if (!cfg.enabled) {
@@ -351,7 +365,7 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
     if (!script) {
       return { triggered: false, reason: 'no-scripts', chance: currentChance(), missCount: state.missCount };
     }
-    const plan = materializeScript(script, cleanText || '主人，今天记得按时喝水休息哦～', healthContext);
+    const plan = materializeScript(script, cleanText || '主人，今天记得按时喝水休息哦～', healthContext, new Date(now));
     state.missCount = 0;
     state.totalTriggeredCount += 1;
     state.lastTriggeredAt = now;
