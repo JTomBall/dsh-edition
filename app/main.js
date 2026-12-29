@@ -4946,6 +4946,55 @@ function startLanPowerBridge() {
           return send(500, { ok: false, error: (err && err.message) || 'manifest-failed' });
         }
       }
+      if (String(req.url || '').startsWith('/api/pc/sync-file') && (req.method === 'GET' || req.method === 'POST')) {
+        const expected = deriveLanPowerToken();
+        const auth = String(req.headers.authorization || '');
+        if (!expected || auth !== 'Bearer ' + expected) {
+          return send(401, { ok: false, error: 'unauthorized' });
+        }
+        const { CORE_JS_MODULES, validateJsSyntax } = require('./sync_diff_guard');
+        if (req.method === 'GET') {
+          try {
+            const uObj = new URL(req.url, 'http://127.0.0.1');
+            const fn = path.basename(String(uObj.searchParams.get('name') || '').trim());
+            if (!CORE_JS_MODULES.includes(fn)) return send(403, { ok: false, error: 'not-whitelisted' });
+            const fp = path.join(__dirname, fn);
+            if (!fs.existsSync(fp)) return send(404, { ok: false, error: 'not-found' });
+            const content = fs.readFileSync(fp, 'utf8');
+            const st = fs.statSync(fp);
+            const sha1 = crypto.createHash('sha1').update(Buffer.from(content, 'utf8')).digest('hex').slice(0, 8);
+            return send(200, { ok: true, name: fn, sha1, size: Buffer.byteLength(content, 'utf8'), mtimeMs: Math.round(st.mtimeMs), content });
+          } catch (err) {
+            return send(500, { ok: false, error: (err && err.message) || 'read-failed' });
+          }
+        }
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            const fn = path.basename(String(body.name || '').trim());
+            if (!CORE_JS_MODULES.includes(fn)) return send(403, { ok: false, error: 'not-whitelisted' });
+            const content = typeof body.content === 'string' ? body.content : '';
+            const syn = validateJsSyntax(content, fn);
+            if (!syn.ok) return send(400, { ok: false, error: 'syntax-error: ' + syn.error });
+            const fp = path.join(__dirname, fn);
+            try { if (fs.existsSync(fp)) fs.copyFileSync(fp, fp + '.sync-bak'); } catch {}
+            const tmp = fp + '.sync-tmp';
+            fs.writeFileSync(tmp, content, 'utf8');
+            fs.renameSync(tmp, fp);
+            if (body.mtimeMs) {
+              try { const mt = new Date(Number(body.mtimeMs)); fs.utimesSync(fp, mt, mt); } catch {}
+            }
+            const sha1 = crypto.createHash('sha1').update(Buffer.from(content, 'utf8')).digest('hex').slice(0, 8);
+            log(`lan sync-file updated ${fn} sha1=${sha1}`);
+            return send(200, { ok: true, name: fn, sha1 });
+          } catch (err) {
+            return send(400, { ok: false, error: (err && err.message) || 'write-failed' });
+          }
+        });
+        return;
+      }
       if (req.url === '/api/pc/desk-presence' && req.method === 'POST') {
         const expected = deriveLanPowerToken();
         const auth = String(req.headers.authorization || '');

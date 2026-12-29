@@ -16,6 +16,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const vm = require('vm');
 
 const CORE_JS_MODULES = Object.freeze([
   'reminder_center.js',
@@ -88,14 +89,80 @@ function sha1Short(filePath) {
   }
 }
 
+function fileMeta(filePath) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return { sha1: 'MISSING', size: 0, mtimeMs: 0, lines: 0 };
+    const buf = fs.readFileSync(filePath);
+    const st = fs.statSync(filePath);
+    const sha1 = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 8);
+    const lines = buf.toString('utf8').split(/\r?\n/).length;
+    return { sha1, size: buf.length, mtimeMs: Math.round(st.mtimeMs), lines };
+  } catch {
+    return { sha1: 'ERR', size: 0, mtimeMs: 0, lines: 0 };
+  }
+}
+
+function validateJsSyntax(code, filename = 'module.js') {
+  try {
+    const src = String(code || '').replace(/^#!.*\r?\n/, '');
+    if (!src.trim()) return { ok: false, error: 'empty-file' };
+    // Wrap in CommonJS function wrapper matching Node's module loader
+    new vm.Script(`(function(exports, require, module, __filename, __dirname) {\n${src}\n});`, { filename });
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || 'syntax-error' };
+  }
+}
+
+function pickMoreAdvanced(fn, macMeta, pcMeta) {
+  const m = macMeta || { sha1: 'MISSING', size: 0, mtimeMs: 0, lines: 0 };
+  const p = pcMeta || { sha1: 'MISSING', size: 0, mtimeMs: 0, lines: 0 };
+  if (m.sha1 === p.sha1) return { winner: null, reason: 'identical' };
+  if (m.sha1 === 'MISSING' && p.sha1 !== 'MISSING' && p.sha1 !== 'ERR') {
+    return { winner: 'pc', direction: 'PC→Mac', reason: 'Mac 缺失该模块' };
+  }
+  if (p.sha1 === 'MISSING' && m.sha1 !== 'MISSING' && m.sha1 !== 'ERR') {
+    return { winner: 'mac', direction: 'Mac→PC', reason: 'PC 缺失该模块' };
+  }
+  if (m.sha1 === 'ERR' || p.sha1 === 'ERR') return { winner: null, blocked: 'read-error' };
+
+  let winner = 'pc';
+  let reason = '';
+  const dt = Number(p.mtimeMs || 0) - Number(m.mtimeMs || 0);
+  if (Math.abs(dt) >= 3000) {
+    winner = dt > 0 ? 'pc' : 'mac';
+    const diffMin = Math.max(1, Math.round(Math.abs(dt) / 60000));
+    reason = `${winner === 'pc' ? 'PC' : 'Mac'} 版更新更晚（领先约 ${diffMin} 分钟）`;
+  } else if (Number(p.lines || 0) !== Number(m.lines || 0)) {
+    winner = Number(p.lines || 0) > Number(m.lines || 0) ? 'pc' : 'mac';
+    reason = `${winner === 'pc' ? 'PC' : 'Mac'} 版代码行数更多（${p.lines} vs ${m.lines}）`;
+  } else {
+    winner = Number(p.size || 0) >= Number(m.size || 0) ? 'pc' : 'mac';
+    reason = `${winner === 'pc' ? 'PC' : 'Mac'} 版体积更完整`;
+  }
+
+  const winMeta = winner === 'pc' ? p : m;
+  const loseMeta = winner === 'pc' ? m : p;
+  if (loseMeta.size > 500 && winMeta.size < loseMeta.size * 0.6) {
+    return {
+      winner: null,
+      blocked: `安全拦截：候选新版(${winMeta.size}B)比旧版(${loseMeta.size}B)缩小超40%，请人工确认`,
+    };
+  }
+  return { winner, direction: winner === 'pc' ? 'PC→Mac' : 'Mac→PC', reason };
+}
+
 /**
  * Build a strictly zero-secret structural manifest for either Mac mini or Windows PC.
  */
 function buildSyncManifest({ appDir, dataDir, hostLabel = '' }) {
   const uaDir = path.join(dataDir, 'user-accounts');
   const modules = {};
+  const moduleMeta = {};
   for (const fn of CORE_JS_MODULES) {
-    modules[fn] = sha1Short(path.join(appDir, fn));
+    const meta = fileMeta(path.join(appDir, fn));
+    modules[fn] = meta.sha1;
+    moduleMeta[fn] = meta;
   }
 
   const rem = readJsonSafe(path.join(dataDir, 'pet-reminders.json'), { items: [] });
@@ -188,6 +255,7 @@ function buildSyncManifest({ appDir, dataDir, hostLabel = '' }) {
     hostLabel,
     generatedAt: new Date().toISOString(),
     modules,
+    moduleMeta,
     health: {
       deferredCount,
       agyLastActiveAt,
@@ -325,7 +393,11 @@ function createSyncDiffGuard({
   stateFile,
   intervalMs = 3 * 60 * 60 * 1000,
   idleIntervalMs = 15 * 60 * 1000,
+  autoSync = true,
   fetchPcManifest,
+  pullPcModuleFile,
+  pushPcModuleFile,
+  onAutoSynced,
   notifyDrift,
   log = () => {},
 } = {}) {
@@ -393,16 +465,106 @@ function createSyncDiffGuard({
         };
       }
 
-      const macM = buildSyncManifest({ appDir, dataDir, hostLabel: 'Mac mini' });
-      const cmp = compareManifests(macM, pcRes);
-      const status = cmp.diffCount === 0 ? 'ok_clean' : 'drift_detected';
+      let macM = buildSyncManifest({ appDir, dataDir, hostLabel: 'Mac mini' });
+      let cmp = compareManifests(macM, pcRes);
+      const autoSynced = [];
+      const syncBlocked = [];
+      let macUpdated = false;
+      let pcUpdated = false;
+
+      // Auto-resolve code module drift: compare which side is more advanced, syntax-check, backup & sync!
+      if (autoSync && cmp.codeDiffs.length > 0 && typeof pullPcModuleFile === 'function' && typeof pushPcModuleFile === 'function') {
+        const driftedFiles = CORE_JS_MODULES.filter((fn) => {
+          const mh = (macM.modules && macM.modules[fn]) || 'MISSING';
+          const ph = (pcRes.modules && pcRes.modules[fn]) || 'MISSING';
+          return mh !== ph;
+        });
+        for (const fn of driftedFiles) {
+          const mMeta = (macM.moduleMeta && macM.moduleMeta[fn]) || fileMeta(path.join(appDir, fn));
+          const pMeta = (pcRes.moduleMeta && pcRes.moduleMeta[fn]) || { sha1: (pcRes.modules && pcRes.modules[fn]) || 'MISSING', size: 0, mtimeMs: 0, lines: 0 };
+          const pick = pickMoreAdvanced(fn, mMeta, pMeta);
+          if (!pick.winner) {
+            if (pick.blocked) syncBlocked.push(`${fn}：${pick.blocked}`);
+            continue;
+          }
+          try {
+            if (pick.winner === 'pc') {
+              const pulled = await pullPcModuleFile(fn);
+              if (!pulled || !pulled.ok || typeof pulled.content !== 'string') {
+                syncBlocked.push(`${fn}：从 PC 拉取失败（${(pulled && pulled.error) || 'unknown'}）`);
+                continue;
+              }
+              const syn = validateJsSyntax(pulled.content, fn);
+              if (!syn.ok) {
+                syncBlocked.push(`${fn}：PC 版语法校验未通过（${syn.error}），已拒绝覆盖`);
+                continue;
+              }
+              const targetPath = path.join(appDir, fn);
+              try { if (fs.existsSync(targetPath)) fs.copyFileSync(targetPath, targetPath + '.sync-bak'); } catch {}
+              const tmpPath = targetPath + '.sync-tmp';
+              fs.writeFileSync(tmpPath, pulled.content, 'utf8');
+              fs.renameSync(tmpPath, targetPath);
+              if (pulled.mtimeMs) {
+                try { const mt = new Date(Number(pulled.mtimeMs)); fs.utimesSync(targetPath, mt, mt); } catch {}
+              }
+              macUpdated = true;
+              autoSynced.push({ file: fn, direction: 'PC→Mac', reason: pick.reason, fromSha: mMeta.sha1, toSha: pMeta.sha1 });
+              log(`sync-diff auto-sync PC->Mac ${fn} (${mMeta.sha1} -> ${pMeta.sha1}) ${pick.reason}`);
+            } else {
+              const srcPath = path.join(appDir, fn);
+              const content = fs.readFileSync(srcPath, 'utf8');
+              const syn = validateJsSyntax(content, fn);
+              if (!syn.ok) {
+                syncBlocked.push(`${fn}：Mac 版语法校验未通过（${syn.error}），已拒绝推送`);
+                continue;
+              }
+              const pushed = await pushPcModuleFile(fn, content, mMeta.mtimeMs);
+              if (!pushed || !pushed.ok) {
+                syncBlocked.push(`${fn}：推送到 PC 失败（${(pushed && pushed.error) || 'unknown'}）`);
+                continue;
+              }
+              pcUpdated = true;
+              autoSynced.push({ file: fn, direction: 'Mac→PC', reason: pick.reason, fromSha: pMeta.sha1, toSha: mMeta.sha1 });
+              log(`sync-diff auto-sync Mac->PC ${fn} (${pMeta.sha1} -> ${mMeta.sha1}) ${pick.reason}`);
+            }
+          } catch (err) {
+            syncBlocked.push(`${fn}：自动同步异常（${(err && err.message) || err}）`);
+          }
+        }
+        if (autoSynced.length > 0) {
+          // Re-verify dual-end state immediately after sync
+          const freshPc = await fetchPcManifest().catch(() => pcRes);
+          macM = buildSyncManifest({ appDir, dataDir, hostLabel: 'Mac mini' });
+          cmp = compareManifests(macM, (freshPc && freshPc.ok && freshPc.modules) ? freshPc : pcRes);
+        }
+      }
+
+      if (syncBlocked.length) {
+        cmp.allDiffs = [...cmp.allDiffs, ...syncBlocked.map((x) => `🛡️ 自动同步拦截：${x}`)];
+        cmp.diffCount = cmp.allDiffs.length;
+      }
+
+      const status = cmp.diffCount === 0
+        ? (autoSynced.length > 0 ? 'auto_synced_clean' : 'ok_clean')
+        : 'drift_detected';
       state.lastCheckedAt = now;
       state.lastStatus = status;
       state.lastPcOnline = true;
       state.lastDiffCount = cmp.diffCount;
       state.lastDiffs = cmp.allDiffs;
-      state.history.push({ at: new Date(now).toISOString(), status, diffCount: cmp.diffCount, manual });
+      state.lastAutoSynced = autoSynced;
+      state.history.push({ at: new Date(now).toISOString(), status, diffCount: cmp.diffCount, autoSyncedCount: autoSynced.length, manual });
       state.history = state.history.slice(-12);
+
+      if (autoSynced.length > 0 && typeof onAutoSynced === 'function') {
+        await onAutoSynced({
+          autoSynced,
+          macUpdated,
+          pcUpdated,
+          remainingDiffCount: cmp.diffCount,
+          checkedAt: new Date(now).toISOString(),
+        }).catch((e) => log('sync-diff onAutoSynced err: ' + ((e && e.message) || e)));
+      }
 
       let alerted = false;
       if (!manual && cmp.diffCount > 0 && typeof notifyDrift === 'function') {
@@ -416,12 +578,13 @@ function createSyncDiffGuard({
             codeDiffs: cmp.codeDiffs,
             dataDiffs: cmp.dataDiffs,
             diffs: cmp.allDiffs,
+            autoSynced,
             checkedAt: new Date(now).toISOString(),
           }).catch((e) => log('sync-diff notify err: ' + ((e && e.message) || e)));
         }
       }
       save();
-      log(`sync-diff: ${status} diffs=${cmp.diffCount}${alerted ? ' (alerted)' : ''}${manual ? ' (manual)' : ''}`);
+      log(`sync-diff: ${status} diffs=${cmp.diffCount} autoSynced=${autoSynced.length}${alerted ? ' (alerted)' : ''}${manual ? ' (manual)' : ''}`);
       return {
         ok: true,
         status,
@@ -430,6 +593,10 @@ function createSyncDiffGuard({
         codeDiffs: cmp.codeDiffs,
         dataDiffs: cmp.dataDiffs,
         diffs: cmp.allDiffs,
+        autoSynced,
+        syncBlocked,
+        macUpdated,
+        pcUpdated,
         alerted,
         checkedAt: new Date(now).toISOString(),
       };
@@ -446,11 +613,18 @@ function createSyncDiffGuard({
     if (r.status === 'pass_pc_offline') {
       return `⏭️ **Mac ↔ 台式机双端比对：PASS（台式机未启动/离线）**\n• 巡检周期：每 ${state.intervalHours} 小时自动比对一次，台式机未开机时静默跳过\n• 下次巡检：约 ${nextMin} 分钟后`;
     }
+    if (r.status === 'auto_synced_clean' && Array.isArray(r.autoSynced) && r.autoSynced.length) {
+      const sLines = r.autoSynced.map((x, i) => `${i + 1}. \`${x.file}\`（${x.direction} · ${x.reason} · ${x.fromSha}→${x.toSha}）`).join('\n');
+      return `🔄 **Mac ↔ 台式机巡检自动对齐完成（已全部同步，0 残余差异）**\n\n${sLines}\n\n• 均已通过 V8 语法校验与防截断安全门禁，无需人工干预`;
+    }
     if (r.diffCount === 0) {
-      return `✅ **Mac ↔ 台式机双端比对：完全一致（0 差异）**\n• 13 个核心代码模块哈希 100% 对齐\n• 提醒、声线、推送开关、账本、快递、二游日历、行情持仓、iCloud CalDAV 全部一致\n• 巡检周期：每 ${state.intervalHours} 小时自动比对一次（台式机未开机自动 pass）`;
+      return `✅ **Mac ↔ 台式机双端比对：完全一致（0 差异）**\n• ${CORE_JS_MODULES.length} 个核心代码模块哈希 100% 对齐\n• 提醒、声线、推送开关、账本、快递、二游日历、行情持仓、iCloud CalDAV 全部一致\n• 巡检周期：每 ${state.intervalHours} 小时 + 15 分钟空闲自检（发现差异自动择新同步，台式机未开机自动 pass）`;
     }
     const lines = (r.diffs || []).map((d, i) => `${i + 1}. ${d}`).join('\n');
-    return `⚠️ **Mac ↔ 台式机双端差异巡检发现 ${r.diffCount} 处不一致**\n\n${lines}\n\n• 巡检周期：每 ${state.intervalHours} 小时自动比对（台式机未开机自动 pass）`;
+    const syncedNote = Array.isArray(r.autoSynced) && r.autoSynced.length
+      ? `\n\n✅ 本次已自动同步：${r.autoSynced.map((x) => `${x.file}(${x.direction})`).join('、')}`
+      : '';
+    return `⚠️ **Mac ↔ 台式机双端差异巡检发现 ${r.diffCount} 处待处理项**\n\n${lines}${syncedNote}\n\n• 巡检周期：每 ${state.intervalHours} 小时自动比对（台式机未开机自动 pass）`;
   }
 
   function getStatus() {
@@ -528,5 +702,7 @@ module.exports = {
   CORE_JS_MODULES,
   buildSyncManifest,
   compareManifests,
+  validateJsSyntax,
+  pickMoreAdvanced,
   createSyncDiffGuard,
 };

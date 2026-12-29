@@ -1614,12 +1614,33 @@ const syncDiffGuard = createSyncDiffGuard({
   dataDir: DATA_DIR,
   stateFile: path.join(USER_ACCOUNTS_DIR, 'sync-diff-state.json'),
   intervalMs: 3 * 60 * 60 * 1000,
+  autoSync: true,
   fetchPcManifest: () => proxyPcEndpoint('/api/pc/sync-manifest', 'GET', null, 3500),
+  pullPcModuleFile: (fn) => proxyPcEndpoint('/api/pc/sync-file?name=' + encodeURIComponent(fn), 'GET', null, 8000),
+  pushPcModuleFile: (fn, content, mtimeMs) => proxyPcEndpoint('/api/pc/sync-file', 'POST', { name: fn, content, mtimeMs }, 8000),
+  onAutoSynced: async ({ autoSynced, macUpdated, pcUpdated, remainingDiffCount }) => {
+    if (!Array.isArray(autoSynced) || !autoSynced.length) return;
+    const summaryLines = autoSynced.map((x, i) => `${i + 1}. \`${x.file}\`（${x.direction} · ${x.reason} · ${x.fromSha}→${x.toSha}）`).join('\n');
+    if (mobileNotifier && mobileNotifier.telegramReady() && remainingDiffCount === 0) {
+      await mobileNotifier.sendTelegramMessage(
+        `🔄 **双端巡检已自动择新对齐（0 残余差异）**\n\n${summaryLines}\n\n• 已通过 V8 语法校验与防截断门禁${macUpdated ? '，Mac 中枢 3 秒后自动热重启加载新版' : ''}`,
+        { silent: true }
+      );
+    }
+    if (macUpdated) {
+      setTimeout(() => {
+        try {
+          const uid = typeof process.getuid === 'function' ? process.getuid() : '';
+          if (uid !== '') spawn('launchctl', ['kickstart', '-k', `gui/${uid}/com.fishpet.hub`], { detached: true, stdio: 'ignore' }).unref();
+        } catch {}
+      }, 3000).unref?.();
+    }
+  },
   notifyDrift: async (res) => {
     const report = syncDiffGuard.formatReport(res);
     if (mobileNotifier && mobileNotifier.telegramReady()) {
       await mobileNotifier.sendTelegramMessage(report, {
-        replyMarkup: { inline_keyboard: [[{ text: '🔄 重新比对', callback_data: 'syncdiff:run' }]] },
+        replyMarkup: { inline_keyboard: [[{ text: '🔄 重新比对并自动同步', callback_data: 'syncdiff:run' }]] },
       });
     }
   },
