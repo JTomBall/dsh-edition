@@ -49,7 +49,20 @@ def decode_lzfse(buf: bytes):
 def decode_hae_items(file_path: str):
     if not os.path.exists(file_path):
         return []
-    raw = open(file_path, "rb").read()
+    raw = None
+    for attempt in range(2):
+        try:
+            with open(file_path, "rb") as f:
+                raw = f.read()
+            break
+        except OSError:
+            if attempt == 0:
+                import time
+                time.sleep(0.2)
+            else:
+                return []
+    if not raw:
+        return []
     items = []
     if raw[:4] == b"HAE1":
         pos = 4
