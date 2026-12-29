@@ -409,6 +409,8 @@ function createSyncDiffGuard({
   fetchPcManifest,
   pullPcModuleFile,
   pushPcModuleFile,
+  pullPcDataFile,
+  pushPcDataFile,
   onAutoSynced,
   notifyDrift,
   log = () => {},
@@ -450,6 +452,131 @@ function createSyncDiffGuard({
   let timer = null;
   let bootTimer = null;
   let running = false;
+
+  function saveMacDataCheckpoint(key, fp) {
+    try {
+      if (!fs.existsSync(fp)) return '';
+      const ckRoot = path.join(dataDir, 'sync-checkpoints');
+      const tag = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 15);
+      const ckDir = path.join(ckRoot, tag);
+      fs.mkdirSync(ckDir, { recursive: true });
+      const dest = path.join(ckDir, `${key}.json`);
+      fs.copyFileSync(fp, dest);
+      const dirs = fs.readdirSync(ckRoot).sort();
+      while (dirs.length > 10) {
+        const old = dirs.shift();
+        try { fs.rmSync(path.join(ckRoot, old), { recursive: true, force: true }); } catch {}
+      }
+      return dest;
+    } catch { return ''; }
+  }
+
+  async function autoMirrorOperationalData(macM, pcM) {
+    if (typeof pullPcDataFile !== 'function' || typeof pushPcDataFile !== 'function') return [];
+    const dataSynced = [];
+    const md = (macM && macM.data) || {};
+    const pd = (pcM && pcM.data) || {};
+    const uaDir = path.join(dataDir, 'user-accounts');
+
+    // 1. Ledger: richer/newer wins with automatic target checkpoint
+    const ml = md.ledger || {};
+    const pl = pd.ledger || {};
+    if (ml.entries !== pl.entries || ml.mufg !== pl.mufg || ml.smbc !== pl.smbc) {
+      const macPath = path.join(uaDir, 'expense-ledger.json');
+      if (Number(ml.entries || 0) >= Number(pl.entries || 0) && fs.existsSync(macPath)) {
+        const macObj = readJsonSafe(macPath, null);
+        if (macObj && Array.isArray(macObj.entries)) {
+          const r = await pushPcDataFile('ledger', macObj);
+          if (r && r.ok) {
+            dataSynced.push({ file: 'expense-ledger.json', direction: 'Mac→PC', reason: `Mac=${ml.entries}条 vs PC=${pl.entries}条` });
+            log(`sync-data auto-mirror Mac->PC ledger (${ml.entries} vs ${pl.entries})`);
+          }
+        }
+      } else if (Number(pl.entries || 0) > Number(ml.entries || 0)) {
+        const pulled = await pullPcDataFile('ledger');
+        if (pulled && pulled.ok && pulled.data && Array.isArray(pulled.data.entries)) {
+          saveMacDataCheckpoint('ledger', macPath);
+          const tmp = macPath + '.sync-tmp';
+          fs.writeFileSync(tmp, JSON.stringify(pulled.data, null, 2) + '\n', 'utf8');
+          fs.renameSync(tmp, macPath);
+          dataSynced.push({ file: 'expense-ledger.json', direction: 'PC→Mac', reason: `PC=${pl.entries}条 vs Mac=${ml.entries}条` });
+          log(`sync-data auto-mirror PC->Mac ledger (${pl.entries} vs ${ml.entries})`);
+        }
+      }
+    }
+
+    // 2. Parcels: richer/newer wins (merges non-credential fields only, always checkpointed)
+    const mp = md.parcels || {};
+    const pp = pd.parcels || {};
+    const mTrackSig = (mp.activeTracks || []).join(',');
+    const pTrackSig = (pp.activeTracks || []).join(',');
+    if (mp.total !== pp.total || mp.activeCount !== pp.activeCount || mTrackSig !== pTrackSig) {
+      const macPath = path.join(uaDir, 'mail-parcel.json');
+      if (Number(mp.total || 0) >= Number(pp.total || 0) && fs.existsSync(macPath)) {
+        const macObj = readJsonSafe(macPath, null);
+        if (macObj && Array.isArray(macObj.parcels)) {
+          const safePayload = {
+            parcels: macObj.parcels,
+            processedUids: macObj.processedUids || {},
+            pendingDigest: macObj.pendingDigest || [],
+            lastScanAt: macObj.lastScanAt || 0,
+          };
+          const r = await pushPcDataFile('parcels', safePayload);
+          if (r && r.ok) {
+            dataSynced.push({ file: 'mail-parcel.json', direction: 'Mac→PC', reason: `Mac=${mp.total}条/在途${mp.activeCount} vs PC=${pp.total}条/在途${pp.activeCount}` });
+            log(`sync-data auto-mirror Mac->PC parcels (${mp.total} vs ${pp.total})`);
+          }
+        }
+      } else if (Number(pp.total || 0) > Number(mp.total || 0)) {
+        const pulled = await pullPcDataFile('parcels');
+        if (pulled && pulled.ok && pulled.data && Array.isArray(pulled.data.parcels)) {
+          saveMacDataCheckpoint('parcels', macPath);
+          const existing = readJsonSafe(macPath, {}) || {};
+          const merged = {
+            ...existing,
+            parcels: pulled.data.parcels,
+            processedUids: pulled.data.processedUids || existing.processedUids || {},
+            pendingDigest: pulled.data.pendingDigest || existing.pendingDigest || [],
+            lastScanAt: pulled.data.lastScanAt || existing.lastScanAt || 0,
+          };
+          const tmp = macPath + '.sync-tmp';
+          fs.writeFileSync(tmp, JSON.stringify(merged, null, 2) + '\n', 'utf8');
+          fs.renameSync(tmp, macPath);
+          dataSynced.push({ file: 'mail-parcel.json', direction: 'PC→Mac', reason: `PC=${pp.total}条 vs Mac=${mp.total}条` });
+          log(`sync-data auto-mirror PC->Mac parcels (${pp.total} vs ${mp.total})`);
+        }
+      }
+    }
+
+    // 3. Partner Journal: newer timestamp ALWAYS wins (regardless of Mac-primary), always checkpointed
+    const mj = Number(md.journalLastAt || 0);
+    const pj = Number(pd.journalLastAt || 0);
+    if (Math.abs(mj - pj) > 60 * 60 * 1000) {
+      const macPath = path.join(dataDir, 'partner-journal.json');
+      if (pj > mj) {
+        const pulled = await pullPcDataFile('journal');
+        if (pulled && pulled.ok && Array.isArray(pulled.data) && pulled.data.length) {
+          saveMacDataCheckpoint('journal', macPath);
+          const tmp = macPath + '.sync-tmp';
+          fs.writeFileSync(tmp, JSON.stringify(pulled.data, null, 2) + '\n', 'utf8');
+          fs.renameSync(tmp, macPath);
+          dataSynced.push({ file: 'partner-journal.json', direction: 'PC→Mac', reason: `PC 领先约 ${Math.round((pj - mj) / 3600000)} 小时` });
+          log(`sync-data auto-mirror PC->Mac journal (PC ahead ${Math.round((pj - mj) / 3600000)}h)`);
+        }
+      } else if (mj > pj && fs.existsSync(macPath)) {
+        const macArr = readJsonSafe(macPath, null);
+        if (Array.isArray(macArr) && macArr.length) {
+          const r = await pushPcDataFile('journal', macArr);
+          if (r && r.ok) {
+            dataSynced.push({ file: 'partner-journal.json', direction: 'Mac→PC', reason: `Mac 领先约 ${Math.round((mj - pj) / 3600000)} 小时` });
+            log(`sync-data auto-mirror Mac->PC journal (Mac ahead ${Math.round((mj - pj) / 3600000)}h)`);
+          }
+        }
+      }
+    }
+
+    return dataSynced;
+  }
 
   async function runCheck({ manual = false } = {}) {
     if (running) return { ok: true, skipped: true, reason: 'already-running', state: getStatus() };
@@ -544,10 +671,24 @@ function createSyncDiffGuard({
           }
         }
         if (autoSynced.length > 0) {
-          // Re-verify dual-end state immediately after sync
+          // Re-verify dual-end state immediately after code sync
           const freshPc = await fetchPcManifest().catch(() => pcRes);
           macM = buildSyncManifest({ appDir, dataDir, hostLabel: 'Mac mini' });
           cmp = compareManifests(macM, (freshPc && freshPc.ok && freshPc.modules) ? freshPc : pcRes);
+        }
+      }
+
+      // Silently auto-mirror routine operational data (ledger, parcels, partner-journal) to newer/richer version with checkpoints
+      // so routine Mac polling & PC journaling never become noisy emergency alarms
+      if (autoSync && cmp.dataDiffs.length > 0) {
+        const dataMirrored = await autoMirrorOperationalData(macM, pcRes).catch(() => []);
+        if (dataMirrored.length > 0) {
+          for (const dm of dataMirrored) {
+            autoSynced.push({ file: dm.file, direction: dm.direction, reason: dm.reason, fromSha: 'data', toSha: 'synced', isDataMirror: true });
+          }
+          const freshPc2 = await fetchPcManifest().catch(() => pcRes);
+          macM = buildSyncManifest({ appDir, dataDir, hostLabel: 'Mac mini' });
+          cmp = compareManifests(macM, (freshPc2 && freshPc2.ok && freshPc2.modules) ? freshPc2 : pcRes);
         }
       }
 
@@ -568,9 +709,10 @@ function createSyncDiffGuard({
       state.history.push({ at: new Date(now).toISOString(), status, diffCount: cmp.diffCount, autoSyncedCount: autoSynced.length, manual });
       state.history = state.history.slice(-12);
 
-      if (autoSynced.length > 0 && typeof onAutoSynced === 'function') {
+      const codeAutoSynced = autoSynced.filter((x) => !x.isDataMirror);
+      if (codeAutoSynced.length > 0 && typeof onAutoSynced === 'function') {
         await onAutoSynced({
-          autoSynced,
+          autoSynced: codeAutoSynced,
           macUpdated,
           pcUpdated,
           remainingDiffCount: cmp.diffCount,

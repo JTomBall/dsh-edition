@@ -4995,6 +4995,87 @@ function startLanPowerBridge() {
         });
         return;
       }
+      if (String(req.url || '').startsWith('/api/pc/sync-data') && (req.method === 'GET' || req.method === 'POST')) {
+        const expected = deriveLanPowerToken();
+        const auth = String(req.headers.authorization || '');
+        if (!expected || auth !== 'Bearer ' + expected) {
+          return send(401, { ok: false, error: 'unauthorized' });
+        }
+        const ud = app.getPath('userData');
+        const DATA_MAP = {
+          ledger: path.join(ud, 'user-accounts', 'expense-ledger.json'),
+          parcels: path.join(ud, 'user-accounts', 'mail-parcel.json'),
+          journal: path.join(ud, 'partner-journal.json'),
+        };
+        const saveCheckpoint = (key, fp) => {
+          try {
+            if (!fs.existsSync(fp)) return '';
+            const ckRoot = path.join(ud, 'sync-checkpoints');
+            const tag = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 15);
+            const ckDir = path.join(ckRoot, tag);
+            fs.mkdirSync(ckDir, { recursive: true });
+            const dest = path.join(ckDir, `${key}.json`);
+            fs.copyFileSync(fp, dest);
+            // Keep latest 10 checkpoint folders
+            const dirs = fs.readdirSync(ckRoot).sort();
+            while (dirs.length > 10) {
+              const old = dirs.shift();
+              try { fs.rmSync(path.join(ckRoot, old), { recursive: true, force: true }); } catch {}
+            }
+            return dest;
+          } catch { return ''; }
+        };
+        if (req.method === 'GET') {
+          try {
+            const uObj = new URL(req.url, 'http://127.0.0.1');
+            const key = String(uObj.searchParams.get('key') || '').trim();
+            const fp = DATA_MAP[key];
+            if (!fp) return send(403, { ok: false, error: 'not-whitelisted' });
+            if (!fs.existsSync(fp)) return send(404, { ok: false, error: 'not-found' });
+            const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
+            const st = fs.statSync(fp);
+            // Never expose IMAP credentials from mail-parcel.json
+            const safeData = key === 'parcels'
+              ? { parcels: raw.parcels || [], processedUids: raw.processedUids || {}, pendingDigest: raw.pendingDigest || [], lastScanAt: raw.lastScanAt || 0 }
+              : raw;
+            return send(200, { ok: true, key, mtimeMs: Math.round(st.mtimeMs), data: safeData });
+          } catch (err) {
+            return send(500, { ok: false, error: (err && err.message) || 'read-failed' });
+          }
+        }
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            const key = String(body.key || '').trim();
+            const fp = DATA_MAP[key];
+            if (!fp || body.data == null) return send(403, { ok: false, error: 'invalid-key-or-data' });
+            const ckpt = saveCheckpoint(key, fp);
+            let outObj = body.data;
+            if (key === 'parcels') {
+              let existing = {};
+              try { if (fs.existsSync(fp)) existing = JSON.parse(fs.readFileSync(fp, 'utf8')); } catch {}
+              outObj = {
+                ...existing,
+                parcels: Array.isArray(body.data.parcels) ? body.data.parcels : (existing.parcels || []),
+                processedUids: (body.data.processedUids && typeof body.data.processedUids === 'object') ? body.data.processedUids : (existing.processedUids || {}),
+                pendingDigest: Array.isArray(body.data.pendingDigest) ? body.data.pendingDigest : (existing.pendingDigest || []),
+                lastScanAt: Number(body.data.lastScanAt) || existing.lastScanAt || 0,
+              };
+            }
+            fs.mkdirSync(path.dirname(fp), { recursive: true });
+            const tmp = fp + '.sync-tmp';
+            fs.writeFileSync(tmp, JSON.stringify(outObj, null, 2) + '\n', 'utf8');
+            fs.renameSync(tmp, fp);
+            log(`lan sync-data updated key=${key} ckpt=${ckpt ? path.basename(path.dirname(ckpt)) : 'none'}`);
+            return send(200, { ok: true, key, checkpoint: ckpt });
+          } catch (err) {
+            return send(400, { ok: false, error: (err && err.message) || 'write-failed' });
+          }
+        });
+        return;
+      }
       if (req.url === '/api/pc/desk-presence' && req.method === 'POST') {
         const expected = deriveLanPowerToken();
         const auth = String(req.headers.authorization || '');

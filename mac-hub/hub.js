@@ -2122,6 +2122,8 @@ const syncDiffGuard = createSyncDiffGuard({
   fetchPcManifest: () => proxyPcEndpoint('/api/pc/sync-manifest', 'GET', null, 3500),
   pullPcModuleFile: (fn) => proxyPcEndpoint('/api/pc/sync-file?name=' + encodeURIComponent(fn), 'GET', null, 8000),
   pushPcModuleFile: (fn, content, mtimeMs) => proxyPcEndpoint('/api/pc/sync-file', 'POST', { name: fn, content, mtimeMs }, 8000),
+  pullPcDataFile: (key) => proxyPcEndpoint('/api/pc/sync-data?key=' + encodeURIComponent(key), 'GET', null, 10000),
+  pushPcDataFile: (key, data) => proxyPcEndpoint('/api/pc/sync-data', 'POST', { key, data }, 12000),
   onAutoSynced: async ({ autoSynced, macUpdated, pcUpdated, remainingDiffCount }) => {
     if (!Array.isArray(autoSynced) || !autoSynced.length) return;
     const summaryLines = autoSynced.map((x, i) => `${i + 1}. \`${x.file}\`（${x.direction} · ${x.reason} · ${x.fromSha}→${x.toSha}）`).join('\n');
