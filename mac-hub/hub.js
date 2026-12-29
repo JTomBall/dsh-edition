@@ -4070,6 +4070,34 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
     return;
   }
 
+  // 《鸣潮》周年庆 648 双倍购买确认 & 状态查询（一次确认即永久终止本周期全部提醒）
+  if (/^(?:\/wuwa648(?:_done|_reset)?(?:@\w+)?|(?:我)?(?:已经|已)?买(?:了|完)?鸣潮\s*648\s*双倍(?:了)?|鸣潮\s*648\s*双倍(?:已经|已)?买(?:了|完)?|鸣潮双倍(?:已经|已)?买(?:了|完)?|648\s*双倍(?:已经|已)?买(?:了|完)?|查鸣潮\s*648\s*(?:双倍)?提醒)[！!~～。.]*$/i.test(trimmed)) {
+    if (/^\/wuwa648_reset/i.test(trimmed)) {
+      const st = resetWuwaDouble648Watch();
+      await notifier.sendTelegramMessage(`🔄 已重新开启《鸣潮》${st.cycle} 周年庆 648 双倍提醒（前瞻 + 实装前），确认买了就自动终止。`, { chatId });
+      return;
+    }
+    if (/^\/wuwa648(?:@\w+)?$|^查鸣潮/i.test(trimmed)) {
+      const st = loadWuwaDouble648Watch();
+      const statusText = st.purchased
+        ? `✅ 《鸣潮》648 双倍提醒已终止（已于 ${new Date(st.purchasedAt).toLocaleString('zh-CN', { timeZone: 'Asia/Tokyo' })} 确认购买）。`
+        : [
+            `💎 《鸣潮》周年庆 648 双倍提醒（守护中 · ${st.cycle}）`,
+            `• 状态：未购买，持续监听《鸣潮》周年庆前瞻与实装公告`,
+            `• 兜底节点：前瞻期（${st.fallbackDates.livestream.join(' / ')}）+ 实装前（${st.fallbackDates.preRelease.join(' / ')}）`,
+            `• 只要确认买过一次，点击下方按钮或直接说「鸣潮648双倍买了」即永久终止本轮提醒～`,
+          ].join('\n');
+      const markup = st.purchased ? undefined : {
+        inline_keyboard: [[{ text: '✅ 我已买鸣潮648双倍（永久终止提醒）', callback_data: 'wuwa648:bought' }]],
+      };
+      await notifier.sendTelegramMessage(statusText, { chatId, replyMarkup: markup });
+      return;
+    }
+    markWuwaDouble648Purchased('telegram-text');
+    await notifier.sendTelegramMessage('✅ 收到！已记录你买完《鸣潮》648 双倍（月相×6480），本周期周年庆前瞻与实装前提醒已全部永久终止～', { chatId });
+    return;
+  }
+
   // 常驻反重力首席参谋模式：普通文字直达 Mac mini 上的 Antigravity
   if (!_fromAgyBridge && getHubTelegramTarget() === 'agy') {
     await agyBridge.runAndDeliver({
@@ -4170,6 +4198,15 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
 }
 
 async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId, data, notifier }) {
+  if (String(data || '') === 'wuwa648:bought') {
+    const st = markWuwaDouble648Purchased('telegram-button');
+    await notifier.answerCallbackQuery(callbackQueryId, '已确认购买，提醒已永久终止 ✅');
+    await notifier.sendTelegramMessage(
+      `✅ 已确认购买《鸣潮》648 双倍（${st.cycle}）！后续周年庆前瞻与实装前的所有提醒已全部永久终止～`,
+      { chatId }
+    );
+    return;
+  }
   if (String(data || '').startsWith('qqrev:')) {
     const [, act, revId] = String(data || '').split(':');
     try {
@@ -7918,6 +7955,162 @@ function getGameGuideRefreshSchedule(gameId) {
   };
 }
 
+const WUWA_648_FILE = path.join(USER_ACCOUNTS_DIR, 'wuwa-double648-watch.json');
+
+function defaultWuwaDouble648Watch() {
+  return {
+    cycle: '2027-3rd-anniv',
+    active: true,
+    purchased: false,
+    purchasedAt: 0,
+    purchasedSource: '',
+    createdAt: Date.now(),
+    fallbackDates: {
+      livestream: ['2027-04-25', '2027-05-05'],
+      preRelease: ['2027-05-15', '2027-05-19', '2027-05-21'],
+    },
+    triggered: {},
+  };
+}
+
+function loadWuwaDouble648Watch() {
+  const base = defaultWuwaDouble648Watch();
+  const saved = readJsonSafe(WUWA_648_FILE, null);
+  if (!saved || typeof saved !== 'object') {
+    try {
+      fs.mkdirSync(path.dirname(WUWA_648_FILE), { recursive: true });
+      fs.writeFileSync(WUWA_648_FILE, JSON.stringify(base, null, 2), 'utf8');
+    } catch {}
+    return base;
+  }
+  return {
+    ...base,
+    ...saved,
+    fallbackDates: { ...base.fallbackDates, ...(saved.fallbackDates || {}) },
+    triggered: { ...(saved.triggered || {}) },
+  };
+}
+
+function saveWuwaDouble648Watch(st) {
+  try {
+    fs.mkdirSync(path.dirname(WUWA_648_FILE), { recursive: true });
+    fs.writeFileSync(WUWA_648_FILE, JSON.stringify(st, null, 2), 'utf8');
+  } catch (e) {
+    log('wuwa-double648 save err: ' + ((e && e.message) || e));
+  }
+}
+
+function markWuwaDouble648Purchased(source = 'manual') {
+  const st = loadWuwaDouble648Watch();
+  st.active = false;
+  st.purchased = true;
+  st.purchasedAt = Date.now();
+  st.purchasedSource = String(source || 'manual');
+  saveWuwaDouble648Watch(st);
+  log(`wuwa-double648 marked purchased via ${st.purchasedSource}; all future alerts terminated.`);
+  return st;
+}
+
+function resetWuwaDouble648Watch() {
+  const st = defaultWuwaDouble648Watch();
+  saveWuwaDouble648Watch(st);
+  log('wuwa-double648 watch reset & re-armed');
+  return st;
+}
+
+async function checkWuwaDouble648WatchOnce(now, todayJst) {
+  const st = loadWuwaDouble648Watch();
+  if (!st.active || st.purchased) return;
+
+  const dueAlerts = [];
+  // Layer 1: Dynamic match against gameCalendar official WuWa anniversary livestream & version release
+  const snap = gameCalendar && typeof gameCalendar.getSnapshot === 'function' ? gameCalendar.getSnapshot() : {};
+  const wuwaEvs = (Array.isArray(snap.events) ? snap.events : []).filter((e) => {
+    if (!e || e.gameId !== 'wuwa' || !e.date) return false;
+    const title = String(e.title || '');
+    const inAnnivSeason = e.date >= '2027-04-01' && e.date <= '2027-06-15';
+    const hasAnnivKw = /周年|anniversary|首充|双倍/i.test(title);
+    return inAnnivSeason || hasAnnivKw;
+  });
+
+  for (const ev of wuwaEvs) {
+    const title = String(ev.title || '');
+    const isLivestream = ev.category === 'livestream' || /前瞻|直播|特别节目/i.test(title);
+    const isVersion = ev.category === 'version' || /版本|更新|上线|实装|公测|周年/i.test(title);
+    if (isLivestream) {
+      for (const off of [-1, 0]) {
+        const d = addDaysYmd(ev.date, off);
+        if (d === todayJst) {
+          dueAlerts.push({
+            key: `dyn:livestream:${ev.date}:${off}`,
+            stage: off === 0 ? '周年庆版本前瞻当天' : '周年庆版本前瞻前1天',
+            detail: `检测到《鸣潮》前瞻节点「${title}」（${ev.date}）`,
+          });
+        }
+      }
+    } else if (isVersion) {
+      for (const off of [-3, -1, 0]) {
+        const d = addDaysYmd(ev.date, off);
+        if (d === todayJst) {
+          dueAlerts.push({
+            key: `dyn:version:${ev.date}:${off}`,
+            stage: off === 0 ? '周年庆版本实装当天（最后机会！）' : `周年庆版本实装前 ${Math.abs(off)} 天`,
+            detail: `检测到《鸣潮》版本实装节点「${title}」（${ev.date}）`,
+          });
+        }
+      }
+    }
+  }
+
+  // Layer 2: Hard fallback calendar dates around WuWa 3rd Anniversary (May 23, 2027)
+  if (!dueAlerts.length) {
+    if ((st.fallbackDates.livestream || []).includes(todayJst)) {
+      dueAlerts.push({
+        key: `fb:livestream:${todayJst}`,
+        stage: '三周年版本前瞻窗口提醒',
+        detail: '《鸣潮》三周年（5月23日）临近，周年庆前瞻即将官宣首充双倍重置',
+      });
+    }
+    if ((st.fallbackDates.preRelease || []).includes(todayJst)) {
+      dueAlerts.push({
+        key: `fb:prerelease:${todayJst}`,
+        stage: '三周年版本实装前冲刺提醒',
+        detail: '《鸣潮》三周年版本即将实装并重置首充双倍，未买的 648 双倍再不买就会被覆盖！',
+      });
+    }
+  }
+
+  const fresh = dueAlerts.filter((a) => !st.triggered[a.key]);
+  if (!fresh.length) return;
+
+  const picked = fresh[0];
+  st.triggered[picked.key] = now;
+  saveWuwaDouble648Watch(st);
+
+  const msgText = [
+    `💎 【鸣潮 648 双倍防错过提醒 · ${picked.stage}】`,
+    `${picked.detail}！`,
+    `你的「月相×6480（¥648 ✦ 双倍 6480）」还没买，记得赶在周年庆版本重置首充双倍前拿下～`,
+    `👉 买完点下面按钮（或直接回我「鸣潮648双倍买了」），本提醒就会立刻永久终止！`,
+  ].join('\n');
+
+  const markup = {
+    inline_keyboard: [[{ text: '✅ 我已买鸣潮648双倍（永久终止提醒）', callback_data: 'wuwa648:bought' }]],
+  };
+
+  try {
+    if (mobileNotifier && typeof mobileNotifier.sendTelegramMessage === 'function') {
+      await mobileNotifier.sendTelegramMessage(msgText, { replyMarkup: markup });
+    }
+    if (mobileNotifier && typeof mobileNotifier.sendBark === 'function') {
+      await mobileNotifier.sendBark('💎 鸣潮 648 双倍防错过提醒', `${picked.stage}：记得在周年庆重置前把 ¥648 双倍买了！`, { level: 'timeSensitive' });
+    }
+    log(`wuwa-double648 reminder pushed: ${picked.key}`);
+  } catch (e) {
+    log('wuwa-double648 push err: ' + ((e && e.message) || e));
+  }
+}
+
 function startGameGuideRefreshWatcher() {
   const checkOnce = async () => {
     try {
@@ -7925,6 +8118,8 @@ function startGameGuideRefreshWatcher() {
       const jst = new Date(now + 9 * 3600 * 1000);
       const hr = jst.getUTCHours();
       if (hr < 10 || hr > 22) return;
+      const todayJst = jst.toISOString().slice(0, 10);
+      await checkWuwaDouble648WatchOnce(now, todayJst);
       for (const gameId of Object.keys(GAME_GUIDE_DEFS)) {
         const def = GAME_GUIDE_DEFS[gameId];
         const sched = getGameGuideRefreshSchedule(gameId);
@@ -7953,6 +8148,7 @@ function startGameGuideRefreshWatcher() {
       log('game-guide-refresh check err: ' + ((e && e.message) || e));
     }
   };
+  loadWuwaDouble648Watch();
   setTimeout(checkOnce, 25000);
   const t = setInterval(checkOnce, 30 * 60 * 1000);
   if (t.unref) t.unref();
