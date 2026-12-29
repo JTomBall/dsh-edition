@@ -1,7 +1,7 @@
 {
-  "name": "J.A.R.V.I.S. Home Hub",
+  "name": "J.A.R.V.I.S. — Japan Autonomous Residence & Virtual Intelligence System",
   "short_name": "J.A.R.V.I.S.",
-  "description": "Mobile-first J.A.R.V.I.S. Control Panel for Mac mini Home Hub, Smart Home, Lecture Copilot, Parcels, Ledger & Dual-Core AI",
+  "description": "Japan Autonomous Residence & Virtual Intelligence System — 401 Home Hub, Smart Home, Health, Securities, Parcels, Ledger & Dual-Core AI",
   "start_url": "./",
   "display": "standalone",
   "background_color": "#050B16",
