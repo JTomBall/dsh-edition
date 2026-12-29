@@ -33,6 +33,7 @@ const modelSizeDefaultEl = el('modelSizeDefault');
 const metaEl = el('pmeta');
 const closeEl = el('pclose');
 const jarvisButtonEl = el('pjarvis');
+const headerMuteSwitchEl = el('pmuteToggle');
 const settingsButtonEl = el('psettings');
 const emotionButtonEl = el('pemotion');
 const emotionDashboardRootEl = el('emotionDashboardRoot');
@@ -877,6 +878,13 @@ function renderVoiceSettings() {
       : voiceEnabled
         ? '云端语音已开启，点击静音'
         : '云端语音已静音，点击开启';
+  }
+  if (headerMuteSwitchEl) {
+    headerMuteSwitchEl.setAttribute('aria-checked', voiceEnabled ? 'true' : 'false');
+    headerMuteSwitchEl.disabled = voiceSettingsBusy;
+    headerMuteSwitchEl.title = voiceEnabled
+      ? '全局语音已开启 · 点击滑块一键静音'
+      : '全局静音中 · 点击滑块解除静音';
   }
   if (voiceSettingsSummaryEl) {
     if (voiceSettingsBusy || !voiceSettingsLoaded) {
@@ -9875,6 +9883,12 @@ if (updateActionEl) {
 }
 if (voiceSwitchEl) {
   voiceSwitchEl.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setVoiceEnabled(!voiceEnabled);
+  });
+}
+if (headerMuteSwitchEl) {
+  headerMuteSwitchEl.addEventListener('click', (e) => {
     e.stopPropagation();
     setVoiceEnabled(!voiceEnabled);
   });
