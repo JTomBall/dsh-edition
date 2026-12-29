@@ -84,6 +84,7 @@ const { createPrinterController } = require('./printer');
 const { createJpLifeGuard } = require('./jp_life_guard');
 const { createHealthGuard } = require('./health_guard');
 const { createHealthFitnessTracker } = require(path.join(APP_DIR, 'health_fitness_tracker'));
+const { createMealPlanner } = require('./meal_planner');
 const { createJarvisModules } = require('./jarvis_modules');
 
 function readJsonSafe(file, fallback = {}) {
@@ -666,6 +667,37 @@ const healthFitness = createHealthFitnessTracker({
   storageFile: path.join(USER_ACCOUNTS_DIR, 'health-fitness.json'),
   log,
 });
+
+const mealPlanner = createMealPlanner({
+  stateFile: path.join(USER_ACCOUNTS_DIR, 'meal-planner.json'),
+  getFoodLibrary: () => {
+    try {
+      const r = healthFitness.searchFoodLibrary({});
+      return (r && (r.items || r.foods)) || [];
+    } catch { return []; }
+  },
+  log,
+});
+
+// 每日 08:30 JST 自动推送当日饮食规划（休假日全三餐 / 2027年6月起工作日早+初始晚餐）
+setInterval(() => {
+  try {
+    const due = mealPlanner.checkMorningPushDue();
+    if (due && due.text) {
+      log(`meal-planner morning push fired day=${due.plan.dayKey} mode=${due.plan.mode}`);
+      pushNotify({
+        event: 'health',
+        title: `🍱 今日饮食规划（${due.plan.dayKey}）`,
+        body: due.text,
+        priority: 'normal',
+        skipPcBridge: true,
+        barkCall: false,
+      });
+    }
+  } catch (e) {
+    log('meal-planner tick err: ' + ((e && e.message) || e));
+  }
+}, 5 * 60 * 1000);
 
 let lastHealthIcloudObservedAt = '';
 function syncHealthFromIcloud({ silentAlerts = false } = {}) {
@@ -3462,6 +3494,13 @@ async function handleTelegramCommand({ chatId, text, caption, photo, document, a
   }
   if (/^\/status(@\w+)?$/i.test(trimmed)) {
     await notifier.sendTelegramMessage(await formatMacHubStatus(), { chatId });
+    return;
+  }
+
+  if (/^\/meal_?plan(@\w+)?(?:\s+(\d{4}-\d{2}-\d{2}))?$/i.test(trimmed)) {
+    const m = trimmed.match(/(\d{4}-\d{2}-\d{2})/);
+    const plan = mealPlanner.generateDayPlan(m ? m[1] : undefined);
+    await notifier.sendTelegramMessage(mealPlanner.formatPlanMessage(plan), { chatId });
     return;
   }
 
@@ -6934,6 +6973,21 @@ async function unlockTicket() {
           day: (body && body.day) || '',
         });
         return send(r && r.ok ? 200 : 400, r);
+      }
+      if (u.pathname === '/api/health/meal-plan' && req.method === 'GET') {
+        const day = u.searchParams.get('day') || undefined;
+        const plan = mealPlanner.generateDayPlan(day);
+        return send(200, { ok: true, plan, message: mealPlanner.formatPlanMessage(plan), status: mealPlanner.getStatus() });
+      }
+      if (u.pathname === '/api/health/meal-plan/adjust-dinner' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const r = mealPlanner.replanDinnerAfterLunch({
+          dayKey: (body && body.day) || undefined,
+          lunchKcal: body && body.lunchKcal,
+          lunchNote: (body && body.lunchNote) || '',
+        });
+        if (!r || !r.ok) return send(400, r || { ok: false, error: 'adjust-failed' });
+        return send(200, { ...r, message: mealPlanner.formatPlanMessage(r.plan) });
       }
       if (u.pathname === '/api/health/gyms' && req.method === 'GET') {
         return send(200, { ok: true, gyms: healthFitness.listGymsWithStats() });
