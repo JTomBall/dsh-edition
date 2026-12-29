@@ -1707,9 +1707,46 @@ async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText
       : buildAmbientChimeSystemPrompt(inActiveWindow, isImmediateFollowup);
     const gctx = gctxAll.slice(-12);
 
-    // Enrich immediate follow-ups with recent 10-min visual memory & member dossier so "你知道这个人是谁吗" works!
+    // Enrich ambient chimes (icebreaker / immediate follow-up / image messages) with REAL Gemini Vision
+    // if the current message has imageUrls OR an un-analyzed group image arrived in the last 2 minutes!
     const extraParts = [];
-    if (isImmediateFollowup || isIcebreaker) {
+    const bucketKey = `g:${gid}`;
+    const recentMedia = recentMediaByBucket.get(bucketKey);
+    const ambientImgs = (Array.isArray(imageUrls) && imageUrls.length)
+      ? imageUrls
+      : ((isIcebreaker || isImmediateFollowup) && recentMedia && (Date.now() - recentMedia.at) < 2 * 60 * 1000 && Array.isArray(recentMedia.imageUrls) && recentMedia.imageUrls.length
+        ? recentMedia.imageUrls
+        : []);
+    const cachedVisBefore = recentVisionByBucket.get(bucketKey);
+    const hasFreshVision = Boolean(
+      cachedVisBefore
+      && cachedVisBefore.visionContext
+      && cachedVisBefore.visionContext.ok
+      && (Date.now() - cachedVisBefore.at) < 2 * 60 * 1000
+      && (!recentMedia || cachedVisBefore.at >= recentMedia.at)
+    );
+    if (ambientImgs.length && !hasFreshVision && visionBridge && typeof visionBridge.inspectMedia === 'function') {
+      try {
+        const ambVis = await visionBridge.inspectMedia({
+          isGroup: true,
+          groupId: gid,
+          imageUrls: ambientImgs,
+          text: t,
+          quotedText,
+          userQuestion: t || '请简短准确描述这张图片的内容与文字',
+          signal: ac.signal,
+        });
+        if (ac.signal.aborted || activePriorityTasks > 0) return false;
+        if (ambVis && ambVis.ok && !ambVis.isNsfw) {
+          recentVisionByBucket.set(bucketKey, { at: Date.now(), visionContext: ambVis });
+          log(`ambient vision ok group=${gid} mode=${isIcebreaker ? 'icebreaker' : (isImmediateFollowup ? 'followup' : 'chime')} provider=${ambVis.provider}`);
+        }
+      } catch (ve) {
+        if (!ac.signal.aborted) log('ambient vision err: ' + ((ve && ve.message) || ve));
+      }
+    }
+
+    if (isImmediateFollowup || isIcebreaker || ambientImgs.length) {
       const userDbBlock = qqUserSummaryDb.formatPromptBlock(senderQq, {
         groupId: gid,
         qqNick: senderName,
@@ -1717,7 +1754,7 @@ async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText
         mentionedQqs: [],
       });
       if (userDbBlock) extraParts.push(userDbBlock);
-      const cachedVis = recentVisionByBucket.get(`g:${gid}`);
+      const cachedVis = recentVisionByBucket.get(bucketKey);
       if (cachedVis && cachedVis.visionContext && cachedVis.visionContext.ok && (Date.now() - cachedVis.at) < 10 * 60 * 1000) {
         const v = cachedVis.visionContext;
         extraParts.push(`[刚才看过的画面/视频视觉记忆 · ${v.mediaLabel}：\n${v.description}]`);
@@ -1738,7 +1775,7 @@ async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText
     const llmOpts = isIcebreaker
       ? {
           maxTokens: 220,
-          timeoutMs: 28000,
+          timeoutMs: 40000,
           signal: ac.signal,
           cascadeOnBusy: true,
           noFallback: false,
