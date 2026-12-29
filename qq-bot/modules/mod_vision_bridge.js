@@ -187,7 +187,7 @@ function createVisionBridge({ stackDir, callOneBot, llm, log = () => {} } = {}) 
     userQuestion = '',
     signal = null,
   } = {}) {
-    const cleanImages = (Array.isArray(imageUrls) ? imageUrls : []).filter((u) => /^https?:\/\//i.test(String(u || ''))).slice(0, 3);
+    const cleanImages = (Array.isArray(imageUrls) ? imageUrls : []).filter((u) => /^https?:\/\//i.test(String(u || ''))).slice(0, 5);
     const videos = Array.isArray(videoSegments) ? videoSegments : [];
     const files = Array.isArray(fileSegments) ? fileSegments : [];
     const mentionedName = detectMentionedMediaName(text, quotedText);
@@ -278,23 +278,25 @@ function createVisionBridge({ stackDir, callOneBot, llm, log = () => {} } = {}) 
       const visPrompt = [
         isStoryboard
           ? `下面这张 storyboard.jpg 是从视频「${mediaLabel}」按时间顺序均匀抽取的 3×2 六宫格分镜图（从左到右、从上到下代表时间推进）。`
-          : `请查看当前目录下的 ${preparedImages.map((p) => path.basename(p)).join('、')}。`,
+          : `请一次性查看当前目录下的全部 ${preparedImages.length} 张图片：${preparedImages.map((p) => path.basename(p)).join('、')}。`,
         qHint ? `用户的提问/附言是：「${qHint}」。` : '',
-        '请用客观、准确、简洁的中文描述画面里看到的核心内容（人物/角色外观或动作、场景、风格氛围、视频剧情/变化趋势，以及画面中出现的外文或关键文字翻译），控制在 220 字以内，不要输出任何文件路径或 Markdown 链接。',
-        '安全检查：如果画面明显包含露骨色情/R-18 成人内容，请在第一行严格写 [NSFW_FLAG]，且不要详细描写露骨部位。',
+        '输出格式要求（严格遵守，不要输出文件路径或 Markdown 链接）：',
+        '1. 安全检查：如果画面明显包含露骨色情/R-18 成人内容，请在第一行严格写 [NSFW_FLAG]，且不要详细描写露骨部位。',
+        '2. 紧接着输出一行结构化主体标签：[主体：游戏=<若为游戏截图写准确游戏中文名如异环/鸣潮/原神/崩铁/绝区零/白银之城/蓝色星原/三谋/率土，否则写无> | 关键词=<图中核心角色名、卡池名、物品名或主题，逗号分隔，最多6个>]',
+        '3. 接下来用客观、准确、简洁的中文描述画面核心内容（300 字以内）：若为游戏角色库(BOX)/卡池截图，请明确列出游戏名、UP卡池与角色名、已有高练度角色与等级/属性；若为视频或日常图，概括画面场景、动作、外文文字翻译与关键信息。',
       ].filter(Boolean).join('\n');
 
       let res = null;
       if (llm && typeof llm.describeLocalMediaWithGemini === 'function') {
         res = await llm.describeLocalMediaWithGemini(preparedImages, visPrompt, {
-          timeoutMs: 42000,
+          timeoutMs: 48000,
           signal,
         });
       }
 
       // Fallback to GLM-4V for direct static image URLs if Gemini vision temporarily fails
       if ((!res || !res.ok) && cleanImages.length && llm && typeof llm.describeImage === 'function') {
-        const fb = await llm.describeImage(cleanImages[0], qHint || '请简短描述这张图片的内容并翻译其中的外文文字。', { skipGemini: true });
+        const fb = await llm.describeImage(cleanImages[0], qHint || '请简短描述这张图片的内容并识别其中的游戏名、角色名与外文文字。', { skipGemini: true });
         if (fb && fb.ok && fb.text) {
           res = { ok: true, provider: 'glm-4v-flash', text: fb.text };
         }
@@ -306,13 +308,26 @@ function createVisionBridge({ stackDir, callOneBot, llm, log = () => {} } = {}) 
 
       const rawDesc = String(res.text || '').trim();
       const isNsfw = /\[NSFW_FLAG\]/i.test(rawDesc);
-      const description = rawDesc.replace(/\[NSFW_FLAG\]\s*/gi, '').trim();
-      log(`vision ok kind=${isStoryboard ? 'video' : 'image'} provider=${res.provider} nsfw=${isNsfw} label=${mediaLabel}`);
+      let cleaned = rawDesc.replace(/\[NSFW_FLAG\]\s*/gi, '').trim();
+      let detectedGame = '';
+      let detectedKeywords = '';
+      const metaMatch = cleaned.match(/\[主体[：:]\s*游戏\s*=\s*([^|\]]+?)\s*\|\s*关键词\s*=\s*([^\]]+)\]/);
+      if (metaMatch) {
+        const gRaw = String(metaMatch[1] || '').trim();
+        const kRaw = String(metaMatch[2] || '').trim();
+        if (gRaw && !/^(?:无|未知|none|n\/a)$/i.test(gRaw)) detectedGame = gRaw;
+        if (kRaw && !/^(?:无|未知|none|n\/a)$/i.test(kRaw)) detectedKeywords = kRaw;
+        cleaned = cleaned.replace(metaMatch[0], '').trim();
+      }
+      const description = cleaned || rawDesc;
+      log(`vision ok kind=${isStoryboard ? 'video' : 'image'} provider=${res.provider} game=${detectedGame || '-'} nsfw=${isNsfw} label=${mediaLabel}`);
       return {
         attempted: true,
         ok: true,
         kind: isStoryboard ? 'video' : 'image',
         mediaLabel,
+        detectedGame,
+        detectedKeywords,
         description,
         isNsfw,
         provider: res.provider || 'gemini-vision',

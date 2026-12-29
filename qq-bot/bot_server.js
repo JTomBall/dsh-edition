@@ -2180,22 +2180,7 @@ async function onOneBotEvent(evt) {
   const targetDelay = isGroup ? (isOwner ? 800 : humanDelayMs()) : 400;
 
   try {
-    // 8. Try pluggable public modules first (skip when user explicitly picked "0. 都不是，正常聊天")
-    const modRes = disambigFallthroughToChatText
-      ? { handled: false }
-      : await modules.dispatch({
-          scope,
-          senderQq,
-          groupId,
-          cleanText: parsed.cleanText,
-          imageUrls,
-          quotedText,
-          config,
-          llm,
-          log,
-          disabledModules: config.disabledModules || [],
-        });
-
+    const effectiveChatInput = disambigFallthroughToChatText || parsed.cleanText;
     let replyText = '';
     let replyImage = '';
     let needsReview = false;
@@ -2203,103 +2188,141 @@ async function onOneBotEvent(evt) {
     let fullReviewText = '';
     let extraUrls = [];
 
-    if (modRes && modRes.handled) {
-      replyText = modRes.text || '';
-      fullReviewText = modRes.fullText || replyText;
-      replyImage = modRes.imageUrl || '';
-      extraUrls = modRes.extraUrls || [];
-      if (modRes.isAdult) {
-        needsReview = true;
-        reviewReason = modRes.reviewReason || '模块返回敏感/R-18内容';
+    // 7.9 Universal Vision-First Pre-Pass for ALL modules & LLM brain!
+    //     Skip only for dedicated specialized image tools that run their own custom image pipeline
+    //     (SauceNAO reverse source search, meal calorie OCR, poster .ics OCR, monthly-pass OCR).
+    const dedicatedImageToolRe = /(?:搜图|出处|画师|哪一集|番名|原图|sauce|trace|算热量|记饮食|提取日程|记月卡|录月卡)/i;
+    const hasMediaForVision = Boolean(
+      imageUrls.length
+      || videoSegments.length
+      || fileSegments.length
+      || visionBridge.detectMentionedMediaName(effectiveChatInput, quotedText)
+    );
+    let visionContext = null;
+    let visionNsfwBlocked = false;
+    let modRes = { handled: false };
+
+    const mainWatchdog = createTaskWatchdog({
+      taskName: isGroup ? '群聊任务处理' : '私聊任务处理',
+      isGroup,
+      groupId,
+      senderQq,
+      senderName,
+      initialStage: hasMediaForVision ? 'Gemini 视觉识图/抽帧解析中' : '模块与大脑处理中',
+    });
+
+    try {
+      if (hasMediaForVision && !dedicatedImageToolRe.test(effectiveChatInput)) {
+        visionContext = await visionBridge.inspectMedia({
+          isGroup,
+          groupId,
+          imageUrls,
+          videoSegments,
+          fileSegments,
+          text: effectiveChatInput,
+          quotedText,
+          userQuestion: effectiveChatInput,
+          signal: ac.signal,
+        });
+        if (visionContext && visionContext.ok && isGroup && visionContext.isNsfw) {
+          visionNsfwBlocked = true;
+          needsReview = true;
+          reviewReason = `Gemini 视觉检测到敏感/暴露画面（${visionContext.mediaLabel}）`;
+          fullReviewText = `【Gemini 视觉画面解析 · ${visionContext.mediaLabel}】\n${visionContext.description}`;
+          replyText = `关于「${visionContext.mediaLabel}」的画面解析结果涉及擦边/敏感内容，已提交管理员审核～`;
+        }
       }
-    } else {
-      // 9. Fall through to 3-tier LLM router (Gemini -> DeepSeek -> Free GLM)
-      //    With automatic Gemini Multimodal Vision pre-pass for images, videos, and group media files!
-      const sysPrompt = buildSystemPrompt(scope, bucketKey);
-      const quoteParts = [];
-      const userDbBlock = qqUserSummaryDb.formatPromptBlock(senderQq, { groupId: isGroup ? groupId : '' });
-      if (userDbBlock) quoteParts.push(userDbBlock);
-      if (quotedText) quoteParts.push(`[回复引用消息：${quotedText.slice(0, 260)}]`);
-      if (resolvedLinkSummary) quoteParts.push(`[已自动解析的链接内容：\n${resolvedLinkSummary.slice(0, 320)}]`);
-      const effectiveChatInput = disambigFallthroughToChatText || parsed.cleanText;
 
-      const llmWatchdog = createTaskWatchdog({
-        taskName: isGroup ? '群聊 AI 任务回复' : '私聊 AI 任务回复',
-        isGroup,
-        groupId,
-        senderQq,
-        senderName,
-        initialStage: '大脑思考整理中',
-      });
+      // 8. Try pluggable public modules first (now ALL modules receive visionContext!)
+      if (!visionNsfwBlocked && !disambigFallthroughToChatText) {
+        mainWatchdog.tick('匹配功能模块处理中');
+        modRes = await modules.dispatch({
+          scope,
+          senderQq,
+          groupId,
+          cleanText: parsed.cleanText,
+          imageUrls,
+          videoSegments,
+          fileSegments,
+          quotedText,
+          visionContext,
+          config,
+          llm,
+          log,
+          disabledModules: config.disabledModules || [],
+        });
+      }
 
-      const hasMediaForVision = Boolean(
-        imageUrls.length
-        || videoSegments.length
-        || fileSegments.length
-        || visionBridge.detectMentionedMediaName(effectiveChatInput, quotedText)
-      );
+      if (visionNsfwBlocked) {
+        // Handled by outbound NSFW review gate below
+      } else if (modRes && modRes.handled) {
+        replyText = modRes.text || '';
+        fullReviewText = modRes.fullText || replyText;
+        replyImage = modRes.imageUrl || '';
+        extraUrls = modRes.extraUrls || [];
+        if (modRes.isAdult) {
+          needsReview = true;
+          reviewReason = modRes.reviewReason || '模块返回敏感/R-18内容';
+        }
+      } else {
+        // 9. Fall through to 3-tier LLM router (Gemini -> DeepSeek -> Free GLM)
+        //    Reuses pre-computed visionContext (zero duplicate vision calls!)
+        const sysPrompt = buildSystemPrompt(scope, bucketKey);
+        const quoteParts = [];
+        const userDbBlock = qqUserSummaryDb.formatPromptBlock(senderQq, { groupId: isGroup ? groupId : '' });
+        if (userDbBlock) quoteParts.push(userDbBlock);
+        if (quotedText) quoteParts.push(`[回复引用消息：${quotedText.slice(0, 260)}]`);
+        if (resolvedLinkSummary) quoteParts.push(`[已自动解析的链接内容：\n${resolvedLinkSummary.slice(0, 320)}]`);
 
-      let visionNsfwBlocked = false;
-      try {
-        if (hasMediaForVision) {
-          llmWatchdog.tick('Gemini 视觉看图/视频抽帧解析中');
-          const vis = await visionBridge.inspectMedia({
-            isGroup,
-            groupId,
-            imageUrls,
-            videoSegments,
-            fileSegments,
-            text: effectiveChatInput,
-            quotedText,
-            userQuestion: effectiveChatInput,
-            signal: ac.signal,
-          });
-          if (vis && vis.ok && vis.description) {
-            if (isGroup && vis.isNsfw) {
-              visionNsfwBlocked = true;
-              needsReview = true;
-              reviewReason = `Gemini 视觉检测到敏感/暴露画面（${vis.mediaLabel}）`;
-              fullReviewText = `【Gemini 视觉画面解析 · ${vis.mediaLabel}】\n${vis.description}`;
-              replyText = `关于「${vis.mediaLabel}」的画面解析结果涉及擦边/敏感内容，已提交管理员审核～`;
-            } else {
-              quoteParts.push(`[Gemini 视觉画面解析（${vis.mediaLabel}）：\n${vis.description}]`);
+        if (visionContext && visionContext.ok && visionContext.description) {
+          const tagLine = visionContext.detectedGame
+            ? `（识别游戏：${visionContext.detectedGame}${visionContext.detectedKeywords ? ` · 关键词：${visionContext.detectedKeywords}` : ''}）`
+            : '';
+          quoteParts.push(`[Gemini 视觉画面解析 · ${visionContext.mediaLabel}${tagLine}：\n${visionContext.description}]`);
+
+          // If user sent game BOX/banner screenshots asking about team-comp or pull advice,
+          // silently fetch exact Bilibili guides for THAT detected game+character as live meta reference!
+          if (visionContext.detectedGame && /(?:配队|抽不抽|需要抽|值不值得抽|强度|养成|怎么配|攻略)/.test(effectiveChatInput)) {
+            mainWatchdog.tick(`检索《${visionContext.detectedGame}》最新配队与抽取攻略中`);
+            const kw = String(visionContext.detectedKeywords || '').split(/[，,、]/).map((s) => s.trim()).filter(Boolean).slice(0, 2).join(' ');
+            const bq = `${visionContext.detectedGame} ${kw} 配队 抽取建议`.trim();
+            const bg = await tools.searchBilibiliGuides(bq).catch(() => null);
+            if (bg && bg.ok && bg.text) {
+              quoteParts.push(`[《${visionContext.detectedGame}》B站最新实时攻略参考（供结合用户截图 BOX 给出精准配队/抽取建议，可顺手附 1~2 条对应链接）：\n${bg.text.slice(0, 700)}]`);
             }
-          } else if (vis && vis.attempted && vis.error) {
-            quoteParts.push(`[视觉解析尝试失败：${vis.mediaLabel || '媒体文件'}（${vis.error}）]`);
           }
+        } else if (visionContext && visionContext.attempted && visionContext.error) {
+          quoteParts.push(`[视觉解析尝试失败：${visionContext.mediaLabel || '媒体文件'}（${visionContext.error}）]`);
         }
 
-        if (!visionNsfwBlocked) {
-          llmWatchdog.tick('大脑思考整理回复中');
-          const userLine = quoteParts.length ? `${quoteParts.join('\n')}\n${effectiveChatInput}` : effectiveChatInput;
-          let history = [];
-          if (scope === 'group') {
-            const gctx = getGroupCtx(groupId).slice(-14);
-            if (quoteParts.length && gctx.length) {
-              // Replace the latest group line with the enriched quoted+link+vision context so Gemini sees everything!
-              history = [...gctx.slice(0, -1), { role: 'user', content: `${speakerLabel}：${userLine}` }];
-            } else {
-              history = gctx;
-            }
-          } else if (scope === 'owner_dm') {
-            pushCtx(ownerDmContext, 'user', userLine, 20);
-            history = ownerDmContext.slice(-12);
+        mainWatchdog.tick('大脑思考整理回复中');
+        const userLine = quoteParts.length ? `${quoteParts.join('\n')}\n${effectiveChatInput}` : effectiveChatInput;
+        let history = [];
+        if (scope === 'group') {
+          const gctx = getGroupCtx(groupId).slice(-14);
+          if (quoteParts.length && gctx.length) {
+            history = [...gctx.slice(0, -1), { role: 'user', content: `${speakerLabel}：${userLine}` }];
           } else {
-            fuAssistant.appendFuTurn('user', userLine);
-            const fuMem = fuAssistant.loadFuMemory();
-            history = (fuMem.recentTurns || []).slice(-12).map((x) => ({ role: x.role, content: x.text }));
+            history = gctx;
           }
-          const res = await llm.complete(sysPrompt, history.length ? history : [{ role: 'user', content: userLine }], { maxTokens: 420 });
-          if (!res.ok) {
-            replyText = '刚才脑子卡壳了一下，稍等再喊我试试～';
-          } else {
-            replyText = res.text;
-            log(`llm reply ok provider=${res.provider} scope=${scope}`);
-          }
+        } else if (scope === 'owner_dm') {
+          pushCtx(ownerDmContext, 'user', userLine, 20);
+          history = ownerDmContext.slice(-12);
+        } else {
+          fuAssistant.appendFuTurn('user', userLine);
+          const fuMem = fuAssistant.loadFuMemory();
+          history = (fuMem.recentTurns || []).slice(-12).map((x) => ({ role: x.role, content: x.text }));
         }
-      } finally {
-        llmWatchdog.stop();
+        const res = await llm.complete(sysPrompt, history.length ? history : [{ role: 'user', content: userLine }], { maxTokens: 520 });
+        if (!res.ok) {
+          replyText = '刚才脑子卡壳了一下，稍等再喊我试试～';
+        } else {
+          replyText = res.text;
+          log(`llm reply ok provider=${res.provider} scope=${scope}`);
+        }
       }
+    } finally {
+      mainWatchdog.stop();
     }
 
     // 10. Outbound Dual-Layer Safety Gate

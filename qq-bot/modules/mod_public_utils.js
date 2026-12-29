@@ -122,13 +122,20 @@ function createPublicUtilsModules({
       }
       return false;
     },
-    run: async ({ cleanText }) => {
+    run: async ({ cleanText, visionContext = null }) => {
       if (!webSearch || typeof webSearch.quickWebSearch !== 'function') {
         return { text: '联网搜索库暂未加载，稍后再试试～' };
       }
-      const q = cleanText
+      let q = cleanText
         .replace(/^(?:帮我|请)?(?:联网|上网)?(?:搜一?下|查一?下|搜索|谷歌一?下|google|百度一?下|查查|搜搜)\s*/i, '')
         .trim();
+      if (visionContext && visionContext.ok) {
+        const g = String(visionContext.detectedGame || '').trim();
+        const kw = String(visionContext.detectedKeywords || '').split(/[，,、]/).map((s) => s.trim()).filter(Boolean).slice(0, 3).join(' ');
+        if (/^(?:这个|这张图|这图|这角色|这个游戏|她|他|它|这是啥|这是什么)/.test(q) || (g && !q.includes(g))) {
+          q = [g, kw, q.replace(/^(?:这个|这张图|这图|这角色|这个游戏|她|他|它)/, '').trim()].filter(Boolean).join(' ').trim();
+        }
+      }
       if (!q) return { text: '🔍 想搜什么呀？直接说「搜一下 关键词」就行～' };
       const res = await webSearch.quickWebSearch(q, { maxResults: 5 });
       if (!res || !res.ok || !Array.isArray(res.results) || !res.results.length) {

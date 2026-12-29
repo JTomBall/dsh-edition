@@ -31,12 +31,36 @@ const BUILTIN_MODULES = [
     id: 'bilibili_guide',
     name: 'B站专属游戏攻略推荐',
     scope: ['group', 'owner_dm', 'fu_dm'],
-    match: ({ cleanText }) => /(?:攻略|配队|配将|养成|出装|遗器|圣遗物|声骸|手法|排轴|开荒|测评|强度|值不值得抽|抽不抽|卡池建议|怎么打|怎么过|推荐视频|B站搜|b站搜|搜下视频)/i.test(cleanText),
-    run: async ({ cleanText }) => {
-      const q = cleanText
+    match: ({ cleanText, imageUrls = [], visionContext = null }) => {
+      const t = String(cleanText || '').trim();
+      if (!/(?:攻略|配队|配将|养成|出装|遗器|圣遗物|声骸|手法|排轴|开荒|测评|强度|值不值得抽|抽不抽|需要抽|卡池建议|怎么打|怎么过|推荐视频|B站搜|b站搜|搜下视频)/i.test(t)) {
+        return false;
+      }
+      // If user attached screenshots (e.g. character BOX / banner) asking for personalized
+      // team-comp or pull advice WITHOUT explicitly asking for Bilibili video links,
+      // hand off to the Vision-enriched main AI brain instead of dumping generic Bilibili search results!
+      const hasImages = Array.isArray(imageUrls) && imageUrls.length > 0;
+      const explicitVideoReq = /(?:B站|b站|视频|找攻略|搜攻略|推攻略|推荐攻略|推几个攻略)/i.test(t);
+      const personalBoxReq = /(?:我的|帮我|需要抽|抽不抽|值不值得抽|怎么配|配一?个?队|配队|BOX|box|练度|角色库)/i.test(t);
+      if (hasImages && personalBoxReq && !explicitVideoReq) {
+        return false;
+      }
+      return true;
+    },
+    run: async ({ cleanText, visionContext = null }) => {
+      let q = cleanText
         .replace(/^(?:帮我|请)?(?:查一?下|查|搜一?下|搜下?|帮我找|找一?下|推荐|B站|b站|哔哩哔哩)+/gi, '')
         .replace(/(?:的视频|视频|推荐一?下|看看)$/g, '')
         .trim();
+      // Enrich vague/image-backed query with Gemini Vision detected game & entities!
+      if (visionContext && visionContext.ok) {
+        const g = String(visionContext.detectedGame || '').trim();
+        const kw = String(visionContext.detectedKeywords || '').split(/[，,、]/).map((s) => s.trim()).filter(Boolean).slice(0, 2).join(' ');
+        if (g && !q.includes(g)) {
+          const coreIntent = /(?:配队|配将|抽取|抽不抽|需要抽|强度|养成|攻略)/.test(q) ? q.replace(/我的|需要|吗|[？?]/g, '').trim() : '攻略 配队';
+          q = [g, kw, coreIntent].filter(Boolean).join(' ').trim();
+        }
+      }
       const r = await tools.searchBilibiliGuides(q || cleanText);
       return { text: r.ok ? r.text : r.error };
     },
