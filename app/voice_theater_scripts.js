@@ -105,7 +105,7 @@ const BUILTIN_SCRIPTS = [
     beats: [
       {
         speaker: 'hakimi_alt',
-        template: '大肥鱼大概又在摸鱼发呆了，这条先由我帮你转达：{{text}}',
+        template: '大肥鱼大概又在摸鱼发呆了，这条先由我直接跟你说：{{text}}',
         bubblePrefix: '🐱 哈基米（御姐音）：',
         emotion: 'surprised',
         lipSync: false,
@@ -327,7 +327,7 @@ const BUILTIN_SCRIPTS = [
       },
       {
         speaker: 'hakimi',
-        template: '放心，就算多出零点几公斤，那也绝对是刚喝的那杯水和衣服的锅，跟咱们主人一点关系都没有。',
+        template: '放心，就算多出零点几公斤，那也绝对是刚喝的那杯水和衣服的锅，跟你一点关系都没有。',
         bubblePrefix: '🐱 哈基米护短：',
         emotion: 'happy',
         lipSync: false,
@@ -627,7 +627,7 @@ const BUILTIN_SCRIPTS = [
       },
       {
         speaker: 'fish',
-        template: '唔哇被一脚踢醒了……主人好呀，大肥鱼全速上线待命！',
+        template: '唔哇被一脚踢醒了……主人好呀，我全速上线待命！',
         bubblePrefix: '',
         emotion: 'surprised',
         lipSync: true,
@@ -708,7 +708,7 @@ const BUILTIN_SCRIPTS = [
       },
       {
         speaker: 'fish',
-        template: '原来主人刚刚才充完电呀！那大肥鱼就不赶你上床啦，刚醒记得先喝口温水，慢慢进入状态哦～',
+        template: '原来主人刚刚才充完电呀！那我就不赶你上床啦，刚醒记得先喝口温水，慢慢进入状态哦～',
         bubblePrefix: '🐟 大肥鱼：',
         emotion: 'happy',
         lipSync: true,
@@ -752,7 +752,7 @@ const BUILTIN_SCRIPTS = [
     beats: [
       {
         speaker: 'hakimi',
-        template: '这次可不是开玩笑催你——手表显示最近才睡了 {{sleepHours}} 小时，HRV 也掉到 {{hrv}} 了。{{text}} 忙完这条赶紧歇一会儿，别硬扛。',
+        template: '这次可不是开玩笑催你——手表显示{{fatigueNote}}。{{text}} 忙完这条赶紧歇一会儿，别硬扛。',
         bubblePrefix: '🐱 哈基米护驾：',
         emotion: 'worried',
         lipSync: false,
@@ -760,7 +760,7 @@ const BUILTIN_SCRIPTS = [
       },
       {
         speaker: 'fish',
-        template: '大肥鱼也在旁边看着呢，主人千万别把身体熬坏啦，要不要先躺二十分钟充个电？',
+        template: '我也在旁边看着呢，主人千万别把身体熬坏啦，要不要先躺二十分钟充个电？',
         bubblePrefix: '🐟 大肥鱼：',
         emotion: 'affectionate',
         lipSync: true,

@@ -201,26 +201,65 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
     return weighted[weighted.length - 1].sc;
   }
 
-  function adaptPerspectiveForSpeaker(rawText, speakerKey) {
+  function adaptPerspectiveForSpeaker(rawText, speakerKey, templatePrefix = '') {
     let t = String(rawText || '').trim();
     if (!t) return '';
     const isHakimi = speakerKey === 'hakimi' || speakerKey === 'hakimi_alt';
     const isFish = speakerKey === 'fish';
+    const prefixHasUserAddress = /主人/.test(String(templatePrefix || ''));
+    const hasPrefix = String(templatePrefix || '').trim().length > 0;
     if (isHakimi) {
-      // When Hakimi grabs the mic, rewrite third-person references to Hakimi/advisor into first-person "我"
+      // Hakimi addresses the user as "你", never FishPet's "主人主人"
       t = t
+        .replace(/^(?:主人主人|主人呀?)[，,！!～~\s]+/g, '')
+        .replace(/([。！？!?；;]\s*)(?:主人主人|主人呀?)[，,！!～~\s]+/g, '$1')
+        .replace(/让主人/g, '让你')
+        .replace(/给主人/g, '给你')
+        .replace(/跟主人/g, '跟你')
+        .replace(/帮主人/g, '帮你')
+        .replace(/告诉主人/g, '告诉你')
+        .replace(/主人(?=(?:千万|快|别|放心|今天|明天|记得|可以|要不要|最近|现在|刚刚))/g, '你')
         .replace(/你托我查的那件事/g, '你让我查的那件事')
-        .replace(/(?:后台的?|幕后的?)?(?:首席参谋|哈基米参谋|哈基米|参谋)(?:那边)?(?=(?:刚才|刚刚|已经|把|帮|替|给|做好|搞定|完成|查完|记好|发好|改好|修好|处理|回复|回信|写好|整理|上线|跑通|同步|已经))/g, '我')
-        .replace(/^(?:主人[，,！!～~\s]*)?(?:哈基米|参谋)(?=[把已刚做搞完查记发改修])/g, (m) => m.replace(/(?:哈基米|参谋)$/, '我'))
-        .replace(/我我+/g, '我');
-    } else if (isFish) {
-      // When Big Fat Fish speaks, rewrite third-person references to Big Fat Fish into first-person "我"
+        .replace(/收到(?:哈基米|参谋)指挥啦[，,]?\s*(?:已经)?(?:帮你|替你)?/g, '我刚才已经帮你');
+      const beforeSelf = t;
       t = t
-        .replace(/(?:桌面上的?|家里电脑上的?)?大肥鱼(?:这边)?(?=(?:刚才|刚刚|已经|把|帮|替|给|做好|搞定|完成|查完|记好|发好|改好|修好|处理|回复|写好|整理|上线|跑通|同步))/g, '我')
-        .replace(/^(?:主人[，,！!～~\s]*)?大肥鱼(?=[把已刚做搞完查记发改修])/g, (m) => m.replace(/大肥鱼$/, '我'))
+        .replace(/(?:后台的?|幕后的?)?(?:首席参谋|哈基米参谋|哈基米|参谋)(?:那边|那头|这边)?(?=(?:那事儿?|那件事儿?|这事儿?|这件事儿?|那个|这个|刚才|刚刚|已经|已|把|帮|替|给|做好|搞定|完成|查完|记好|发好|改好|修好|处理|回复|回信|写好|整理|上线|跑通|同步|说|回|报|查|算|看|盯|测|确认|发现|提醒|全|都|也|又|刚|正|在|就|不|会))/g, '我')
+        .replace(/^(?:哈基米|参谋)(?=[把已刚做搞完查记发改修那这说])/g, '我')
         .replace(/我我+/g, '我');
+      if (t !== beforeSelf) {
+        // Strip third-person indirect-quote "说" left over after rewriting Hakimi -> 我
+        t = t.replace(/([——\-：:，,]\s*)说(?=[不这那已刚可还真挺超能有会要其])/g, '$1');
+      }
+    } else if (isFish) {
+      if (prefixHasUserAddress || hasPrefix) {
+        t = t.replace(/^(?:主人主人|主人呀?)[，,！!～~\s]+/g, '');
+      }
+      const beforeSelf = t;
+      t = t
+        .replace(/(?:桌面上的?|家里电脑上的?)?大肥鱼(?:那边|那头|这边)?(?=(?:那事儿?|那件事儿?|这事儿?|这件事儿?|那个|这个|刚才|刚刚|已经|已|把|帮|替|给|做好|搞定|完成|查完|记好|发好|改好|修好|处理|回复|回信|写好|整理|上线|跑通|同步|说|回|报|查|算|看|盯|测|确认|发现|提醒|全|都|也|又|刚|正|在|就|不|会))/g, '我')
+        .replace(/^(?:(?:主人主人|主人呀?)[，,！!～~\s]*)?大肥鱼(?=[把已刚做搞完查记发改修那这说])/g, (m) => m.replace(/大肥鱼$/, '我'))
+        .replace(/我我+/g, '我');
+      if (t !== beforeSelf) {
+        t = t.replace(/([——\-：:，,]\s*)说(?=[不这那已刚可还真挺超能有会要其])/g, '$1');
+      }
     }
-    return t;
+    return t.trim();
+  }
+
+  function buildFatigueNote(h) {
+    const sleepNum = h && h.sleepHours != null && Number.isFinite(Number(h.sleepHours)) ? Number(h.sleepHours) : null;
+    const hrvNum = h && h.hrv != null && Number.isFinite(Number(h.hrv)) ? Math.round(Number(h.hrv)) : null;
+    if (sleepNum !== null && sleepNum > 0 && sleepNum < 6.0) {
+      return hrvNum !== null && hrvNum < 28
+        ? `最近才睡了 ${sleepNum} 小时，HRV 也掉到 ${hrvNum} 了`
+        : `最近才睡了 ${sleepNum} 小时，睡眠明显偏少`;
+    }
+    if (hrvNum !== null && hrvNum < 28) {
+      return sleepNum !== null && sleepNum >= 6.0
+        ? `虽然最近睡了 ${sleepNum} 小时，但 HRV 掉到 ${hrvNum} 了，身体恢复还没完全跟上`
+        : `最近 HRV 掉到 ${hrvNum} 了，身体有点透支`;
+    }
+    return '最近状态有点累，恢复指数偏低';
   }
 
   function materializeScript(script, baseText, healthContext = null) {
@@ -234,14 +273,18 @@ function createVoiceTheater({ stateFile, customScriptsFile, log = () => {} } = {
       rhr: h.restingHeartRate != null ? String(Math.round(Number(h.restingHeartRate))) : '平稳',
       heartRate: h.heartRate != null ? String(Math.round(Number(h.heartRate))) : '平稳',
       spo2: h.spo2 != null ? String(h.spo2) : '98',
+      fatigueNote: buildFatigueNote(h),
     };
     const beats = (script.beats || []).map((b) => {
       const sp = resolveSpeaker(b.speaker, b.voiceId || '');
+      const tpl = String(b.template || b.text || '');
+      const textIdx = tpl.indexOf('{{text}}');
+      const templatePrefix = textIdx >= 0 ? tpl.slice(0, textIdx) : '';
       const vars = {
         ...sharedVars,
-        text: adaptPerspectiveForSpeaker(cleanBase, sp.speaker),
+        text: adaptPerspectiveForSpeaker(cleanBase, sp.speaker, templatePrefix),
       };
-      const text = String(b.template || b.text || '').replace(/\{\{(\w+)\}\}/g, (_m, k) => (vars[k] !== undefined ? vars[k] : '')).trim();
+      const text = tpl.replace(/\{\{(\w+)\}\}/g, (_m, k) => (vars[k] !== undefined ? vars[k] : '')).trim();
       return {
         speaker: sp.speaker,
         speakerLabel: sp.label,
