@@ -23,8 +23,8 @@ const DEFAULT_CONFIG = Object.freeze({
   morningPushMinute: 30,
   workdayModeStartDay: '2027-06-01', // Workday 1800-kcal-lunch rule starts June 2027
   assumedWorkdayLunchKcal: 1800,
-  holidayDailyTargetKcal: 2150,
-  workdayDailyTargetKcal: 2400,      // Leaves ~600 kcal for Breakfast + Dinner when lunch=1800 kcal
+  holidayDailyTargetKcal: 1980,      // Conservative sedentary audit (~2,550-2,650 real TDEE on <2k steps); raised dynamically on active/gym days
+  workdayDailyTargetKcal: 2300,      // Commute + walking day (~3,000+ real TDEE), leaves ~500 kcal for Breakfast + Dinner when lunch=1800 kcal
   holidayRanges: [
     { start: '2026-12-30', end: '2027-01-05', label: '年末年始休假' },
   ],
