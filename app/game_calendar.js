@@ -1005,10 +1005,11 @@ async function fetchBlueArchive(region, bounds) {
   return out.filter(Boolean);
 }
 
-// 13. 蓝色星原：旅谣 Azur Promilia（国服 cn / 亚服 asia / 台服 tw 可选，2026-11-26 公测）
+// 13. 蓝色星原：旅谣 Azur Promilia（国服 cn / 亚服 asia / 台服 tw 可选，2026-11-26 公测，1.1「镜花洲」2027-01-05 上线）
 async function fetchAzurPromilia(region, bounds) {
   const out = [];
   const launch = parseDateStr('2026-11-26');
+  const v11 = parseDateStr('2027-01-05');
   const regLabel = region === 'asia' ? '亚服' : (region === 'tw' ? '台服' : '国服');
   out.push(makeEvent('azurpromilia', region, {
     title: `1.0版本（${regLabel}）公测开启`,
@@ -1017,8 +1018,14 @@ async function fetchAzurPromilia(region, bounds) {
     source: 'anchor',
   }));
   out.push(makeEvent('azurpromilia', region, {
-    title: `1.0版本 下半卡池（${regLabel}预估）`,
-    date: addDays(launch, 21),
+    title: `1.1版本「镜花洲」（${regLabel}）大更新 · 丁香登场 + 送常驻5★自选`,
+    date: v11,
+    category: 'version',
+    source: 'anchor',
+  }));
+  out.push(makeEvent('azurpromilia', region, {
+    title: `1.1版本 下半卡池（${regLabel}预估）`,
+    date: addDays(v11, 21),
     category: 'banner',
     estimated: true,
     source: 'predict',

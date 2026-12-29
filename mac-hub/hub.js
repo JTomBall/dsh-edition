@@ -6378,6 +6378,9 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
           pass: gameDailyTracker.getPassSummary(),
         });
       }
+      if (u.pathname === '/api/games/ap-guide' && req.method === 'GET') {
+        return send(200, { ok: true, ...getApGuideRefreshSchedule() });
+      }
       if (u.pathname === '/api/games/daily/action' && req.method === 'POST') {
         const body = await readJsonBody(req);
         const act = String((body && body.action) || '').toLowerCase();
@@ -7378,6 +7381,7 @@ function boot() {
   marketRitual.start();
   priceWatch.start();
   gameCalendar.start();
+  startGameGuideRefreshWatcher();
   printerCtrl.start();
   jpLifeGuard.start();
   startSafetyComfortWatcher();
@@ -7546,6 +7550,136 @@ function boot() {
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
   log('fishpet-hub booted OK! dataDir=' + DATA_DIR);
+}
+
+const AP_BOX_GUIDE_FILE = path.join(USER_ACCOUNTS_DIR, 'ap-box-guide.json');
+function loadApBoxGuideState() {
+  const def = {
+    gameId: 'azurpromilia',
+    gameName: '蓝色星原：旅谣',
+    refreshOffsetsDays: [3, 5],
+    updatedAt: '2026-12-29',
+    ownedCount: 19,
+    totalCount: 24,
+    box: [
+      { name: '涂山小玉', star: 5, lv: 80, elem: '风/光', qibo: '森彩灵蝶' },
+      { name: '枫糖', star: 4, lv: 80, elem: '光/木', qibo: '绒心布里尼' },
+      { name: '星临者', star: 4, lv: 79, elem: '无', qibo: '音霸蛙' },
+      { name: '源千代', star: 5, lv: 80, elem: '暗', qibo: '星云伊欧/怯影之翼' },
+      { name: '璐璐卡', star: 5, lv: 80, elem: '水/冰', qibo: '阿玛尔蒂亚' },
+      { name: '红宝石', star: 5, lv: 70, elem: '火/雷', qibo: '燎焰炽龙' },
+      { name: '米砂', star: 5, lv: 70, elem: '木/风', qibo: '摩空球' },
+      { name: '寒悠悠', star: 4, lv: 70, elem: '火/木', qibo: '梦华九尾' },
+      { name: '艾妮丝', star: 4, lv: 70, elem: '光/地', qibo: '驮驮龙' },
+      { name: '忒拉拉', star: 4, lv: 30, elem: '火/风' },
+      { name: '佩佩', star: 5, lv: 1, elem: '地/光' },
+      { name: '末音', star: 5, lv: 1, elem: '雷/风', qibo: '电锯螳' },
+      { name: '法兰塔', star: 5, lv: 1, elem: '风/雷', qibo: '电锯螳/霆羽兽' },
+      { name: '莉莉', star: 4, lv: 1, elem: '风' },
+      { name: '西芙莉雅', star: 4, lv: 1, elem: '风/木' },
+      { name: '诺诺', star: 4, lv: 1, elem: '地' },
+      { name: '米蒂', star: 4, lv: 1, elem: '雷', qibo: '电音花' },
+      { name: '芃芃', star: 4, lv: 1, elem: '火/地' },
+      { name: '卡塔露', star: 4, lv: 1, elem: '地/火' },
+    ],
+    triggered: {},
+  };
+  const saved = readJsonSafe(AP_BOX_GUIDE_FILE, null);
+  if (!saved || typeof saved !== 'object' || !Array.isArray(saved.box)) {
+    try { fs.writeFileSync(AP_BOX_GUIDE_FILE, JSON.stringify(def, null, 2), 'utf8'); } catch {}
+    return def;
+  }
+  return { ...def, ...saved, triggered: { ...(saved.triggered || {}) } };
+}
+
+function saveApBoxGuideState(st) {
+  try {
+    fs.mkdirSync(path.dirname(AP_BOX_GUIDE_FILE), { recursive: true });
+    fs.writeFileSync(AP_BOX_GUIDE_FILE, JSON.stringify(st, null, 2), 'utf8');
+  } catch (e) {
+    log('ap-box-guide save err: ' + ((e && e.message) || e));
+  }
+}
+
+function addDaysYmd(ymd, deltaDays) {
+  const m = String(ymd || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return '';
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + Number(deltaDays || 0)));
+  return dt.toISOString().slice(0, 10);
+}
+
+function getApGuideRefreshSchedule() {
+  const st = loadApBoxGuideState();
+  const snap = gameCalendar && typeof gameCalendar.getSnapshot === 'function' ? gameCalendar.getSnapshot() : {};
+  const offsets = Array.isArray(st.refreshOffsetsDays) && st.refreshOffsetsDays.length ? st.refreshOffsetsDays : [3, 5];
+  const todayJst = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+  const versions = (Array.isArray(snap.events) ? snap.events : [])
+    .filter((e) => e && e.gameId === st.gameId && e.category === 'version' && e.date)
+    .sort((a, b) => (a.date < b.date ? -1 : 1));
+  const milestones = [];
+  for (const ev of versions) {
+    for (const off of offsets) {
+      const targetDate = addDaysYmd(ev.date, off);
+      if (!targetDate || targetDate < '2026-12-30') continue;
+      const key = `${ev.date}+${off}d`;
+      milestones.push({
+        key,
+        versionTitle: ev.title,
+        versionDate: ev.date,
+        offsetDays: off,
+        refreshDate: targetDate,
+        stageLabel: off <= 3 ? '初版榜单沉淀刷新' : '深度稳态终版刷新',
+        triggeredAt: Number((st.triggered && st.triggered[key]) || 0),
+        dueToday: targetDate === todayJst,
+      });
+    }
+  }
+  return {
+    gameId: st.gameId,
+    gameName: st.gameName,
+    todayJst,
+    refreshOffsetsDays: offsets,
+    ownedCount: st.ownedCount,
+    totalCount: st.totalCount,
+    upcoming: milestones.filter((m) => m.refreshDate >= todayJst).slice(0, 6),
+  };
+}
+
+function startGameGuideRefreshWatcher() {
+  const checkOnce = async () => {
+    try {
+      const now = Date.now();
+      const jst = new Date(now + 9 * 3600 * 1000);
+      const hr = jst.getUTCHours();
+      if (hr < 10 || hr > 22) return;
+      const sched = getApGuideRefreshSchedule();
+      const due = (sched.upcoming || []).filter((m) => m.dueToday && !m.triggeredAt);
+      if (!due.length) return;
+      const st = loadApBoxGuideState();
+      for (const m of due) {
+        st.triggered[m.key] = now;
+        saveApBoxGuideState(st);
+        const body = [
+          `今天是《${sched.gameName}》大更「${m.versionTitle}」（${m.versionDate}）后的 **第 ${m.offsetDays} 天（${m.stageLabel}）**！`,
+          '如果这几天抽到了新角色、领了自选五星或拉高了练度，直接把最新角色列表截图发给我，我立刻按当前版本最新攻略+契约精灵重新出高清带头像一图流；',
+          '要是 BOX 没变动，也可以直接回复「刷新蓝色星原一图流」，我直接按现有 19 角色档案结合新版本环境重画发你～',
+        ].join('\n');
+        await pushNotify({
+          event: 'reminder',
+          title: `🎮 《${sched.gameName}》大更 +${m.offsetDays}天 一图流刷新提醒`,
+          body,
+          priority: 'normal',
+          barkCall: false,
+        });
+        log(`ap-guide-refresh pushed: ${m.key} (${m.versionTitle})`);
+      }
+    } catch (e) {
+      log('ap-guide-refresh check err: ' + ((e && e.message) || e));
+    }
+  };
+  setTimeout(checkOnce, 25000);
+  const t = setInterval(checkOnce, 30 * 60 * 1000);
+  if (t.unref) t.unref();
 }
 
 if (require.main === module) {
