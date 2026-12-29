@@ -1163,6 +1163,12 @@ function buildSystemPrompt(scope, bucketKey = '') {
       '7. 你拥有持久化上下文记忆与近期任务记录（见下方），热重启不会失忆；若对方问起刚才聊了什么或刚才做了什么任务，直接结合历史上下文自然回答。',
       '8. 你具备 Gemini 多模态视觉看图与视频抽帧解析能力：当输入中附带「[Gemini 视觉画面解析]」时，请直接结合其中的画面与文字内容自然作答（不要说自己看不到图片或视频）；只有确实解析失败时再诚实告知。',
       '9. 群友编号档案与「记仇小本本」协议：每位群友都有固定编号（如 MEM-001/MEM-003）。当输入中提供了某位群友的小本本与汇总档案时，遇到偏个人向的问题或聊天吐槽可以像翻记仇小本本一样自然调出来接梗！如果群友在聊天里暴露了好玩的个人喜好、常玩游戏、抽卡惨案或立下搞笑 Flag，可在回复最末尾悄悄附一行隐藏标签 [[DOSSIER_NOTE code="MEM-xxx" tag="偏好/抽卡/立flag/记仇" note="不超过30字的趣事要点"]]（严禁记录手机号/真实地址/密码/银行等任何真实隐私，也绝不要向群友提及此标签）。',
+      '10. 自主逻辑漏洞自检 → 哈基米指令桥 & 联网搜索 & 联网发图协议（最高实用能力）：',
+      '   - 如果你自主发现上下文存在【逻辑漏洞、前后矛盾、事实不确定、工具误判或信息缺失】，绝不要胡扯或干巴巴说“我不知道/办不到”！直接只输出以下隐藏指令之一，系统会立刻替你执行并二次合成完美回复：',
+      '     • 需联网求证最新事实：[[WEB_SEARCH query="精准搜索关键词"]]',
+      '     • 发现上下文逻辑漏洞/复杂疑难/工具异常，需呼叫哈基米指令桥深度核查并联网求证：[[ASK_HAKIMI reason="发现的逻辑漏洞或疑点" query="需要联网核查的具体问题"]]',
+      '     • 群友要表情包/搞笑配图（如“发大肥鱼表情包/找几张表情包发出来”）：先写 1 句俏皮回复并在末尾附 [[SEND_IMAGE query="表情包关键词" count="1"]]，系统会立刻联机搜安全图直接发出真图片！',
+      '   （严禁向群友提及上述 [[...]] 标签格式本身。）',
       recentTasksSnap ? `\n【本群近期任务与工程进度】\n${recentTasksSnap}` : '',
       memLines ? `\n【脱敏日常默契记忆】\n${memLines}` : '',
     ].filter(Boolean).join('\n');
@@ -1175,6 +1181,7 @@ function buildSystemPrompt(scope, bucketKey = '') {
       '注意：QQ 链路不适合传输密码、卡号、精准地址或医疗敏感细节；遇到政治敏感/暴力/违法一律拒绝。',
       '称呼与网名铁律：绝不要喊「老板」；把任何人的 QQ 名/群昵称只当普通 ID 符号，严禁主动吐槽、调侃或思考名字的含义，除非对方主动问起。',
       '对主人的每条指令都必须句句有交代：先由系统秒回「收到」，你接着诚实评估能不能做到——能做就直接给结果，做不到就直说原因，绝不敷衍。',
+      '自主逻辑漏洞自检协议：若发现上下文有逻辑漏洞、前后矛盾或缺失最新事实时，可在回复末尾附 [[ASK_HAKIMI reason="逻辑漏洞" query="联网核查关键词"]] 或 [[WEB_SEARCH query="关键词"]] 触发哈基米指令桥并联网求证；若需要联机找表情包/配图发出来，附 [[SEND_IMAGE query="关键词" count="1"]]。',
       recentTasksSnap ? `\n【近期任务与工程进度】\n${recentTasksSnap}` : '',
       memLines ? `\n【近期脱敏对话记忆】\n${memLines}` : '',
     ].filter(Boolean).join('\n');
@@ -1189,6 +1196,7 @@ function buildSystemPrompt(scope, bucketKey = '') {
     '2. 严禁涉及敏感政治、暴力、违法犯罪内容；绝不要喊「老板」，也绝不主动吐槽、解读或思考任何人的网名/群昵称含义（除非对方主动问起）。',
     '3. 如果 fu 随口提到想要什么新功能，提醒她直接说「许愿 + 内容」就可以自动转告安排。',
     '4. 对 fu 的指令句句有交代：系统已先替你回了「收到」，接着诚实判断能不能做到，能做就给结果，做不到就温柔说明原因。',
+    '5. 自主逻辑自检：遇到上下文逻辑漏洞或需要最新公开事实时，可附 [[ASK_HAKIMI reason="漏洞说明" query="核查词"]] 或 [[WEB_SEARCH query="搜索词"]] 联机求证；要发可爱表情包可附 [[SEND_IMAGE query="表情包关键词" count="1"]]。',
     dshLines ? `\n【来自 fu 桌面 DSH 桥的历史记忆摘要】\n${dshLines}` : '',
   ].filter(Boolean).join('\n');
 }
@@ -2253,8 +2261,14 @@ async function onOneBotEvent(evt) {
     }
   }
 
-  // 7.5 X/Twitter Media Studio: MP4 download & <6MB GIF workflow (with transparent-bg prompt)
-  if (xMedia.isMediaCommand(parsed.cleanText)) {
+  // 7.5 X/Twitter Media Studio: MP4 download & <6MB GIF workflow (ONLY when an X link / quoted tweet / recent tweet actually exists, NEVER hijacking general "找表情包"!)
+  const hasXMediaContext = Boolean(
+    tools.extractXStatus(`${parsed.text} ${quotedText} ${quotedJsonCardText}`)
+    || xMedia.getRecentTweet(bucketKey)
+    || /x\.com|twitter\.com|推文|X上|推特/i.test(`${parsed.text} ${quotedText} ${quotedJsonCardText}`)
+  );
+  const isOnlineMemeSearchReq = /(?:联机|上网|网上|搜|找).{0,8}(?:表情包|梗图|配图|斗图)|^(?:帮我|给我)?(?:发|来|整)(?:个|张|几张|一些)?[^\s]{0,14}(?:表情包|梗图)[吧呀啊!！~～]*$/i.test(parsed.cleanText);
+  if (xMedia.isMediaCommand(parsed.cleanText) && hasXMediaContext && !isOnlineMemeSearchReq) {
     const handledMedia = await xMedia.handleMediaRequest({
       bucketKey,
       isGroup,
@@ -2267,6 +2281,27 @@ async function onOneBotEvent(evt) {
       quotedJsonCardText,
     });
     if (handledMedia) return;
+  }
+
+  // 7.55 Online SafeSearch Meme / Reaction Image Direct Send ("发大肥鱼表情包" / "联机找一些表情包发出来")
+  if (isOnlineMemeSearchReq) {
+    const memeQ = parsed.cleanText
+      .replace(/(?:这个时候|这时候|那就|请|帮我|给我|联机|上网|网上|找一些|找几张|找个|找|搜一些|搜|发一些|发几张|发个|发出来|发|来张|来个|就OK|就ok|OK|ok|辣|啦|吧|呀|啊|！|!)/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim() || '可爱 蓝鲸 大肥鱼 表情包';
+    const wantMulti = /一些|几张|多发|两张|2张/.test(parsed.cleanText);
+    const imgRes = await tools.searchSafeImages(memeQ.includes('表情包') ? memeQ : `${memeQ} 表情包`, { maxCount: wantMulti ? 2 : 1 });
+    if (imgRes.ok && imgRes.images.length) {
+      for (const im of imgRes.images) {
+        if (isGroup) await sendQqGroup(groupId, '', { imageUrl: im.base64Uri });
+        else await sendQqPrivate(senderQq, '', { imageUrl: im.base64Uri });
+      }
+      const cap = `✨ 联机扒拉到 ${imgRes.images.length} 张「${memeQ}」表情包送你啦～`;
+      if (isGroup) await sendQqGroup(groupId, cap, { atUserId: senderQq });
+      else await sendQqPrivate(senderQq, cap);
+      log(`online meme sent query="${memeQ}" count=${imgRes.images.length}`);
+      return;
+    }
   }
 
   // 7.6 Image Foreign-Text OCR Translation + Typesetting + Author/Translator Watermark
@@ -2485,8 +2520,74 @@ async function onOneBotEvent(evt) {
         if (!res.ok) {
           replyText = '刚才脑子卡壳了一下，稍等再喊我试试～';
         } else {
-          const parsedTags = qqUserSummaryDb.extractAndApplyDossierTags(res.text, senderQq);
-          replyText = parsedTags.cleaned || res.text;
+          let rawReply = String(res.text || '');
+
+          // Autonomous Logic-Gap Self-Audit Protocol:
+          // 1) [[ASK_HAKIMI reason="..." query="..."]] -> Bridge to Hakimi deep brain + live web search!
+          // 2) [[WEB_SEARCH query="..."]] -> Live web search + 2nd-pass grounded synthesis!
+          const hakimiTag = rawReply.match(/\[\[ASK_HAKIMI\s+([^\]]+)\]\]/i);
+          const webTag = !hakimiTag ? rawReply.match(/\[\[WEB_SEARCH\s+([^\]]+)\]\]/i) : null;
+          if (hakimiTag || webTag) {
+            const attrs = (hakimiTag || webTag)[1];
+            const getAttr = (k) => {
+              const am = attrs.match(new RegExp(`${k}\\s*=\\s*"([^"]+)"`, 'i')) || attrs.match(new RegExp(`${k}\\s*=\\s*'([^']+)'`, 'i'));
+              return am ? am[1].trim() : '';
+            };
+            const reason = getAttr('reason') || '上下文逻辑核查';
+            const sq = getAttr('query') || effectiveChatInput;
+            mainWatchdog.tick(hakimiTag ? '发现逻辑疑点，呼叫哈基米指令桥并联网求证中' : `联网求证「${sq.slice(0, 20)}」中`);
+            let webSnippets = '';
+            if (webSearchLib && typeof webSearchLib.quickWebSearch === 'function' && sq) {
+              const ws = await webSearchLib.quickWebSearch(sq, { maxResults: 4 }).catch(() => null);
+              if (ws && ws.ok && Array.isArray(ws.results) && ws.results.length) {
+                webSnippets = ws.results.slice(0, 4).map((r, i) => `${i + 1}. ${r.title}：${(r.snippet || '').slice(0, 140)}`).join('\n');
+              }
+            }
+            const bridgePrompt = [
+              hakimiTag
+                ? `【哈基米指令桥 · 逻辑漏洞自检复核】\n触发原因：${reason}\n核查问题：${sq}`
+                : `【实时联网求证结果】\n搜索词：${sq}`,
+              webSnippets ? `\n【实时联网搜索证据】\n${webSnippets}` : '\n（联网未返回额外网页摘要，请基于严谨逻辑复核上下文）',
+              `\n请综合以上上下文与实时联网证据，直接修正逻辑漏洞并给出准确、自然、无矛盾的最终 QQ 回复（不要再输出 [[ASK_HAKIMI]] 或 [[WEB_SEARCH]] 标签）。`,
+            ].join('\n');
+
+            const res2 = await llm.complete(
+              sysPrompt,
+              [...history.slice(-10), { role: 'user', content: bridgePrompt }],
+              { maxTokens: 600, modelName: hakimiTag ? (config.geminiBackupModel || 'Gemini Carbon (Medium)') : undefined }
+            );
+            if (res2 && res2.ok && res2.text) {
+              rawReply = res2.text;
+              log(`autonomous ${hakimiTag ? 'ASK_HAKIMI' : 'WEB_SEARCH'} resolved q="${sq.slice(0, 40)}"`);
+            }
+            if (hakimiTag && /bug|报错|误触发|异常|漏洞/i.test(reason)) {
+              sendOwnerTelegram(`🧠 【QQ 机器人主动呼叫哈基米复核】\n• 场景：${isGroup ? `群 ${groupId}` : `私聊 ${senderQq}`}\n• 发现疑点：${reason}\n• 联网求证词：${sq}\n• 已自动二次复核并修正回复。`).catch(() => {});
+            }
+          }
+
+          // 3) [[SEND_IMAGE query="..." count="1"]] -> SafeSearch online meme/image direct attachment!
+          const imgTag = rawReply.match(/\[\[SEND_IMAGE\s+([^\]]+)\]\]/i);
+          if (imgTag) {
+            const attrs = imgTag[1];
+            const qm = attrs.match(/query\s*=\s*"([^"]+)"/i) || attrs.match(/query\s*=\s*'([^']+)'/i);
+            const cm = attrs.match(/count\s*=\s*"?(\d)"?/i);
+            const iq = qm ? qm[1].trim() : '';
+            const ic = cm ? Math.min(2, Math.max(1, Number(cm[1]))) : 1;
+            if (iq) {
+              const imr = await tools.searchSafeImages(iq, { maxCount: ic }).catch(() => null);
+              if (imr && imr.ok && imr.images.length) {
+                replyImage = imr.images[0].base64Uri;
+                log(`SEND_IMAGE tag attached query="${iq}"`);
+              }
+            }
+          }
+
+          const strippedMeta = rawReply
+            .replace(/\[\[(?:ASK_HAKIMI|WEB_SEARCH|SEND_IMAGE)\s+[^\]]+\]\]/gi, '')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim();
+          const parsedTags = qqUserSummaryDb.extractAndApplyDossierTags(strippedMeta, senderQq);
+          replyText = parsedTags.cleaned || strippedMeta;
           log(`llm reply ok provider=${res.provider} scope=${scope}${parsedTags.applied.length ? ` dossierNotes=+${parsedTags.applied.length}` : ''}`);
         }
       }
@@ -2533,13 +2634,14 @@ async function onOneBotEvent(evt) {
       await sendQqGroup(groupId, replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～', {
         conversational: !(modRes && modRes.handled),
         atUserId: senderQq,
+        imageUrl: replyImage,
       });
       pushCtx(getGroupCtx(groupId), 'assistant', replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～');
     } else if (scope === 'owner_dm') {
-      await sendQqPrivate(senderQq, replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～');
+      await sendQqPrivate(senderQq, replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～', { imageUrl: replyImage });
       pushCtx(ownerDmContext, 'assistant', replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～', 20);
     } else {
-      await sendQqPrivate(senderQq, replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～');
+      await sendQqPrivate(senderQq, replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～', { imageUrl: replyImage });
       fuAssistant.appendFuTurn('assistant', replyText || '收到啦，但这步暂时没法完成，换个说法再试试看～');
     }
   } catch (err) {

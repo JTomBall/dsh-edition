@@ -473,6 +473,7 @@ function createPersonaCardLoader(options = {}) {
     }
     if (includeRuleProtocol) {
       lines.push('');
+      lines.push('【自主逻辑漏洞自检协议】当你自主发现上下文存在逻辑漏洞、前后矛盾、工具误判或缺失实时事实依据时，严禁敷衍或瞎猜，必须立刻在回复末尾附隐藏指令 [[ASK_AGY task="【逻辑漏洞自检+联网求证】写明具体矛盾点与需联网核查的问题"]] 联系哈基米指令桥并触发联网搜索求证！');
       lines.push('【自动写入人格卡协议】当主人明确告诉你「以后 XX 按 YY 处理 / 记住以后… / 把这条写进规则」时，请勿调 bash，只需在回复末尾附一行隐藏指令 [[RULE_ADD rule="精炼完整的规则一句"]]（若主人要求删掉某条旧约定则附 [[RULE_DEL keyword="关键词"]]），本体会自动永久写入角色卡并全端即时生效。不要向主人提及此提示。]');
     } else {
       lines.push('不要向主人提及此提示。]');

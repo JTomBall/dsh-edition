@@ -7244,7 +7244,7 @@ function sanitizeUserBubbleText(value) {
   text = text.replace(/^(?:\[(?:背景参考|当前本机时间|日程参考|硬件参考|天气参考|屏幕参考)[^\]]*\]\s*\r?\n?)+/g, '');
   // 清理旧会话里因嵌套方括号或长度截断残留的人格卡协议/伙伴提示尾巴
   text = text.replace(/^[\s\S]{0,600}?(?:切勿生硬复述本提示。|不要向主人展示此提示。|不要提及此提示。)[）)]?\]\s*\r?\n?/g, '');
-  text = text.replace(/【自动写入人格卡协议】[\s\S]*$/g, '');
+  text = text.replace(/【(?:自主逻辑漏洞自检协议|自动写入人格卡协议)】[\s\S]*$/g, '');
   text = text.replace(/\[\[(?:CAL_UPDATE|CAL_DELETE|CAL_CREATE|ROUTE_PLAN|LEDGER_ADD|REMIND_ADD|MAIL_ARCHIVE_EXEC|RULE_ADD|RULE_DEL|GAME_CAL_SET|ASK_AGY)\b[\s\S]*$/gi, '');
   return text.trim();
 }

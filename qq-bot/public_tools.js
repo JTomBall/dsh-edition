@@ -427,7 +427,62 @@ async function reverseImageSearch(imageUrl, { saucenaoApiKey = '' } = {}) {
   };
 }
 
-// 6. Public Gacha Calendar Summary (read-only public release/event info, zero personal data)
+// 6. SafeSearch Online Meme / Reaction Image Fetcher (strict adlt=strict, real bytes verified)
+const WATERMARK_HOST_RE = /(?:699pic|qiantucdn|58pic|vcg\.com|veer\.com|shutterstock|istockphoto|dreamstime|alamy|123rf|nipic|ibaotu|tukuppt)/i;
+
+async function searchSafeImages(query, { maxCount = 2 } = {}) {
+  const rawQ = String(query || '').trim();
+  if (!rawQ) return { ok: false, images: [], error: 'empty-query' };
+  const q = rawQ
+    .replace(/大肥鱼/g, '可爱 蓝鲸 萌')
+    .replace(/哈基米/g, '紫毛 猫娘 可爱');
+  try {
+    const url = `https://www.bing.com/images/async?q=${encodeURIComponent(q)}&first=0&count=18&adlt=strict`;
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return { ok: false, images: [], error: `bing-http-${res.status}` };
+    const html = await res.text();
+    const candidates = [];
+    for (const m of html.matchAll(/murl&quot;:&quot;(https?:\/\/[^&"]+)&quot;/g)) {
+      const u = m[1].replace(/\\u002f/gi, '/');
+      if (!WATERMARK_HOST_RE.test(u) && !candidates.includes(u)) {
+        candidates.push(u);
+      }
+    }
+    const verified = [];
+    for (const cand of candidates.slice(0, 10)) {
+      if (verified.length >= Math.max(1, Math.min(3, maxCount))) break;
+      try {
+        const ir = await fetch(cand, {
+          redirect: 'follow',
+          headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (!ir.ok) continue;
+        const ct = String(ir.headers.get('content-type') || '').toLowerCase();
+        if (!/^image\/(jpeg|jpg|png|gif|webp)/i.test(ct)) continue;
+        const buf = Buffer.from(await ir.arrayBuffer());
+        if (buf.length < 3072 || buf.length > 5.5 * 1024 * 1024) continue;
+        verified.push({
+          url: cand,
+          mime: ct.split(';')[0],
+          size: buf.length,
+          base64Uri: `base64://${buf.toString('base64')}`,
+        });
+      } catch {}
+    }
+    return { ok: verified.length > 0, query: q, images: verified };
+  } catch (e) {
+    return { ok: false, images: [], error: String((e && e.message) || e) };
+  }
+}
+
+// 7. Public Gacha Calendar Summary (read-only public release/event info, zero personal data)
 const PUBLIC_GACHA_INFO = [
   '• 原神 / 崩坏：星穹铁道 / 绝区零：6周大版本循环，前瞻直播通常在版本更新前12天周五晚间。',
   '• 鸣潮 / 明日方舟 / 碧蓝档案 / 胜利女神 NIKKE / 蓝色星原：旅谣 / 白银之城：支持指定游戏名让我去 B 站查最新卡池测评、前瞻汇总或角色攻略！',
@@ -445,5 +500,6 @@ module.exports = {
   extractXStatus,
   resolveXLink,
   reverseImageSearch,
+  searchSafeImages,
   getPublicGachaIntro,
 };
