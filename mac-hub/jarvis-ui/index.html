@@ -2428,7 +2428,24 @@ async function refreshScenarios() {
       const batStr = pg.lastBattery != null ? ` · 电量 ${pg.lastBattery}%` : '';
       const sleepStr = pg.sleepSession && pg.sleepSession.active ? ' ｜ 😴 睡眠护航生效中' : '';
       const awayStr = pg.cellularElapsedMin > 0 ? ` ｜ 蜂窝计时 ${pg.cellularElapsedMin}/${pg.thresholdMin}分` : '';
-      pgBox.textContent = `📱 iPhone 守卫：${netStr}${batStr} ｜ 离家断Wi-Fi满${pg.thresholdMin}分自动三屏息屏+问关机${awayStr}${sleepStr}`;
+      const staleMin = Number.isFinite(Number(pg.sensorStaleMin)) ? Number(pg.sensorStaleMin) : null;
+      const freshStr = staleMin == null ? ''
+        : (staleMin <= 5 ? ' · 🟢 实时'
+          : (staleMin < 30 ? ` · ${staleMin}分前上报`
+            : ` · ⚠️ ${staleMin >= 60 ? (staleMin / 60).toFixed(1) + '小时' : staleMin + '分'}前（4G需开Tailscale+HA外部地址）`));
+      pgBox.innerHTML = `<span>📱 iPhone 守卫：${esc(netStr)}${esc(batStr)}${esc(freshStr)} ｜ 离家断Wi-Fi满${pg.thresholdMin}分自动三屏息屏+问关机${esc(awayStr)}${esc(sleepStr)}</span> <button type="button" onclick="refreshPhoneGuardNow(this)" style="margin-left:6px;padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--panel);color:var(--text);font-size:11px;cursor:pointer;">🔄 刷新手机</button>`;
+      if (!window.refreshPhoneGuardNow) {
+        window.refreshPhoneGuardNow = async (btn) => {
+          if (btn) { btn.disabled = true; btn.textContent = '⏳ 唤醒中…'; }
+          try {
+            await fetch('/api/jarvis/phone-refresh', { method: 'POST' });
+            if (typeof loadScenarios === 'function') await loadScenarios();
+            else location.reload();
+          } finally {
+            if (btn) { btn.disabled = false; btn.textContent = '🔄 刷新手机'; }
+          }
+        };
+      }
     }
     // 3) Read-only Lecture Watchdog
     const lwMeta = document.getElementById('lecWatchMeta');

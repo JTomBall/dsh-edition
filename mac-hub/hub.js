@@ -1422,6 +1422,20 @@ async function controlWindowsPc(action, targetArg) {
 const phonePcGuard = createPhonePcGuard({
   stateFile: path.join(USER_ACCOUNTS_DIR, 'phone-away-pc-guard.json'),
   fetchHaStates: fetchAllHaStatesQuick,
+  requestPhoneUpdate: async () => {
+    try {
+      const haUrl = String((hubConfig.homeAssistant && hubConfig.homeAssistant.url) || hubConfig.haUrl || 'http://127.0.0.1:8123').replace(/\/+$/, '');
+      const haTok = String((hubConfig.homeAssistant && hubConfig.homeAssistant.token) || hubConfig.haToken || '');
+      if (!haTok) return false;
+      const r = await fetch(`${haUrl}/api/services/notify/mobile_app_yin_jie_noiphone`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + haTok, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: 'request_location_update' }),
+        signal: AbortSignal.timeout(6000),
+      });
+      return r.ok;
+    } catch { return false; }
+  },
   checkPcOnline: () => isWindowsPcOnlineQuick(),
   checkPcActivity: () => checkWindowsPcActivity(),
   controlPc: (act) => controlWindowsPc(act),
@@ -5852,6 +5866,10 @@ async function proxyPcTheater(method = 'GET', bodyObj = null) {
           bedEntityId: body && body.bedEntityId,
         });
         return send(200, r);
+      }
+      if (u.pathname === '/api/jarvis/phone-refresh' && (req.method === 'POST' || req.method === 'GET')) {
+        const pg = await phonePcGuard.triggerPhoneRefresh();
+        return send(200, { ok: true, phoneGuard: pg });
       }
       if (u.pathname === '/api/jarvis/pc-display-off' && req.method === 'POST') {
         const r = await controlWindowsPc('display_off');

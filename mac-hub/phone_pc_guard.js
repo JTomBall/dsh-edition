@@ -32,6 +32,7 @@ const DEFAULT_HOME_WIFI_PREFIXES = [
 function createPhonePcGuard({
   stateFile,
   fetchHaStates,
+  requestPhoneUpdate,
   checkPcOnline,
   checkPcActivity,
   controlPc,
@@ -57,6 +58,8 @@ function createPhonePcGuard({
     lastFocusActive: false,
     lastFocusName: '',
     lastCheckedAt: 0,
+    lastSensorUpdatedAt: 0,
+    lastWakePushAt: 0,
     bedtimeSensors: {
       deskEntityId: '',
       bedEntityId: '',
@@ -394,6 +397,21 @@ function createPhonePcGuard({
     const focusName = focusNameEnt ? String(focusNameEnt.state || '').trim() : '';
     const battery = batEnt && Number.isFinite(Number(batEnt.state)) ? Number(batEnt.state) : state.lastBattery;
 
+    // Compute real iPhone telemetry freshness from HA entity timestamps (not Mac mini poll time!)
+    const tsCandidates = [batEnt, connEnt, ssidEnt, personEnt]
+      .map((e) => (e && e.last_updated ? Date.parse(e.last_updated) : 0))
+      .filter((t) => Number.isFinite(t) && t > 0);
+    const latestSensorTs = tsCandidates.length ? Math.max(...tsCandidates) : (state.lastSensorUpdatedAt || 0);
+    state.lastSensorUpdatedAt = latestSensorTs;
+
+    // If iPhone sensors are stale (>= 10 min), send silent HA Companion `request_location_update` wake push (max once / 10 min)
+    if (typeof requestPhoneUpdate === 'function' && latestSensorTs > 0 && (now - latestSensorTs) >= 10 * 60 * 1000) {
+      if ((now - (Number(state.lastWakePushAt) || 0)) >= 10 * 60 * 1000) {
+        state.lastWakePushAt = now;
+        requestPhoneUpdate().catch(() => {});
+      }
+    }
+
     state.lastConnectionType = connType;
     state.lastSsid = ssid;
     state.lastBattery = battery;
@@ -627,7 +645,19 @@ function createPhonePcGuard({
       zoneTrack: { ...state.zoneTrack },
       sleepSession: { ...state.sleepSession },
       lastCheckedAt: state.lastCheckedAt,
+      lastSensorUpdatedAt: state.lastSensorUpdatedAt || 0,
+      sensorStaleMin: state.lastSensorUpdatedAt ? Math.max(0, Math.round((now - state.lastSensorUpdatedAt) / 60000)) : null,
     };
+  }
+
+  async function triggerPhoneRefresh() {
+    if (typeof requestPhoneUpdate === 'function') {
+      state.lastWakePushAt = Date.now();
+      await requestPhoneUpdate().catch(() => {});
+      await new Promise((r) => setTimeout(r, 2500));
+    }
+    await pollOnce(Date.now()).catch(() => {});
+    return getStatus();
   }
 
   function isQuietSleeping(now = Date.now()) {
@@ -652,6 +682,7 @@ function createPhonePcGuard({
     startSleepMode,
     endSleepMode,
     setBedtimeSensors,
+    triggerPhoneRefresh,
     isQuietSleeping,
     getStatus,
     isHomeWifiSsid,
