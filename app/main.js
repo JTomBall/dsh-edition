@@ -10730,6 +10730,92 @@ async function handleTelegramRemoteCommand({ chatId, text, caption, photo, docum
     return;
   }
 
+  // 2.9 /qq_* 代理到 Mac mini 隔离 QQ 机器人控制面板与急停/白名单/记忆指令
+  if (/^\/qq_(status|mute|allow|mem|fu_intro)(?:@\w+)?(?:\s+([\s\S]+))?$/i.test(trimmed)) {
+    const qm = trimmed.match(/^\/qq_(status|mute|allow|mem|fu_intro)(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    const sub = String(qm[1] || '').toLowerCase();
+    const arg = String(qm[2] || '').trim();
+    const callMacQq = async (p, method = 'GET', body = null) => {
+      try {
+        const res = await fetch(`http://192.168.1.11:18790/api/qq${p}`, {
+          method,
+          headers: body ? { 'Content-Type': 'application/json' } : undefined,
+          body: body ? JSON.stringify(body) : undefined,
+          signal: AbortSignal.timeout(9000),
+        });
+        return await res.json();
+      } catch (e) {
+        return { ok: false, error: (e && e.message) || 'mac-qq-unreachable' };
+      }
+    };
+    const qqMarkup = {
+      inline_keyboard: [
+        [
+          { text: '🔇/🔊 切换全局急停', callback_data: 'qq:mute' },
+          { text: '🔄 强刷脱敏记忆', callback_data: 'qq:sync_mem' },
+        ],
+        [
+          { text: '🤝 发 Fu 自我介绍', callback_data: 'qq:fu_intro' },
+          { text: '📊 刷新 QQ 状态', callback_data: 'qq:status' },
+        ],
+      ],
+    };
+    if (sub === 'mute') {
+      const r = await callMacQq('/mute', 'POST', arg ? { groupId: arg, muted: true } : {});
+      await notifier.sendTelegramMessage(
+        r.ok
+          ? (arg ? `🔇 QQ 群 ${arg} 已静音急停` : (r.globalMuted ? '🔇 QQ 机器人已全局急停静音' : '🔊 QQ 机器人已解除全局静音'))
+          : `⚠️ Mac mini QQ 机器人未响应：${r.error || '离线'}`,
+        { chatId, replyMarkup: qqMarkup },
+      );
+      return;
+    }
+    if (sub === 'allow') {
+      if (!arg) {
+        await notifier.sendTelegramMessage('用法：`/qq_allow 群号`（加入白名单）或 `/qq_allow del 群号`（移出白名单）', { chatId });
+        return;
+      }
+      const isDel = /^(?:del|rm|remove|-)\s+/i.test(arg);
+      const gid = arg.replace(/^(?:del|rm|remove|-)\s+/i, '').trim();
+      const r = await callMacQq('/whitelist', 'POST', isDel ? { removeGroup: gid } : { addGroup: gid });
+      await notifier.sendTelegramMessage(
+        r.ok ? `✅ QQ 群白名单已更新：${(r.allowedGroups || []).join(', ') || '（空）'}` : `⚠️ 操作失败：${r.error}`,
+        { chatId, replyMarkup: qqMarkup },
+      );
+      return;
+    }
+    if (sub === 'mem') {
+      const r = await callMacQq('/memory/group', 'GET');
+      const list = (r && r.data && r.data.memories) || [];
+      const body = list.length
+        ? `🧠 QQ 群脱敏公共记忆池（共 ${list.length} 条，更新时间 ${(r.data.updatedAt || '').slice(0, 19)}）：\n` + list.slice(-10).map((x, i) => `${i + 1}. ${x}`).join('\n')
+        : '🧠 当前群脱敏记忆池为空。';
+      await notifier.sendTelegramMessage(body.slice(0, 3800), { chatId, replyMarkup: qqMarkup });
+      return;
+    }
+    if (sub === 'fu_intro') {
+      const r = await callMacQq('/fu/intro', 'POST', { force: true });
+      await notifier.sendTelegramMessage(r.ok ? '🤝 已向 fu 发送大肥鱼 QQ 功能自我介绍！' : `⚠️ 发送失败（请确认小号已登录并加上 fu 好友）：${r.error || ''}`, { chatId });
+      return;
+    }
+    const st = await callMacQq('/status', 'GET');
+    if (!st.ok) {
+      await notifier.sendTelegramMessage(`⚠️ Mac mini QQ 机器人暂未响应：${st.error || '离线'}`, { chatId });
+      return;
+    }
+    const textOut = [
+      `🐧 QQ 沙盒机器人「${st.botNickname}」状态面板`,
+      `• 协议连接：${st.onebotConnected ? `在线 ✅（小号 ${st.botSelfId || '已连'}）` : '等待扫码登录 ⏳（http://192.168.1.11:3080/）'}`,
+      `• 模型链路：Gemini(${st.llm && st.llm.geminiMode}) → DeepSeek(${st.llm && st.llm.deepseekReady ? '✅' : '—'}) → GLM(${st.llm && st.llm.glmReady ? '✅' : '—'})`,
+      `• 静音状态：${st.globalMuted ? '全局急停中 🔇' : '正常响应 🔊'}${st.mutedGroups && st.mutedGroups.length ? `（单群静音：${st.mutedGroups.join(',')}）` : ''}`,
+      `• 群白名单：${st.groupWhitelistEnabled ? `开启（${(st.allowedGroups || []).join(', ') || '暂未添加群'}）` : '开放'}`,
+      `• 待审超限内容：${st.pendingReviews || 0} 条｜脱敏记忆：群 ${st.lastMemorySync ? st.lastMemorySync.groupCount : 0} 条 / 主人私聊 ${st.lastMemorySync ? st.lastMemorySync.ownerCount : 0} 条`,
+      `• Fu 专属助手：提醒 ${st.fu ? st.fu.activeReminders : 0}｜快递 ${st.fu ? st.fu.activeParcels : 0}｜已自我介绍 ${st.fu && st.fu.introSentAt ? '✅' : '待加好友自动发'}`,
+    ].join('\n');
+    await notifier.sendTelegramMessage(textOut, { chatId, replyMarkup: qqMarkup });
+    return;
+  }
+
   // 3. /screen 远程多端截屏（支持 /screen /screen_mac /screen_vm /screen_pc /screen_all 与口语）
   const screenCmdMatch = trimmed.match(/^\/screen(?:_(mac|vm|pc|all))?(@\w+)?(?:\s+(mac|vm|pc|all|桌面|虚拟机|台式机|全部))?$/i);
   const screenNlMatch = (!screenCmdMatch && getTelegramChatTarget() === 'chat')
@@ -11572,6 +11658,48 @@ async function handleTelegramCallback({ chatId, messageId, text, callbackQueryId
       return;
     }
     await notifier.answerCallbackQuery(callbackQueryId);
+    return;
+  }
+  if (parts[0] === 'qqrev') {
+    const act = String(parts[1] || '');
+    const revId = String(parts[2] || '');
+    try {
+      const res = await fetch('http://192.168.1.11:18790/api/qq/review/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: revId, action: act }),
+        signal: AbortSignal.timeout(9000),
+      });
+      const r = await res.json();
+      await notifier.answerCallbackQuery(callbackQueryId, (r && r.message) ? r.message.slice(0, 120) : '已处理');
+      await notifier.sendTelegramMessage((r && r.message) || '已处理审核条目', { chatId });
+    } catch {
+      await notifier.answerCallbackQuery(callbackQueryId, 'Mac mini QQ 机器人暂不可达');
+    }
+    return;
+  }
+  if (parts[0] === 'qq') {
+    const sub = String(parts[1] || '');
+    if (sub === 'mute') {
+      await notifier.answerCallbackQuery(callbackQueryId, '正在切换 QQ 急停状态…');
+      await handleTelegramCommand({ chatId, text: '/qq_mute', notifier });
+      return;
+    }
+    if (sub === 'sync_mem') {
+      try {
+        await fetch('http://192.168.1.11:18790/api/qq/memory/sync', { method: 'POST', signal: AbortSignal.timeout(8000) });
+      } catch {}
+      await notifier.answerCallbackQuery(callbackQueryId, '已刷新脱敏记忆池 ✅');
+      await handleTelegramCommand({ chatId, text: '/qq_status', notifier });
+      return;
+    }
+    if (sub === 'fu_intro') {
+      await notifier.answerCallbackQuery(callbackQueryId, '正在向 fu 发送介绍…');
+      await handleTelegramCommand({ chatId, text: '/qq_fu_intro', notifier });
+      return;
+    }
+    await notifier.answerCallbackQuery(callbackQueryId, '已刷新 QQ 状态');
+    await handleTelegramCommand({ chatId, text: '/qq_status', notifier });
     return;
   }
   if (parts[0] === 'theater' && voiceTheater) {

@@ -1,0 +1,106 @@
+'use strict';
+
+/**
+ * Pluggable Module Registry for Sandboxed QQ Bot
+ * ----------------------------------------------
+ * Future ideas can be added as standalone files under `qq-bot/modules/`
+ * exporting `{ id, name, description, match(ctx), run(ctx) }` and registered here.
+ */
+
+const tools = require('../public_tools');
+
+const BUILTIN_MODULES = [
+  {
+    id: 'weather',
+    name: '公开城市天气',
+    scope: ['group', 'owner_dm', 'fu_dm'],
+    match: ({ cleanText }) => /天气|气温|下雨|冷不冷|热不热/.test(cleanText) && cleanText.length <= 40,
+    run: async ({ cleanText }) => {
+      const city = cleanText
+        .replace(/^(?:查一下|查|问一下|看看|帮我查|请问)?\s*/, '')
+        .replace(/(?:今天|明天|后天|现在|最近|实时)?(?:的)?(?:天气|气温|下雨吗|冷不冷|热不热).*$/g, '')
+        .trim();
+      if (!city) {
+        return { text: '🌤 告诉我具体哪个城市呀？比如「东京天气」「上海天气」～' };
+      }
+      const r = await tools.fetchCityWeather(city);
+      return { text: r.ok ? r.text : r.error };
+    },
+  },
+  {
+    id: 'bilibili_guide',
+    name: 'B站专属游戏攻略推荐',
+    scope: ['group', 'owner_dm', 'fu_dm'],
+    match: ({ cleanText }) => /(?:攻略|配队|养成|出装|手法|开荒|测评|卡池建议|怎么打|怎么过|推荐视频)/.test(cleanText),
+    run: async ({ cleanText }) => {
+      const q = cleanText
+        .replace(/^(?:查一下|查|搜一下|搜|帮我找|找一下|推荐|B站|b站|哔哩哔哩)+/gi, '')
+        .replace(/(?:的视频|视频|推荐一下|看看)$/g, '')
+        .trim();
+      const r = await tools.searchBilibiliGuides(q || cleanText);
+      return { text: r.ok ? r.text : r.error };
+    },
+  },
+  {
+    id: 'image_search',
+    name: '海外以图搜图与搜番',
+    scope: ['group', 'owner_dm', 'fu_dm'],
+    match: ({ cleanText, imageUrls }) => imageUrls.length > 0 && /(?:搜图|识图|出处|画师|哪一集|什么番|番名|原图|sauce|trace|这是谁|翻译)/i.test(cleanText),
+    run: async ({ cleanText, imageUrls, config, llm }) => {
+      const imgUrl = imageUrls[0];
+      // If user explicitly asks for translation/recognition rather than reverse source search
+      if (/翻译|这是啥|这是什么|看图/.test(cleanText) && !/搜图|出处|画师|哪一集|番名|原图/.test(cleanText)) {
+        const vr = await llm.describeImage(imgUrl, cleanText);
+        if (!vr.ok) return { text: '图片识别刚才卡了一下，稍后再发一次试试～' };
+        const isAdult = /\[NSFW_FLAG\]/i.test(vr.text);
+        const cleanOut = vr.text.replace(/\[NSFW_FLAG\]/gi, '').trim();
+        return { text: cleanOut, imageUrl: imgUrl, isAdult, reviewReason: isAdult ? '识图检测含敏感/暴露画面' : '' };
+      }
+      const r = await tools.reverseImageSearch(imgUrl, { saucenaoApiKey: config.saucenaoApiKey || '' });
+      if (!r.ok) return { text: r.error };
+      return {
+        text: r.found ? r.safeTextOnly : r.text,
+        fullText: r.fullText || r.text,
+        imageUrl: r.previewThumb || imgUrl,
+        extraUrls: r.extUrls || [],
+        isAdult: Boolean(r.isAdult),
+        reviewReason: r.isAdult ? '搜图结果含 R-18 / 成人标签' : '',
+      };
+    },
+  },
+  {
+    id: 'gacha_info',
+    name: '公开二游日历与情报',
+    scope: ['group', 'owner_dm', 'fu_dm'],
+    match: ({ cleanText }) => /^(?:二游|二游日历|卡池|查二游|游戏日历)$/i.test(cleanText),
+    run: async () => ({ text: tools.getPublicGachaIntro() }),
+  },
+];
+
+function createModuleRegistry(extraModules = []) {
+  const modules = [...BUILTIN_MODULES, ...extraModules];
+
+  function list() {
+    return modules.map((m) => ({ id: m.id, name: m.name, scope: m.scope }));
+  }
+
+  async function dispatch(ctx) {
+    for (const mod of modules) {
+      if (Array.isArray(mod.scope) && !mod.scope.includes(ctx.scope)) continue;
+      if (ctx.disabledModules && ctx.disabledModules.includes(mod.id)) continue;
+      try {
+        if (mod.match(ctx)) {
+          const result = await mod.run(ctx);
+          if (result) return { handled: true, moduleId: mod.id, ...result };
+        }
+      } catch (e) {
+        if (ctx.log) ctx.log(`module ${mod.id} err: ${(e && e.message) || e}`);
+      }
+    }
+    return { handled: false };
+  }
+
+  return { list, dispatch };
+}
+
+module.exports = { createModuleRegistry };

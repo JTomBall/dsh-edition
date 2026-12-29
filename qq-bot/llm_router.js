@@ -1,0 +1,249 @@
+'use strict';
+
+/**
+ * 3-Tier Sandboxed LLM Router: Gemini -> DeepSeek -> Free GLM
+ * ------------------------------------------------------------
+ * Priority 1: Gemini
+ *   - Direct REST API if geminiApiKey configured (sub-second latency), OR
+ *   - Sandboxed local `agy` CLI (`--sandbox --disable-slash-commands --model "Gemini Helium (Low)"`)
+ *     executed inside an empty isolated working directory (`empty-cwd`) with strict timeout.
+ * Priority 2: DeepSeek (`deepseek-chat`)
+ * Priority 3: Free Zhipu GLM (`glm-4.5-flash` / `glm-4-flash-250414` + `glm-4v-flash` for vision)
+ */
+
+const { execFile } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const GLM_ENDPOINT = 'https://open.bigmodel.cn/api/paas/v4/chat/completions';
+const DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/v1/chat/completions';
+
+function loadGlmFallbackKey() {
+  try {
+    const p = path.join(process.env.HOME || '', 'fishpet-hub', 'app', 'glm_defaults.js');
+    if (fs.existsSync(p)) {
+      const mod = require(p);
+      if (mod && typeof mod.withDistributionKey === 'function') {
+        const cfg = mod.withDistributionKey({});
+        if (cfg && cfg.apiKey) return String(cfg.apiKey).trim();
+      }
+      if (mod && typeof mod.resolveBuiltinKey === 'function') return mod.resolveBuiltinKey();
+      if (mod && mod.builtinApiKey) return mod.builtinApiKey;
+    }
+  } catch {}
+  return '';
+}
+
+function loadDeepSeekKeyFromHost() {
+  try {
+    const p = path.join(process.env.HOME || '', 'fishpet-hub-data', 'user-accounts', 'deepseek-balance.json');
+    if (fs.existsSync(p)) {
+      const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+      if (j && typeof j.apiKey === 'string' && j.apiKey.startsWith('sk-')) {
+        const cny = j.lastBalance && j.lastBalance.cny && Number(j.lastBalance.cny.total);
+        if (Number.isFinite(cny) && cny < 1.5) return '';
+        return j.apiKey.trim();
+      }
+    }
+  } catch {}
+  return '';
+}
+
+function createLlmRouter(cfg = {}) {
+  const emptyCwd = cfg.emptyCwd || path.join(process.env.HOME || '', 'qq-bot-stack', 'empty-cwd');
+  const agyBin = cfg.agyBin || '/Users/jtomball/.local/bin/agy';
+  const geminiModel = cfg.geminiModel || 'Gemini Helium (Low)';
+  const geminiApiKey = String(cfg.geminiApiKey || process.env.GEMINI_API_KEY || '').trim();
+  const deepseekKey = String(cfg.deepseekApiKey || process.env.DEEPSEEK_API_KEY || loadDeepSeekKeyFromHost() || '').trim();
+  const glmKey = String(cfg.glmApiKey || process.env.GLM_API_KEY || loadGlmFallbackKey() || '').trim();
+  const useAgyCli = cfg.useAgyCli !== false && fs.existsSync(agyBin);
+
+  let geminiCooldownUntil = 0;
+  let deepseekCooldownUntil = 0;
+
+  async function callGeminiRest(systemPrompt, messages, { maxTokens = 450, timeoutMs = 15000 } = {}) {
+    if (!geminiApiKey) return { ok: false, error: 'no-gemini-key' };
+    const contents = messages.map((m) => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: String(m.content || '') }],
+    }));
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiApiKey)}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: systemPrompt }] },
+        contents,
+        generationConfig: { maxOutputTokens: maxTokens, temperature: 0.7 },
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw new Error(`gemini-rest-http-${res.status}`);
+    const j = await res.json();
+    const text = j && j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts
+      ? j.candidates[0].content.parts.map((p) => p.text || '').join('').trim()
+      : '';
+    if (!text) throw new Error('gemini-rest-empty');
+    return { ok: true, provider: 'gemini-rest', text };
+  }
+
+  function callGeminiAgyCli(systemPrompt, messages, { timeoutMs = 24000 } = {}) {
+    return new Promise((resolve) => {
+      if (!useAgyCli) return resolve({ ok: false, error: 'no-agy-cli' });
+      try { fs.mkdirSync(emptyCwd, { recursive: true }); } catch {}
+      const historyBlock = messages
+        .slice(-10)
+        .map((m) => `${m.role === 'assistant' ? '大肥鱼' : '用户'}：${String(m.content || '').slice(0, 600)}`)
+        .join('\n');
+      const fullPrompt = `${systemPrompt}\n\n【重要：纯对话模式，禁止调用任何本地工具、命令或文件，直接输出给 QQ 聊天的最终自然口语回复】\n\n${historyBlock}\n\n请直接给出「大肥鱼」的回复：`;
+      execFile(
+        agyBin,
+        [
+          '--sandbox',
+          '--disable-slash-commands',
+          '--model', geminiModel,
+          '--print-timeout', `${Math.max(10, Math.round(timeoutMs / 1000))}s`,
+          `-p=${fullPrompt}`,
+        ],
+        {
+          cwd: emptyCwd,
+          timeout: timeoutMs + 3000,
+          maxBuffer: 1024 * 1024,
+          env: {
+            ...process.env,
+            PATH: '/Users/jtomball/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+          },
+        },
+        (err, stdout, stderr) => {
+          if (err) {
+            return resolve({ ok: false, error: `agy-err: ${(err.message || stderr || '').slice(0, 120)}` });
+          }
+          const lines = String(stdout || '')
+            .split(/\r?\n/)
+            .filter((l) => !/^warning:/i.test(l.trim()))
+            .join('\n')
+            .trim();
+          if (!lines) return resolve({ ok: false, error: 'agy-empty' });
+          resolve({ ok: true, provider: 'gemini-ultra-agy', text: lines });
+        },
+      );
+    });
+  }
+
+  async function callOpenAiCompat(endpoint, apiKey, model, systemPrompt, messages, { maxTokens = 450, timeoutMs = 15000 } = {}) {
+    if (!apiKey) return { ok: false, error: `no-key-${model}` };
+    const payload = {
+      model,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        ...messages.map((m) => ({ role: m.role, content: String(m.content || '') })),
+      ],
+      max_tokens: maxTokens,
+      temperature: 0.7,
+    };
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw new Error(`${model}-http-${res.status}`);
+    const j = await res.json();
+    const text = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content
+      ? String(j.choices[0].message.content).trim()
+      : '';
+    if (!text) throw new Error(`${model}-empty`);
+    return { ok: true, provider: model, text };
+  }
+
+  async function complete(systemPrompt, messages, opts = {}) {
+    const now = Date.now();
+    // 1. Gemini (REST key first, else Ultra agy CLI)
+    if (now >= geminiCooldownUntil) {
+      if (geminiApiKey) {
+        try {
+          const r = await callGeminiRest(systemPrompt, messages, opts);
+          if (r.ok) return r;
+        } catch (e) {
+          geminiCooldownUntil = Date.now() + 120_000;
+        }
+      }
+      if (useAgyCli && !opts.fastOnly) {
+        const r = await callGeminiAgyCli(systemPrompt, messages, opts);
+        if (r.ok) return r;
+        geminiCooldownUntil = Date.now() + 90_000;
+      }
+    }
+
+    // 2. DeepSeek
+    if (deepseekKey && now >= deepseekCooldownUntil) {
+      try {
+        const r = await callOpenAiCompat(DEEPSEEK_ENDPOINT, deepseekKey, 'deepseek-chat', systemPrompt, messages, opts);
+        if (r.ok) return r;
+      } catch (e) {
+        deepseekCooldownUntil = Date.now() + 120_000;
+      }
+    }
+
+    // 3. Free GLM fallback
+    if (glmKey) {
+      for (const m of ['glm-4.5-flash', 'glm-4-flash-250414', 'glm-4-flash']) {
+        try {
+          const r = await callOpenAiCompat(GLM_ENDPOINT, glmKey, m, systemPrompt, messages, opts);
+          if (r.ok) return r;
+        } catch {}
+      }
+    }
+
+    return { ok: false, provider: 'none', text: '', error: 'all-providers-unavailable' };
+  }
+
+  async function describeImage(imageUrl, userQuestion = '请简短描述这张图的内容，如果有日文或英文文字请顺便翻译成中文。') {
+    if (!glmKey) return { ok: false, text: '', error: 'no-vision-key' };
+    try {
+      const res = await fetch(GLM_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${glmKey}`,
+        },
+        body: JSON.stringify({
+          model: 'glm-4v-flash',
+          messages: [{
+            role: 'user',
+            content: [
+              { type: 'image_url', image_url: { url: imageUrl } },
+              { type: 'text', text: `${userQuestion}\n（注意：如果图片包含明显暴露/成人R-18内容，请在回答第一行写 [NSFW_FLAG]，不要详细描写露骨细节。）` },
+            ],
+          }],
+          max_tokens: 350,
+        }),
+        signal: AbortSignal.timeout(18000),
+      });
+      if (!res.ok) return { ok: false, text: '', error: `vision-http-${res.status}` };
+      const j = await res.json();
+      const text = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content
+        ? String(j.choices[0].message.content).trim()
+        : '';
+      return { ok: Boolean(text), text };
+    } catch (e) {
+      return { ok: false, text: '', error: String(e.message || e) };
+    }
+  }
+
+  function status() {
+    return {
+      priority: ['gemini', 'deepseek', 'glm'],
+      geminiMode: geminiApiKey ? 'rest-api' : (useAgyCli ? `ultra-agy-cli(${geminiModel})` : 'unavailable'),
+      deepseekReady: Boolean(deepseekKey),
+      glmReady: Boolean(glmKey),
+    };
+  }
+
+  return { complete, describeImage, status };
+}
+
+module.exports = { createLlmRouter };

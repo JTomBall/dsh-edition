@@ -1,0 +1,20 @@
+{
+  "botNickname": "大肥鱼",
+  "triggerAliases": ["大肥鱼", "肥鱼"],
+  "ownerQq": "1156440113",
+  "fuQq": "2943300650",
+  "onebotWsUrl": "ws://127.0.0.1:3001",
+  "onebotHttpUrl": "http://127.0.0.1:3000",
+  "controlPort": 18798,
+  "groupWhitelistEnabled": true,
+  "allowedGroups": [],
+  "mutedGroups": [],
+  "globalMuted": false,
+  "delayMinMs": 2500,
+  "delayMaxMs": 5000,
+  "saucenaoApiKey": "",
+  "geminiApiKey": "",
+  "geminiModel": "Gemini Helium (Low)",
+  "useAgyCli": true,
+  "disabledModules": []
+}

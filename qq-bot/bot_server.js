@@ -1,0 +1,1023 @@
+'use strict';
+
+/**
+ * Sandboxed QQ Bot Brain (Mac mini Isolated Runtime)
+ * --------------------------------------------------
+ * Connects to local LLBot OneBot 11 WS/HTTP (`127.0.0.1:3001` / `127.0.0.1:3000`).
+ * Strictly isolated from private FishPet Hub data; reads ONLY sanitized memory packs.
+ *
+ * Key capabilities:
+ *   - 3-tier LLM cascade: Gemini (Ultra) -> DeepSeek -> Free GLM
+ *   - Pluggable module packs (weather, Bilibili-only guides, overseas image search, gacha info, Fu assistant)
+ *   - Silent Bilibili shortlink/card & X/Twitter safe translator parsers
+ *   - Hard politics/violence/crime filter + Telegram-ONLY NSFW/exposed approval gate (3 inline buttons)
+ *   - Owner (`1156440113`) highest-priority preemption + in-group instant mute/unmute
+ *   - Fu (`2943300650`) exclusive QQ assistant (reminders, parcels, mail/DSH relay, wish->Owner Telegram, auto friend intro)
+ *   - 2.5s - 5.0s randomized human-like group reply delay (abortable instantly on Owner mute)
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+const http = require('node:http');
+const crypto = require('node:crypto');
+
+const { checkHardBlock, checkNsfwReview, scrubOutboundPrivacy, createReviewStore } = require('./safety_guard');
+const { createLlmRouter } = require('./llm_router');
+const tools = require('./public_tools');
+const { createModuleRegistry } = require('./modules/index');
+const { createFuAssistant } = require('./modules/mod_fu_assistant');
+const { sanitizeNow } = require('./memory_sanitizer');
+
+const STACK_DIR = process.env.QQ_STACK_DIR || path.join(process.env.HOME || '', 'qq-bot-stack');
+const BRAIN_DIR = path.join(STACK_DIR, 'brain');
+const MEMORY_DIR = path.join(STACK_DIR, 'memory');
+const CONFIG_FILE = path.join(BRAIN_DIR, 'config.json');
+const HUB_DATA_DIR = process.env.HUB_DATA_DIR || path.join(process.env.HOME || '', 'fishpet-hub-data');
+
+function log(msg) {
+  const ts = new Date().toISOString().slice(11, 19);
+  console.log(`${ts} [qq-brain] ${msg}`);
+}
+
+function readJsonSafe(p, fallback) {
+  try {
+    if (!fs.existsSync(p)) return fallback;
+    return JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJsonAtomic(p, obj) {
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  const tmp = p + '.tmp.' + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, p);
+}
+
+const DEFAULT_CONFIG = {
+  botNickname: '大肥鱼',
+  triggerAliases: ['大肥鱼', '肥鱼'],
+  ownerQq: '1156440113',
+  fuQq: '2943300650',
+  onebotWsUrl: 'ws://127.0.0.1:3001',
+  onebotHttpUrl: 'http://127.0.0.1:3000',
+  controlPort: 18798,
+  groupWhitelistEnabled: true,
+  allowedGroups: [],
+  mutedGroups: [],
+  globalMuted: false,
+  delayMinMs: 2500,
+  delayMaxMs: 5000,
+  saucenaoApiKey: '',
+  geminiApiKey: '',
+  geminiModel: 'Gemini Helium (Low)',
+  useAgyCli: true,
+  fuRelayToken: '',
+  disabledModules: [],
+};
+
+let config = { ...DEFAULT_CONFIG, ...readJsonSafe(CONFIG_FILE, {}) };
+if (!config.fuRelayToken) {
+  config.fuRelayToken = crypto.randomBytes(24).toString('hex');
+  writeJsonAtomic(CONFIG_FILE, config);
+}
+
+function saveConfig() {
+  writeJsonAtomic(CONFIG_FILE, config);
+}
+
+function loadOneBotToken() {
+  try {
+    const p = path.join(STACK_DIR, 'llbot_config', 'onebot_token.txt');
+    if (fs.existsSync(p)) return fs.readFileSync(p, 'utf8').trim();
+  } catch {}
+  return '';
+}
+
+function loadTelegramCreds() {
+  const cfg = readJsonSafe(path.join(HUB_DATA_DIR, 'pet-notify.json'), {});
+  const token = cfg.telegramBotToken || (cfg.telegram && cfg.telegram.botToken) || '';
+  const chatId = cfg.telegramChatId || (cfg.telegram && cfg.telegram.chatId) || '';
+  return { token: String(token).trim(), chatId: String(chatId).trim() };
+}
+
+async function sendOwnerTelegram(text, { replyMarkup = null, photoUrl = '' } = {}) {
+  const { token, chatId } = loadTelegramCreds();
+  if (!token || !chatId) {
+    log('telegram creds missing, skip notify');
+    return false;
+  }
+  try {
+    if (photoUrl) {
+      const payload = {
+        chat_id: chatId,
+        photo: photoUrl,
+        caption: String(text || '').slice(0, 1000),
+      };
+      if (replyMarkup) payload.reply_markup = replyMarkup;
+      const res = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(12000),
+      });
+      const j = await res.json();
+      if (j && j.ok) return true;
+    }
+    const payload = {
+      chat_id: chatId,
+      text: String(text || '').slice(0, 3900),
+      disable_web_page_preview: true,
+    };
+    if (replyMarkup) payload.reply_markup = replyMarkup;
+    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(12000),
+    });
+    const j = await res.json();
+    return Boolean(j && j.ok);
+  } catch (e) {
+    log('sendOwnerTelegram err: ' + ((e && e.message) || e));
+    return false;
+  }
+}
+
+// =========================================================================
+// OneBot 11 Transport (WS event stream + HTTP API calls)
+// =========================================================================
+let obWs = null;
+let obConnected = false;
+let botSelfId = '';
+let reconnectTimer = null;
+
+async function callOneBot(action, params = {}) {
+  const token = loadOneBotToken();
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  try {
+    const res = await fetch(`${config.onebotHttpUrl.replace(/\/+$/, '')}/${action}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(params),
+      signal: AbortSignal.timeout(12000),
+    });
+    const j = await res.json();
+    return j;
+  } catch (e) {
+    log(`onebot ${action} err: ${(e && e.message) || e}`);
+    return { status: 'failed', retcode: -1, message: String(e && e.message) };
+  }
+}
+
+async function sendQqGroup(groupId, text, { imageUrl = '' } = {}) {
+  const safeText = scrubOutboundPrivacy(text).slice(0, 1200);
+  if (!safeText && !imageUrl) return false;
+  const msg = [];
+  if (safeText) msg.push({ type: 'text', data: { text: safeText } });
+  if (imageUrl) msg.push({ type: 'image', data: { file: imageUrl } });
+  const r = await callOneBot('send_group_msg', { group_id: Number(groupId), message: msg });
+  return Boolean(r && (r.status === 'ok' || r.retcode === 0));
+}
+
+async function sendQqPrivate(userId, text, { imageUrl = '' } = {}) {
+  const safeText = scrubOutboundPrivacy(text).slice(0, 1400);
+  if (!safeText && !imageUrl) return false;
+  const msg = [];
+  if (safeText) msg.push({ type: 'text', data: { text: safeText } });
+  if (imageUrl) msg.push({ type: 'image', data: { file: imageUrl } });
+  const r = await callOneBot('send_private_msg', { user_id: Number(userId), message: msg });
+  return Boolean(r && (r.status === 'ok' || r.retcode === 0));
+}
+
+// =========================================================================
+// Subsystems: LLM Router, Review Store, Modules, Fu Assistant, Rate Limit
+// =========================================================================
+const llm = createLlmRouter({
+  emptyCwd: path.join(STACK_DIR, 'empty-cwd'),
+  geminiApiKey: config.geminiApiKey,
+  geminiModel: config.geminiModel,
+  useAgyCli: config.useAgyCli,
+});
+const reviewStore = createReviewStore();
+const modules = createModuleRegistry();
+const fuAssistant = createFuAssistant({
+  dataDir: BRAIN_DIR,
+  memoryFile: path.join(MEMORY_DIR, 'fu-memory.json'),
+  sendQqPrivate,
+  notifyOwnerTelegram: (msg) => sendOwnerTelegram(msg),
+  log,
+});
+fuAssistant.startScheduler(config.fuQq);
+
+// Per-group short-term contexts (strictly isolated per group) & owner DM context
+const groupContexts = new Map(); // groupId -> [{ role, content }]
+const ownerDmContext = [];
+const groupRateLog = new Map(); // groupId -> [timestamps]
+const groupFuseUntil = new Map(); // groupId -> epochMs
+const pendingGroupCancels = new Map(); // groupId -> Set<AbortController>
+
+function pushCtx(arr, role, content, maxLen = 18) {
+  arr.push({ role, content: String(content || '').slice(0, 500) });
+  while (arr.length > maxLen) arr.shift();
+}
+
+function getGroupCtx(groupId) {
+  if (!groupContexts.has(groupId)) groupContexts.set(groupId, []);
+  return groupContexts.get(groupId);
+}
+
+function cancelAllPendingInGroup(groupId) {
+  const set = pendingGroupCancels.get(String(groupId));
+  if (!set) return 0;
+  let n = 0;
+  for (const ac of set) {
+    try { ac.abort(); n += 1; } catch {}
+  }
+  set.clear();
+  return n;
+}
+
+function cancelAllPendingEverywhere() {
+  let total = 0;
+  for (const gid of pendingGroupCancels.keys()) {
+    total += cancelAllPendingInGroup(gid);
+  }
+  return total;
+}
+
+function isGroupMuted(groupId) {
+  if (config.globalMuted) return true;
+  return (config.mutedGroups || []).includes(String(groupId));
+}
+
+function checkRateLimit(groupId) {
+  const now = Date.now();
+  const fuse = groupFuseUntil.get(groupId) || 0;
+  if (now < fuse) return false;
+  const arr = (groupRateLog.get(groupId) || []).filter((ts) => now - ts < 60_000);
+  if (arr.length >= 5) {
+    groupFuseUntil.set(groupId, now + 3 * 60_000);
+    groupRateLog.set(groupId, arr);
+    log(`group ${groupId} rate-limited -> 3m fuse`);
+    return false;
+  }
+  arr.push(now);
+  groupRateLog.set(groupId, arr);
+  return true;
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal && signal.aborted) return resolve(false);
+    const t = setTimeout(() => resolve(true), ms);
+    if (signal) {
+      signal.addEventListener('abort', () => {
+        clearTimeout(t);
+        resolve(false);
+      }, { once: true });
+    }
+  });
+}
+
+function humanDelayMs() {
+  const min = Math.max(500, Number(config.delayMinMs) || 2500);
+  const max = Math.max(min, Number(config.delayMaxMs) || 5000);
+  return Math.round(min + Math.random() * (max - min));
+}
+
+// Extract text, @bot, images, json cards, and quoted reply ID from OneBot 11 message payload
+function parseMessagePayload(evt) {
+  const msg = evt.message;
+  const raw = String(evt.raw_message || '');
+  let textParts = [];
+  let imageUrls = [];
+  let replyMsgId = '';
+  let jsonCards = [];
+  let atBot = false;
+
+  if (Array.isArray(msg)) {
+    for (const seg of msg) {
+      if (!seg || typeof seg !== 'object') continue;
+      if (seg.type === 'text' && seg.data && seg.data.text) {
+        textParts.push(String(seg.data.text));
+      } else if (seg.type === 'at' && seg.data) {
+        const qq = String(seg.data.qq || '');
+        if (botSelfId && qq === String(botSelfId)) atBot = true;
+      } else if (seg.type === 'image' && seg.data) {
+        const u = seg.data.url || seg.data.file || '';
+        if (/^https?:\/\//i.test(u)) imageUrls.push(u);
+      } else if (seg.type === 'reply' && seg.data && seg.data.id) {
+        replyMsgId = String(seg.data.id);
+      } else if (seg.type === 'json' && seg.data && seg.data.data) {
+        jsonCards.push(String(seg.data.data));
+      }
+    }
+  } else {
+    textParts.push(raw.replace(/\[CQ:[^\]]+\]/g, ' ').trim());
+    if (botSelfId && raw.includes(`[CQ:at,qq=${botSelfId}]`)) atBot = true;
+    for (const m of raw.matchAll(/\[CQ:image,[^\]]*url=([^,\]]+)/g)) {
+      imageUrls.push(m[1].replace(/&amp;/g, '&'));
+    }
+    const rm = raw.match(/\[CQ:reply,id=([^,\]]+)/);
+    if (rm) replyMsgId = rm[1];
+  }
+
+  const text = textParts.join(' ').replace(/\s+/g, ' ').trim();
+  const aliasCalled = (config.triggerAliases || [config.botNickname]).some((a) => {
+    const k = String(a || '').trim();
+    return k && (text.startsWith(k) || text.includes(`@${k}`));
+  });
+  let cleanText = text;
+  for (const a of (config.triggerAliases || [config.botNickname])) {
+    const k = String(a || '').trim();
+    if (!k) continue;
+    cleanText = cleanText.replace(new RegExp(`^@?${k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[，,：:\\s]*`, 'i'), '').trim();
+  }
+  return {
+    text,
+    cleanText: cleanText || text,
+    atBot: atBot || aliasCalled,
+    imageUrls,
+    replyMsgId,
+    jsonCardText: jsonCards.join(' '),
+  };
+}
+
+async function fetchQuotedMessageMedia(replyMsgId) {
+  if (!replyMsgId) return { text: '', imageUrls: [] };
+  const r = await callOneBot('get_msg', { message_id: Number(replyMsgId) });
+  if (!r || !r.data) return { text: '', imageUrls: [] };
+  const parsed = parseMessagePayload({ message: r.data.message, raw_message: r.data.raw_message || '' });
+  return { text: parsed.text, imageUrls: parsed.imageUrls };
+}
+
+// =========================================================================
+// Telegram-ONLY NSFW / Exposed Content Pre-Review Dispatch
+// =========================================================================
+async function routeToTelegramReview({ groupId, groupName, requesterQq, requesterName, sourceType, reason, originalPrompt, fullText, textOnlyFallback, imageUrl, extraUrls }) {
+  const rec = reviewStore.add({
+    groupId,
+    groupName,
+    requesterQq,
+    requesterName,
+    sourceType,
+    reason,
+    originalPrompt,
+    fullText,
+    textOnlyFallback,
+    imageUrl,
+    extraUrls,
+  });
+
+  const captionLines = [
+    `🛡️ 【QQ群超限内容待审核 · #${rec.id}】`,
+    `• 来源群：${rec.groupName || rec.groupId}（${rec.groupId}）`,
+    `• 触发人：${rec.requesterName || rec.requesterQq}（${rec.requesterQq}）`,
+    `• 拦截原因：${rec.reason}`,
+    rec.originalPrompt ? `• 原消息：${rec.originalPrompt.slice(0, 140)}` : '',
+    `• 待发内容预览：\n${rec.fullText.slice(0, 500)}`,
+  ].filter(Boolean).join('\n');
+
+  const markup = {
+    inline_keyboard: [
+      [
+        { text: '✅ 放行发进该群', callback_data: `qqrev:allow:${rec.id}` },
+        { text: '📝 仅发文字/出处', callback_data: `qqrev:text:${rec.id}` },
+      ],
+      [
+        { text: '❌ 拦截销毁', callback_data: `qqrev:deny:${rec.id}` },
+      ],
+    ],
+  };
+
+  await sendOwnerTelegram(captionLines, { replyMarkup: markup, photoUrl: rec.imageUrl });
+  log(`review queued #${rec.id} group=${groupId} reason=${reason}`);
+  return rec;
+}
+
+async function handleReviewDecision(id, action) {
+  const rec = reviewStore.get(id);
+  if (!rec) return { ok: false, message: '该审核条目不存在或已过期。' };
+  if (rec.status !== 'pending') return { ok: false, message: `该条目已处理（${rec.status}）。` };
+
+  if (action === 'deny') {
+    reviewStore.resolve(id, 'denied');
+    return { ok: true, message: `❌ 已拦截销毁 #${id}，未向 QQ 群发送任何内容。` };
+  }
+  if (action === 'text') {
+    reviewStore.resolve(id, 'released_text');
+    const ok = await sendQqGroup(rec.groupId, rec.textOnlyFallback || rec.fullText);
+    return { ok, message: ok ? `📝 已仅发送纯文字/出处到群 ${rec.groupId}（未发敏感图）。` : '发送到 QQ 群失败，请检查小号在线状态。' };
+  }
+  if (action === 'allow') {
+    reviewStore.resolve(id, 'allowed');
+    const ok = await sendQqGroup(rec.groupId, rec.fullText, { imageUrl: rec.imageUrl });
+    return { ok, message: ok ? `✅ 已按主人确认放行发送到群 ${rec.groupId}。` : '发送到 QQ 群失败，请检查小号在线状态。' };
+  }
+  return { ok: false, message: '未知审核指令。' };
+}
+
+// =========================================================================
+// System Prompts (Strictly Isolated by Scope)
+// =========================================================================
+function buildSystemPrompt(scope) {
+  if (scope === 'group') {
+    const pack = readJsonSafe(path.join(MEMORY_DIR, 'group-safe-memory.json'), { memories: [] });
+    const memLines = (pack.memories || []).slice(-16).map((m) => `- ${m}`).join('\n');
+    return [
+      `你是 QQ 群里的「${config.botNickname}」，一只软萌活泼、会适度吐槽、懂二次元和二游的群聊小助手。`,
+      '【最高铁律】',
+      '1. 绝对禁止讨论、回复或附和任何敏感政治、暴力恐怖、违法犯罪内容；遇到此类话题直接礼貌拒绝或自然岔开。',
+      '2. 擦边/二次元玩笑适可而止，绝不输出露骨色情描写，防封号。',
+      '3. 隐私隔离：你完全不知道任何人的真实住址、银行账本、持仓股票、医疗体检或私密账号，绝不编造或泄露。',
+      '4. 回复简洁自然口语化，控制在 2~4 句（180字内），像真群友聊天，不要输出 Markdown 表格或长篇大论。',
+      memLines ? `\n【脱敏日常默契记忆】\n${memLines}` : '',
+    ].filter(Boolean).join('\n');
+  }
+  if (scope === 'owner_dm') {
+    const pack = readJsonSafe(path.join(MEMORY_DIR, 'owner-dm-memory.json'), { memories: [] });
+    const memLines = (pack.memories || []).slice(-18).map((m) => `- ${m.text || m}`).join('\n');
+    return [
+      `你是「${config.botNickname}」，正在 QQ 私聊和主人聊天。保持软萌默契、自然简短。`,
+      '注意：QQ 链路不适合传输密码、卡号、精准地址或医疗敏感细节；遇到政治敏感/暴力/违法一律拒绝。',
+      memLines ? `\n【近期脱敏对话记忆】\n${memLines}` : '',
+    ].filter(Boolean).join('\n');
+  }
+  // Fu exclusive DM
+  const fuMem = fuAssistant.loadFuMemory();
+  const dshLines = (fuMem.dshSummaries || []).slice(-12).map((x) => `- ${x.text}`).join('\n');
+  return [
+    `你是 fu 的专属「${config.botNickname}」QQ 分身，性格软萌贴心、活泼自然，陪 fu 聊天、帮她管提醒/快递/攻略/天气/搜图。`,
+    '【隔离规则】',
+    '1. 绝对不提及股票/外汇/他人隐私数据。',
+    '2. 严禁涉及敏感政治、暴力、违法犯罪内容。',
+    '3. 如果 fu 随口提到想要什么新功能，提醒她直接说「许愿 + 内容」就可以自动转告安排。',
+    dshLines ? `\n【来自 fu 桌面 DSH 桥的历史记忆摘要】\n${dshLines}` : '',
+  ].filter(Boolean).join('\n');
+}
+
+// =========================================================================
+// Owner Highest-Priority Control Commands (In-Group or Private DM)
+// =========================================================================
+async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText }) {
+  const t = String(cleanText || rawText || '').trim();
+  if (!t) return false;
+
+  if (/^(?:\/muteall|全局闭嘴|全部闭嘴|全群静音)$/i.test(t)) {
+    config.globalMuted = true;
+    saveConfig();
+    const cancelled = cancelAllPendingEverywhere();
+    sendOwnerTelegram(`🔇 【QQ机器人全局急停】收到主人指令，已全局静音并清除了 ${cancelled} 条排队回复。`).catch(() => {});
+    return true;
+  }
+  if (/^(?:\/unmuteall|全局恢复|全部恢复)$/i.test(t)) {
+    config.globalMuted = false;
+    config.mutedGroups = [];
+    saveConfig();
+    sendOwnerTelegram('🔊 【QQ机器人已恢复】已解除全局与单群静音。').catch(() => {});
+    return true;
+  }
+  if (isGroup && /^(?:\/mute|闭嘴|停一下|静音|别说话)$/i.test(t)) {
+    const gid = String(groupId);
+    if (!config.mutedGroups.includes(gid)) config.mutedGroups.push(gid);
+    saveConfig();
+    const cancelled = cancelAllPendingInGroup(gid);
+    sendOwnerTelegram(`🔇 【QQ群急停】群 ${gid} 已立刻闭嘴（清除 ${cancelled} 条排队消息）。`).catch(() => {});
+    return true;
+  }
+  if (isGroup && /^(?:\/unmute|恢复|解除静音|可以说话了)$/i.test(t)) {
+    const gid = String(groupId);
+    config.globalMuted = false;
+    config.mutedGroups = (config.mutedGroups || []).filter((x) => x !== gid);
+    saveConfig();
+    sendOwnerTelegram(`🔊 【QQ群恢复】群 ${gid} 已恢复响应。`).catch(() => {});
+    return true;
+  }
+  if (isGroup && /^(?:\/allow_group|允许本群|加入白名单)$/i.test(t)) {
+    const gid = String(groupId);
+    if (!config.allowedGroups.includes(gid)) config.allowedGroups.push(gid);
+    saveConfig();
+    sendOwnerTelegram(`✅ 【QQ白名单】已将群 ${gid} 加入白名单，现在可以 @大肥鱼 聊天了！`).catch(() => {});
+    return true;
+  }
+  if (isGroup && /^(?:\/deny_group|移除白名单|退出白名单)$/i.test(t)) {
+    const gid = String(groupId);
+    config.allowedGroups = (config.allowedGroups || []).filter((x) => x !== gid);
+    saveConfig();
+    sendOwnerTelegram(`🚫 【QQ白名单】已将群 ${gid} 移出白名单。`).catch(() => {});
+    return true;
+  }
+  return false;
+}
+
+// =========================================================================
+// Main Message Event Handler
+// =========================================================================
+async function onOneBotEvent(evt) {
+  if (!evt || typeof evt !== 'object') return;
+  if (evt.self_id) botSelfId = String(evt.self_id);
+
+  // Auto-intro when Fu is added as a QQ friend!
+  if (evt.post_type === 'notice' && evt.notice_type === 'friend_add') {
+    const uid = String(evt.user_id || '');
+    if (uid && uid === String(config.fuQq)) {
+      await fuAssistant.maybeSendFriendIntro(uid);
+    }
+    return;
+  }
+
+  if (evt.post_type !== 'message') return;
+  const senderQq = String(evt.user_id || '');
+  if (!senderQq || (botSelfId && senderQq === botSelfId)) return;
+
+  const isGroup = evt.message_type === 'group';
+  const groupId = isGroup ? String(evt.group_id || '') : '';
+  const senderName = (evt.sender && (evt.sender.card || evt.sender.nickname)) || senderQq;
+  const isOwner = senderQq === String(config.ownerQq);
+  const isFu = senderQq === String(config.fuQq);
+
+  const parsed = parseMessagePayload(evt);
+
+  // 1. OWNER HIGHEST-PRIORITY PREEMPTION (0ms delay, bypasses mute/whitelist/cooldown)
+  if (isOwner) {
+    const handledCtrl = await tryHandleOwnerControl({
+      isGroup,
+      groupId,
+      cleanText: parsed.cleanText,
+      rawText: parsed.text,
+    });
+    if (handledCtrl) return;
+  }
+
+  // 2. Group gates: whitelist + mute check
+  if (isGroup) {
+    if (isGroupMuted(groupId)) return;
+    if (config.groupWhitelistEnabled && !(config.allowedGroups || []).includes(groupId)) {
+      return;
+    }
+  } else {
+    // Private DM: strictly ONLY Owner or Fu (strangers ignored to protect alt QQ & tokens)
+    if (!isOwner && !isFu) return;
+  }
+
+  // Record passive group message into that group's short-term context (for natural conversation flow)
+  if (isGroup && parsed.text) {
+    pushCtx(getGroupCtx(groupId), 'user', `${senderName}：${parsed.text}`);
+  }
+
+  // 3. Hard Policy Filter on inbound message (politics / violence / crime)
+  const hardIn = checkHardBlock(parsed.text + ' ' + parsed.jsonCardText);
+  if (hardIn.blocked) {
+    if (parsed.atBot || !isGroup) {
+      const refusal = '这个话题我就不掺和啦～咱们聊点游戏、番剧或者好玩的吧！';
+      if (isGroup) await sendQqGroup(groupId, refusal);
+      else await sendQqPrivate(senderQq, refusal);
+    }
+    return;
+  }
+
+  // 4. Silent Auto-Parsers in allowed groups & DMs (Bilibili shortlink/card + X/Twitter safe parser)
+  const combinedForLinks = `${parsed.text} ${parsed.jsonCardText}`;
+  if (!parsed.atBot || /b23\.tv|BV1|x\.com|twitter\.com/i.test(combinedForLinks)) {
+    // 4a. Bilibili shortlink / card
+    const biliTarget = tools.extractBiliTargets(combinedForLinks);
+    if (biliTarget.shortUrl || biliTarget.bvid) {
+      const resolved = await tools.resolveBilibiliLink(combinedForLinks, groupId || senderQq);
+      if (resolved && resolved.ok && !resolved.skippedDedup) {
+        const hardBili = checkHardBlock(resolved.text);
+        if (!hardBili.blocked) {
+          const nsfwBili = checkNsfwReview(resolved.text);
+          if (isGroup && nsfwBili.needsReview) {
+            await routeToTelegramReview({
+              groupId,
+              requesterQq: senderQq,
+              requesterName: senderName,
+              sourceType: 'bilibili_link',
+              reason: nsfwBili.reason,
+              originalPrompt: parsed.text,
+              fullText: resolved.text,
+              textOnlyFallback: resolved.text,
+              imageUrl: resolved.coverUrl,
+            });
+            return;
+          }
+          if (isGroup) {
+            const ac = new AbortController();
+            if (!pendingGroupCancels.has(groupId)) pendingGroupCancels.set(groupId, new Set());
+            pendingGroupCancels.get(groupId).add(ac);
+            const okWait = await sleepAbortable(humanDelayMs(), ac.signal);
+            pendingGroupCancels.get(groupId).delete(ac);
+            if (!okWait || isGroupMuted(groupId)) return;
+            await sendQqGroup(groupId, resolved.text);
+          } else {
+            await sendQqPrivate(senderQq, resolved.text);
+          }
+          if (!parsed.atBot) return;
+        }
+      }
+    }
+
+    // 4b. X / Twitter link safe parser + translation
+    const xTarget = tools.extractXStatus(combinedForLinks);
+    if (xTarget) {
+      const tw = await tools.resolveXLink(combinedForLinks, groupId || senderQq);
+      if (tw && tw.ok && !tw.skippedDedup) {
+        const hardTw = checkHardBlock(tw.rawText);
+        if (hardTw.blocked) return;
+        let zhTrans = '';
+        if (tw.rawText && tw.lang && !/^zh/i.test(tw.lang)) {
+          const tr = await llm.complete(
+            '你是精准简洁的推文翻译官。只输出自然流畅的中文翻译，不加多余解释；若涉及敏感政治暴力违法，只回复 [BLOCK]。',
+            [{ role: 'user', content: tw.rawText.slice(0, 600) }],
+            { maxTokens: 240, fastOnly: true },
+          );
+          if (tr.ok && !/\[BLOCK\]/i.test(tr.text)) zhTrans = tr.text;
+        }
+        const summary = [
+          `🐦 X 推文解析（@${tw.screenName} · ${tw.authorName}）`,
+          zhTrans ? `译文：${zhTrans}` : (tw.rawText ? `正文：${tw.rawText.slice(0, 260)}` : ''),
+          tw.rawText && zhTrans ? `原文：${tw.rawText.slice(0, 140)}` : '',
+          `❤ ${tw.likes}｜🔁 ${tw.retweets}${tw.mediaCount ? `｜含 ${tw.mediaCount} 个媒体` : ''}`,
+          tw.url,
+        ].filter(Boolean).join('\n');
+
+        const nsfwTw = checkNsfwReview(tw.rawText + ' ' + zhTrans, { possiblySensitive: tw.possiblySensitive });
+        if (isGroup && nsfwTw.needsReview) {
+          await routeToTelegramReview({
+            groupId,
+            requesterQq: senderQq,
+            requesterName: senderName,
+            sourceType: 'x_link',
+            reason: nsfwTw.reason,
+            originalPrompt: parsed.text,
+            fullText: summary,
+            textOnlyFallback: summary,
+            imageUrl: tw.imageUrl,
+          });
+          await sendQqGroup(groupId, '这条 X 推文带敏感/擦边标记，我先发给老板审核一下，等放行再发群里哦～');
+          return;
+        }
+        if (isGroup) {
+          const ac = new AbortController();
+          if (!pendingGroupCancels.has(groupId)) pendingGroupCancels.set(groupId, new Set());
+          pendingGroupCancels.get(groupId).add(ac);
+          const okWait = await sleepAbortable(humanDelayMs(), ac.signal);
+          pendingGroupCancels.get(groupId).delete(ac);
+          if (!okWait || isGroupMuted(groupId)) return;
+          await sendQqGroup(groupId, summary, { imageUrl: tw.mediaType === 'photo' ? tw.imageUrl : '' });
+        } else {
+          await sendQqPrivate(senderQq, summary, { imageUrl: tw.mediaType === 'photo' ? tw.imageUrl : '' });
+        }
+        if (!parsed.atBot) return;
+      }
+    }
+  }
+
+  // 5. In groups, ONLY reply when @bot or called by nickname!
+  if (isGroup && !parsed.atBot) return;
+
+  // Rate limit for non-owner group chat
+  if (isGroup && !isOwner && !checkRateLimit(groupId)) return;
+
+  // Check if message quotes another message (e.g., quoting an image to reverse-search / translate)
+  let imageUrls = [...parsed.imageUrls];
+  let quotedText = '';
+  if (parsed.replyMsgId && !imageUrls.length) {
+    const qm = await fetchQuotedMessageMedia(parsed.replyMsgId);
+    if (qm.imageUrls.length) imageUrls.push(...qm.imageUrls);
+    if (qm.text) quotedText = qm.text;
+  }
+
+  // 6. Fu Private DM Assistant Commands (reminders, parcels, mail digest, wishes -> Owner Telegram)
+  const scope = isGroup ? 'group' : (isFu ? 'fu_dm' : 'owner_dm');
+  if (scope === 'fu_dm') {
+    const fuDirect = await fuAssistant.handleFuMessage({ fuQq: senderQq, text: parsed.cleanText });
+    if (fuDirect) {
+      fuAssistant.appendFuTurn('user', parsed.cleanText);
+      fuAssistant.appendFuTurn('assistant', fuDirect);
+      await sendQqPrivate(senderQq, fuDirect);
+      return;
+    }
+  }
+
+  // 7. Check inbound NSFW/exposed request in group -> hold for Owner Telegram review!
+  const nsfwIn = checkNsfwReview(parsed.cleanText);
+  if (isGroup && nsfwIn.needsReview && !imageUrls.length) {
+    await routeToTelegramReview({
+      groupId,
+      requesterQq: senderQq,
+      requesterName: senderName,
+      sourceType: 'group_request',
+      reason: nsfwIn.reason,
+      originalPrompt: parsed.text,
+      fullText: `群友 ${senderName} 请求：${parsed.cleanText}`,
+      textOnlyFallback: '这条内容有点擦边，老板审核完前我先不往群里发啦～',
+      imageUrl: '',
+    });
+    await sendQqGroup(groupId, '唔，这个尺度有点危险容易被腾讯封号！我先私发给老板审核一下，等放行再说哦～');
+    return;
+  }
+
+  // Prepare abortable human-like delay for group replies (Owner bypasses long delay if desired, still uses brief 800ms)
+  const ac = new AbortController();
+  if (isGroup) {
+    if (!pendingGroupCancels.has(groupId)) pendingGroupCancels.set(groupId, new Set());
+    pendingGroupCancels.get(groupId).add(ac);
+  }
+  const delayStart = Date.now();
+  const targetDelay = isGroup ? (isOwner ? 800 : humanDelayMs()) : 400;
+
+  try {
+    // 8. Try pluggable public modules first (weather, Bilibili guide, image search, gacha info)
+    const modRes = await modules.dispatch({
+      scope,
+      cleanText: parsed.cleanText,
+      imageUrls,
+      quotedText,
+      config,
+      llm,
+      log,
+      disabledModules: config.disabledModules || [],
+    });
+
+    let replyText = '';
+    let replyImage = '';
+    let needsReview = false;
+    let reviewReason = '';
+    let fullReviewText = '';
+    let extraUrls = [];
+
+    if (modRes && modRes.handled) {
+      replyText = modRes.text || '';
+      fullReviewText = modRes.fullText || replyText;
+      replyImage = modRes.imageUrl || '';
+      extraUrls = modRes.extraUrls || [];
+      if (modRes.isAdult) {
+        needsReview = true;
+        reviewReason = modRes.reviewReason || '模块返回敏感/R-18内容';
+      }
+    } else {
+      // 9. Fall through to 3-tier LLM router (Gemini -> DeepSeek -> Free GLM)
+      const sysPrompt = buildSystemPrompt(scope);
+      const userLine = quotedText ? `[引用消息：${quotedText.slice(0, 120)}]\n${parsed.cleanText}` : parsed.cleanText;
+      let history = [];
+      if (scope === 'group') {
+        history = getGroupCtx(groupId).slice(-12);
+      } else if (scope === 'owner_dm') {
+        pushCtx(ownerDmContext, 'user', userLine, 20);
+        history = ownerDmContext.slice(-12);
+      } else {
+        fuAssistant.appendFuTurn('user', userLine);
+        const fuMem = fuAssistant.loadFuMemory();
+        history = (fuMem.recentTurns || []).slice(-12).map((x) => ({ role: x.role, content: x.text }));
+      }
+      const res = await llm.complete(sysPrompt, history.length ? history : [{ role: 'user', content: userLine }], { maxTokens: 420 });
+      if (!res.ok) {
+        replyText = '刚才脑子卡壳了一下，稍等再喊我试试～';
+      } else {
+        replyText = res.text;
+        log(`llm reply ok provider=${res.provider} scope=${scope}`);
+      }
+    }
+
+    // 10. Outbound Dual-Layer Safety Gate
+    const hardOut = checkHardBlock(replyText);
+    if (hardOut.blocked) {
+      replyText = '这个话题超纲啦，咱们换个轻松点的话题聊吧～';
+      needsReview = false;
+    }
+    const nsfwOut = checkNsfwReview(replyText);
+    if (isGroup && (needsReview || nsfwOut.needsReview)) {
+      await routeToTelegramReview({
+        groupId,
+        requesterQq: senderQq,
+        requesterName: senderName,
+        sourceType: modRes && modRes.handled ? modRes.moduleId : 'llm_chat',
+        reason: reviewReason || nsfwOut.reason,
+        originalPrompt: parsed.text,
+        fullText: fullReviewText || replyText,
+        textOnlyFallback: replyText,
+        imageUrl: replyImage,
+        extraUrls,
+      });
+      await sendQqGroup(groupId, '这条结果带敏感/暴露风险，怕被封号我已经先发给老板审核啦，通过后再发进群～');
+      return;
+    }
+
+    // Wait remaining human-like delay (abortable instantly on Owner mute!)
+    const remain = targetDelay - (Date.now() - delayStart);
+    if (remain > 0) {
+      const okWait = await sleepAbortable(remain, ac.signal);
+      if (!okWait || (isGroup && isGroupMuted(groupId))) return;
+    }
+
+    if (isGroup) {
+      await sendQqGroup(groupId, replyText);
+      pushCtx(getGroupCtx(groupId), 'assistant', replyText);
+    } else if (scope === 'owner_dm') {
+      await sendQqPrivate(senderQq, replyText);
+      pushCtx(ownerDmContext, 'assistant', replyText, 20);
+    } else {
+      await sendQqPrivate(senderQq, replyText);
+      fuAssistant.appendFuTurn('assistant', replyText);
+    }
+  } finally {
+    if (isGroup && pendingGroupCancels.has(groupId)) {
+      pendingGroupCancels.get(groupId).delete(ac);
+    }
+  }
+}
+
+// =========================================================================
+// OneBot 11 WebSocket Connection Manager
+// =========================================================================
+function connectOneBotWs() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  const token = loadOneBotToken();
+  const wsUrl = token
+    ? `${config.onebotWsUrl}${config.onebotWsUrl.includes('?') ? '&' : '?'}access_token=${encodeURIComponent(token)}`
+    : config.onebotWsUrl;
+
+  try {
+    obWs = new WebSocket(wsUrl);
+  } catch (e) {
+    log('ws create err: ' + ((e && e.message) || e));
+    reconnectTimer = setTimeout(connectOneBotWs, 5000);
+    return;
+  }
+
+  obWs.addEventListener('open', async () => {
+    obConnected = true;
+    log('OneBot 11 WS connected -> ' + config.onebotWsUrl);
+    // Fetch self info & check if Fu is already a friend for one-time intro
+    const info = await callOneBot('get_login_info');
+    if (info && info.data && info.data.user_id) {
+      botSelfId = String(info.data.user_id);
+      log(`logged in QQ: ${botSelfId} (${info.data.nickname || ''})`);
+    }
+    const friends = await callOneBot('get_friend_list');
+    if (friends && Array.isArray(friends.data)) {
+      const hasFu = friends.data.some((f) => String(f.user_id) === String(config.fuQq));
+      if (hasFu) {
+        fuAssistant.maybeSendFriendIntro(config.fuQq).catch(() => {});
+      }
+    }
+  });
+
+  obWs.addEventListener('message', (ev) => {
+    try {
+      const data = JSON.parse(String(ev.data || '{}'));
+      onOneBotEvent(data).catch((e) => log('event err: ' + ((e && e.message) || e)));
+    } catch {}
+  });
+
+  obWs.addEventListener('close', () => {
+    if (obConnected) log('OneBot 11 WS closed, retrying in 5s...');
+    obConnected = false;
+    reconnectTimer = setTimeout(connectOneBotWs, 5000);
+  });
+
+  obWs.addEventListener('error', () => {
+    obConnected = false;
+  });
+}
+
+// =========================================================================
+// Periodic Host-Side Incremental Memory Sanitizer (every 60s)
+// =========================================================================
+let lastSanitizeRes = null;
+function runMemorySanitizer() {
+  try {
+    lastSanitizeRes = sanitizeNow({ hubDataDir: HUB_DATA_DIR, memoryOutDir: MEMORY_DIR });
+  } catch (e) {
+    log('sanitizer err: ' + ((e && e.message) || e));
+  }
+}
+runMemorySanitizer();
+setInterval(runMemorySanitizer, 60_000);
+
+// =========================================================================
+// Local Control HTTP API (`127.0.0.1:18798`) for Mac mini FishPet Hub & Fu Relay
+// =========================================================================
+function readBody(req) {
+  return new Promise((resolve) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; if (raw.length > 512_000) req.destroy(); });
+    req.on('end', () => {
+      try { resolve(raw ? JSON.parse(raw) : {}); } catch { resolve({}); }
+    });
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const send = (code, obj) => {
+    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(obj));
+  };
+  const u = new URL(req.url || '/', 'http://127.0.0.1');
+
+  if (u.pathname === '/api/status' && req.method === 'GET') {
+    return send(200, {
+      ok: true,
+      onebotConnected: obConnected,
+      botSelfId,
+      botNickname: config.botNickname,
+      ownerQq: config.ownerQq,
+      fuQq: config.fuQq,
+      globalMuted: config.globalMuted,
+      mutedGroups: config.mutedGroups,
+      groupWhitelistEnabled: config.groupWhitelistEnabled,
+      allowedGroups: config.allowedGroups,
+      delayRangeMs: [config.delayMinMs, config.delayMaxMs],
+      llm: llm.status(),
+      modules: modules.list(),
+      pendingReviews: reviewStore.listPending().length,
+      fu: fuAssistant.getStatus(),
+      lastMemorySync: lastSanitizeRes,
+    });
+  }
+
+  if (u.pathname === '/api/mute' && req.method === 'POST') {
+    const body = await readBody(req);
+    if (body.groupId) {
+      const gid = String(body.groupId);
+      if (body.muted) {
+        if (!config.mutedGroups.includes(gid)) config.mutedGroups.push(gid);
+        cancelAllPendingInGroup(gid);
+      } else {
+        config.mutedGroups = (config.mutedGroups || []).filter((x) => x !== gid);
+      }
+    } else {
+      config.globalMuted = body.muted !== undefined ? Boolean(body.muted) : !config.globalMuted;
+      if (config.globalMuted) cancelAllPendingEverywhere();
+    }
+    saveConfig();
+    return send(200, { ok: true, globalMuted: config.globalMuted, mutedGroups: config.mutedGroups });
+  }
+
+  if (u.pathname === '/api/whitelist' && req.method === 'POST') {
+    const body = await readBody(req);
+    if (body.enabled !== undefined) config.groupWhitelistEnabled = Boolean(body.enabled);
+    if (body.addGroup) {
+      const g = String(body.addGroup).trim();
+      if (g && !config.allowedGroups.includes(g)) config.allowedGroups.push(g);
+    }
+    if (body.removeGroup) {
+      const g = String(body.removeGroup).trim();
+      config.allowedGroups = (config.allowedGroups || []).filter((x) => x !== g);
+    }
+    saveConfig();
+    return send(200, { ok: true, groupWhitelistEnabled: config.groupWhitelistEnabled, allowedGroups: config.allowedGroups });
+  }
+
+  if (u.pathname === '/api/review/action' && req.method === 'POST') {
+    const body = await readBody(req);
+    const out = await handleReviewDecision(body.id, body.action);
+    return send(200, out);
+  }
+
+  if (u.pathname === '/api/memory/sync' && req.method === 'POST') {
+    runMemorySanitizer();
+    return send(200, { ok: true, result: lastSanitizeRes });
+  }
+
+  if (u.pathname === '/api/memory/group' && req.method === 'GET') {
+    return send(200, { ok: true, data: readJsonSafe(path.join(MEMORY_DIR, 'group-safe-memory.json'), {}) });
+  }
+
+  if (u.pathname === '/api/fu/intro' && req.method === 'POST') {
+    const body = await readBody(req);
+    const out = await fuAssistant.maybeSendFriendIntro(config.fuQq, { force: Boolean(body.force) });
+    return send(200, out);
+  }
+
+  // Fu Desktop DSH Bridge Relay Ingestion Endpoint (requires Fu's dedicated relay token)
+  if (u.pathname === '/api/fu/ingest-dsh' && req.method === 'POST') {
+    const auth = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    if (!auth || auth !== config.fuRelayToken) return send(401, { ok: false, error: 'unauthorized' });
+    const body = await readBody(req);
+    const out = fuAssistant.ingestDshBridgeText(body.text || '', body.source || 'fu-dsh-bridge');
+    return send(200, out);
+  }
+
+  if (u.pathname === '/api/fu/ingest-mail' && req.method === 'POST') {
+    const auth = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    if (!auth || auth !== config.fuRelayToken) return send(401, { ok: false, error: 'unauthorized' });
+    const body = await readBody(req);
+    const out = fuAssistant.ingestMailSummary(body.items || []);
+    return send(200, out);
+  }
+
+  return send(404, { ok: false, error: 'not-found' });
+});
+
+server.listen(config.controlPort, '127.0.0.1', () => {
+  log(`qq-bot-brain listening on 127.0.0.1:${config.controlPort} (nickname=${config.botNickname}, owner=${config.ownerQq}, fu=${config.fuQq})`);
+  connectOneBotWs();
+});
