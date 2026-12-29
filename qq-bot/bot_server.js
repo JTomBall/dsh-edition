@@ -61,7 +61,7 @@ function writeJsonAtomic(p, obj) {
 
 const DEFAULT_CONFIG = {
   botNickname: '大肥鱼',
-  triggerAliases: ['大肥鱼', '肥鱼'],
+  triggerAliases: ['大肥鱼', '肥鱼', '鱼鱼', '哈基米', '小狐狸', '三位一体'],
   ownerQq: '1156440113',
   fuQq: '2943300650',
   onebotWsUrl: 'ws://127.0.0.1:3001',
@@ -72,6 +72,9 @@ const DEFAULT_CONFIG = {
   introSentGroups: [],
   mutedGroups: [],
   globalMuted: false,
+  ambientChimeEnabled: true,
+  ambientChimeCooldownMs: 60_000,
+  activeConvWindowMs: 120_000,
   delayMinMs: 1000,
   delayMaxMs: 2000,
   saucenaoApiKey: '',
@@ -86,6 +89,14 @@ const DEFAULT_CONFIG = {
 };
 
 let config = { ...DEFAULT_CONFIG, ...readJsonSafe(CONFIG_FILE, {}) };
+{
+  const curAliases = Array.isArray(config.triggerAliases) ? config.triggerAliases : [];
+  const merged = Array.from(new Set([...curAliases, ...DEFAULT_CONFIG.triggerAliases]));
+  if (merged.length !== curAliases.length) {
+    config.triggerAliases = merged;
+    writeJsonAtomic(CONFIG_FILE, config);
+  }
+}
 if (!config.fuRelayToken) {
   config.fuRelayToken = crypto.randomBytes(24).toString('hex');
   writeJsonAtomic(CONFIG_FILE, config);
@@ -192,7 +203,9 @@ async function sendQqGroup(groupId, text, { imageUrl = '', atUserId = '' } = {})
   }
   if (imageUrl) msg.push({ type: 'image', data: { file: imageUrl } });
   const r = await callOneBot('send_group_msg', { group_id: Number(groupId), message: msg });
-  return Boolean(r && (r.status === 'ok' || r.retcode === 0));
+  const ok = Boolean(r && (r.status === 'ok' || r.retcode === 0));
+  if (ok) lastGroupBotReplyAt.set(String(groupId), Date.now());
+  return ok;
 }
 
 async function sendQqPrivate(userId, text, { imageUrl = '' } = {}) {
@@ -267,6 +280,11 @@ const ownerDmContext = [];
 const groupRateLog = new Map(); // groupId -> [timestamps]
 const groupFuseUntil = new Map(); // groupId -> epochMs
 const pendingGroupCancels = new Map(); // groupId -> Set<AbortController>
+const lastGroupBotReplyAt = new Map(); // groupId -> epochMs (any bot reply in group)
+const lastAmbientChimeAt = new Map(); // groupId -> epochMs (ambient chime-in)
+const groupMsgsSinceChime = new Map(); // groupId -> number
+const groupConsecutiveChimes = new Map(); // groupId -> number
+const ambientChimeInFlight = new Set(); // groupId currently evaluating ambient chime
 
 function pushCtx(arr, role, content, maxLen = 18) {
   arr.push({ role, content: String(content || '').slice(0, 500) });
@@ -439,7 +457,7 @@ function parseMessagePayload(evt) {
   const ctxText = [text, ...ctxExtra].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
   const aliasCalled = (config.triggerAliases || [config.botNickname]).some((a) => {
     const k = String(a || '').trim();
-    return k && (text.startsWith(k) || text.includes(`@${k}`));
+    return k && text.includes(k);
   });
   let cleanText = text;
   for (const a of (config.triggerAliases || [config.botNickname])) {
@@ -460,16 +478,18 @@ function parseMessagePayload(evt) {
 }
 
 async function fetchQuotedMessageMedia(replyMsgId) {
-  if (!replyMsgId) return { text: '', imageUrls: [], jsonCardText: '', senderName: '' };
+  if (!replyMsgId) return { text: '', imageUrls: [], jsonCardText: '', senderName: '', senderId: '' };
   const r = await callOneBot('get_msg', { message_id: Number(replyMsgId) });
-  if (!r || !r.data) return { text: '', imageUrls: [], jsonCardText: '', senderName: '' };
+  if (!r || !r.data) return { text: '', imageUrls: [], jsonCardText: '', senderName: '', senderId: '' };
   const parsed = parseMessagePayload({ message: r.data.message, raw_message: r.data.raw_message || '' });
   const senderName = (r.data.sender && (r.data.sender.card || r.data.sender.nickname)) || '';
+  const senderId = String(r.data.user_id || (r.data.sender && r.data.sender.user_id) || '');
   return {
     text: parsed.ctxText || parsed.text,
     imageUrls: parsed.imageUrls,
     jsonCardText: parsed.jsonCardText || '',
     senderName,
+    senderId,
   };
 }
 
@@ -668,6 +688,22 @@ async function tryHandleOwnerControl({ isGroup, groupId, cleanText, rawText }) {
     sendOwnerTelegram(`🚫 【QQ白名单】已将群 ${gid} 移出白名单。`).catch(() => {});
     return true;
   }
+  if (/^(?:\/chime\s+on|开启接茬|开启插嘴|随便接茬)$/i.test(t)) {
+    config.ambientChimeEnabled = true;
+    saveConfig();
+    const msg = '🔊 【QQ群智能接茬已开启】白名单群聊现在会自然听群友聊天、适度接茬啦（不刷屏）。';
+    sendOwnerTelegram(msg).catch(() => {});
+    if (isGroup) await sendQqGroup(groupId, '好耶～耳朵竖起来啦，聊到好玩的话题我也会顺嘴接两句的～');
+    return true;
+  }
+  if (/^(?:\/chime\s+off|关闭接茬|关闭插嘴|少插嘴|只听不插嘴)$/i.test(t)) {
+    config.ambientChimeEnabled = false;
+    saveConfig();
+    const msg = '🤫 【QQ群智能接茬已关闭】现在仅响应 @点名、回复我、以及明确工具/链接指令。';
+    sendOwnerTelegram(msg).catch(() => {});
+    if (isGroup) await sendQqGroup(groupId, '明白～我先乖乖潜水听着，有事直接喊我就好！');
+    return true;
+  }
   return false;
 }
 
@@ -746,6 +782,99 @@ function detectAmbientGroupIntent({ cleanText, imageUrls, hasRecentTweet, hasQuo
     return { triggered: true, kind: 'module' };
   }
   return { triggered: false };
+}
+
+const AMBIENT_TOPIC_CUE_RE = /[？?]|(?:吗|呢|吧|咋|怎么|什么|啥|为什么|为啥|推荐|有没有|求|哪个|哪款|好用|值不值|抽不抽|笑死|离谱|救命|卧槽|我靠|牛逼|绝了|绷不住|无语|原神|崩铁|星铁|绝区零|鸣潮|方舟|终末地|蓝色星原|白银之城|1999|少前|碧蓝|NIKKE|二游|抽卡|歪了|出金|新番|动漫|显卡|电脑|手机|苹果|Switch|PS5|晚安|早安|饿了|吃啥|吃什么|夜宵|熬夜)/i;
+const AMBIENT_NOISE_ONLY_RE = /^(?:[嗯哦啊哈嘿哇喔哟呃行好可okOK收到好的行吧哈哈呵呵嘿嘿666+？?！!。.~～…\s]{1,4})$/i;
+
+function buildAmbientChimeSystemPrompt(inActiveWindow) {
+  const base = buildSystemPrompt('group');
+  return [
+    base,
+    '',
+    '【当前模式：白名单群聊自然旁听与智能接茬】',
+    '群友并没有显式 @ 你，你正在群里自然旁听大家的聊天。请根据最近上下文，决定现在是否适合顺口接 1~2 句茬：',
+    inActiveWindow
+      ? '- 你刚刚在群里发过言（2 分钟内），如果群友正在顺着你的话继续聊、回应你、追问或开你玩笑，请自然接上！'
+      : '- 群友正在正常聊日常/二游/番剧/数码/生活/抛出问题或搞笑吐槽，如果你有意思能接上梗、帮上小忙、或让气氛更热闹，就自然接 1~2 句。',
+    '- 说话要像真人群友一样简短轻快（一般 15~75 字），绝不说“收到/正在处理/作为AI”，绝不强行科普或长篇大论。',
+    '- 如果群友只是两个人在说私事、话题刚起个头没信息量、纯敷衍灌水、或者你插嘴会显得突兀尴尬，请【严格只输出】[SKIP]（不要附带任何其他文字）。',
+  ].join('\n');
+}
+
+async function maybeAmbientGroupChime({ groupId, senderQq, senderName, cleanText, quotedText, isOwner }) {
+  if (config.ambientChimeEnabled === false) return false;
+  if (isGroupMuted(groupId)) return false;
+  if (ambientChimeInFlight.has(groupId)) return false;
+
+  const t = String(cleanText || '').trim();
+  const nonUrl = t.replace(/https?:\/\/\S+/gi, '').trim();
+  if (!nonUrl || nonUrl.length < 2 || AMBIENT_NOISE_ONLY_RE.test(nonUrl)) return false;
+
+  const now = Date.now();
+  const lastBot = lastGroupBotReplyAt.get(groupId) || 0;
+  const lastChime = lastAmbientChimeAt.get(groupId) || 0;
+  const msgsSince = (groupMsgsSinceChime.get(groupId) || 0) + 1;
+  groupMsgsSinceChime.set(groupId, msgsSince);
+
+  const activeWinMs = Number(config.activeConvWindowMs || 120_000);
+  const cooldownMs = Number(config.ambientChimeCooldownMs || 60_000);
+  const inActiveWindow = (now - lastBot) <= activeWinMs && (groupConsecutiveChimes.get(groupId) || 0) < 3;
+  const cooldownReady = (now - lastChime) >= cooldownMs;
+  const hasCue = AMBIENT_TOPIC_CUE_RE.test(nonUrl);
+
+  if (!inActiveWindow && !(cooldownReady && (hasCue || msgsSince >= 2))) {
+    return false;
+  }
+  if (!isOwner && !checkRateLimit(groupId)) return false;
+
+  ambientChimeInFlight.add(groupId);
+  try {
+    const sysPrompt = buildAmbientChimeSystemPrompt(inActiveWindow);
+    const gctx = getGroupCtx(groupId).slice(-10);
+    const latestLine = quotedText
+      ? `${senderName}（回复「${quotedText.slice(0, 120)}」）：${t}`
+      : `${senderName}：${t}`;
+    const history = gctx.length
+      ? [...gctx.slice(0, -1), { role: 'user', content: latestLine }]
+      : [{ role: 'user', content: latestLine }];
+
+    const res = await llm.complete(sysPrompt, history, { maxTokens: 180 });
+    if (!res.ok || !res.text) return false;
+    const out = String(res.text || '').trim();
+    if (!out || /^\[?SKIP\]?$/i.test(out) || out.includes('[SKIP]')) {
+      log(`ambient chime skipped group=${groupId} active=${inActiveWindow} msgs=${msgsSince}`);
+      return false;
+    }
+
+    const hardOut = checkHardBlock(out);
+    if (hardOut.blocked) return false;
+    const nsfwOut = checkNsfwReview(out);
+    if (nsfwOut.needsReview) return false;
+
+    const ac = new AbortController();
+    if (!pendingGroupCancels.has(groupId)) pendingGroupCancels.set(groupId, new Set());
+    pendingGroupCancels.get(groupId).add(ac);
+    const pauseMs = 900 + Math.floor(Math.random() * 900);
+    const okWait = await sleepAbortable(pauseMs, ac.signal);
+    pendingGroupCancels.get(groupId).delete(ac);
+    if (!okWait || isGroupMuted(groupId)) return false;
+
+    const sent = await sendQqGroup(groupId, out);
+    if (sent) {
+      pushCtx(getGroupCtx(groupId), 'assistant', out);
+      lastAmbientChimeAt.set(groupId, Date.now());
+      groupMsgsSinceChime.set(groupId, 0);
+      groupConsecutiveChimes.set(groupId, (groupConsecutiveChimes.get(groupId) || 0) + 1);
+      log(`ambient chime sent group=${groupId} active=${inActiveWindow} provider=${res.provider}`);
+    }
+    return sent;
+  } catch (err) {
+    log('ambient chime err: ' + ((err && err.message) || err));
+    return false;
+  } finally {
+    ambientChimeInFlight.delete(groupId);
+  }
 }
 
 // =========================================================================
@@ -934,11 +1063,20 @@ async function onOneBotEvent(evt) {
   let imageUrls = [...parsed.imageUrls];
   let quotedText = '';
   let quotedJsonCardText = '';
+  let repliedToBot = false;
   if (parsed.replyMsgId) {
     const qm = await fetchQuotedMessageMedia(parsed.replyMsgId);
     if (qm.imageUrls.length) imageUrls.push(...qm.imageUrls);
     if (qm.text) quotedText = qm.senderName ? `${qm.senderName}：${qm.text}` : qm.text;
     if (qm.jsonCardText) quotedJsonCardText = qm.jsonCardText;
+    if (botSelfId && qm.senderId && String(qm.senderId) === String(botSelfId)) {
+      repliedToBot = true;
+    }
+  }
+  const directCall = Boolean(parsed.atBot || repliedToBot);
+  if (isGroup && directCall) {
+    groupConsecutiveChimes.set(groupId, 0);
+    groupMsgsSinceChime.set(groupId, 0);
   }
 
   let ackSent = false;
@@ -1133,8 +1271,8 @@ async function onOneBotEvent(evt) {
     }
   }
 
-  // 5. In groups: respond when @bot/alias called OR ambient command/fuzzy intent detected!
-  const ambient = isGroup && !parsed.atBot
+  // 5. In groups: respond when @bot/alias/reply-to-bot OR ambient command/fuzzy intent OR natural conversational chime-in!
+  const ambient = isGroup && !directCall
     ? detectAmbientGroupIntent({
         cleanText: parsed.cleanText,
         imageUrls,
@@ -1143,11 +1281,21 @@ async function onOneBotEvent(evt) {
       })
     : { triggered: false };
 
-  if (isGroup && !parsed.atBot && !ambient.triggered) return;
+  if (isGroup && !directCall && !ambient.triggered) {
+    await maybeAmbientGroupChime({
+      groupId,
+      senderQq,
+      senderName,
+      cleanText: parsed.cleanText,
+      quotedText,
+      isOwner,
+    });
+    return;
+  }
 
   // Handle fuzzy image branch prompt in BOTH groups (ambient/@bot) and private DMs!
   const isFuzzyImgText = imageUrls.length > 0 && /^(?:帮我)?(?:看看|看下)?(?:这张图)?(?:看不懂|这写的啥|啥意思|什么意思|这是什么|这啥|能翻吗|能搜吗|处理一下|帮我弄一下|帮我处理一下)[？?！!～~]*$/i.test(parsed.cleanText);
-  if (ambient.kind === 'fuzzy_image' || ((parsed.atBot || !isGroup) && isFuzzyImgText)) {
+  if (ambient.kind === 'fuzzy_image' || ((directCall || !isGroup) && isFuzzyImgText)) {
     pendingBranchPrompts.set(branchKey, {
       kind: 'fuzzy_image',
       imageUrls: [...imageUrls],
@@ -1549,6 +1697,9 @@ const server = http.createServer(async (req, res) => {
       mutedGroups: config.mutedGroups,
       groupWhitelistEnabled: config.groupWhitelistEnabled,
       allowedGroups: config.allowedGroups,
+      triggerAliases: config.triggerAliases,
+      ambientChimeEnabled: config.ambientChimeEnabled !== false,
+      ambientChimeCooldownMs: Number(config.ambientChimeCooldownMs || 60_000),
       delayRangeMs: [config.delayMinMs, config.delayMaxMs],
       llm: llm.status(),
       modules: modules.list(),
