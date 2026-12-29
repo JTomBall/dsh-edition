@@ -883,8 +883,8 @@ function renderVoiceSettings() {
     headerMuteSwitchEl.setAttribute('aria-checked', voiceEnabled ? 'true' : 'false');
     headerMuteSwitchEl.disabled = voiceSettingsBusy;
     headerMuteSwitchEl.title = voiceEnabled
-      ? '全局语音已开启 · 点击滑块一键静音'
-      : '全局静音中 · 点击滑块解除静音';
+      ? '全局语音播报中 · 点击滑块无缝遮蔽（后台继续播放不中断）'
+      : '全局语音遮蔽静音中（仍在播放）· 点击滑块立即出声';
   }
   if (voiceSettingsSummaryEl) {
     if (voiceSettingsBusy || !voiceSettingsLoaded) {
@@ -892,7 +892,7 @@ function renderVoiceSettings() {
     } else if (!available) {
       voiceSettingsSummaryEl.textContent = '云端语音暂不可用 · 文字正常';
     } else if (!voiceEnabled) {
-      voiceSettingsSummaryEl.textContent = '已静音 · 文字仍会显示';
+      voiceSettingsSummaryEl.textContent = '遮蔽静音中 · 语音仍在后台播放，随时切回不中断';
     } else {
       voiceSettingsSummaryEl.textContent =
         voiceStatus.providerLabel + ' · ' + (voiceStatus.voice || '默认音色');
@@ -917,18 +917,35 @@ async function restoreVoiceSettings() {
   } finally {
     voiceSettingsLoaded = true;
     voiceSettingsBusy = false;
+    applyVoiceOutputMask();
     renderVoiceSettings();
   }
 }
 
-function cancelPendingVoiceForMute() {
-  voiceRequestSerial += 1;
-  stopVoicePlayback();
-  const run = speechBubbleRun;
-  if (!run) return;
-  run.voicePending = false;
-  run.voiceEndsAt = 0;
-  scheduleSpeechBubbleClose(run);
+function ensureVoiceAudioGraph() {
+  const AudioCtor = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtor) return null;
+  if (!VOICE.context) VOICE.context = new AudioCtor();
+  if (!VOICE.masterGain) {
+    VOICE.masterGain = VOICE.context.createGain();
+    VOICE.masterGain.gain.value = voiceEnabled ? 1 : 0;
+    VOICE.masterGain.connect(VOICE.context.destination);
+  }
+  return VOICE.context;
+}
+
+function applyVoiceOutputMask() {
+  const targetGain = voiceEnabled ? 1 : 0;
+  try {
+    if (VOICE.context && VOICE.masterGain) {
+      const nowT = VOICE.context.currentTime;
+      VOICE.masterGain.gain.cancelScheduledValues(nowT);
+      VOICE.masterGain.gain.setTargetAtTime(targetGain, nowT, 0.015);
+    }
+  } catch (e) {}
+  try {
+    if (touchVoiceAudio) touchVoiceAudio.muted = !voiceEnabled;
+  } catch (e) {}
 }
 
 async function setVoiceEnabled(enabled) {
@@ -936,17 +953,18 @@ async function setVoiceEnabled(enabled) {
   const previous = voiceEnabled;
   voiceEnabled = !!enabled;
   voiceSettingsBusy = true;
+  applyVoiceOutputMask();
   renderVoiceSettings();
-  if (!voiceEnabled) cancelPendingVoiceForMute();
   try {
     if (window.pet && typeof window.pet.setVoiceEnabled === 'function') {
       const status = await window.pet.setVoiceEnabled(!!enabled);
       if (status && typeof status === 'object') voiceStatus = { ...voiceStatus, ...status };
       voiceEnabled = voiceStatus.enabled !== false;
-      if (!voiceEnabled) cancelPendingVoiceForMute();
+      applyVoiceOutputMask();
     }
   } catch (e) {
     voiceEnabled = previous;
+    applyVoiceOutputMask();
   } finally {
     voiceSettingsBusy = false;
     renderVoiceSettings();
@@ -4337,7 +4355,6 @@ function reactionForRegion(region, direction) {
 // speak both without calling the model.
 let touchVoiceAudio = null;
 function playTouchVoice(region) {
-  if (!voiceEnabled) return;
   const lang = 'zh';
   const url = './touch-voices/' + region + '_' + lang + '.mp3';
   try {
@@ -4347,6 +4364,7 @@ function playTouchVoice(region) {
     }
     const audio = new Audio(url);
     audio.volume = 0.75;
+    audio.muted = !voiceEnabled;
     touchVoiceAudio = audio;
     audio.play().catch(() => {});
   } catch (error) {
@@ -10210,27 +10228,27 @@ function stopVoicePlayback() {
 }
 
 async function playSingleAudioBuffer(audioBytes, requestSerial, lipSync = true) {
-  if (requestSerial !== voiceRequestSerial || !voiceEnabled || !audioBytes) return 0;
-  const AudioCtor = window.AudioContext || window.webkitAudioContext;
-  if (!AudioCtor) return 0;
-  if (!VOICE.context) VOICE.context = new AudioCtor();
-  if (VOICE.context.state === 'suspended') await VOICE.context.resume();
+  if (requestSerial !== voiceRequestSerial || !audioBytes) return 0;
+  const ctx = ensureVoiceAudioGraph();
+  if (!ctx) return 0;
+  if (ctx.state === 'suspended') await ctx.resume();
   const bytes = voiceBytesToArrayBuffer(audioBytes);
   if (!bytes.byteLength) return 0;
-  const buffer = await VOICE.context.decodeAudioData(bytes);
-  if (requestSerial !== voiceRequestSerial || !voiceEnabled) return 0;
+  const buffer = await ctx.decodeAudioData(bytes);
+  if (requestSerial !== voiceRequestSerial) return 0;
 
   stopVoicePlayback();
-  const source = VOICE.context.createBufferSource();
-  const analyser = VOICE.context.createAnalyser();
-  const gain = VOICE.context.createGain();
+  applyVoiceOutputMask();
+  const source = ctx.createBufferSource();
+  const analyser = ctx.createAnalyser();
+  const gain = ctx.createGain();
   analyser.fftSize = 512;
   analyser.smoothingTimeConstant = 0.58;
   gain.gain.value = 1.18;
   source.buffer = buffer;
   source.connect(analyser);
   analyser.connect(gain);
-  gain.connect(VOICE.context.destination);
+  gain.connect(VOICE.masterGain);
   VOICE.source = source;
   VOICE.analyser = analyser;
   VOICE.samples = new Uint8Array(analyser.fftSize);
@@ -10258,7 +10276,6 @@ async function playSingleAudioBuffer(audioBytes, requestSerial, lipSync = true) 
 async function playVoicePayload(payload, requestSerial) {
   if (
     requestSerial !== voiceRequestSerial
-    || !voiceEnabled
     || !payload
     || payload.ok !== true
   ) return 0;
@@ -10268,7 +10285,7 @@ async function playVoicePayload(payload, requestSerial) {
     console.log('[pet] voice theater start: ' + (payload.eventTitle || payload.eventId || 'skit') + ' (' + payload.beats.length + ' beats)');
     let totalDur = 0;
     for (let i = 0; i < payload.beats.length; i++) {
-      if (requestSerial !== voiceRequestSerial || !voiceEnabled) break;
+      if (requestSerial !== voiceRequestSerial) break;
       const beat = payload.beats[i];
       if (!beat || !beat.audio) continue;
       try {
@@ -10295,7 +10312,7 @@ async function playVoicePayload(payload, requestSerial) {
       } catch (e) {}
       const dur = await playSingleAudioBuffer(beat.audio, requestSerial, beat.lipSync !== false);
       totalDur += dur;
-      if (requestSerial !== voiceRequestSerial || !voiceEnabled) break;
+      if (requestSerial !== voiceRequestSerial) break;
       const pauseMs = Math.max(0, Number(beat.pauseAfterMs) || 0);
       if (pauseMs > 0 && i < payload.beats.length - 1) {
         await new Promise((r) => setTimeout(r, pauseMs));
@@ -10310,26 +10327,26 @@ async function playVoicePayload(payload, requestSerial) {
   }
 
   if (!payload.audio) return 0;
-  const AudioCtor = window.AudioContext || window.webkitAudioContext;
-  if (!AudioCtor) return 0;
-  if (!VOICE.context) VOICE.context = new AudioCtor();
-  if (VOICE.context.state === 'suspended') await VOICE.context.resume();
+  const ctx = ensureVoiceAudioGraph();
+  if (!ctx) return 0;
+  if (ctx.state === 'suspended') await ctx.resume();
   const bytes = voiceBytesToArrayBuffer(payload.audio);
   if (!bytes.byteLength) return 0;
-  const buffer = await VOICE.context.decodeAudioData(bytes);
-  if (requestSerial !== voiceRequestSerial || !voiceEnabled) return 0;
+  const buffer = await ctx.decodeAudioData(bytes);
+  if (requestSerial !== voiceRequestSerial) return 0;
 
   stopVoicePlayback();
-  const source = VOICE.context.createBufferSource();
-  const analyser = VOICE.context.createAnalyser();
-  const gain = VOICE.context.createGain();
+  applyVoiceOutputMask();
+  const source = ctx.createBufferSource();
+  const analyser = ctx.createAnalyser();
+  const gain = ctx.createGain();
   analyser.fftSize = 512;
   analyser.smoothingTimeConstant = 0.58;
   gain.gain.value = 1.18;
   source.buffer = buffer;
   source.connect(analyser);
   analyser.connect(gain);
-  gain.connect(VOICE.context.destination);
+  gain.connect(VOICE.masterGain);
   VOICE.source = source;
   VOICE.analyser = analyser;
   VOICE.samples = new Uint8Array(analyser.fftSize);
@@ -10348,19 +10365,18 @@ async function playVoicePayload(payload, requestSerial) {
     VOICE.mouth = 0;
   };
   source.start();
-  console.log('[pet] cloud voice playing ' + VOICE.duration.toFixed(2) + 's');
+  console.log('[pet] cloud voice playing ' + VOICE.duration.toFixed(2) + 's (masked=' + (!voiceEnabled) + ')');
   return VOICE.duration;
 }
 
 async function synthesizeAndPlayVoice(value, requestSerial) {
   if (
-    !voiceEnabled
-    || !window.pet
+    !window.pet
     || typeof window.pet.synthesizeSpeech !== 'function'
   ) return 0;
   if (voiceStatus.available === false) {
     await restoreVoiceSettings();
-    if (!voiceEnabled || voiceStatus.available === false) return 0;
+    if (voiceStatus.available === false) return 0;
   }
   try {
     const payload = await window.pet.synthesizeSpeech({
@@ -10721,7 +10737,6 @@ function speakChatReply(text) {
   const requestSerial = ++voiceRequestSerial;
   if (
     token
-    && voiceEnabled
     && window.pet
     && typeof window.pet.synthesizeSpeech === 'function'
   ) {

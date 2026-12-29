@@ -3017,8 +3017,7 @@ ipcMain.handle('pet:tts-synthesize', async (event, payload) => {
   const emotion = payload && typeof payload === 'object'
     ? String(payload.emotion || '')
     : '';
-  const enabled = petPrefs.voiceEnabled !== false;
-  if (!enabled) return { ok: false, reason: 'disabled' };
+  // Always synthesize so renderer's WebAudio masterGain can mask/unmask continuously without interrupting playback.
 
   const skipTheater = Boolean(payload && typeof payload === 'object' && payload.skipTheater);
   let forceTheater = Boolean(payload && typeof payload === 'object' && payload.forceTheater);
