@@ -268,11 +268,11 @@ function createXMediaHandler({
     return buf.length;
   }
 
-  function runGifWorker({ mp4Path, gifPath, mode }) {
+  function runGifWorker({ mp4Path, gifPath, mode, maxMb = '2.4' }) {
     return new Promise((resolve) => {
       execFile(
         pythonBin,
-        [workerScript, '--input', mp4Path, '--output', gifPath, '--mode', mode, '--max-mb', '5.85', '--ffmpeg', ffmpegBin],
+        [workerScript, '--input', mp4Path, '--output', gifPath, '--mode', mode, '--max-mb', String(maxMb), '--ffmpeg', ffmpegBin],
         { timeout: 120000, maxBuffer: 2 * 1024 * 1024 },
         (err, stdout, stderr) => {
           const line = String(stdout || '').trim().split(/\r?\n/).pop() || '';
@@ -295,20 +295,28 @@ function createXMediaHandler({
     let sent = false;
 
     if (type === 'gif') {
-      // Primary: container shared file path (zero base64 overhead); Fallback: base64://
+      // Primary: container shared file path (zero base64 overhead)
       const r1 = await callOneBot(isGroup ? 'send_group_msg' : 'send_private_msg', {
         ...(isGroup ? { group_id: Number(groupId) } : { user_id: Number(senderQq) }),
         message: [{ type: 'image', data: { file: containerFile } }],
       });
       if (r1 && r1.retcode === 0) {
         sent = true;
-      } else if (fs.existsSync(hostFile)) {
-        const b64 = fs.readFileSync(hostFile).toString('base64');
-        const r2 = await callOneBot(isGroup ? 'send_group_msg' : 'send_private_msg', {
-          ...(isGroup ? { group_id: Number(groupId) } : { user_id: Number(senderQq) }),
-          message: [{ type: 'image', data: { file: `base64://${b64}` } }],
-        });
-        sent = Boolean(r2 && r2.retcode === 0);
+      } else {
+        const errText = String((r1 && (r1.message || r1.wording)) || '');
+        const isTimeout = /timeout|aborted/i.test(errText);
+        // Never resend a huge base64 duplicate on timeout (llbot is usually still finishing the QQ upload!)
+        if (isTimeout) {
+          return 'timeout';
+        }
+        if (fs.existsSync(hostFile)) {
+          const b64 = fs.readFileSync(hostFile).toString('base64');
+          const r2 = await callOneBot(isGroup ? 'send_group_msg' : 'send_private_msg', {
+            ...(isGroup ? { group_id: Number(groupId) } : { user_id: Number(senderQq) }),
+            message: [{ type: 'image', data: { file: `base64://${b64}` } }],
+          });
+          sent = Boolean(r2 && r2.retcode === 0);
+        }
       }
       if (sent && caption) {
         if (isGroup) await sendQqGroup(groupId, caption);
@@ -359,7 +367,11 @@ function createXMediaHandler({
     const modeLabel = mode === 'transparent' ? '透明底' : '原背景';
     if (log) log(`converting gif (${modeLabel}) [${item.mediaIndex}/${job.mediaTotal}] from ${item.mp4Name}...`);
 
-    const conv = await runGifWorker({ mp4Path: item.mp4Path, gifPath, mode });
+    let conv = await runGifWorker({ mp4Path: item.mp4Path, gifPath, mode, maxMb: '2.4' });
+    if (!conv || !conv.ok || !fs.existsSync(gifPath)) {
+      // Fallback cap up to 5.85MB only if video is too long to fit under 2.4MB
+      conv = await runGifWorker({ mp4Path: item.mp4Path, gifPath, mode, maxMb: '5.85' });
+    }
     if (!conv || !conv.ok || !fs.existsSync(gifPath)) {
       const errMsg = `唔，第 ${item.mediaIndex} 个转${modeLabel} GIF 失败了：${(conv && conv.error) || '未知错误'}`;
       if (job.isGroup) await sendQqGroup(job.groupId, errMsg);
@@ -386,6 +398,12 @@ function createXMediaHandler({
       fileName: gifName,
       caption,
     });
+    if (ok === 'timeout') {
+      const slowMsg = `⏳ 第 ${item.mediaIndex} 个 GIF（${conv.sizeMB} MB）正在跨海传给腾讯服务器（稍慢但已在发了，不会重复发），我先继续处理下一个～`;
+      if (job.isGroup) await sendQqGroup(job.groupId, slowMsg);
+      else await sendQqPrivate(job.senderQq, slowMsg);
+      return true;
+    }
     if (!ok) {
       const failMsg = `第 ${item.mediaIndex} 个 GIF 已经压好在 6MB 内了，但 QQ 发送接口刚才抽风没传出去，稍后再试一次～`;
       if (job.isGroup) await sendQqGroup(job.groupId, failMsg);

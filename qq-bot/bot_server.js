@@ -178,7 +178,7 @@ async function callOneBot(action, params = {}) {
   if (token) headers.Authorization = `Bearer ${token}`;
   const isMediaUpload = /^(?:send_group_msg|send_private_msg|upload_group_file|upload_private_file)$/i.test(String(action || ''))
     && JSON.stringify(params || '').match(/"type":"(?:image|video|record|file)"|base64:\/\//);
-  const timeoutMs = isMediaUpload ? 45000 : 15000;
+  const timeoutMs = isMediaUpload ? 75000 : 15000;
   try {
     const res = await fetch(`${config.onebotHttpUrl.replace(/\/+$/, '')}/${action}`, {
       method: 'POST',
