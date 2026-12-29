@@ -742,6 +742,13 @@ async function onOneBotEvent(evt) {
   if (!evt || typeof evt !== 'object') return;
   if (evt.self_id) botSelfId = String(evt.self_id);
 
+  // Track QQ login online/offline status from OneBot heartbeat events
+  if (evt.post_type === 'meta_event' && evt.meta_event_type === 'heartbeat') {
+    const online = Boolean(evt.status && evt.status.online);
+    updateQqOnlineState(online, 'heartbeat');
+    return;
+  }
+
   // Auto-approve friend requests from Owner & Fu, and group invites from Owner ONLY
   if (evt.post_type === 'request') {
     if (evt.request_type === 'friend') {
@@ -932,7 +939,8 @@ async function onOneBotEvent(evt) {
   };
 
   // 4. Silent Auto-Parsers in allowed groups & DMs (Bilibili shortlink/card + X/Twitter safe parser)
-  const combinedForLinks = `${parsed.text} ${parsed.jsonCardText} ${parsed.atBot ? quotedText : ''} ${parsed.atBot ? quotedJsonCardText : ''}`;
+  const includeQuotedLinks = Boolean(parsed.atBot || !isGroup);
+  const combinedForLinks = `${parsed.text} ${parsed.jsonCardText} ${includeQuotedLinks ? quotedText : ''} ${includeQuotedLinks ? quotedJsonCardText : ''}`;
   const unescapedLinks = combinedForLinks.replace(/\\+\//g, '/');
   let resolvedLinkSummary = '';
   if (!parsed.atBot || /b23\.tv|bili2233\.cn|BV1|x\.com|twitter\.com/i.test(unescapedLinks)) {
@@ -1124,15 +1132,16 @@ async function onOneBotEvent(evt) {
 
   if (isGroup && !parsed.atBot && !ambient.triggered) return;
 
-  // Handle fuzzy image branch prompt by @-mentioning the speaker!
-  if (ambient.kind === 'fuzzy_image' || (parsed.atBot && imageUrls.length > 0 && /^(?:看看|看下|看不懂|这写的啥|啥意思|处理一下|帮我弄一下)[？?！!～~]*$/i.test(parsed.cleanText))) {
+  // Handle fuzzy image branch prompt in BOTH groups (ambient/@bot) and private DMs!
+  const isFuzzyImgText = imageUrls.length > 0 && /^(?:帮我)?(?:看看|看下)?(?:这张图)?(?:看不懂|这写的啥|啥意思|什么意思|这是什么|这啥|能翻吗|能搜吗|处理一下|帮我弄一下|帮我处理一下)[？?！!～~]*$/i.test(parsed.cleanText);
+  if (ambient.kind === 'fuzzy_image' || ((parsed.atBot || !isGroup) && isFuzzyImgText)) {
     pendingBranchPrompts.set(branchKey, {
       kind: 'fuzzy_image',
       imageUrls: [...imageUrls],
       quotedText,
       createdAt: Date.now(),
     });
-    const ask = '瞅见这张图啦～你想走哪条分支？直接回序号或关键词（不用再 @ 我）：\n1️⃣ 识别外语嵌字翻译成中文（带原作者 & 翻译水印）\n2️⃣ 海外以图搜图 / 查原画师与出处';
+    const ask = `瞅见这张图啦～你想走哪条分支？直接回序号或关键词${isGroup ? '（不用再 @ 我）' : ''}：\n1️⃣ 识别外语嵌字翻译成中文（带原作者 & 翻译水印）\n2️⃣ 海外以图搜图 / 查原画师与出处`;
     if (isGroup) await sendQqGroup(groupId, ask, { atUserId: senderQq });
     else await sendQqPrivate(senderQq, ask);
     return;
@@ -1361,19 +1370,24 @@ function connectOneBotWs() {
       if (info.data.nickname) botNick = String(info.data.nickname);
       log(`logged in QQ: ${botSelfId} (${botNick})`);
     }
-    const friends = await callOneBot('get_friend_list');
-    if (friends && Array.isArray(friends.data)) {
-      const hasFu = friends.data.some((f) => String(f.user_id) === String(config.fuQq));
-      if (hasFu) {
-        fuAssistant.maybeSendFriendIntro(config.fuQq).catch(() => {});
+    const st = await callOneBot('get_status');
+    const isLoggedIn = Boolean(st && st.data && st.data.online);
+    updateQqOnlineState(isLoggedIn, 'boot');
+    if (isLoggedIn) {
+      const friends = await callOneBot('get_friend_list');
+      if (friends && Array.isArray(friends.data)) {
+        const hasFu = friends.data.some((f) => String(f.user_id) === String(config.fuQq));
+        if (hasFu) {
+          fuAssistant.maybeSendFriendIntro(config.fuQq).catch(() => {});
+        }
       }
-    }
-    if (!bootRestartReported) {
-      bootRestartReported = true;
-      const report = `🔄 【QQ机器人热重启就绪】${botNick}（${botSelfId || '3396782226'}）已重新上线并接通 OneBot，群白名单 ${(config.allowedGroups || []).length} 个，LLM 零额外延迟已生效！`;
-      sendOwnerTelegram(report).catch(() => {});
-      if (config.ownerQq) {
-        sendQqPrivate(config.ownerQq, report).catch(() => {});
+      if (!bootRestartReported) {
+        bootRestartReported = true;
+        const report = `🔄 【QQ机器人热重启就绪】${botNick}（${botSelfId || '3396782226'}）已重新上线并接通 OneBot，群白名单 ${(config.allowedGroups || []).length} 个，LLM 零额外延迟已生效！`;
+        sendOwnerTelegram(report).catch(() => {});
+        if (config.ownerQq) {
+          sendQqPrivate(config.ownerQq, report).catch(() => {});
+        }
       }
     }
   });
@@ -1395,6 +1409,35 @@ function connectOneBotWs() {
     obConnected = false;
   });
 }
+
+let qqOnline = null; // null = unknown, true = logged in, false = kicked/logged out
+let lastOfflineAlertAt = 0;
+
+function updateQqOnlineState(online, source = 'probe') {
+  const prev = qqOnline;
+  qqOnline = Boolean(online);
+  const now = Date.now();
+  if (prev !== false && qqOnline === false) {
+    log(`QQ account offline detected via ${source}!`);
+    if (now - lastOfflineAlertAt > 30 * 60 * 1000) {
+      lastOfflineAlertAt = now;
+      sendOwnerTelegram(
+        `⚠️ 【QQ 小号掉线告警】${botSelfId || '3396782226'} 当前已下线（登录过期或被腾讯踢下线），群聊和私聊暂时都收不到消息！\n请打开 Mac mini llbot 面板重新扫码登录：\n\nhttp://192.168.1.11:3080`,
+      ).catch(() => {});
+    }
+  } else if (prev === false && qqOnline === true) {
+    log(`QQ account back online via ${source}!`);
+    sendOwnerTelegram(`✅ 【QQ 小号已恢复在线】${botSelfId || '3396782226'} 重新登录成功，群聊与私聊服务已恢复！`).catch(() => {});
+  }
+}
+
+setInterval(async () => {
+  if (!obConnected) return;
+  const st = await callOneBot('get_status');
+  if (st && st.data && typeof st.data.online === 'boolean') {
+    updateQqOnlineState(st.data.online, 'get_status');
+  }
+}, 60_000);
 
 // =========================================================================
 // Periodic Host-Side Incremental Memory Sanitizer (every 60s)
@@ -1434,6 +1477,7 @@ const server = http.createServer(async (req, res) => {
     return send(200, {
       ok: true,
       onebotConnected: obConnected,
+      qqOnline,
       botSelfId,
       botNickname: config.botNickname,
       ownerQq: config.ownerQq,

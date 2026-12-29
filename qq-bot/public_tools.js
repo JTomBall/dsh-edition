@@ -249,14 +249,24 @@ function mapTweetObject(tw, fallbackUser, fallbackId) {
   const videosList = (tw.media && Array.isArray(tw.media.videos))
     ? tw.media.videos
     : mediaAll.filter((m) => m.type === 'video' || m.type === 'gif');
-  const firstVideo = videosList[0] || null;
-  let videoUrl = '';
-  if (firstVideo) {
-    const mp4Variants = (Array.isArray(firstVideo.variants) ? firstVideo.variants : [])
-      .filter((v) => v && v.url && /mp4/i.test(v.content_type || v.url))
+  const extractBestMp4 = (v) => {
+    if (!v) return '';
+    const mp4Variants = (Array.isArray(v.variants) ? v.variants : [])
+      .filter((x) => x && x.url && /mp4/i.test(x.content_type || x.url))
       .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
-    videoUrl = (mp4Variants[0] && mp4Variants[0].url) || firstVideo.url || '';
-  }
+    return (mp4Variants[0] && mp4Variants[0].url) || v.url || '';
+  };
+  const videoItems = videosList.map((v, idx) => ({
+    index: idx + 1,
+    url: extractBestMp4(v),
+    width: Number(v.width || 0),
+    height: Number(v.height || 0),
+    duration: Number(v.duration || 0),
+    type: v.type || 'video',
+    thumbUrl: v.thumbnail_url || '',
+  })).filter((v) => v.url);
+  const firstVideo = videoItems[0] || null;
+  const videoUrl = firstVideo ? firstVideo.url : '';
   const firstPhoto = mediaAll.find((m) => m.type === 'photo') || mediaAll[0] || null;
   const imageUrl = firstPhoto ? (firstPhoto.thumbnail_url || firstPhoto.url || '') : '';
   const mediaItems = mediaAll.map((m) => ({
@@ -292,10 +302,11 @@ function mapTweetObject(tw, fallbackUser, fallbackId) {
     mediaType: firstVideo ? firstVideo.type : (firstPhoto ? firstPhoto.type : ''),
     imageUrl,
     mediaItems,
+    videoItems,
     videoUrl,
-    videoWidth: firstVideo ? Number(firstVideo.width || 0) : 0,
-    videoHeight: firstVideo ? Number(firstVideo.height || 0) : 0,
-    videoDuration: firstVideo ? Number(firstVideo.duration || 0) : 0,
+    videoWidth: firstVideo ? firstVideo.width : 0,
+    videoHeight: firstVideo ? firstVideo.height : 0,
+    videoDuration: firstVideo ? firstVideo.duration : 0,
     translation: tr,
   };
 }
