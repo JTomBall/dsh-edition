@@ -1,3 +1,9 @@
+# 2026.12.30（fu-v1.35 紧急热修：修复发消息报 `createQqPetSyncClient is not defined` 导致大肥鱼无法说话）
+
+- **🚑 紧急修复聊天发送报错（`app/main.js`）**：
+  - 补齐漏写的 `require('./qq_pet_sync')` 与 `require('./unified_context_db')`，彻底修复发消息时触发 `ReferenceError: createQqPetSyncClient is not defined` 导致大肥鱼无法回复的问题，同时让本地统一上下文汇总库恢复正常生效；
+  - 为 QQ 联动初始化补加 `try/catch` 隔离保护，确保任何可选联动异常都不会阻塞正常聊天对话。
+
 # 2026.12.30（fu-v1.34 一键热更新文件锁根治 + 免费 GLM 视觉兜底 + 弹窗/联想词精修）
 
 - **🛠️ 根治一键热更新 `patch-apply-failed` 缺陷（`app/apply-edition-update.ps1` + `app/updater.js`）**：

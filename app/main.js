@@ -52,6 +52,8 @@ const { createGameCalendarService } = require('./game_calendar');
 const { createSlgTrackerService } = require('./slg_tracker');
 const { createGameDailyTracker } = require('./game_daily_tracker');
 const { createHealthFitnessTracker } = require('./health_fitness_tracker');
+const { createUnifiedContextDb } = require('./unified_context_db');
+const { createQqPetSyncClient } = require('./qq_pet_sync');
 const { createBackupVault } = require('./backup_vault');
 const { createRollbackManager } = require('./rollback_manager');
 const { createMegaBackupClient } = require('./mega_backup');
@@ -5209,26 +5211,32 @@ async function handlePetAgentSend(payload, sendOpts = {}) {
 
     // Fu 专属 QQ 记忆脱敏双向联动（默认关闭，发「绑定QQ同步 6位码」开启，严格隔离仅进 Fu 私聊池）
     if (!forceNormalChat && !forcedIntent) {
-      if (!global.__fuQqPetSync) {
-        global.__fuQqPetSync = createQqPetSyncClient({
-          userAccountsDir: USER_ACCOUNTS_DIR,
-          edition: 'fu',
-          log: (line) => log('[fu-qq-sync] ' + line),
-        });
-        global.__fuQqPetSync.start();
-      }
-      const qqBindM = trimmedText.match(/^(?:绑定|开启)\s*(?:QQ|qq)?(?:群|桌宠)?(?:记忆)?(?:联动|同步)\s+([A-Za-z0-9]{6})(?:\s+(https?:\/\/\S+))?$/);
-      if (qqBindM) {
-        const br = await global.__fuQqPetSync.bindWithCode({ bindCode: qqBindM[1], relayUrl: qqBindM[2] || '' }).catch((e) => ({ ok: false, error: e.message }));
-        emitChatTurn(br && br.ok
-          ? '✅ 已绑定你的专属 QQ 分身记忆联动（' + br.status.memberCode + ' · 仅私聊隔离池，不进公开群）！以后每 30 分钟自动同步脱敏摘要并回流 QQ 提醒与区服～'
-          : '⚠️ 绑定失败：' + ((br && br.error) || '请检查 6 位绑定码'));
-        return localAck();
-      }
-      if (/^(?:解绑|关闭|取消)\s*(?:QQ|qq)?(?:群|桌宠)?(?:记忆)?(?:联动|同步)$/.test(trimmedText)) {
-        await global.__fuQqPetSync.unbind().catch(() => {});
-        emitChatTurn('🔓 已解绑并清空云端同步摘要～');
-        return localAck();
+      try {
+        if (!global.__fuQqPetSync && typeof createQqPetSyncClient === 'function') {
+          global.__fuQqPetSync = createQqPetSyncClient({
+            userAccountsDir: USER_ACCOUNTS_DIR,
+            edition: 'fu',
+            log: (line) => log('[fu-qq-sync] ' + line),
+          });
+          global.__fuQqPetSync.start();
+        }
+        if (global.__fuQqPetSync) {
+          const qqBindM = trimmedText.match(/^(?:绑定|开启)\s*(?:QQ|qq)?(?:群|桌宠)?(?:记忆)?(?:联动|同步)\s+([A-Za-z0-9]{6})(?:\s+(https?:\/\/\S+))?$/);
+          if (qqBindM) {
+            const br = await global.__fuQqPetSync.bindWithCode({ bindCode: qqBindM[1], relayUrl: qqBindM[2] || '' }).catch((e) => ({ ok: false, error: e.message }));
+            emitChatTurn(br && br.ok
+              ? '✅ 已绑定你的专属 QQ 分身记忆联动（' + br.status.memberCode + ' · 仅私聊隔离池，不进公开群）！以后每 30 分钟自动同步脱敏摘要并回流 QQ 提醒与区服～'
+              : '⚠️ 绑定失败：' + ((br && br.error) || '请检查 6 位绑定码'));
+            return localAck();
+          }
+          if (/^(?:解绑|关闭|取消)\s*(?:QQ|qq)?(?:群|桌宠)?(?:记忆)?(?:联动|同步)$/.test(trimmedText)) {
+            await global.__fuQqPetSync.unbind().catch(() => {});
+            emitChatTurn('🔓 已解绑并清空云端同步摘要～');
+            return localAck();
+          }
+        }
+      } catch (err) {
+        log('fu-qq-sync err: ' + ((err && err.message) || err));
       }
     }
     // 本地统一汇总数据库（给fu的专属版：聚合提醒/快递/二游/三谋率土/食料与健康，严格剔除股票/外汇）
