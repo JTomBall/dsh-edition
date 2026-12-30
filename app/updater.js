@@ -441,6 +441,8 @@ function createUpdater(options = {}) {
   const log = typeof options.log === 'function' ? options.log : () => {};
   const notify = typeof options.notify === 'function' ? options.notify : () => {};
   const relaunch = typeof options.relaunch === 'function' ? options.relaunch : () => {};
+  const beforeApply = typeof options.beforeApply === 'function' ? options.beforeApply : null;
+  const onApplyFailed = typeof options.onApplyFailed === 'function' ? options.onApplyFailed : null;
   const workRoot = path.join(
     process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
     'FishPet-Updates', CHANNEL,
@@ -578,7 +580,18 @@ function createUpdater(options = {}) {
       });
       if (!patch.ok) throw new Error(patch.error);
       send('preparing',{percent:100,downloading:false,patch:true});
-      await applyPatchFile(patch.path,lastUpdate.latestVersion);
+      let applied = false;
+      if (beforeApply) {
+        try { await beforeApply(); } catch (e) { log('update beforeApply err: ' + ((e && e.message) || e)); }
+      }
+      try {
+        await applyPatchFile(patch.path,lastUpdate.latestVersion);
+        applied = true;
+      } finally {
+        if (!applied && onApplyFailed) {
+          try { await onApplyFailed(); } catch {}
+        }
+      }
       send('ready',{patch:true});
       setTimeout(relaunch,900);
       return state({phase:'ready',patch:true,started:true});

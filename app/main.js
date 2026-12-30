@@ -521,6 +521,18 @@ const updater = createUpdater({
     }
   },
   relaunch: () => { app.relaunch(); app.quit(); },
+  beforeApply: async () => {
+    try { if (typeof activityMonitor !== 'undefined' && activityMonitor) activityMonitor.setEnabled(false); } catch {}
+    try { if (typeof hwmon !== 'undefined' && hwmon && typeof hwmon.stop === 'function') hwmon.stop(); } catch {}
+    await new Promise((r) => setTimeout(r, 250));
+  },
+  onApplyFailed: () => {
+    try {
+      if (typeof activityMonitor !== 'undefined' && activityMonitor && petPrefs && petPrefs.activityAwareness !== false) {
+        activityMonitor.setEnabled(true);
+      }
+    } catch {}
+  },
 });
 
 function appInfoSnapshot() {
