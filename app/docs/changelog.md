@@ -1,3 +1,11 @@
+# 2026.12.31（fu-v1.36 彻底根治热更新 `activity-probe.exe` 占用报错）
+
+- **🛡️ 彻底根治一键热更新文件锁失败（`app/apply-edition-update.ps1` + `app/updater.js` + `app/main.js`）**：
+  - 修复此前 `fu-v1.34 → fu-v1.35` 更新时，后台运行的 `app\activity-probe.exe` 被 Windows 锁定导致 `patch-apply-failed` 回滚的问题；
+  - 新增更新前优雅停服钩子（`beforeApply` / `onApplyFailed`）：解压补丁前自动暂停陪伴感知与硬件传感子进程（不修改用户设置偏好），若更新异常自动恢复；
+  - 强化更新脚本：`app\` 下任意路径的未变动二进制（`.exe / .dll / .node / .pdb`）按大小与 SHA-256 自动跳过，确有变更时精准释放整个 `app\` 下的子进程并支持 4 次重试与 Windows 改名让位兜底 + 失败原子回滚；
+  - 本次补丁包同步剔除未变动的 `activity-probe.exe`，确保仍停留在 `fu-v1.34` 的旧脚本也能一键无缝直达 `fu-v1.36`（同步包含 `fu-v1.35` 聊天修复）。
+
 # 2026.12.30（fu-v1.35 紧急热修：修复发消息报 `createQqPetSyncClient is not defined` 导致大肥鱼无法说话）
 
 - **🚑 紧急修复聊天发送报错（`app/main.js`）**：
