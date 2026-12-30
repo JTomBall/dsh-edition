@@ -26,8 +26,12 @@ const LOCAL_PII_RE = [
   /ghp_[A-Za-z0-9]{20,}/g,
   /\b\d{16,19}\b/g,
   /(?<!\d)1[3-9]\d{9}(?!\d)/g,
+  /\b0\d{1,3}-\d{2,4}-\d{4}\b/g,
+  /\b(?:\d{1,3}\.){3}\d{1,3}\b/g,
   /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
-  /(?:密码|口令|token|apikey|secret|身份证|银行卡|真实住址|门牌号)\s*[:：=]?\s*\S+/gi,
+  /[￥¥$]\s?\d[\d,]*(?:\.\d+)?/g,
+  /(?:[A-Za-z]:\\Users\\|\/Users\/)\S+/gi,
+  /(?:密码|口令|token|apikey|secret|身份证|银行卡|真实住址|门牌号|病历|处方)\s*[:：=]?\s*\S+/gi,
 ];
 
 function readJsonSafe(p, fallback) {

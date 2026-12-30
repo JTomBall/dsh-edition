@@ -227,6 +227,7 @@ function loadPrefs() {
       calendarOutlook: j.calendarOutlook === true,
       dshAutoHideOnMinimize: j.dshAutoHideOnMinimize !== false,
       mapProvider: routePlanner.normalizeProviderId(j.mapProvider || 'google'),
+      lastSeenVersion: String(j.lastSeenVersion || '').trim(),
     };
   } catch (e) {
     return {
@@ -243,6 +244,7 @@ function loadPrefs() {
       calendarOutlook: false,
       dshAutoHideOnMinimize: true,
       mapProvider: 'google',
+      lastSeenVersion: '',
     };
   }
 }
@@ -4256,7 +4258,30 @@ function emitChatTurn(text) {
 const associativeBrain = createAssociativeBrain({
   aiService,
   getPetName: () => (typeof getPetName === 'function' ? getPetName() : '大肥鱼'),
-  getCapabilities: () => 'Apple iCloud日历增删改、持久化提醒与每日强提醒、多邮箱IMAP自动归档与抓单、日本快递双路追踪与置き配识图、MUFG/SMBC双银行记账与PDF平账、海外商品盯梢、Google Maps精确到达路线规划、二游更新日历、天气与联网速查',
+  getCapabilities: () => {
+    const caps = [
+      'Apple iCloud日历增删改',
+      '持久化提醒与每日强提醒',
+      '二游更新日历与日课/月卡追踪',
+      '三谋/率土独立区服管家',
+      '食料库与饮食记录',
+      'Google Maps精确到达路线规划',
+      '天气与联网速查',
+    ];
+    try {
+      const mSnap = mailParcel && typeof mailParcel.getSnapshot === 'function' ? mailParcel.getSnapshot() : null;
+      if (mSnap && ((mSnap.accounts && mSnap.accounts.length > 0) || (mSnap.parcels && mSnap.parcels.length > 0))) {
+        caps.push('多邮箱IMAP自动归档与快递追踪');
+      }
+    } catch {}
+    try {
+      const lSnap = expenseLedger && typeof expenseLedger.getSnapshot === 'function' ? expenseLedger.getSnapshot() : null;
+      if (lSnap && ((lSnap.transactions && lSnap.transactions.length > 0) || (lSnap.banks && Object.values(lSnap.banks).some((b) => b && b.balance != null)))) {
+        caps.push('银行记账与账单对账');
+      }
+    } catch {}
+    return caps.join('、');
+  },
   onSuggestions: (chips) => {
     try {
       sendAgentEvent({ kind: 'chat_suggestions', channel: 'chat', suggestions: chips });

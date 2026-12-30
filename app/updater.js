@@ -545,9 +545,20 @@ function createUpdater(options = {}) {
       path.join(__dirname,'apply-edition-update.ps1'),'-Zip',patchPath,'-AppDir',path.join(installDir,'app'),
       '-ExpectedVersion',version,'-Channel',CHANNEL];
     await new Promise((resolve,reject) => {
-      const child = spawn(powershell,args,{windowsHide:true,stdio:'ignore'});
+      const child = spawn(powershell,args,{windowsHide:true,stdio:['ignore','ignore','pipe']});
+      let errBuf = '';
+      if (child.stderr) {
+        child.stderr.on('data', (chunk) => {
+          if (errBuf.length < 1024) errBuf += String(chunk || '');
+        });
+      }
       child.once('error',reject);
-      child.once('exit',code => code === 0 ? resolve() : reject(new Error('patch-apply-failed')));
+      child.once('exit',code => {
+        if (code === 0) return resolve();
+        const detail = errBuf.replace(/\s+/g, ' ').trim();
+        if (detail) log('update apply stderr: ' + detail);
+        reject(new Error(detail ? ('patch-apply-failed: ' + detail.slice(0, 180)) : 'patch-apply-failed'));
+      });
     });
   }
   async function install() {

@@ -1,3 +1,14 @@
+# 2026.12.30（fu-v1.34 一键热更新文件锁根治 + 免费 GLM 视觉兜底 + 弹窗/联想词精修）
+
+- **🛠️ 根治一键热更新 `patch-apply-failed` 缺陷（`app/apply-edition-update.ps1` + `app/updater.js`）**：
+  - 根治更新时覆盖 `tools\lhm-fanctl.exe` / 硬件传感 DLL 因后台进程占用触发共享锁导致回滚失败的问题：未变动的 `tools\` / `vendor\` 二进制按 SHA-256 自动跳过，确有更新时精确释放 `tools\` 子进程并支持 4 次重试；同步在 `pet-boot.log` 捕获记录底层错误详情。
+- **👁️ 补齐 DeepSeek 直连模式下的内置免费 GLM-4V 视觉兜底**：
+  - 打包阶段同步内置免费 `glm-4v-flash` 视觉凭证，彻底解决 DeepSeek 直连模式下「主动偷看屏幕」报 `glm-vision-key-unavailable` 的问题。
+- **🪟 修复重启重复弹出「更新说明与手册」窗口（`app/main.js`）**：
+  - 修复 `loadPrefs()` 漏读 `lastSeenVersion` 导致同一版本每次启动重复弹窗的问题。
+- **✨ 联想气泡按已启用模块动态裁剪 + 客户端隐私清洗补强（`app/main.js` + `app/qq_pet_sync.js`）**：
+  - 未配置银行账本/邮箱时不再在底部联想气泡推无关的 MUFG 快捷词；同步扩充 QQ 同步客户端本地脱敏规则（新增日号/IP/金额/本机路径/处方词拦截）。
+
 # 2026.12.30（fu-v1.33 本地统一上下文汇总库 + 私密 QQ 记忆双向联动 + 气泡净化修复）
 
 - **🧠 本地统一上下文汇总数据库（新增 `app/unified_context_db.js`）**：
